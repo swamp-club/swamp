@@ -146,13 +146,14 @@ async function withRepo(fn: (repo: Repo) => Promise<void>): Promise<void> {
 function signalledWorkflow(
   stages: { key: string; method: string }[],
   acceptEarly?: number,
+  scope?: string,
 ): Workflow {
   const steps: Step[] = [];
   for (const { key, method } of stages) {
     const previous = steps.at(-1)?.name;
     steps.push(Step.create({
       name: `wait-${key}`,
-      task: StepTask.waitForSignal(3600, SCHEMA, key, acceptEarly),
+      task: StepTask.waitForSignal(3600, SCHEMA, key, acceptEarly, scope),
       ...(previous
         ? {
           dependsOn: [{
@@ -173,6 +174,13 @@ function signalledWorkflow(
   }
   return Workflow.create({
     name: `signalled-${crypto.randomUUID().slice(0, 8)}`,
+    ...(scope !== undefined
+      ? {
+        inputs: { properties: { [scope]: { type: "string" } } },
+        // serve's own default leaves a workflow with inputs suspended
+        autoResume: true,
+      }
+      : {}),
     jobs: [Job.create({ name: "main", steps })],
   });
 }
@@ -227,9 +235,11 @@ const PERSON_GRANT = grant({
 async function startRun(
   repo: Repo,
   workflow: Workflow,
-  startedBy: { initiatedBy: string; runtimeTags?: Record<string, string> } = {
-    initiatedBy: "user:alice",
-  },
+  startedBy: {
+    initiatedBy: string;
+    runtimeTags?: Record<string, string>;
+    inputs?: Record<string, unknown>;
+  } = { initiatedBy: "user:alice" },
 ): Promise<string> {
   await repo.ctx.repoContext.workflowRepo.save(workflow);
   let runId: string | undefined;
@@ -239,7 +249,7 @@ async function startRun(
     repo.ctx.datastoreConfig,
     {
       workflowIdOrName: workflow.name,
-      inputs: {},
+      inputs: startedBy.inputs ?? {},
       initiatedBy: startedBy.initiatedBy,
       ...(startedBy.runtimeTags ? { runtimeTags: startedBy.runtimeTags } : {}),
     },
@@ -1028,5 +1038,36 @@ Deno.test({
         "the parent's skip is audited",
       );
       assertEquals(await runStatus(repo, parent, parentRunId), "suspended");
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a scoped signal wakes the run waiting for that value and no other, and a declaration it does not fit refuses it",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const workflow = signalledWorkflow(
+        [{ key: "approved", method: "activate" }],
+        undefined,
+        "change",
+      );
+      const start = (change: string) =>
+        startRun(repo, workflow, {
+          initiatedBy: "user:alice",
+          inputs: { change },
+        });
+      const one = await start("CHG-1");
+      const two = await start("CHG-2");
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+
+      const unscoped = await send(serve, workflow, "approved");
+      assertEquals(unscoped.outcome, "refused");
+      assertEquals(
+        await send(serve, workflow, "approved", { scope: "CHG-2" }),
+        { outcome: "accepted" },
+      );
+      await finished(repo, serve, workflow, two);
+      assertEquals(await runStatus(repo, workflow, one), "suspended");
     }),
 });

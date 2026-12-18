@@ -784,3 +784,39 @@ Deno.test("SignalWait: a settled wait keeps its receipt's chain through its stor
   assert(stored?.kind === "valid");
   assertEquals(stored.wait.receipt?.chain, chain);
 });
+
+Deno.test("signalByKeyCommand: a scope is one quoted word with its flag", () => {
+  assertEquals(
+    signalByKeyCommand("change", "approved", "CHG-1"),
+    "swamp workflow signal --workflow change --key approved --scope=CHG-1 --payload '<json>'",
+  );
+  assertEquals(
+    signalByKeyCommand("change", "approved", "-x $(rm) y"),
+    "swamp workflow signal --workflow change --key approved '--scope=-x $(rm) y' --payload '<json>'",
+  );
+});
+
+Deno.test("SignalWait: a scope survives storing, settling and an early signal, and needs a key", () => {
+  const schema = { type: "object" as const };
+  const wait = SignalWait.open(schema, 60, NOW, undefined, "approved", "CHG-1");
+  assertEquals(SignalWait.fromData(wait.toData()).scope, "CHG-1");
+  assertEquals(
+    wait.withEarly({
+      generation: 1,
+      overRelease: false,
+      from: NOW.toISOString(),
+    })
+      .scope,
+    "CHG-1",
+  );
+  assertEquals(
+    "scope" in SignalWait.open(schema, 60, NOW, undefined, "approved").toData(),
+    false,
+  );
+  assertThrows(() =>
+    SignalWait.open(schema, 60, NOW, undefined, undefined, "CHG-1")
+  );
+  assertThrows(() =>
+    SignalWait.open(schema, 60, NOW, undefined, "approved", "a\nb")
+  );
+});

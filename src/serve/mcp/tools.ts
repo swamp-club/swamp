@@ -28,6 +28,10 @@ import {
   readSearchScopeWarnings,
   type SearchScopeWarning,
 } from "../../domain/workspace/search_scope_warnings.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../../domain/workflows/wait_scope.ts";
 
 export type ServeReply =
   | { readonly ok: true; readonly payload: unknown }
@@ -458,7 +462,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "workflow_wait_list",
     title: "List waits",
     description:
-      "Signal waits open in runs your token may read: each wait's id, key and deadline. Answer one with workflow_signal.",
+      "Signal waits open in runs your token may read: each wait's id, key, scope and deadline. Answer one with workflow_signal.",
     inputSchema: z.object({
       runId: runIdArg.optional().describe("Only this run's waits."),
       workspace: workspaceArg,
@@ -476,7 +480,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "workflow_signal",
     title: "Send a signal",
     description:
-      "Send a signal with a payload, as you: to one wait by its waitId, or by workflow and key to that key's open wait (held for its next wait if none is open yet).",
+      "Send a signal with a payload, as you: to one wait by its waitId, or by workflow and key to that key's open wait (held for its next wait if none is open yet), with scope when the key is waited for once per scope.",
     inputSchema: z.object({
       waitId: z.string().uuid().optional().describe(
         "The wait to answer, from workflow_wait_list.",
@@ -487,6 +491,10 @@ export const MCP_TOOLS: readonly McpTool[] = [
       key: z.string().min(1).max(512).optional().describe(
         "With workflow, the wait's key.",
       ),
+      scope: z.string().refine(isWaitScope, `must be ${WAIT_SCOPE_FORM}`)
+        .optional().describe(
+          "With workflow and key, the one item the wait is for, such as a change id. Needed when the key has a scope.",
+        ),
       payload: z.unknown().describe(
         "The signal's payload, as the wait expects it.",
       ),
@@ -503,10 +511,11 @@ export const MCP_TOOLS: readonly McpTool[] = [
           typeof args.key === "string";
         if (
           byWait === byKey ||
-          (byWait && (args.workflow !== undefined || args.key !== undefined))
+          (byWait && (args.workflow !== undefined || args.key !== undefined ||
+            args.scope !== undefined))
         ) {
           return toolError(
-            "invalid_request: Give either waitId, or both workflow and key.",
+            "invalid_request: Give either waitId, or both workflow and key, with scope only beside those.",
           );
         }
         const oversized = oversizedArgument(args.payload, "payload");
@@ -522,6 +531,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
             : {
               workflow: args.workflow,
               key: args.key,
+              ...(args.scope !== undefined ? { scope: args.scope } : {}),
               payload: args.payload,
               ...idempotencyKey,
             },

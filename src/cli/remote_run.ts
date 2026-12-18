@@ -38,6 +38,7 @@ import {
   type ModelMethodRunPayload,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_RUN_GC_WORKFLOW,
+  SERVE_CAPABILITY_SIGNAL_SCOPE,
   SERVE_REQUEST_PATH,
   type ServerMessage,
   USE_WEBSOCKET_CODE,
@@ -472,6 +473,25 @@ export async function requireGateAttemptCheck(
     throw new UserError(
       `The server (swamp ${version.version}) can't check which attempt of this gate a decision answers, so it could decide a later one. Upgrade swamp serve, or drop --suspended-at to decide whichever attempt now waits.`,
       "gate_attempt_unsupported",
+    );
+  }
+}
+
+/** an older serve would drop the scope and signal whichever run holds the key */
+export async function requireSignalScope(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_SIGNAL_SCOPE)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) does not know --scope, so it could signal another item's run. Nothing was sent. Upgrade swamp serve, or signal the wait by its ID.`,
+      "signal_scope_unsupported",
     );
   }
 }

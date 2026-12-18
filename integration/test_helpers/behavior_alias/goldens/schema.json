@@ -347,6 +347,10 @@
                           "key": {
                             "type": "string"
                           },
+                          "scope": {
+                            "type": "string",
+                            "minLength": 1
+                          },
                           "acceptEarly": {
                             "type": "number",
                             "exclusiveMinimum": 0,
@@ -1194,6 +1198,10 @@
                     },
                     "key": {
                       "type": "string"
+                    },
+                    "scope": {
+                      "type": "string",
+                      "minLength": 1
                     },
                     "acceptEarly": {
                       "type": "number",
@@ -2074,6 +2082,10 @@
               "key": {
                 "type": "string"
               },
+              "scope": {
+                "type": "string",
+                "minLength": 1
+              },
               "acceptEarly": {
                 "type": "number",
                 "exclusiveMinimum": 0,
@@ -2784,6 +2796,10 @@
           },
           "key": {
             "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1
           },
           "acceptEarly": {
             "type": "number",

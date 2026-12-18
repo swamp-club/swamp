@@ -6,7 +6,7 @@ last-verified: 2026-12-17 @ 171998d6b
 
 # Signals
 
-Proposed. S1 has landed; S2 and S3 have not. This document is the companion to
+Proposed. S1 and S3 have landed; S2 has not. This document is the companion to
 [lifecycle rules and events](./lifecycle-rules-and-events.md), whose L4 slice
 builds on it.
 
@@ -75,8 +75,9 @@ deploy and an incident.
   route also starts a run, resolving `trigger.inputs` against its payload
   (`executeWorkflowWithLocks` in `src/serve/deps.ts`).
 
-So swamp cannot send a signal of its own, a signal can only wake a run that is
-already there, and only one run of a workflow can wait on a key at a time.
+So, before this work, swamp could not send a signal of its own, a signal could
+only wake a run that was already there, and only one run of a workflow could wait
+on a key at a time.
 
 ## S1: swamp sends a signal itself
 
@@ -86,8 +87,7 @@ it (a port in workflows would make access and workflows depend on each other).
 Serve's implementation is `createSignalSender` in `src/serve/signal_sender.ts`.
 Nothing calls it yet: L4b builds it in `src/cli/commands/serve.ts` and hands it
 to the lifecycle trigger service. Before delivering, it refuses a sender that is
-not a service principal, a `scope` (until S3), an idempotency key or chain out of
-form, and a cancelled send, and stores nothing for any of them.
+not a service principal, a `scope`, an idempotency key or chain out of form, and a cancelled send, and stores nothing for any of them.
 
 **The problem.** A lifecycle trigger (L4) needs to send a signal. There is no
 way for swamp's own services to send one, so L4 is built against a port that
@@ -335,6 +335,11 @@ about line 270); serve's `startRun` where it builds its signal deps
 
 ## S3: one waiting run per item
 
+**Status.** Landed. "Scopes" in [workflows](../primitives/workflows.md) describes
+it as built, with the limit on early signals and what an older build does. The
+form, the hash and the address every claim and pending record is kept under are
+in `src/domain/workflows/wait_scope.ts`.
+
 **The problem.** One open wait holds a key at a time. Twenty change requests
 waiting for approval need twenty runs waiting on `approved`, and only one of
 them can.
@@ -372,13 +377,12 @@ one of the workflow's inputs:
   (decision 4). Every iteration of one run shares the run's inputs, so they
   would share a scope.
 
-**Where.** The `wait_for_signal` step schema (`src/domain/workflows/step_task.ts`,
-lines 91 to 105); `claimWaitKey`, `decideKeyHolder` and `declaredWaitKeyStep`
-(`src/domain/workflows/wait_key_claim.ts`, lines 394, 204 and 216);
+**Where.** The `wait_for_signal` step schema (`src/domain/workflows/step_task.ts`);
+`claimWaitKey` and `declaredWaitKeyStep`
+(`src/domain/workflows/wait_key_claim.ts`);
 `src/domain/workflows/pending_signal.ts`; `validateWaitKeys`
-(`src/domain/workflows/validation_service.ts`, lines 1123 to 1150); the signal
-bodies in `src/serve/signal_http.ts` and
-`src/serve/handlers/workflow_handlers.ts`.
+(`src/domain/workflows/validation_service.ts`); the signal bodies in
+`src/serve/signal_http.ts` and `src/serve/connection.ts`.
 
 **Done when.**
 

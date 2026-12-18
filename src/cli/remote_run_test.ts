@@ -62,6 +62,7 @@ import {
   requestServerResponse,
   requireGateAttemptCheck,
   requireRunGcWorkflowScope,
+  requireSignalScope,
   resetEnvCaCertsForTesting,
   resetImplicitServeRouting,
   resetMarkerServerAddress,
@@ -4606,6 +4607,50 @@ Deno.test("requireGateAttemptCheck: refuses a serve that would drop the attempt,
         );
       } else {
         await requireGateAttemptCheck(target);
+      }
+    } finally {
+      await server.shutdown();
+    }
+  }
+});
+
+Deno.test("requireSignalScope: refuses a serve that would drop the scope, and passes one that reads it", async () => {
+  for (
+    const [capabilities, refused] of [
+      [["literal-inputs"], true],
+      [undefined, true],
+      [["signal-scope"], false],
+    ] as const
+  ) {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) => {
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        socket.onmessage = (event) => {
+          const { id, payload } = JSON.parse(event.data as string);
+          assertEquals(payload, { leader: true });
+          socket.send(JSON.stringify({
+            type: "server.version",
+            id,
+            payload: {
+              version: "1",
+              ...(capabilities ? { capabilities } : {}),
+            },
+          }));
+        };
+        return response;
+      },
+    );
+    try {
+      const target = { server: `ws://127.0.0.1:${server.addr.port}` };
+      if (refused) {
+        await assertRejects(
+          () => requireSignalScope(target),
+          UserError,
+          "--scope",
+        );
+      } else {
+        await requireSignalScope(target);
       }
     } finally {
       await server.shutdown();

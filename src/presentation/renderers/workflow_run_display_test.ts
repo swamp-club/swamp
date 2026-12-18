@@ -783,3 +783,21 @@ Deno.test("renderWorkflowRunDisplay: a step error and a rejection reason cannot 
   assertStringIncludes(output, "-> worker said \\x1b[2Jcleared\nsecond line");
   assertStringIncludes(output, "Reason: no\\x1b[31m\\x0aforged");
 });
+
+Deno.test("renderWorkflowRunDisplay: a waiting step whose wait has a scope shows it beside the key, with control characters escaped", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      suspendedOn({
+        id: WAIT_ID,
+        deadline: DEADLINE,
+        key: "approved",
+        scope: "CHG-1\x1b[2J",
+      }),
+      "log",
+    )
+  );
+  assertStringIncludes(
+    output,
+    `waiting for signal ${WAIT_ID} (key approved, scope CHG-1\\x1b[2J) until ${DEADLINE}`,
+  );
+});

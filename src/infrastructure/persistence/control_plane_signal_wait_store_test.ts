@@ -41,10 +41,16 @@ import { FileSystemControlPlaneStore } from "./fs_control_plane_store.ts";
 import type { PendingSignal } from "../../domain/workflows/pending_signal.ts";
 import {
   claimWaitKey,
+  waitKeyAddressOf,
   type WaitKeyClaim,
+  type WaitKeyRecord,
   waitKeyRecordKey,
   type WaitKeyRequest,
 } from "../../domain/workflows/wait_key_claim.ts";
+import {
+  scopedWaitKey,
+  waitScopeHash,
+} from "../../domain/workflows/wait_scope.ts";
 
 const OPENED = new Date("2026-01-01T00:00:00.000Z");
 const SCHEMA = {
@@ -52,6 +58,9 @@ const SCHEMA = {
   required: ["verdict"],
   properties: { verdict: { type: "string" as const } },
 };
+
+const storeKeyOf = (record: WaitKeyRecord): string =>
+  waitKeyRecordKey(waitKeyAddressOf(record));
 
 function registration(runId = crypto.randomUUID()): WaitRegistration {
   return registrationOf(
@@ -383,27 +392,41 @@ Deno.test("ControlPlaneSignalWaitStore: a key record is created once per generat
 Deno.test("ControlPlaneSignalWaitStore.highestKeyRecord: reads the highest generation of one key, by number and not by name", async () => {
   const backing = memoryStore();
   const store = new ControlPlaneSignalWaitStore(backing);
-  assertEquals(await store.highestKeyRecord("wf-1", "verdict"), {
-    kind: "none",
-  });
+  assertEquals(
+    await store.highestKeyRecord(
+      scopedWaitKey({ workflowId: "wf-1", key: "verdict" }),
+    ),
+    {
+      kind: "none",
+    },
+  );
   for (const generation of [1, 2, 9, 10]) {
     await store.createKeyRecord(keyClaim(generation));
   }
   await store.createKeyRecord(keyClaim(40, "other"));
   await store.createKeyRecord({ ...keyClaim(50), workflowId: "wf-2" });
 
-  const highest = await store.highestKeyRecord("wf-1", "verdict");
+  const highest = await store.highestKeyRecord(
+    scopedWaitKey({ workflowId: "wf-1", key: "verdict" }),
+  );
   assert(highest.kind === "found");
   assertEquals(highest.record.generation, 10);
 
   // A highest record that does not parse is unreadable, never passed over.
   backing.data.set("wait-keys/wf-1/verdict/11", new TextEncoder().encode("{"));
-  assertEquals(await store.highestKeyRecord("wf-1", "verdict"), {
-    kind: "unreadable",
-    generation: 11,
-  });
+  assertEquals(
+    await store.highestKeyRecord(
+      scopedWaitKey({ workflowId: "wf-1", key: "verdict" }),
+    ),
+    {
+      kind: "unreadable",
+      generation: 11,
+    },
+  );
   backing.data.set("wait-keys/wf-1/other/latest", new Uint8Array());
-  const other = await store.highestKeyRecord("wf-1", "other");
+  const other = await store.highestKeyRecord(
+    scopedWaitKey({ workflowId: "wf-1", key: "other" }),
+  );
   assert(other.kind === "found");
   assertEquals(other.record.generation, 40);
 });
@@ -418,15 +441,17 @@ Deno.test("ControlPlaneSignalWaitStore: lists readable key records, removes one,
   backing.data.set("wait-keys/wf-1/verdict/3", new TextEncoder().encode("{"));
 
   assertEquals(
-    (await store.listKeyRecords()).map(waitKeyRecordKey).sort(),
-    [a, b, elsewhere].map(waitKeyRecordKey).sort(),
+    (await store.listKeyRecords()).map(storeKeyOf).sort(),
+    [a, b, elsewhere].map(storeKeyOf).sort(),
   );
 
-  await store.removeKeyRecord(a);
-  assertEquals(backing.data.has(waitKeyRecordKey(a)), false);
+  await store.removeKeyRecord(waitKeyAddressOf(a));
+  assertEquals(backing.data.has(waitKeyRecordKey(waitKeyAddressOf(a))), false);
 
   await store.removeKeyRecordsOfWorkflow("wf-1");
-  assertEquals([...backing.data.keys()], [waitKeyRecordKey(elsewhere)]);
+  assertEquals([...backing.data.keys()], [
+    waitKeyRecordKey(waitKeyAddressOf(elsewhere)),
+  ]);
   const reg = registration();
   await store.register(reg);
   await store.removeKeyRecordsOfWorkflow("wf-1");
@@ -474,10 +499,15 @@ Deno.test("ControlPlaneSignalWaitStore.highestKeyRecord: a listing that keeps na
   };
   const store = new ControlPlaneSignalWaitStore(stale);
 
-  assertEquals(await store.highestKeyRecord("wf-1", "verdict"), {
-    kind: "unreadable",
-    generation: 7,
-  });
+  assertEquals(
+    await store.highestKeyRecord(
+      scopedWaitKey({ workflowId: "wf-1", key: "verdict" }),
+    ),
+    {
+      kind: "unreadable",
+      generation: 7,
+    },
+  );
   assertEquals(listings, 4);
 });
 
@@ -499,10 +529,15 @@ Deno.test("ControlPlaneSignalWaitStore.highestKeyRecord: a record removed betwee
     },
   });
 
-  assertEquals(await racing.highestKeyRecord("wf-1", "verdict"), {
-    kind: "found",
-    record: kept,
-  });
+  assertEquals(
+    await racing.highestKeyRecord(
+      scopedWaitKey({ workflowId: "wf-1", key: "verdict" }),
+    ),
+    {
+      kind: "found",
+      record: kept,
+    },
+  );
 });
 
 function pendingSignal(
@@ -544,8 +579,15 @@ Deno.test("ControlPlaneSignalWaitStore: a pending signal is created once under i
 Deno.test("ControlPlaneSignalWaitStore.highestPendingRecord: reads the highest number of one slot, and says so when it cannot be read", async () => {
   const backing = memoryStore();
   const store = new ControlPlaneSignalWaitStore(backing);
-  const slot = { workflowId: "wf-1", key: "verdict", slot: 1 };
-  assertEquals(await store.highestPendingRecord(slot), { kind: "none" });
+  const slot = {
+    workflowId: "wf-1",
+    key: "verdict",
+    scopeHash: undefined,
+    slot: 1,
+  };
+  assertEquals(await store.highestPendingRecord(slot), {
+    kind: "none",
+  });
   await store.createPendingRecord(pendingSignal());
   const newer = pendingSignal({ number: 2 });
   await store.createPendingRecord(newer);
@@ -582,6 +624,7 @@ Deno.test("ControlPlaneSignalWaitStore: pending records are listed by address, r
     ["wf-1/1/1", "wf-1/1/2", "wf-2/1/1"],
   );
   await store.removePendingRecord({
+    scopeHash: undefined,
     workflowId: "wf-1",
     key: "verdict",
     slot: 1,
@@ -607,6 +650,7 @@ Deno.test("ControlPlaneSignalWaitStore: pending signals are kept on a real files
     );
     assertEquals(
       await other.highestPendingRecord({
+        scopeHash: undefined,
         workflowId: "wf-1",
         key: "verdict",
         slot: 1,
@@ -616,6 +660,7 @@ Deno.test("ControlPlaneSignalWaitStore: pending signals are kept on a real files
     assertEquals(await other.listPendingAddresses(), [{
       workflowId: "wf-1",
       key: "verdict",
+      scopeHash: undefined,
       slot: 1,
       number: 1,
     }]);
@@ -672,4 +717,97 @@ Deno.test("ControlPlaneSignalWaitStore: a sweep of a lapsed slot asks for the sa
   assertEquals(await requestsOfASweep(500), few);
   assertEquals(few.length, 4);
   assert(few.every((request) => !request.includes("wf-0")));
+});
+
+const SCOPED_AND_NOT = [undefined, "CHG-1", "CHG-2"];
+
+const keyAt = (scope: string | undefined) =>
+  scopedWaitKey({ workflowId: "wf-1", key: "verdict", scope });
+
+Deno.test("ControlPlaneSignalWaitStore.highestKeyRecord: a key and each of its scopes have their own highest record, whichever is higher", async () => {
+  for (const order of [SCOPED_AND_NOT, SCOPED_AND_NOT.toReversed()]) {
+    const store = new ControlPlaneSignalWaitStore(memoryStore());
+    const highest = new Map<string | undefined, WaitKeyRecord>();
+    for (const [i, scope] of order.entries()) {
+      for (let generation = 1; generation <= i + 1; generation++) {
+        const record = {
+          ...keyClaim(generation),
+          ...(scope !== undefined ? { scope } : {}),
+        };
+        await store.createKeyRecord(record);
+        highest.set(scope, record);
+      }
+    }
+    for (const [scope, record] of highest) {
+      assertEquals(await store.highestKeyRecord(keyAt(scope)), {
+        kind: "found",
+        record,
+      });
+    }
+    assertEquals(await store.highestKeyRecord(keyAt("CHG-3")), {
+      kind: "none",
+    });
+  }
+});
+
+Deno.test("ControlPlaneSignalWaitStore.highestKeyRecord: an unscoped key with only scoped records is free, not unreadable", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  await store.createKeyRecord({ ...keyClaim(1), scope: "CHG-1" });
+  assertEquals(await store.highestKeyRecord(keyAt(undefined)), {
+    kind: "none",
+  });
+});
+
+Deno.test("ControlPlaneSignalWaitStore.highestPendingRecord: a slot and the same slot of each scope have their own highest record", async () => {
+  for (const order of [SCOPED_AND_NOT, SCOPED_AND_NOT.toReversed()]) {
+    const store = new ControlPlaneSignalWaitStore(memoryStore());
+    for (const [i, scope] of order.entries()) {
+      const record = pendingSignal({
+        number: i + 1,
+        ...(scope !== undefined ? { scope } : {}),
+      });
+      await store.createPendingRecord(record);
+    }
+    for (const [i, scope] of order.entries()) {
+      const found = await store.highestPendingRecord({
+        ...keyAt(scope),
+        slot: 1,
+      });
+      assert(found.kind === "found");
+      assertEquals([found.record.number, found.record.scope], [i + 1, scope]);
+    }
+  }
+});
+
+Deno.test("ControlPlaneSignalWaitStore: listKeyScopes and listPendingScopes name the scopes of one key, each once, and no unscoped record, other key or other workflow", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  const at = (
+    place: { workflowId?: string; key?: string; scope?: string },
+    count: number,
+  ) => ({ ...place, number: count, generation: count });
+  for (
+    const { number, generation, ...place } of [
+      at({}, 1),
+      at({ scope: "claimed" }, 1),
+      at({ scope: "claimed" }, 2),
+      at({ key: "other", scope: "other key" }, 1),
+      at({ key: "verdict-2", scope: "longer key" }, 1),
+      at({ workflowId: "wf-2", scope: "other workflow" }, 1),
+    ]
+  ) {
+    await store.createKeyRecord({ ...keyClaim(generation), ...place });
+    await store.createPendingRecord(pendingSignal({ ...place, number }));
+  }
+  await store.createKeyRecord({ ...keyClaim(1), scope: "key only" });
+  await store.createPendingRecord(pendingSignal({ scope: "pending only" }));
+
+  assertEquals(
+    await store.listKeyScopes("wf-1", "verdict"),
+    new Set([waitScopeHash("claimed"), waitScopeHash("key only")]),
+  );
+  assertEquals(
+    await store.listPendingScopes("wf-1", "verdict"),
+    new Set([waitScopeHash("claimed"), waitScopeHash("pending only")]),
+  );
+  assertEquals(await store.listKeyScopes("wf-1", "none"), new Set());
 });

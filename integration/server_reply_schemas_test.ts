@@ -2257,3 +2257,35 @@ Deno.test("reply schema of datastore log: a full page parses, and a page past th
   assert(!schemas.DatastoreLogReplySchema.safeParse(page(1001)).success);
   assert(!schemas.DatastoreLogReplySchema.safeParse(page(1, 21)).success);
 });
+
+Deno.test("reply schema of workflow waits: a scope is text wherever it is listed", () => {
+  const reply = (scope: unknown) => ({
+    data: {
+      waits: [{
+        waitId: "w",
+        workflowName: "w",
+        runId: "r",
+        stepName: "s",
+        deadline: "d",
+        nextCommand: "c",
+        key: "k",
+        scope,
+      }],
+      unreadableWaits: [],
+      pending: [{
+        workflowName: "w",
+        key: "k",
+        scope,
+        receiptId: "r",
+        receivedAt: "t",
+        heldUntil: "h",
+        submittedBy: "s",
+      }],
+    },
+  });
+  const schema = schemas.WorkflowWaitsReplySchema;
+  const parsed = schema.parse(reply("CHG-1"));
+  assertEquals(parsed.data.waits?.[0].scope, "CHG-1");
+  assertEquals(parsed.data.pending?.[0].scope, "CHG-1");
+  assertEquals(schema.safeParse(reply({ a: 1 })).success, false);
+});

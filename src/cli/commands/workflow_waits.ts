@@ -125,6 +125,9 @@ export function renderWaits(
     if (wait.key !== undefined) {
       cliCtx.logger.info("  Key:      {key}", { key: wait.key });
     }
+    if (wait.scope !== undefined) {
+      cliCtx.logger.info("  Scope:    {scope}", { scope: wait.scope });
+    }
     cliCtx.logger.info(
       wait.expired
         ? "  Deadline: {deadline} (expired — a resume fails the step)"
@@ -179,6 +182,9 @@ function renderPending(
       { workflowName: signal.workflowName, receiptId: signal.receiptId },
     );
     cliCtx.logger.info("  Key:        {key}", { key: signal.key });
+    if (signal.scope !== undefined) {
+      cliCtx.logger.info("  Scope:      {scope}", { scope: signal.scope });
+    }
     cliCtx.logger.info("  Received:   {receivedAt}", {
       receivedAt: signal.receivedAt,
     });

@@ -1206,6 +1206,7 @@ it. Use it when a step needs a value, not a yes or no:
     type: wait_for_signal
     timeout: 86400 # Required: seconds the wait stays open (max 31536000; a server may set less)
     key: release-verdict # Optional: one open wait of the workflow holds a key at a time
+    # scope: change # Optional, needs key: the input each run holds the key for its own value of
     acceptEarly: 10 # Optional, needs key: seconds a signal by key may arrive before the wait opens (max 3600)
     schema: # Required: needs "type: object" or "properties"
       type: object
@@ -1277,6 +1278,24 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   `no_open_wait`, no `lastWait`): signal it by wait ID, or let it settle first.
   Upgrade every host before adding a key: an older swamp ignores it and opens
   the wait unclaimed.
+- `scope` lets many runs wait on one `key` at once, one per item. It names a
+  workflow input (a literal name, not an expression) declared `type: string`,
+  and required or with a default. Each run holds the key for its own value:
+  `key: approved` with `scope: change` gives one open wait per change, and only
+  a second run for the same change fails with `wait_key_held`. Signal with
+  `--workflow <name> --key <key> --scope <value>` (`--scope=<value>` when it
+  starts with a dash), or `scope` in an HTTP or MCP request. The value must be
+  the run's input exactly: case, spaces and all. It is 1 to 256 characters with
+  no control or invisible characters, and is stored and shown in plaintext. A
+  run whose input is missing, out of form or a secret fails the step with
+  `wait_scope_invalid`. A scoped key signalled without a scope, or an unscoped
+  key with one, is refused `scope_mismatch`. With `acceptEarly`, a signal is
+  held per scope; past 1000 scopes no run has waited for, a new one is refused
+  `too_many_pending`, so send it once the run waits. Such a workflow declares an
+  input, so set `autoResume: true` on it for `swamp serve` to continue its runs.
+  Upgrade every host, server and sender before adding `scope`: an older swamp
+  ignores it and can signal another item's run. `--scope` with `--server`
+  refuses an older server; a plain HTTP request cannot.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is

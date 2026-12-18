@@ -93,6 +93,7 @@ export function PendingSignalsPanel(
               {row.workflowName}
               <span className="mono signal-row-id">
                 key {row.key}
+                {row.scope && <>, scope {row.scope}</>}
               </span>
               <span className="mono signal-row-state is-held">
                 Held for a wait

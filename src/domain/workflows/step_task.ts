@@ -99,6 +99,11 @@ const StepTaskRawSchema = z.discriminatedUnion("type", [
       isWaitKey,
       `A wait_for_signal key must be ${WAIT_KEY_FORM}. It takes no expression.`,
     ).optional(),
+    // names the workflow input whose value each run holds the key for
+    scope: z.string().min(1).refine(
+      (name) => !name.includes("${{"),
+      "A wait_for_signal scope is the name of a workflow input. It takes no expression.",
+    ).optional(),
     // bounded because the signal is held with no run behind it
     acceptEarly: z.number().positive().max(SIGNAL_ACCEPT_EARLY_MAX_SECONDS)
       .optional(),
@@ -198,6 +203,10 @@ function stepTaskRefusal(input: unknown): string | undefined {
       if (d.acceptEarly !== undefined && d.key === undefined) {
         return `A wait_for_signal step that sets acceptEarly must declare a key: ` +
           `a signal that arrives before the wait opens is held under the key.`;
+      }
+      if (d.scope !== undefined && d.key === undefined) {
+        return `A wait_for_signal step that sets scope must declare a key: ` +
+          `the scope says which run holds the key.`;
       }
       const schema = d.schema;
       // the flat bare-map form of an inputs schema is ambiguous with the
@@ -344,6 +353,7 @@ export class StepTask {
     schema: InputsSchema,
     key?: string,
     acceptEarly?: number,
+    scope?: string,
   ): StepTask {
     // parsed so the schema's keys are in the order a loaded task has them and
     // equals() compares the two alike
@@ -352,6 +362,7 @@ export class StepTask {
       timeout,
       schema,
       ...(key !== undefined ? { key } : {}),
+      ...(scope !== undefined ? { scope } : {}),
       ...(acceptEarly !== undefined ? { acceptEarly } : {}),
     });
   }

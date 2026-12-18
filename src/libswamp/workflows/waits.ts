@@ -63,6 +63,7 @@ export interface SignalWaitInfo {
   jobName: string;
   stepName: string;
   key?: string;
+  scope?: string;
   waitingSince: string | undefined;
   deadline: string;
   /**
@@ -88,6 +89,7 @@ export interface PendingSignalInfo {
   /** The workflow the signal is for, which a reader is authorized against. */
   workflowName: string;
   key: string;
+  scope?: string;
   receiptId: string;
   receivedAt: string;
   heldUntil: string;
@@ -120,6 +122,7 @@ export interface SignalledWaitInfo {
   jobName: string;
   stepName: string;
   key?: string;
+  scope?: string;
   waitingSince: string | undefined;
   deadline: string;
   signal: SignalReceipt;
@@ -225,6 +228,7 @@ function pendingInfo(
     workflowId: held.workflowId,
     workflowName,
     key: held.key,
+    ...(held.scope !== undefined ? { scope: held.scope } : {}),
     receiptId: held.receiptId,
     receivedAt: held.receivedAt,
     heldUntil: held.heldUntil,
@@ -425,6 +429,9 @@ export async function* workflowWaits(
               ...(registration.key !== undefined
                 ? { key: registration.key }
                 : {}),
+              ...(registration.scope !== undefined
+                ? { scope: registration.scope }
+                : {}),
               waitingSince: registration.registeredAt,
               deadline: registration.deadline,
               // the shape every reply to a sender has: only the run view shows
@@ -449,6 +456,9 @@ export async function* workflowWaits(
           jobName: registration.jobName,
           stepName: registration.stepName,
           ...(registration.key !== undefined ? { key: registration.key } : {}),
+          ...(registration.scope !== undefined
+            ? { scope: registration.scope }
+            : {}),
           waitingSince: registration.registeredAt,
           deadline: registration.deadline,
           expired,
@@ -461,6 +471,7 @@ export async function* workflowWaits(
               signalByKeyCommand: signalByKeyCommand(
                 registration.workflowName,
                 registration.key,
+                registration.scope,
               ),
             }
             : {}),

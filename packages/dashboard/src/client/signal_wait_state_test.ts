@@ -240,3 +240,22 @@ Deno.test("heldAt: keeps every row without now and the live ones in order with i
     ["b"],
   );
 });
+
+Deno.test("signalWaitRows, pendingSignalRows: a scope is carried beside its key", () => {
+  const [wait] = signalWaitRows({
+    data: {
+      waits: [{
+        ...place,
+        waitId: "w-scope",
+        key: "approved",
+        scope: "CHG-1",
+        nextCommand: "x",
+      }],
+    },
+  });
+  assertEquals(wait.scope, "CHG-1");
+  const [pending] = pendingSignalRows({
+    data: { pending: [{ ...held, scope: "CHG-1" }] },
+  });
+  assertEquals(pending, { ...held, scope: "CHG-1" });
+});

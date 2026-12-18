@@ -52,8 +52,12 @@ function viaClient(client: string | undefined): string {
   return client !== undefined ? ` via ${escapeControlCharacters(client)}` : "";
 }
 
-function keySuffix(key: string | undefined): string {
-  return key === undefined ? "" : ` (key ${escapeControlCharacters(key)})`;
+function keySuffix(wait: { key?: string; scope?: string }): string {
+  if (wait.key === undefined) return "";
+  const scope = wait.scope === undefined
+    ? ""
+    : `, scope ${escapeControlCharacters(wait.scope)}`;
+  return ` (key ${escapeControlCharacters(wait.key)}${scope})`;
 }
 
 function heldSuffix(receipt: { heldAsPending?: true }): string {
@@ -104,7 +108,7 @@ function renderLogWorkflowRun(data: WorkflowRunView): void {
         writeOutput(
           `      -> signal ${esc(step.wait.receipt.id)} received for wait ${
             esc(step.wait.id)
-          }${keySuffix(step.wait.key)} from ${
+          }${keySuffix(step.wait)} from ${
             escapeControlCharacters(step.wait.receipt.submittedBy)
           } at ${esc(step.wait.receipt.receivedAt)}${
             heldSuffix(step.wait.receipt)
@@ -113,14 +117,14 @@ function renderLogWorkflowRun(data: WorkflowRunView): void {
       } else if (step.wait && step.status === "waiting") {
         writeOutput(
           `      -> waiting for signal ${esc(step.wait.id)}${
-            keySuffix(step.wait.key)
+            keySuffix(step.wait)
           } until ${esc(step.wait.deadline)}`,
         );
       } else if (step.wait?.receipt?.heldAsPending) {
         writeOutput(
           `      -> signal ${esc(step.wait.receipt.id)} received for wait ${
             esc(step.wait.id)
-          }${keySuffix(step.wait.key)} from ${
+          }${keySuffix(step.wait)} from ${
             escapeControlCharacters(step.wait.receipt.submittedBy)
           } at ${esc(step.wait.receipt.receivedAt)}${
             heldSuffix(step.wait.receipt)

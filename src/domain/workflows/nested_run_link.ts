@@ -92,6 +92,7 @@ export type NestedWaitAction =
     readonly waitId: string;
     readonly deadline: string;
     readonly key?: string;
+    readonly scope?: string;
   }
   | { readonly kind: "resume"; readonly target: NestedRunTarget }
   | { readonly kind: "recover"; readonly target: NestedRunTarget }
@@ -461,6 +462,9 @@ export class NestedRunLink {
         waitId: openWait.wait.id,
         deadline: openWait.wait.deadline,
         ...(openWait.wait.key !== undefined ? { key: openWait.wait.key } : {}),
+        ...(openWait.wait.scope !== undefined
+          ? { scope: openWait.wait.scope }
+          : {}),
       };
     }
 
@@ -491,6 +495,7 @@ function openWaitOnRecord(
       id: open.wait.id,
       deadline: open.wait.deadline.toISOString(),
       ...(open.wait.key !== undefined ? { key: open.wait.key } : {}),
+      ...(open.wait.scope !== undefined ? { scope: open.wait.scope } : {}),
     },
   };
 }

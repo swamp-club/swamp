@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { createSignalSender, signalSendOutcome } from "./signal_sender.ts";
 import type { SignalDeliveryResult } from "./signal_delivery.ts";
 import type { ConnectionContext } from "./handlers/shared.ts";
@@ -146,8 +146,16 @@ Deno.test("createSignalSender: a person's identity as sender is refused before d
   );
 });
 
-Deno.test("createSignalSender: a scoped signal is refused as unsupported", async () => {
-  assertEquals(await refusalCode({ scope: "change-7" }), "unsupported");
+Deno.test("createSignalSender: a scope out of form is refused before delivery, and the reason does not repeat it", async () => {
+  for (const scope of ["", "zq\n", "x".repeat(257)]) {
+    const outcome = await createSignalSender(UNTOUCHED).send(
+      request({ scope }),
+      new AbortController().signal,
+    );
+    assert(outcome.outcome === "refused");
+    assertEquals(outcome.code, "invalid_request");
+    assert(!JSON.stringify(outcome).includes("zq"));
+  }
 });
 
 Deno.test("createSignalSender: an idempotency key out of form is refused", async () => {

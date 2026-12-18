@@ -38,6 +38,10 @@ import {
   SIGNAL_PAYLOAD_MAX_BYTES,
   SIGNAL_WORKFLOW_MAX_LENGTH,
 } from "../domain/workflows/signal_wait.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../domain/workflows/wait_scope.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import {
   type AccessCaller,
@@ -120,6 +124,9 @@ export const SIGNAL_STATUS: Record<SignalDeliveryResult["status"], number> = {
   invalid_payload: 422,
   already_settled: 409,
   already_pending: 409,
+  too_many_pending: 409,
+  // the request does not fit what the step declares, whatever its runs do
+  scope_mismatch: 400,
   // The key is declared and nothing waits on it now: the request is right
   // and the workflow's state refuses it. The body's `status` tells it from
   // a wait that is already settled.
@@ -337,7 +344,11 @@ async function answerSignal(
   } else {
     // Only the shape is judged here. Whether the two name anything is
     // decided after the caller is authorized, and answered 404.
-    const { workflow, key } = body as { workflow?: unknown; key?: unknown };
+    const { workflow, key, scope } = body as {
+      workflow?: unknown;
+      key?: unknown;
+      scope?: unknown;
+    };
     if (
       typeof workflow !== "string" || workflow.length === 0 ||
       workflow.length > SIGNAL_WORKFLOW_MAX_LENGTH ||
@@ -349,7 +360,15 @@ async function answerSignal(
         `Request body must be {"workflow": ..., "key": ..., "payload": ...}: a workflow name or ID of at most ${SIGNAL_WORKFLOW_MAX_LENGTH} characters, a key of at most ${SIGNAL_KEY_MAX_LENGTH}, and no "waitId"`,
       );
     }
-    address = { workflow, key };
+    if (
+      scope !== undefined && (typeof scope !== "string" || !isWaitScope(scope))
+    ) {
+      return refuse(
+        "invalid_request",
+        `"scope" must be ${WAIT_SCOPE_FORM}, or left out`,
+      );
+    }
+    address = { workflow, key, ...(scope !== undefined ? { scope } : {}) };
   }
 
   // What names the signal across the sender's retries, in the header HTTP

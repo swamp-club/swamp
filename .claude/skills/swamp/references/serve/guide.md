@@ -164,6 +164,11 @@ curl -X POST https://<host>/api/v1/signal \
   -H "Authorization: Bearer <name>.<secret>" \
   -d '{"workflow":"<name>","key":"<key>","payload":{"verdict":"ship"}}'
 
+# A key whose step sets `scope` is waited for once per item: name the item
+curl -X POST https://<host>/api/v1/signal \
+  -H "Authorization: Bearer <name>.<secret>" \
+  -d '{"workflow":"<name>","key":"<key>","scope":"CHG-1042","payload":{"verdict":"ship"}}'
+
 # A sender that retries adds a key: the retry gets the first receipt back
 # with "duplicate": true, and nothing is delivered or held twice
 curl -X POST https://<host>/api/v1/signal \
@@ -223,6 +228,8 @@ signals, and the command warns.
 | 404, by key | Unknown workflow, undeclared key, or not allowed (same)        |
 | 409, by key | `no_open_wait`; compare `lastWait.settledAt` with your attempt |
 | 409, by key | `already_pending`: an earlier signal is held for the key       |
+| 409, by key | `too_many_pending`: send again once the item's run waits       |
+| 400, by key | `scope_mismatch`: scope missing, or sent for an unscoped key   |
 | 422         | Payload refused; `errors` lists why and the wait stays open    |
 | 409         | Already settled                                                |
 | 410         | Expired, or closed before a signal arrived                     |
