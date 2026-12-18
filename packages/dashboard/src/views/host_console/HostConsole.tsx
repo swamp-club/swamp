@@ -63,6 +63,11 @@ import {
   settleWatch,
 } from "../../client/workspace_actions.ts";
 import { browserTimers } from "../../client/serve_socket.ts";
+import {
+  type HostRead,
+  type HostStripReader,
+  startHostStripReader,
+} from "../../client/host_strip_read.ts";
 import { copyText } from "../../components/clipboard.ts";
 import { MobileTopbar } from "../../components/MobileTopbar.tsx";
 import { Sidebar } from "../../components/Sidebar.tsx";
@@ -159,6 +164,30 @@ function useWorkspaceLog(
   }, [key, selected, follow]);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   return [logTailFor(held, key), retry];
+}
+
+/** reads host.get while the Workspaces view is open, once on opening and on each tick */
+function useHostStrip(
+  request: (type: string) => Promise<unknown>,
+  active: boolean,
+): [HostRead, { readonly current: HostStripReader | null }] {
+  const [read, setRead] = useState<HostRead>({ kind: "loading" });
+  const readerRef = useRef<HostStripReader | null>(null);
+  useEffect(() => {
+    if (!active) return;
+    const reader = startHostStripReader({
+      read: () => request("host.get"),
+      timers: browserTimers,
+      onRead: setRead,
+    });
+    readerRef.current = reader;
+    reader.tick();
+    return () => {
+      readerRef.current = null;
+      reader.stop();
+    };
+  }, [request, active]);
+  return [read, readerRef];
 }
 
 function messageOf(error: unknown): string {
@@ -324,6 +353,10 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   });
   // HostConsole remounts per connection, so this asks once per connection.
   const serverVersion = serverVersionFrom(useRequest("server.version").data);
+  const [hostRead, hostReaderRef] = useHostStrip(
+    request,
+    route.kind === "workspaces",
+  );
 
   const readerRef = useRef<ConsoleReader | null>(null);
   useEffect(() => {
@@ -331,14 +364,17 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
       read: () => request("workspace.list"),
       timers: browserTimers,
       visibility: pageVisibility,
-      onReply: (payload) => setRead((previous) => nextRead(previous, payload)),
+      onReply: (payload) => {
+        setRead((previous) => nextRead(previous, payload));
+        hostReaderRef.current?.tick();
+      },
     });
     readerRef.current = reader;
     return () => {
       readerRef.current = null;
       reader.stop();
     };
-  }, [request]);
+  }, [request, hostReaderRef]);
 
   const list = read.kind === "loading" ? undefined : read.list;
   const listRef = useRef<readonly ConsoleWorkspace[] | null>(null);
@@ -442,6 +478,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               selected={selected}
               selectedCreator={creator}
               authMode={authMode}
+              host={hostRead}
               onSelect={onSelect}
               copy={copyText}
               actionStep={actionStep}

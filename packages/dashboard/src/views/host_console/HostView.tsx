@@ -31,6 +31,7 @@ import {
   instanceStartedAt,
   type ServerVersion,
 } from "../../client/server_version.ts";
+import type { HostRead } from "../../client/host_strip_read.ts";
 import {
   useDocumentVisible,
   visibleIntervalMs,
@@ -40,15 +41,7 @@ import { formatDuration, formatShortDateTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 
-/** what the page has of host.get: a reply carries the time it arrived, to date the uptime by */
-export type HostRead =
-  | { readonly kind: "loading" }
-  | { readonly kind: "failed" }
-  | {
-    readonly kind: "read";
-    readonly record: HostRecordView | null;
-    readonly receivedAt: number;
-  };
+export type { HostRead };
 
 /** the root's own health; denied when serve refuses this caller the stream. A snapshot carries the time it arrived, to date the uptime by */
 export type RootHealth =
@@ -72,7 +65,7 @@ const STARTED_BY_LABELS: Readonly<Record<HostStartedBy, string>> = {
   foreground: "A terminal (foreground)",
 };
 
-const STATE_LABELS: Readonly<Record<HostState, string>> = {
+export const STATE_LABELS: Readonly<Record<HostState, string>> = {
   starting: "Starting",
   listening: "Listening",
   stopping: "Stopping",
@@ -118,7 +111,14 @@ export function hostUptimeAt(
   return uptimeMs + Math.max(0, now - receivedAt);
 }
 
-function recordLabel(record: HostRecordView & { kind: "found" }): string {
+export const RECORD_FAILED = "The host record could not be read just now.";
+export const RECORD_ABSENT = "The host has written no record yet.";
+export const RECORD_UNREADABLE =
+  "The host record is unreadable. Run swamp serve host status on the host's machine to see why.";
+
+export function recordLabel(
+  record: HostRecordView & { kind: "found" },
+): string {
   if (record.live) return "Live";
   return record.state === "stopped"
     ? "Stopped"
@@ -137,27 +137,14 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
 function HostRecordFacts({ read, now }: { read: HostRead; now: number }) {
   if (read.kind === "loading") return <div className="loading">Loading</div>;
   if (read.kind === "failed" || read.record === null) {
-    return (
-      <p className="host-console-gone">
-        The host record could not be read just now.
-      </p>
-    );
+    return <p className="host-console-gone">{RECORD_FAILED}</p>;
   }
   const { record } = read;
   if (record.kind === "absent") {
-    return (
-      <p className="host-console-gone">
-        The host has written no record yet.
-      </p>
-    );
+    return <p className="host-console-gone">{RECORD_ABSENT}</p>;
   }
   if (record.kind === "unreadable") {
-    return (
-      <p className="host-console-gone">
-        The host record is unreadable. Run swamp serve host status on the host's
-        machine to see why.
-      </p>
-    );
+    return <p className="host-console-gone">{RECORD_UNREADABLE}</p>;
   }
   // every string from the reply is text here: an address is never a link
   return (

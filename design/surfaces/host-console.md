@@ -77,8 +77,15 @@ is then enough.
 The sidebar has four views in place of the repo views. Each entry arrives with
 its view, so the sidebar never links to one that is not built:
 
-1. **Workspaces**, the default. A table, and a details panel for the selected
-   workspace.
+1. **Workspaces**, the default. A strip, then a table, and a details panel for
+   the selected workspace. The strip shows the host's state, address, version,
+   how it was started and its uptime from `host.get`, and the root's auth mode.
+   It reads `host.get` when the view opens and on each read of the list, with
+   no timer of its own, keeps at most one read out, and says the record could
+   not be read when a read is still out after 5 s
+   (`packages/dashboard/src/client/host_strip_read.ts`). The address is text,
+   never a link, and a missing, stale, unreadable or failed record shows that
+   state in place of the facts.
 2. **Activity**, at `/dashboard/activity`. The root's own audit log over the
    last 24 hours, newest first, read with `audit.query` and its `actions`
    filter. It shows the workspace requests that change something
@@ -116,8 +123,9 @@ its view, so the sidebar never links to one that is not built:
    every string the reply carries, the address included, is shown as text and
    never as a link: the record is a file any process of that user can write. The
    view reads `host.get` when it opens and on Refresh, and does not poll; the
-   uptime counts on from the reply while the tab is in view. A caller refused
-   the health stream still sees the record.
+   uptime counts on from the reply while the tab is in view; the Workspaces
+   strip reads the same record. A caller refused the health stream still sees
+   the record.
 
 Whether Activity and Access are listed comes from the root: a console root's
 `workspace.list` sends `consoleViews`, whose `activity` is the `admin` on

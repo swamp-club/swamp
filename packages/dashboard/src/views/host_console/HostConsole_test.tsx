@@ -95,6 +95,7 @@ function render(
       selected={null}
       selectedCreator={null}
       authMode="oauth"
+      host={{ kind: "loading" }}
       onSelect={() => {}}
       copy={copy}
       actionStep={IDLE}
@@ -278,6 +279,32 @@ Deno.test("WorkspacesView: the auth mode none banner shows only in auth mode non
     "Anyone on this machine can manage these workspaces",
   );
   assert(!render().includes("Anyone on this machine"));
+});
+
+Deno.test("WorkspacesView: the host strip comes first, above the Workspaces header and the auth mode none banner", () => {
+  const html = render({
+    authMode: "none",
+    host: {
+      kind: "read",
+      record: {
+        kind: "found",
+        address: "http://localhost:8080",
+        version: "20261214.1",
+        startedBy: "detached",
+        state: "listening",
+        live: true,
+        uptimeMs: null,
+        capabilities: null,
+      },
+      receivedAt: 0,
+    },
+  });
+  const strip = html.indexOf("host-console-strip");
+  assert(strip !== -1);
+  assert(strip < html.indexOf("<h1>Workspaces</h1>"));
+  assert(strip < html.indexOf("Anyone on this machine"));
+  assertStringIncludes(text(html), "Host listening http://localhost:8080");
+  assertStringIncludes(text(html), "Root auth: none");
 });
 
 Deno.test("ReposInWorkspaces: names the view and links each workspace to the same view in it", () => {
