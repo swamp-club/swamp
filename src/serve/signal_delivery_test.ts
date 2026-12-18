@@ -22,6 +22,7 @@ import fc from "fast-check";
 import {
   auditTakenSignals,
   continueAfterSignal,
+  deliverAnswerAndContinue,
   deliverSignalForCaller,
   SIGNAL_UPGRADE_REQUIRED_MESSAGE,
   SIGNAL_WAIT_NOT_FOUND_MESSAGE,
@@ -1389,4 +1390,69 @@ Deno.test("continueAfterSignal: a run cancelled before it leaves is not launched
   held.leave();
   await drainTasks();
   assertEquals(launched.length, 0);
+});
+
+Deno.test("deliverAnswerAndContinue: answers before the woken run is continued", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const seen: { status: string; launched: boolean }[] = [];
+
+  const result = await deliverAnswerAndContinue(
+    ctx,
+    CALLER,
+    { requestId: "req-1", waitId: f.waitId, payload: { verdict: "ship" } },
+    SUBJECT,
+    {
+      answer: (answered) => {
+        seen.push({
+          status: answered.status,
+          launched: registry.get(f.run.id) !== undefined,
+        });
+      },
+    },
+  );
+
+  assertEquals(seen, [{ status: "delivered", launched: false }]);
+  assertEquals(result.status, "delivered");
+  const active = registry.get(f.run.id);
+  assertEquals(active?.principalId, "user:caller");
+  await active?.completion;
+});
+
+Deno.test("deliverAnswerAndContinue: a refusal is answered and continues nothing", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([]));
+  const answered: SignalDeliveryResult[] = [];
+
+  const result = await deliverAnswerAndContinue(
+    ctx,
+    CALLER,
+    { requestId: "req-1", waitId: f.waitId, payload: { verdict: "ship" } },
+    SUBJECT,
+    { answer: (each) => void answered.push(each) },
+  );
+
+  assertEquals(result, notFound(f.waitId));
+  assertEquals(answered, [notFound(f.waitId)]);
+  assertEquals(registry.get(f.run.id), undefined);
+});
+
+Deno.test("deliverSignalForCaller: a chain on the request is stored on the receipt and kept from the caller", async () => {
+  const f = await fixture();
+  const result = await deliverSignalForCaller(
+    f.ctxWith([grantOf(["signal"])]),
+    CALLER,
+    {
+      requestId: "req-1",
+      waitId: f.waitId,
+      payload: { verdict: "ship" },
+      chain: { id: "behavior-1:v3", depth: 2 },
+    },
+  );
+
+  assert(result.status === "delivered");
+  assertEquals("chain" in result.data.signal, false);
+  const outcome = await f.waits.findOutcome(f.waitId);
+  assert(outcome.kind === "found" && outcome.record.kind === "accepted");
+  assertEquals(outcome.record.receipt.chain, { id: "behavior-1:v3", depth: 2 });
 });

@@ -27,6 +27,7 @@ import {
   triggerLabel,
   triggerRunTags,
   trustedRunChain,
+  wokenChainTags,
 } from "./lifecycle_trigger_firing.ts";
 
 Deno.test("triggerId: the same declaration gives the same id whatever the order of in, and another declaration another id", () => {
@@ -91,4 +92,39 @@ Deno.test("trustedRunChain: only the trigger service's runs may name a chain; an
   ) {
     assertEquals(trustedRunChain(initiatedBy, tags), undefined, initiatedBy);
   }
+});
+
+Deno.test("trustedRunChain: a woken run's latest wake decides, whoever started it and whatever it is tagged", () => {
+  const tags = {
+    [TRIGGER_CHAIN_TAG]: "b1:v2",
+    [TRIGGER_DEPTH_TAG]: "10",
+  };
+  const chain = { id: "b7:v1", depth: 3 };
+  assertEquals(trustedRunChain("user:alice", tags, { chain }), chain);
+  assertEquals(
+    trustedRunChain("service:lifecycle-trigger", tags, { chain }),
+    chain,
+  );
+  assertEquals(
+    trustedRunChain("service:lifecycle-trigger", tags, {}),
+    undefined,
+  );
+  assertEquals(trustedRunChain("user:alice", tags, {}), undefined);
+});
+
+Deno.test("wokenChainTags: a woken step is tagged with its chain, untagged once cleared, and an unwoken one keeps its tags", () => {
+  const tags = {
+    team: "ops",
+    [TRIGGER_CHAIN_TAG]: "forged",
+    [TRIGGER_DEPTH_TAG]: "1",
+  };
+  assertEquals(wokenChainTags(tags, undefined), tags);
+  assertEquals(wokenChainTags(undefined, undefined), undefined);
+  assertEquals(wokenChainTags(tags, { chain: { id: "b7:v1", depth: 3 } }), {
+    team: "ops",
+    [TRIGGER_CHAIN_TAG]: "b7:v1",
+    [TRIGGER_DEPTH_TAG]: "3",
+  });
+  assertEquals(wokenChainTags(tags, {}), { team: "ops" });
+  assertEquals(wokenChainTags(undefined, {}), {});
 });

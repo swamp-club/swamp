@@ -2328,3 +2328,34 @@ Deno.test("ModelInvocationService: a tracker that cannot complete the row leaves
 
   assertEquals(result.ok, true);
 });
+
+Deno.test("ModelInvocationService: the child inherits the caller's woken chain, so its transitions continue the chain", async () => {
+  const contexts: MethodContext[] = [];
+  const targetDef = Definition.create({
+    name: "target-def-woken",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      contexts.push(ctx);
+    },
+    targetDefName: "target-def-woken",
+    targetDef,
+  });
+
+  for (
+    const wokenChain of [{ chain: { id: "b7:v1", depth: 3 } }, {}, undefined]
+  ) {
+    const callerCtx = makeStubContext({
+      tagOverrides: { initiatedBy: "user:alice" },
+      ...(wokenChain !== undefined ? { wokenChain } : {}),
+    });
+    const result = await svc.invoke(
+      { definition: "target-def-woken", method: "greet" },
+      callerCtx,
+    );
+    assertEquals(result.ok, true);
+    assertEquals(contexts.at(-1)?.wokenChain, wokenChain);
+  }
+});

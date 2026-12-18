@@ -20,6 +20,7 @@ import {
   type LifecycleChain,
   type LifecycleTrigger,
   triggerKey,
+  type WokenChain,
 } from "./lifecycle.ts";
 import { TIMER_SKIP_REASONS } from "./lifecycle_timer.ts";
 import { principalToString } from "../access/principal.ts";
@@ -88,12 +89,37 @@ export function triggerRunTags(
 
 const TRIGGER_INITIATOR = principalToString(LIFECYCLE_TRIGGER_PRINCIPAL);
 
-/** a chain decides refusals, so only the trigger service's own runs and their nested runs may name one */
+/**
+ * a chain decides refusals, so only the trigger service's own runs and their
+ * nested runs may name one by tag; once a signal wakes a run, its wake decides
+ */
 export function trustedRunChain(
   initiatedBy: string | undefined,
   tags: Record<string, string> | undefined,
+  woken?: WokenChain,
 ): LifecycleChain | undefined {
+  if (woken !== undefined) return woken.chain && { ...woken.chain };
   return initiatedBy === TRIGGER_INITIATOR ? parseChainTags(tags) : undefined;
+}
+
+/** a woken run's steps show the chain they carry, and none once it is cleared */
+export function wokenChainTags(
+  tags: Record<string, string> | undefined,
+  woken: WokenChain | undefined,
+): Record<string, string> | undefined {
+  if (woken === undefined) return tags;
+  const {
+    [TRIGGER_CHAIN_TAG]: _chain,
+    [TRIGGER_DEPTH_TAG]: _depth,
+    ...rest
+  } = tags ?? {};
+  return woken.chain
+    ? {
+      ...rest,
+      [TRIGGER_DEPTH_TAG]: String(woken.chain.depth),
+      [TRIGGER_CHAIN_TAG]: woken.chain.id,
+    }
+    : rest;
 }
 
 /** the chain a run's tags name, only when both its id and depth are well formed */

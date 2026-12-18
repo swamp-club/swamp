@@ -4958,3 +4958,159 @@ Deno.test("WorkflowRun.resetUnknownStepsForRecovery: an interruption that cut a 
 
   assertEquals(run.autoContinuation?.count, 1);
 });
+
+function twoWaitRun(): WorkflowRun {
+  return WorkflowRun.create(Workflow.create({
+    name: "woken",
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: ["first", "second"].map((name) =>
+          Step.create({
+            name,
+            task: StepTask.waitForSignal(60, VERDICT_SCHEMA),
+          })
+        ),
+      }),
+    ],
+  }));
+}
+
+function wake(
+  run: WorkflowRun,
+  stepName: string,
+  chain?: { id: string; depth: number },
+  receivedAt: Date = WAIT_NOW,
+): void {
+  const step = run.getJob("main")!.getStep(stepName)!;
+  step.start();
+  const wait = SignalWait.open(VERDICT_SCHEMA, 60, WAIT_NOW);
+  step.waitForSignal(wait);
+  const outcome = acceptedOutcome(wait, { verdict: "ship" }, receivedAt);
+  assertEquals(
+    step.applyWaitOutcome({
+      ...outcome,
+      receipt: { ...outcome.receipt, ...(chain ? { chain } : {}) },
+    }),
+    true,
+  );
+}
+
+function completedAt(
+  run: WorkflowRun,
+  times: Record<string, string>,
+): WorkflowRun {
+  const data = run.toData();
+  for (const job of data.jobs) {
+    for (const step of job.steps) {
+      const at = times[step.stepName];
+      if (at !== undefined) step.completedAt = at;
+    }
+  }
+  return WorkflowRun.fromData(data);
+}
+
+const CHAIN = { id: "behavior-1:v3", depth: 2 };
+
+Deno.test("WorkflowRun.wokenChain: undefined until a signal settles a wait", () => {
+  const run = twoWaitRun();
+  assertEquals(run.wokenChain(), undefined);
+  const step = run.getJob("main")!.getStep("first")!;
+  step.start();
+  const wait = SignalWait.open(VERDICT_SCHEMA, 60, WAIT_NOW);
+  step.waitForSignal(wait);
+  assertEquals(run.wokenChain(), undefined);
+});
+
+Deno.test("WorkflowRun.wokenChain: a lifecycle signal's chain, and none after a person's", () => {
+  const lifecycle = twoWaitRun();
+  wake(lifecycle, "first", CHAIN);
+  assertEquals(lifecycle.wokenChain(), { chain: CHAIN });
+
+  const person = twoWaitRun();
+  wake(person, "first");
+  assertEquals(person.wokenChain(), {});
+});
+
+Deno.test("WorkflowRun.wokenChain: the wait settled last decides, by when it settled, not when its signal arrived", () => {
+  const run = twoWaitRun();
+  // the lifecycle signal was held before the person's arrived, and taken after
+  wake(run, "first", undefined, new Date("2026-01-01T00:00:20.000Z"));
+  wake(run, "second", CHAIN, new Date("2026-01-01T00:00:05.000Z"));
+  const later = completedAt(run, {
+    first: "2026-01-01T00:00:21.000Z",
+    second: "2026-01-01T00:00:30.000Z",
+  });
+  assertEquals(later.wokenChain(), { chain: CHAIN });
+
+  const earlier = completedAt(run, {
+    first: "2026-01-01T00:00:40.000Z",
+    second: "2026-01-01T00:00:30.000Z",
+  });
+  assertEquals(earlier.wokenChain(), {});
+});
+
+Deno.test("WorkflowRun.wokenChain: a timed-out wait after a wake leaves its chain", () => {
+  const run = twoWaitRun();
+  wake(run, "first", CHAIN);
+  const step = run.getJob("main")!.getStep("second")!;
+  step.start();
+  const wait = SignalWait.open(VERDICT_SCHEMA, 60, WAIT_NOW);
+  step.waitForSignal(wait);
+  assertEquals(
+    step.applyWaitOutcome(unsignalledOutcome(wait, "timed_out")),
+    true,
+  );
+  assertEquals(run.wokenChain(), { chain: CHAIN });
+});
+
+Deno.test("WorkflowRun.wokenChain: survives the run's stored form", () => {
+  const run = twoWaitRun();
+  wake(run, "first", CHAIN);
+  assertEquals(WorkflowRun.fromData(run.toData()).wokenChain(), {
+    chain: CHAIN,
+  });
+});
+
+Deno.test("WorkflowRun.wokenChain: a nested run carries its inherited chain, through its stored form, until a wake of its own", () => {
+  const run = twoWaitRun();
+  run.recordInheritedChain({ chain: CHAIN });
+  assertEquals(run.wokenChain(), { chain: CHAIN });
+  const stored = WorkflowRun.fromData(run.toData());
+  assertEquals(stored.wokenChain(), { chain: CHAIN });
+
+  wake(stored, "first");
+  assertEquals(stored.wokenChain(), {});
+
+  const cleared = twoWaitRun();
+  cleared.recordInheritedChain({});
+  assertEquals(WorkflowRun.fromData(cleared.toData()).wokenChain(), {});
+});
+
+Deno.test("WorkflowRun.wokenChain: a stored chain out of these limits reads as none rather than making the run unreadable", () => {
+  for (
+    const bad of [{ id: "c".repeat(300), depth: 1 }, { id: "c", depth: 0 }]
+  ) {
+    const run = twoWaitRun();
+    wake(run, "first", CHAIN);
+    const data = run.toData() as unknown as Record<string, unknown>;
+    data.inheritedChain = { chain: bad };
+    const job = (data.jobs as { steps: Record<string, unknown>[] }[])[0];
+    const wait = job.steps[0].wait as {
+      receipt: Record<string, unknown>;
+    };
+    wait.receipt.chain = bad;
+    const stored = WorkflowRun.fromData(
+      data as unknown as ReturnType<WorkflowRun["toData"]>,
+    );
+    assertEquals(stored.wokenChain(), {});
+  }
+  const unwoken = twoWaitRun().toData() as unknown as Record<string, unknown>;
+  unwoken.inheritedChain = "not-an-object";
+  assertEquals(
+    WorkflowRun.fromData(
+      unwoken as unknown as ReturnType<WorkflowRun["toData"]>,
+    ).wokenChain(),
+    undefined,
+  );
+});

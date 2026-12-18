@@ -31,9 +31,6 @@ import {
   type ControlTelemetry,
   createControlTelemetry,
 } from "./telemetry.ts";
-import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
-import type { AuditOutcome } from "../domain/serve_audit/audit_event.ts";
-import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import {
   IDEMPOTENCY_KEY_FORM,
   isIdempotencyKey,
@@ -47,7 +44,6 @@ import {
   type ConnectionContext,
   isCallerAuthorized,
   isRestrictedCommand,
-  resolveDisplayPrincipal,
   type TokenSessionBinding,
 } from "./handlers/shared.ts";
 import {
@@ -56,8 +52,8 @@ import {
   limitFailedAttempts,
 } from "./rate_limiter.ts";
 import {
-  continueAfterSignal,
-  deliverSignalForCaller,
+  deliverAnswerAndContinue,
+  emitSignalResponseAudit,
   type SignalDeliveryAddress,
   type SignalDeliveryResult,
 } from "./signal_delivery.ts";
@@ -369,20 +365,20 @@ async function answerSignal(
   // The wait ID, or the workflow a key address names: as sent until it
   // resolves, then under its canonical name, as its denial is audited.
   let named = "waitId" in address ? address.waitId : address.workflow;
-  const result = await deliverSignalForCaller(ctx, caller, {
+  const result = await deliverAnswerAndContinue(ctx, caller, {
     requestId,
     ...address,
     payload: (body as { payload: unknown }).payload,
     ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
   }, {
+    principal: caller.principal,
+    ...(tokenBinding ? { token: tokenBinding } : {}),
+  }, {
     onWorkflowResolved: (name) => {
       named = name;
     },
-  });
-  emitResponseAudit(ctx, caller, requestId, named, result);
-  await continueAfterSignal(ctx, result, {
-    principal: caller.principal,
-    ...(tokenBinding ? { token: tokenBinding } : {}),
+    answer: (result) =>
+      emitSignalResponseAudit(ctx, caller, requestId, named, result),
   });
 
   // The run is for the server alone; the caller is told it only in `data`.
@@ -391,49 +387,4 @@ async function answerSignal(
     & { run?: unknown; workflow?: unknown };
   outcome.code = status;
   return Response.json({ status, ...rest }, { status: SIGNAL_STATUS[status] });
-}
-
-/**
- * the resource is the workflow once the caller was told it, otherwise the name
- * as sent or its canonical name once resolved. A denial is audited separately
- * where it is decided.
- */
-function emitResponseAudit(
-  ctx: ConnectionContext,
-  caller: AccessCaller,
-  requestId: string,
-  named: string,
-  result: SignalDeliveryResult,
-): void {
-  if (!ctx.auditEmitter) return;
-  const { principal, sourceIp } = caller;
-  const outcome: AuditOutcome =
-    result.status === "delivered" || result.status === "pending" ||
-      result.status === "accepted"
-      ? "success"
-      : "failure";
-  ctx.auditEmitter.emit(buildAuditEvent({
-    instanceId: ctx.instanceId ?? "unknown",
-    category: "execution",
-    stage: "response",
-    outcome,
-    action: "workflow.signal",
-    resourceKind: "workflow",
-    resourceName: (result.status === "delivered" || result.status === "pending"
-      ? result.data.workflowName
-      : undefined) ??
-      named,
-    principalKind: principal?.kind ?? "anonymous",
-    principalId: principal?.id ?? "anonymous",
-    initiatedBy: principal ? resolveDisplayPrincipal(principal, ctx) : "ghost",
-    actor: resolveActorIdentity(
-      principal,
-      ctx.resolvedUserNames,
-      caller.loginIdentity,
-    ),
-    client: caller.client,
-    sourceIp,
-    requestId,
-    detail: result.status === "delivered" ? undefined : result.status,
-  }));
 }

@@ -30,6 +30,7 @@ import {
   isIdempotencyKey,
   isWaitKey,
   receiptForCaller,
+  type SignalChain,
   type SignalReceipt,
 } from "../../domain/workflows/signal_wait.ts";
 import {
@@ -191,6 +192,11 @@ export type WorkflowSignalInput = WorkflowSignalAddress & {
    * is neither delivered nor held again
    */
   idempotencyKey?: string;
+  /**
+   * the lifecycle chain of a service's signal, set only by serve's sender:
+   * no request body or command line can carry it
+   */
+  chain?: SignalChain;
 };
 
 const LOCAL_WAITS_COMMAND = "swamp workflow waits";
@@ -769,6 +775,7 @@ async function deliver(
       submittedBy,
       now,
       input.idempotencyKey,
+      input.chain,
     );
     if (!decision.accepted) {
       const refusal = decision.refusal;
@@ -1177,6 +1184,7 @@ async function arriveEarly(
     ...(input.idempotencyKey !== undefined
       ? { idempotencyKey: input.idempotencyKey }
       : {}),
+    ...(input.chain !== undefined ? { chain: input.chain } : {}),
     // Only a wait whose run recorded the name the caller was authorized
     // under takes the signal. The local command authorizes nobody.
     ...(input.authorize ? { authorizedFor: workflow.name } : {}),
