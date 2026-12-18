@@ -190,6 +190,7 @@ Deno.test("extensionInstall: reinstalls when filesChecksum mismatches on-disk di
             skillsDirs: [join(tmpDir, ".swamp/pulled-extensions/skills")],
             repoDir: tmpDir,
             force: true,
+            installPolicy: null,
             alreadyPulled: new Set<string>(),
             depth: 0,
           };
@@ -421,6 +422,7 @@ Deno.test("extensionInstall: detects missing files and calls install", async () 
             skillsDirs: [join(tmpDir, ".swamp/pulled-extensions/skills")],
             repoDir: tmpDir,
             force: true,
+            installPolicy: null,
             alreadyPulled: new Set<string>(),
             depth: 0,
           };
@@ -511,6 +513,7 @@ Deno.test("extensionInstall: lockfile-anchored checksum mismatch fails with drif
           skillsDirs: ["unused"],
           repoDir: tmpDir,
           force: true,
+          installPolicy: null,
           alreadyPulled: new Set<string>(),
           depth: 0,
         }),
@@ -548,6 +551,7 @@ async function makeStubInstallContext(
     skillsDirs: [join(tmpDir, ".swamp/pulled-extensions/skills")],
     repoDir: tmpDir,
     force: true,
+    installPolicy: null,
     alreadyPulled: new Set<string>(),
     depth: 0,
   };

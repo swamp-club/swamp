@@ -411,6 +411,7 @@ Deno.test("invite, quest, start, trust and logout renderers: no swamp-club contr
         membership: [m.membership],
         resolved: [m.resolved],
         trustMemberCollectives: true,
+        installPolicy: "off" as const,
       };
       assertEscaped(
         captureRaw(() =>

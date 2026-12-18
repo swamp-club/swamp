@@ -125,6 +125,8 @@ export interface PullContext {
   outputMode: "log" | "json";
   alreadyPulled: Set<string>;
   depth: number;
+  installPolicy: ExtensionPullDeps["installPolicy"];
+  getVersionDependencies?: ExtensionPullDeps["getVersionDependencies"];
   channel?: string;
   /**
    * when both are provided, extensionPull routes through
@@ -156,6 +158,8 @@ export async function pullExtension(
     repoDir: ctx.repoDir,
     alreadyPulled: ctx.alreadyPulled,
     depth: ctx.depth,
+    installPolicy: ctx.installPolicy,
+    getVersionDependencies: ctx.getVersionDependencies,
     denoRuntime: ctx.denoRuntime,
     repository: ctx.repository,
     getVersionChannels: ctx.getVersionChannels,
@@ -402,6 +406,8 @@ export const extensionPullCommand = withRemoteOptions(
           outputMode: ctx.outputMode,
           alreadyPulled: new Set(),
           depth: 0,
+          installPolicy: deps.installPolicy,
+          getVersionDependencies: deps.getVersionDependencies,
           channel,
           denoRuntime,
           repository,

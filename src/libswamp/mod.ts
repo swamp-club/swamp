@@ -940,6 +940,7 @@ export {
 
 export {
   DEFAULT_TRUSTED,
+  resolveExtensionInstallPolicy,
   resolveTrustedCollectives,
   type TrustModifyData,
   type TrustModifyEvent,
@@ -1442,6 +1443,7 @@ export {
   SkillPathOutsideRepoError,
   type UnoptedPrereleaseNotice,
   validateExtensionName,
+  versionDependencies,
 } from "./extensions/pull.ts";
 export {
   clearAfterPull,

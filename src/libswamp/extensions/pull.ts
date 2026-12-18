@@ -35,6 +35,7 @@ import type {
   InstallRollbackOutcome,
 } from "../../domain/extensions/duplicate_type_user_error.ts";
 import {
+  extensionDependencyName,
   type ExtensionManifest,
   parseExtensionManifest,
 } from "../../domain/extensions/extension_manifest.ts";
@@ -136,6 +137,15 @@ import {
   type ExtensionArchiveCache,
 } from "../../domain/extensions/extension_archive_cache.ts";
 import { DEFAULT_SWAMP_CLUB_URL } from "../../domain/auth/auth_credentials.ts";
+import {
+  canonicalCollective,
+  evaluateInstallNode,
+  evaluateInstallTree,
+  type ExtensionInstallPolicy,
+  ExtensionInstallRefusedError,
+  type InstallRefusal,
+} from "../../domain/extensions/extension_install_policy.ts";
+import { resolveExtensionInstallPolicy } from "./trust.ts";
 
 const SCOPED_NAME_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+(\/[a-z0-9_-]+)*$/;
 const MAX_DEPENDENCY_DEPTH = 10;
@@ -277,6 +287,13 @@ export interface InstallContext {
   keepLockfileEntry?: boolean;
   /** the binary checked against an extension's minSwampVersion; defaults to VERSION */
   runningSwampVersion?: string;
+  /** required so every site that starts an install decides; null when off */
+  installPolicy: ExtensionInstallPolicy | null;
+  /** a version's declared dependencies; null when the registry did not say */
+  getVersionDependencies?: (
+    name: string,
+    version: string,
+  ) => Promise<string[] | null>;
 }
 
 export class RestoreUnpinnedRefusedError extends UserError {
@@ -482,6 +499,8 @@ export interface ExtensionPullDeps {
   repoDir: string;
   alreadyPulled: Set<string>;
   depth: number;
+  installPolicy: InstallContext["installPolicy"];
+  getVersionDependencies?: InstallContext["getVersionDependencies"];
   /**
    * test seam: tests inject a stub; production leaves it unset and gets the
    * real installExtension.
@@ -982,6 +1001,143 @@ async function installDependencyPending(
   return await installLocked(ref, ctx, (pending) => Promise.resolve(pending));
 }
 
+type DependencyChoice =
+  | { kind: "installed" }
+  | {
+    kind: "pinned";
+    version: string;
+    channel: string | undefined;
+    checksum: string | undefined;
+  }
+  | { kind: "resolved"; version: string | null; channel: string | undefined };
+
+/** the one rule for which version of a dependency an install fetches */
+async function chooseDependencyInstall(
+  depRef: ExtensionRef,
+  ctx: InstallContext,
+): Promise<DependencyChoice> {
+  // A managed lockfile can list a dependency another checkout installed, so
+  // install it at its pinned version; other lockfiles only list local installs.
+  const lockedEntry = ctx.lockfileRepository.getEntry(depRef.name);
+  const isInstalled = lockedEntry !== null &&
+    (!isManagedLockfile(ctx.lockfileRepository.lockfilePath) ||
+      await lockedFilesPresent(lockedEntry.files ?? [], ctx.repoDir));
+  if (isInstalled) return { kind: "installed" };
+  if (lockedEntry !== null) {
+    return {
+      kind: "pinned",
+      version: lockedEntry.version,
+      channel: lockedEntry.channel,
+      checksum: lockedEntry.checksum,
+    };
+  }
+  // strip version constraints so the registry's latest resolves; with no
+  // stable version, resolve from beta/rc so beta-only extensions can satisfy
+  // a dependency.
+  const hasConstraint = depRef.version != null &&
+    isVersionConstraint(depRef.version);
+  let version: string | null = hasConstraint ? null : depRef.version;
+  let channel: string | undefined = undefined;
+  if (version === null) {
+    const depInfo = await ctx.getExtension(depRef.name);
+    if (depInfo) {
+      if (depInfo.latestVersion) {
+        version = depInfo.latestVersion;
+      } else if (depInfo.latestBeta) {
+        version = depInfo.latestBeta;
+        channel = "beta";
+      } else if (depInfo.latestRc) {
+        version = depInfo.latestRc;
+        channel = "rc";
+      }
+    }
+  }
+  return { kind: "resolved", version, channel };
+}
+
+/**
+ * walks the tree from registry data and refuses before any archive is fetched;
+ * a version that does not resolve is left for prepareInstall to report.
+ */
+async function refuseUntrustedTree(
+  ref: ExtensionRef,
+  ctx: InstallContext,
+  policy: ExtensionInstallPolicy,
+): Promise<void> {
+  const refused: InstallRefusal[] = [];
+  const visited = new Set<string>(ctx.alreadyPulled);
+  const visit = async (
+    name: string,
+    version: string | null,
+    requiredBy: string | null,
+    depth: number,
+  ): Promise<void> => {
+    if (visited.has(name)) return;
+    visited.add(name);
+    const refusal = evaluateInstallNode(policy, { name, version, requiredBy });
+    if (refusal) {
+      refused.push(refusal);
+      return;
+    }
+    if (version === null || depth > MAX_DEPENDENCY_DEPTH) return;
+    const deps = ctx.getVersionDependencies
+      ? await ctx.getVersionDependencies(name, version)
+      : null;
+    if (deps === null) {
+      refused.push({
+        name,
+        version,
+        collective: canonicalCollective(name),
+        requiredBy,
+        reason: "dependencies-unknown",
+      });
+      return;
+    }
+    for (const dep of deps) {
+      let depRef: ExtensionRef;
+      try {
+        depRef = parseExtensionRef(dep);
+      } catch {
+        refused.push({
+          name: dep,
+          version: null,
+          collective: null,
+          requiredBy: name,
+          reason: "invalid-name",
+        });
+        continue;
+      }
+      const choice = await chooseDependencyInstall(depRef, ctx);
+      if (choice.kind === "installed") {
+        // already on disk, so only who published it is checked
+        if (visited.has(depRef.name)) continue;
+        visited.add(depRef.name);
+        const installed = evaluateInstallNode(policy, {
+          name: depRef.name,
+          version: null,
+          requiredBy: name,
+        });
+        if (installed) refused.push(installed);
+        continue;
+      }
+      await visit(depRef.name, choice.version, name, depth + 1);
+    }
+  };
+
+  const rootRefusal = evaluateInstallNode(policy, {
+    name: ref.name,
+    version: ref.version,
+    requiredBy: null,
+  });
+  if (rootRefusal) throw new ExtensionInstallRefusedError([rootRefusal]);
+  let rootVersion = ref.version;
+  if (rootVersion === null) {
+    rootVersion = (await ctx.getExtension(ref.name))?.latestVersion ?? null;
+  }
+  await visit(ref.name, rootVersion, null, 0);
+  if (refused.length > 0) throw new ExtensionInstallRefusedError(refused);
+}
+
 async function installLocked<T>(
   ref: ExtensionRef,
   ctx: InstallContext,
@@ -989,6 +1145,10 @@ async function installLocked<T>(
 ): Promise<T | undefined> {
   if (ctx.alreadyPulled.has(ref.name)) {
     return undefined;
+  }
+
+  if (ctx.depth === 0 && ctx.installPolicy) {
+    await refuseUntrustedTree(ref, ctx, ctx.installPolicy);
   }
 
   if (ctx.depth > MAX_DEPENDENCY_DEPTH) {
@@ -1993,6 +2153,19 @@ export async function applyInstall(
   const oldFiles = oldEntry?.files ?? [];
 
   // checked before the swap: once the entry lands, a failure rolls forward
+  if (ctx.installPolicy) {
+    const refused = evaluateInstallTree(ctx.installPolicy, [
+      { name: ref.name, version, requiredBy: ctx.parentName ?? null },
+      ...manifest.dependencies.map((dep) => ({
+        name: extensionDependencyName(dep),
+        version: null,
+        requiredBy: ref.name,
+      })),
+    ]);
+    if (refused.length > 0) {
+      throw new ExtensionInstallRefusedError(refused, ctx.depth > 0);
+    }
+  }
   if (ctx.refuseUnlockedInstalls) {
     // the update chose its targets before this lock; a removal since then wins
     if (ctx.depth === 0 && oldEntry === null) {
@@ -2603,25 +2776,18 @@ export async function applyInstall(
           continue;
         }
 
-        // the repository reflects earlier writes in this loop. A managed
-        // lockfile can list a dependency another checkout installed, so install
-        // it at its pinned version; other lockfiles only list local installs.
-        const lockedEntry = ctx.lockfileRepository.getEntry(depRef.name);
-        const isInstalled = lockedEntry !== null &&
-          (!isManagedLockfile(ctx.lockfileRepository.lockfilePath) ||
-            await lockedFilesPresent(lockedEntry.files ?? [], ctx.repoDir));
-
-        if (!isInstalled && lockedEntry !== null) {
+        const choice = await chooseDependencyInstall(depRef, ctx);
+        if (choice.kind === "pinned") {
           // Owned by this install like any other dependency: rolling it
           // back restores the pinned entry it replaced.
           const depPending = await installDependencyPending(
-            { name: depRef.name, version: lockedEntry.version },
+            { name: depRef.name, version: choice.version },
             {
               ...ctx,
               skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
               depth: ctx.depth + 1,
-              channel: lockedEntry.channel,
-              expectedChecksum: lockedEntry.checksum,
+              channel: choice.channel,
+              expectedChecksum: choice.checksum,
               parentName: ref.name,
             },
           );
@@ -2629,45 +2795,21 @@ export async function applyInstall(
             dependencies.push(depPending);
             dependencyResults.push(depPending.result);
           }
-        } else if (!isInstalled) {
-          // strip version constraints and pass null so the registry's latest
-          // resolves; with no stable version, resolve from beta/rc so beta-only
-          // extensions can satisfy a dependency.
-          const hasConstraint = depRef.version != null &&
-            isVersionConstraint(depRef.version);
-          let depVersion: string | null = hasConstraint ? null : depRef.version;
-          let depChannel: string | undefined = undefined;
-
-          if (depVersion === null) {
-            const depInfo = await ctx.getExtension(depRef.name);
-            if (depInfo) {
-              if (depInfo.latestVersion) {
-                depVersion = depInfo.latestVersion;
-              } else if (depInfo.latestBeta) {
-                depVersion = depInfo.latestBeta;
-                depChannel = "beta";
-              } else if (depInfo.latestRc) {
-                depVersion = depInfo.latestRc;
-                depChannel = "rc";
-              }
-            }
-          }
-
-          const resolvedRef: ExtensionRef = {
-            name: depRef.name,
-            version: depVersion,
-          };
+        } else if (choice.kind === "resolved") {
           // expectedChecksum anchors the parent's archive only; a dependency
           // has no lockfile entry, so it is checked against the registry
           // checksum.
-          const depPending = await installDependencyPending(resolvedRef, {
-            ...ctx,
-            skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
-            depth: ctx.depth + 1,
-            channel: depChannel,
-            expectedChecksum: undefined,
-            parentName: ref.name,
-          });
+          const depPending = await installDependencyPending(
+            { name: depRef.name, version: choice.version },
+            {
+              ...ctx,
+              skillsDirs: ctx.dependencySkillsDirs ?? ctx.skillsDirs,
+              depth: ctx.depth + 1,
+              channel: choice.channel,
+              expectedChecksum: undefined,
+              parentName: ref.name,
+            },
+          );
           if (depPending) {
             dependencies.push(depPending);
             dependencyResults.push(depPending.result);
@@ -3040,6 +3182,8 @@ export async function* extensionPull(
         force: input.force,
         alreadyPulled: deps.alreadyPulled,
         depth: deps.depth,
+        installPolicy: deps.installPolicy,
+        getVersionDependencies: deps.getVersionDependencies,
         channel: input.channel,
         getVersionChannels: deps.getVersionChannels,
         onReplacing: deps.onReplacing,
@@ -3154,6 +3298,8 @@ export async function createExtensionPullDeps(
     repoDir,
     alreadyPulled: new Set(),
     depth: 0,
+    installPolicy: await resolveExtensionInstallPolicy(repoDir),
+    getVersionDependencies: versionDependencies(client, apiKey),
     denoRuntime: args?.denoRuntime,
     repository: args?.repository,
     archiveCache: args?.archiveCache,
@@ -3190,7 +3336,24 @@ export async function createInstallContext(
     force: opts.force,
     alreadyPulled: new Set(),
     depth: 0,
+    installPolicy: await resolveExtensionInstallPolicy(opts.repoDir),
+    getVersionDependencies: versionDependencies(client, apiKey),
     channel: opts.channel,
     archiveCache: opts.archiveCache,
+  };
+}
+
+/** null for any answer that does not list the version's dependencies */
+export function versionDependencies(
+  client: Pick<ExtensionApiClient, "getVersion">,
+  apiKey: string | undefined,
+): (name: string, version: string) => Promise<string[] | null> {
+  return async (name, version) => {
+    try {
+      return (await client.getVersion(name, version, apiKey))?.dependencies ??
+        null;
+    } catch {
+      return null;
+    }
   };
 }

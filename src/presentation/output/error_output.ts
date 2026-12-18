@@ -39,6 +39,7 @@ import {
   configEditConflictOf,
 } from "../../domain/datastore_v3/config_edit_conflict.ts";
 import { takeAuthGateWarning } from "../renderers/auth_gate_warning.ts";
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import { V3_REPLICATION_UNCONFIRMED_CODE } from "../../domain/datastore_v3/litestream_replication.ts";
 import {
   SERVE_FOLLOWER_BEHIND_CODE,
@@ -264,6 +265,10 @@ export function buildErrorJson(
     // so scripts and agents can branch without parsing the message.
     data.reason = { ...err.reason };
     data.temporary = err.temporary;
+  }
+  if (err instanceof ExtensionInstallRefusedError) {
+    data.refused = err.refused.map((refusal) => ({ ...refusal }));
+    data.partial = err.partial;
   }
   if (err instanceof ConfigEditConflictError) {
     data.conflicts = err.conflicts.map((conflict) => ({ ...conflict }));

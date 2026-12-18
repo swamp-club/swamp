@@ -178,6 +178,11 @@ options are:
   belongs to (cached from `auth login`/`auth whoami`), on top of
   `trustedCollectives`. Default `false`. Toggled with
   `swamp extension trust auto-trust <on|off>`.
+- `extensionInstallPolicy`: `off` (default, also when absent) or `trusted`.
+  Under `trusted`, every explicit install refuses a package, or any dependency
+  in its tree, from a collective outside the resolved trust list; see Install
+  policy in [extensions](../primitives/extensions.md). Not written by
+  `swamp repo init`.
 - `autoGc`: run garbage collection after method runs. Default `false`. When
   `true`, `collectGarbage` runs for the behavior that just ran, after reports
   finish and the result is shown, using each data item's declared

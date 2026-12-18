@@ -168,6 +168,7 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
           skillsDirs: [join(repoDir, ".claude", "skills")],
           repoDir,
           force: true,
+          installPolicy: null,
           alreadyPulled: new Set(),
           depth: 0,
         };

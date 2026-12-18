@@ -43,6 +43,7 @@ async function build(
         downloadArchive: () => Promise.resolve(new Uint8Array()),
         getChecksum: () => Promise.resolve(null),
         logger: getLogger(["test"]),
+        installPolicy: null,
       }),
     };
   } finally {

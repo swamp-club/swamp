@@ -192,6 +192,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
       skillsDirs: [join(repoDir, ".claude", "skills")],
       repoDir,
       force: true,
+      installPolicy: null,
       alreadyPulled: new Set(),
       depth: 0,
     });
@@ -213,6 +214,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
         const team = await LockfileRepository.create(lockfilePath);
         await installExtension({ name, version: VERSION }, {
           ...ctx,
+          installPolicy: null,
           alreadyPulled: new Set(
             Object.keys(team.getAllEntries()).filter((n) => n !== name),
           ),
@@ -253,6 +255,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
           downloadArchive: base.downloadArchive,
           getChecksum: base.getChecksum,
           logger: getLogger(["test"]),
+          installPolicy: null,
         });
         await withManagedLockfileTransaction(
           transaction(),

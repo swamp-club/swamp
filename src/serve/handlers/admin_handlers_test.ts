@@ -39,7 +39,11 @@ import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { DefaultDatastorePathResolver } from "../../infrastructure/persistence/default_datastore_path_resolver.ts";
 import { registerManagedConfig } from "../../infrastructure/persistence/paths.ts";
 import { createRepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
-import { assertPathArrayEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  assertPathArrayEquals,
+  withMockedEnv,
+} from "../../infrastructure/persistence/path_test_helpers.ts";
+import { withMockedFetch } from "@swamp-club/swamp-testing";
 import {
   signalChange,
   type UnscopedChange,
@@ -990,6 +994,60 @@ Deno.test("handleExtensionPull: a version that is not CalVer is refused before a
       assertEquals(frame.error.code, "extension_pull_failed");
       assertStringIncludes(frame.error.message, "YYYY.MM.DD.MICRO");
       assertEquals(reloads, 0);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionPull: a trusted install policy refuses an untrusted extension before downloading", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      const markerPath = join(repoDir, ".swamp.yaml");
+      await Deno.writeTextFile(
+        markerPath,
+        (await Deno.readTextFile(markerPath)) +
+          "extensionInstallPolicy: trusted\n",
+      );
+      const downloads: string[] = [];
+      const socket = createMockSocket();
+      await withMockedEnv(
+        {
+          HOME: dir,
+          SWAMP_HOME: dir,
+          SWAMP_CONFIG_DIR: join(dir, "config"),
+          SWAMP_CLUB_URL: "https://registry.test",
+          SWAMP_API_KEY: undefined,
+        },
+        () =>
+          withMockedFetch((request) => {
+            if (new URL(request.url).pathname.endsWith("/download")) {
+              downloads.push(request.url);
+            }
+            return Promise.resolve(Response.json({
+              name: "@acme/ext",
+              description: "",
+              latestVersion: "2026.01.01.1",
+            }));
+          }, () =>
+            handleExtensionPull(
+              socket,
+              ctx,
+              "req-pull",
+              { extensionName: "@acme/ext@2026.01.01.1" },
+              new AbortController(),
+              null,
+            )),
+      );
+
+      const frame = JSON.parse(socket.sent[0]);
+      assertStringIncludes(
+        frame.error.message,
+        "swamp extension trust add acme",
+      );
+      assertEquals(downloads, []);
     } finally {
       cleanup();
     }

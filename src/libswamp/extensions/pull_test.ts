@@ -57,6 +57,7 @@ import { LockfileRepository } from "../../infrastructure/persistence/lockfile_re
 import { canonicalLockfilePath } from "../../infrastructure/persistence/upstream_extensions.ts";
 import { PulledExtensionsLock } from "../../infrastructure/persistence/pulled_extensions_lock.ts";
 import { errorPaths, UserError } from "../../domain/errors.ts";
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import {
   buildRawTarGz,
   type RawTarEntry,
@@ -320,6 +321,7 @@ async function makeStubDeps(
     ),
     skillsDirs: [join(tmpDir, "skills")],
     repoDir: tmpDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     installExtensionFn: installFn,
@@ -548,6 +550,7 @@ Deno.test(
         ),
         skillsDirs: [join(tmpDir, "skills")],
         repoDir: tmpDir,
+        installPolicy: null,
         alreadyPulled: new Set(),
         depth: 0,
         force: false,
@@ -588,6 +591,7 @@ Deno.test(
         ),
         skillsDirs: [join(tmpDir, "skills")],
         repoDir: tmpDir,
+        installPolicy: null,
         alreadyPulled: new Set(),
         depth: 0,
         force: false,
@@ -732,6 +736,7 @@ function skillInstallContext(
     lockfileRepository: lockfile,
     skillsDirs: opts.skillsDirs ?? [join(repoDir, ".claude", "skills")],
     repoDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     force: opts.force ?? false,
@@ -3226,6 +3231,7 @@ function channelContext(
     lockfileRepository: lockfile,
     skillsDirs: [join(repoDir, ".claude", "skills")],
     repoDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     force: opts.force ?? false,
@@ -3652,6 +3658,7 @@ Deno.test(
         lockfileRepository: lockfile,
         skillsDirs: [join(repoDir, ".claude", "skills")],
         repoDir,
+        installPolicy: null,
         alreadyPulled: new Set(),
         depth: 0,
         force: false,
@@ -4535,6 +4542,7 @@ async function updateFixture(repoDir: string, lockfile: LockfileRepository) {
     lockfileRepository: lockfile,
     skillsDirs: [join(repoDir, ".claude", "skills")],
     repoDir,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     force: true,
@@ -4943,6 +4951,330 @@ Deno.test(
         lockfile.getEntry(name)?.files?.includes(lockPath(repoDir, kept)),
         false,
       );
+    });
+  },
+);
+
+function untrustedExtName(): string {
+  return `@u/skill-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+const TRUST_T = { mode: "trusted", allowedCollectives: ["t"] } as const;
+
+/** registry dependency lists taken from the archives' own manifests */
+function policyContext(
+  repoDir: string,
+  lockfile: LockfileRepository,
+  archives: Record<string, Uint8Array>,
+  registryDeps: Record<string, string[] | null>,
+  downloads: string[],
+): InstallContext {
+  const base = skillInstallContext(repoDir, lockfile, archives);
+  return {
+    ...base,
+    installPolicy: TRUST_T,
+    getVersionDependencies: (name) =>
+      Promise.resolve(name in registryDeps ? registryDeps[name] : []),
+    downloadArchive: (name, version, channel) => {
+      downloads.push(name);
+      return base.downloadArchive(name, version, channel);
+    },
+  };
+}
+
+Deno.test(
+  "installExtension: under a trusted policy, an untrusted root is refused before any download",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = untrustedExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {}, downloads),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused.map((r) => r.reason), [
+        "untrusted-collective",
+      ]);
+      assertStringIncludes(error.message, "swamp extension trust add u");
+      assertEquals(downloads, []);
+      assertEquals(lockfile.getEntry(name), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, an untrusted transitive dependency refuses the whole tree before any download",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const middle = uniqueExtName();
+      const leaf = untrustedExtName();
+      const archives = {
+        [parent]: await buildSkillArchive({
+          name: parent,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [middle],
+        }),
+        [middle]: await buildSkillArchive({
+          name: middle,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [leaf],
+        }),
+        [leaf]: await buildSkillArchive({
+          name: leaf,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name: parent, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {
+              [parent]: [middle],
+              [middle]: [leaf],
+            }, downloads),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused.length, 1);
+      assertEquals(error.refused[0].name, leaf);
+      assertEquals(error.refused[0].requiredBy, middle);
+      assertEquals(error.partial, false);
+      assertStringIncludes(error.message, `required by ${middle}`);
+      assertEquals(downloads, []);
+      assertEquals(lockfile.getEntry(parent), null);
+      assertEquals(lockfile.getEntry(middle), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, an all-trusted tree installs",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, archives } = await buildParentWithDependency();
+      const downloads: string[] = [];
+      await installExtension(
+        { name: parent, version: SKILL_VERSION },
+        policyContext(
+          repoDir,
+          lockfile,
+          archives,
+          { [parent]: [dep] },
+          downloads,
+        ),
+      );
+      assertEquals(lockfile.getEntry(parent)?.version, SKILL_VERSION);
+      assertEquals(lockfile.getEntry(dep)?.version, SKILL_VERSION);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, unknown registry dependencies fail closed",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            policyContext(
+              repoDir,
+              lockfile,
+              archives,
+              { [name]: null },
+              downloads,
+            ),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].reason, "dependencies-unknown");
+      assertEquals(downloads, []);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a context without a dependency lookup fails closed",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const { getVersionDependencies: _omit, ...ctx } = policyContext(
+        repoDir,
+        lockfile,
+        archives,
+        {},
+        [],
+      );
+      const error = await assertRejects(
+        () => installExtension({ name, version: SKILL_VERSION }, ctx),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].reason, "dependencies-unknown");
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a malformed dependency name is refused",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {
+              [name]: ["@T/Shouty"],
+            }, []),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].reason, "invalid-name");
+      assertEquals(error.refused[0].requiredBy, name);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a manifest dependency the registry did not list is refused before the parent lands",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const sneaky = untrustedExtName();
+      const archives = {
+        [parent]: await buildSkillArchive({
+          name: parent,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [sneaky],
+        }),
+        [sneaky]: await buildSkillArchive({
+          name: sneaky,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name: parent, version: SKILL_VERSION },
+            policyContext(
+              repoDir,
+              lockfile,
+              archives,
+              { [parent]: [] },
+              downloads,
+            ),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].name, sneaky);
+      assertEquals(error.partial, false);
+      assertEquals(downloads, [parent]);
+      assertEquals(lockfile.getEntry(parent), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a grandchild the registry misreported is refused and marked partial",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const parent = uniqueExtName();
+      const middle = uniqueExtName();
+      const sneaky = untrustedExtName();
+      const archives = {
+        [parent]: await buildSkillArchive({
+          name: parent,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [middle],
+        }),
+        [middle]: await buildSkillArchive({
+          name: middle,
+          skills: { s: { "SKILL.md": "s" } },
+          dependencies: [sneaky],
+        }),
+        [sneaky]: await buildSkillArchive({
+          name: sneaky,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name: parent, version: SKILL_VERSION },
+            policyContext(repoDir, lockfile, archives, {
+              [parent]: [middle],
+              [middle]: [],
+            }, []),
+          ),
+        ExtensionInstallRefusedError,
+      );
+      assertEquals(error.refused[0].name, sneaky);
+      assertEquals(error.refused[0].requiredBy, middle);
+      assertEquals(error.partial, true);
+      assertStringIncludes(error.message, "swamp extension list");
+      const fresh = await LockfileRepository.create(lockfile.lockfilePath);
+      assertEquals(fresh.getEntry(middle), null);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: a null policy installs an untrusted tree as before without asking the registry for dependencies",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = untrustedExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      let asked = 0;
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(repoDir, lockfile, archives),
+          getVersionDependencies: () => {
+            asked++;
+            return Promise.resolve([]);
+          },
+        },
+      );
+      assertEquals(asked, 0);
+      assertEquals(lockfile.getEntry(name)?.version, SKILL_VERSION);
     });
   },
 );

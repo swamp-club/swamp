@@ -411,6 +411,7 @@ Deno.test("extension push: ships each bare import as its import-map target, and 
       lockfileRepository: lockfile,
       skillsDirs: [],
       repoDir: consumer,
+      installPolicy: null,
       alreadyPulled: new Set(),
       depth: 0,
       force: false,

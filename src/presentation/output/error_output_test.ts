@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { hasControlCharacter } from "../../domain/control_characters.ts";
 import {
@@ -2019,4 +2020,26 @@ Deno.test("renderError: json mode keeps a UserError message exactly as given", (
   } finally {
     console.error = originalError;
   }
+});
+
+Deno.test("renderError: a refused extension install in json mode lists each refusal", () => {
+  const json = renderedJson(
+    new ExtensionInstallRefusedError([{
+      name: "@acme/helpers",
+      version: "2026.11.22.1",
+      collective: "acme",
+      requiredBy: "@swamp/aws",
+      reason: "untrusted-collective",
+    }]),
+    undefined,
+  );
+  assertEquals(json.code, "extension_install_refused");
+  assertEquals(json.refused, [{
+    name: "@acme/helpers",
+    version: "2026.11.22.1",
+    collective: "acme",
+    requiredBy: "@swamp/aws",
+    reason: "untrusted-collective",
+  }]);
+  assertEquals(json.partial, false);
 });

@@ -190,6 +190,7 @@ async function withFixture(
       skillsDirs: [skillsDir],
       repoDir,
       force: true,
+      installPolicy: null,
       alreadyPulled: new Set(),
       depth: 0,
     });

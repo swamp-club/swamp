@@ -78,6 +78,8 @@ export interface LocalInstallInputs {
   ) => Promise<string | null>;
   logger: Logger;
   archiveCache?: ExtensionArchiveCache;
+  installPolicy: InstallContext["installPolicy"];
+  getVersionDependencies?: InstallContext["getVersionDependencies"];
 }
 
 /** the install the auto-resolver makes: into this checkout's own lockfile */
@@ -112,6 +114,10 @@ export function buildLocalInstallContext(
         : {}),
       ...(pinnedEntry?.channel ? { channel: pinnedEntry.channel } : {}),
       ...(inputs.archiveCache ? { archiveCache: inputs.archiveCache } : {}),
+      installPolicy: inputs.installPolicy,
+      ...(inputs.getVersionDependencies
+        ? { getVersionDependencies: inputs.getVersionDependencies }
+        : {}),
     },
   };
 }

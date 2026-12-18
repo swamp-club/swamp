@@ -17,8 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
-import { resolveTrustedCollectives } from "./trust.ts";
+import { assertEquals, assertThrows } from "@std/assert";
+import { UserError } from "../../domain/errors.ts";
+import {
+  installPolicyFromMarker,
+  installPolicyMode,
+  resolveTrustedCollectives,
+} from "./trust.ts";
 
 Deno.test("resolveTrustedCollectives returns swamp-only default when no marker", () => {
   const result = resolveTrustedCollectives(null);
@@ -99,4 +104,50 @@ Deno.test("resolveTrustedCollectives handles undefined auth collectives", () => 
 Deno.test("resolveTrustedCollectives handles empty auth collectives", () => {
   const result = resolveTrustedCollectives(null, []);
   assertEquals(result, ["swamp"]);
+});
+
+Deno.test("installPolicyFromMarker: a missing key or off enforces nothing", () => {
+  assertEquals(installPolicyFromMarker(null), null);
+  assertEquals(
+    installPolicyFromMarker({
+      swampVersion: "1",
+      initializedAt: "x",
+      extensionInstallPolicy: "off",
+    }),
+    null,
+  );
+});
+
+Deno.test("installPolicyFromMarker: trusted enforces the resolved collectives, members only when opted in", () => {
+  const marker = {
+    swampVersion: "1",
+    initializedAt: "x",
+    trustedCollectives: ["swamp", "myorg"],
+    extensionInstallPolicy: "trusted" as const,
+  };
+  assertEquals(installPolicyFromMarker(marker, ["team"]), {
+    mode: "trusted",
+    allowedCollectives: ["swamp", "myorg"],
+  });
+  assertEquals(
+    installPolicyFromMarker({ ...marker, trustMemberCollectives: true }, [
+      "team",
+    ])?.allowedCollectives,
+    ["swamp", "myorg", "team"],
+  );
+});
+
+Deno.test("installPolicyMode: an unrecognised value refuses instead of reading as off", () => {
+  for (const value of ["Trusted", "trusted-or-verified", "", true, 1]) {
+    assertThrows(
+      () =>
+        installPolicyMode({
+          swampVersion: "1",
+          initializedAt: "x",
+          extensionInstallPolicy: value as "trusted",
+        }),
+      UserError,
+      "extensionInstallPolicy",
+    );
+  }
 });

@@ -207,3 +207,24 @@ Deno.test("RepoMarkerSchema: accepts an expression where swamp resolves one", ()
     true,
   );
 });
+
+Deno.test("RepoMarkerSchema: extensionInstallPolicy accepts off and trusted only", () => {
+  for (const mode of ["off", "trusted"]) {
+    assertEquals(
+      RepoMarkerSchema.safeParse({ ...base, extensionInstallPolicy: mode })
+        .success,
+      true,
+    );
+  }
+  assertEquals(
+    RepoMarkerSchema.safeParse({
+      ...base,
+      extensionInstallPolicy: "trusted-or-verified",
+    }).success,
+    false,
+  );
+  assertEquals(
+    checkRepoMarkerKeys({ ...base, extensionInstallPolicy: "trusted" }),
+    [],
+  );
+});

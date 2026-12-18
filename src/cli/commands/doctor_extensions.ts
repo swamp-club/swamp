@@ -565,6 +565,12 @@ export const doctorExtensionsCommand = withRemoteOptions(
                         ...(deps.archiveCache
                           ? { archiveCache: deps.archiveCache }
                           : {}),
+                        installPolicy: deps.installPolicy,
+                        ...(deps.getVersionDependencies
+                          ? {
+                            getVersionDependencies: deps.getVersionDependencies,
+                          }
+                          : {}),
                       });
                       const localRepo = new ExtensionRepository({
                         catalog: sharedCatalog,
@@ -597,6 +603,8 @@ export const doctorExtensionsCommand = withRemoteOptions(
                           outputMode: cliCtx.outputMode,
                           alreadyPulled: new Set(),
                           depth: 0,
+                          installPolicy: deps.installPolicy,
+                          getVersionDependencies: deps.getVersionDependencies,
                           denoRuntime,
                           repository: pullRepo,
                         },

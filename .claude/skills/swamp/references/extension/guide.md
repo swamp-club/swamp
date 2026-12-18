@@ -150,7 +150,11 @@ the order and the fan-out to the workflow; see
 
 Trusted collectives auto-resolve on first use. Only `@swamp/*` is trusted by
 default; trust others explicitly with `swamp extension trust add <collective>`
-(`swamp extension trust list` shows which).
+(`swamp extension trust list` shows which). Explicit pulls install from any
+collective unless `.swamp.yaml` sets `extensionInstallPolicy: trusted`; then a
+pull, install or update whose package or any dependency comes from an untrusted
+collective is refused before download, and the error names the
+`swamp extension trust add <collective>` fix. There is no bypass flag.
 
 Don't use `command/shell` when an extension type covers the operation. If
 `extension info` confirms no type or method exists for the operation,
