@@ -1926,8 +1926,8 @@ export async function revertMigration(
             targetPath: run.targetPath,
             store,
             switchCursor,
-            // the switching time predates the control plane copy, so it cannot judge
             controlPlaneKeys: switchedAt === undefined
+              // the switching time predates the control plane copy, so it cannot judge
               ? undefined
               : await controlPlaneKeysModifiedAfter(
                 run.targetPath,

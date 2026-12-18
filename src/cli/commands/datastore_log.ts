@@ -114,6 +114,8 @@ export const datastoreLogCommand = withRemoteOptions(
       "--token, --token-file and --ca-cert apply only with --server: without it, swamp datastore log reads the storage here.",
     );
   }
+  // its serve-upstream entry does not apply, so this is the storage itself,
+  // never a serve-bound copy
   const { repoDir, datastoreResolver, v3Location } =
     await requireInitializedRepoReadOnly({
       repoDir: resolveRepoDir(options.repoDir),
@@ -145,7 +147,6 @@ export const datastoreLogCommand = withRemoteOptions(
   );
 });
 
-/** the --server path, with the request a seam so a test needs no serve */
 export async function datastoreLogThroughServe(
   options: AnyOptions,
   input: DatastoreLogInput,
