@@ -468,9 +468,9 @@ and a lower-case slug of at most 32 characters (`ShareName`,
 bytes uploaded (`ShareDigest`).
 
 - **Declaration.** An extension manifest's optional `shares` lists
-  `{ name, data: { type, dataName }, maxBytes? }`. `dataName` may hold
-  `{instanceId}`, which each member instance fills with its own id, so every
-  team-mode instance reads its own data item. `maxBytes` defaults to 8 MiB and
+  `{ name, collect: { type, method, resource }, maxBytes? }`: a model type the
+  extension provides, the method that produces the document, and the resource
+  spec whose written content is the document. `maxBytes` defaults to 8 MiB and
   may not exceed 32 MiB. A share over a control-plane type is ignored. Rules:
   `src/domain/extensions/manifest_share.ts`; installed declarations are read
   from the lockfile and pulled manifests at most every 30 s
@@ -478,14 +478,31 @@ bytes uploaded (`ShareDigest`).
 - **Member config.** `federation.share` lists share names, members only, closed
   like every version 2 mapping, at most 32. A name no installed extension
   declares is warned about once and not sent.
+- **Collection, on every node.** On a team only the leader commits, and a run
+  sent to a follower executes on the leader, so neither a method run nor stored
+  data can describe a follower's machine. Each serve instance therefore runs
+  each configured share's collect method itself, in its own process, when its
+  check-in service starts and then hourly (`NodeLocalShares`,
+  `src/serve/federation/member_shares.ts`). The run
+  (`runMethodOnThisNode`, `src/serve/node_local_method_run.ts`) is the
+  in-process executor over a synthetic definition named after the share, with
+  no arguments, and an in-memory data repository it drops afterwards: no run
+  record, log file, definition, datastore commit or vault write, and never the
+  scheduler, the leader or a worker. File writers, `runModel`, gates, vault
+  access and definition reads are refused; the type's code loads through the
+  node's model registry. The method's context carries
+  `serve: { instanceId }`, set for these runs only. The document is
+  `JSON.stringify` of the last content the method wrote to the declared
+  resource. A run is cut off after 5 minutes; a failed run keeps the share's
+  last document, and a run that writes no such resource, or a document over its
+  cap, drops it with a warning. Collection never delays or fails a check-in.
 - **Check-in.** With the gate on, the body gains `shares: { name: digest }` for
-  each configured share this instance has data for: the latest version of the
-  declared data, newest definition first, skipped with a warning when over its
-  cap or not JSON. A failed read sends no `shares` key, which changes nothing on
-  the hub. The reply gains `wantShares` for each share the hub accepts whose
-  stored digest for this instance differs or is missing; shares it does not
-  accept are ignored. A stored share of that instance the map leaves out is
-  marked `withdrawn`, keeping its last document.
+  each configured share this instance holds a document for. Until the first
+  collection ends, or when the declarations cannot be read, no `shares` key is
+  sent, which changes nothing on the hub. The reply gains `wantShares` for each
+  share the hub accepts whose stored digest for this instance differs or is
+  missing; shares it does not accept are ignored. A stored share of that
+  instance the map leaves out is marked `withdrawn`, keeping its last document.
 - **Upload.** `POST /federation/v1/shares/<share name>` (percent-encoded or raw)
   with the member credential, `x-swamp-instance-id` and
   `x-swamp-share-digest`; the body is the document. Refusals: 401

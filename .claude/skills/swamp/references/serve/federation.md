@@ -97,7 +97,10 @@ and on the hub (the hub refuses names no installed extension declares):
 # extension manifest.yaml
 shares:
   - name: sbom
-    data: { type: "@swamp/instance-sbom", dataName: "sbom-{instanceId}" }
+    collect:
+      type: "@swamp/instance-sbom" # a model type this extension provides
+      method: collect # run on each serve instance, no arguments
+      resource: sbom # the resource spec whose written content is the document
     maxBytes: 8388608 # optional; default 8 MiB, at most 32 MiB
 ```
 
@@ -111,10 +114,19 @@ federation:
     - "@swamp/instance-sbom/sbom"
 ```
 
-Each instance sends its own data item (`{instanceId}` is filled with the serve's
-instance id) and uploads only when the digest changed. On the hub each document
-is data of type `swamp/serve-share`, one behavior per member, readable with
-`data:read` on that type. A share dropped from `serve.yaml` is kept, marked
+Every serve instance, leader and followers alike, runs the collect method
+itself, in its own process, at start and then hourly, and sends the last content
+the method wrote to that resource. Nothing is committed: a team's followers
+commit nothing, so data stored by a run could never describe a follower's
+machine. The run keeps its writes in memory only; file writers, `runModel`,
+vault access and reading other behaviors are refused, and it is cut off after 5
+minutes. `context.serve.instanceId` names the instance running it (set only for
+these runs). A failed run keeps the last document; a missing resource or one
+over `maxBytes` is not sent.
+
+The member uploads a document only when its digest changed. On the hub each
+document is data of type `swamp/serve-share`, one behavior per member, readable
+with `data:read` on that type. A share dropped from `serve.yaml` is kept, marked
 `withdrawn`; removing the member, or its instance ageing out, deletes it.
 
 ## Rules
