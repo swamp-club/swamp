@@ -461,6 +461,8 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               serverVersion={serverVersion}
               authMode={authMode}
               copy={copyText}
+              activity={views?.activity ?? null}
+              onNavigate={onNavigate}
             />
           )
           : route.kind === "repoView"

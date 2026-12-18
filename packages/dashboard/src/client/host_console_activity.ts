@@ -19,12 +19,17 @@
 
 import type { AuditEvent } from "./useAuditStream.ts";
 
-/** the workspace requests that change something; list and get are read on every poll, so they are left out */
-export const WORKSPACE_ACTIVITY_ACTIONS = [
+/** the requests that create, stop, start or remove a workspace */
+export const WORKSPACE_LIFECYCLE_ACTIONS = [
   "workspace.create",
   "workspace.suspend",
   "workspace.resume",
   "workspace.delete",
+] as const;
+
+/** the workspace requests that change something; list and get are read on every poll, so they are left out */
+export const WORKSPACE_ACTIVITY_ACTIONS = [
+  ...WORKSPACE_LIFECYCLE_ACTIONS,
   "workspace.sign-in",
 ] as const;
 
