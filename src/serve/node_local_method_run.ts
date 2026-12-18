@@ -58,6 +58,8 @@ export interface NodeLocalMethodRunOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly maxBytes?: number;
+  /** given the method's own run, which can outlive the timeout when it ignores its signal */
+  readonly onRunStarted?: (run: Promise<unknown>) => void;
 }
 
 export interface NodeLocalResource {
@@ -223,6 +225,7 @@ export async function runMethodOnThisNode(
     }
     return { resources };
   })();
+  options.onRunStarted?.(run);
   // a method that ignores its signal runs on past the timeout; its store goes when it ends
   run.then(() => store.dispose(), () => store.dispose())
     .catch((error) => {

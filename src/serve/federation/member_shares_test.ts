@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { z } from "zod";
 import type { ModelDefinition } from "../../domain/models/model.ts";
@@ -207,6 +207,64 @@ Deno.test("collectOnThisNode: the document is the method's last write of the dec
       undefined,
     );
     assertEquals([...Deno.readDirSync(repoDir)], []);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(repoDir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("collectOnThisNode: a share whose last run outlived its timeout is not collected again until that run ends", async () => {
+  const repoDir = await Deno.makeTempDir({ prefix: "collect-on-node-" });
+  try {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => release = resolve);
+    let calls = 0;
+    const base = sbomModel();
+    const model: ModelDefinition = {
+      ...base,
+      methods: {
+        collect: {
+          description: "collect, ignoring its signal",
+          arguments: z.object({}),
+          execute: async (_args, context) => {
+            calls++;
+            if (calls === 1) await held;
+            await context.writeResource!("sbom", "sbom", { calls });
+            return {};
+          },
+        },
+      },
+    };
+    const collector = collectOnThisNode({
+      repoDir,
+      instanceId: INSTANCE,
+      lookupModel: () => Promise.resolve(model),
+      timeoutMs: 20,
+    });
+    const signal = new AbortController().signal;
+    await assertRejects(
+      () => collector(declaration(), signal),
+      Error,
+      "did not finish",
+    );
+    await assertRejects(
+      () => collector(declaration(), signal),
+      Error,
+      "still running",
+    );
+    assertEquals(calls, 1);
+    release();
+    await waitFor(async () => {
+      try {
+        return (await collector(declaration(), signal)) !== undefined;
+      } catch {
+        return false;
+      }
+    }, "a collection once the held run ends");
+    assertEquals(calls, 2);
   } finally {
     if (Deno.build.os === "windows") {
       await Deno.remove(repoDir, { recursive: true }).catch(() => {});

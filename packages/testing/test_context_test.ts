@@ -571,3 +571,18 @@ Deno.test("createModelTestContext: writeAll and writeStream leave text unset", a
   assertEquals(files[1].text, undefined);
   assertEquals(new TextDecoder().decode(files[1].content), "streamed");
 });
+
+Deno.test("createModelTestContext: leaves serve unset by default", () => {
+  const { context } = createModelTestContext();
+  assertEquals(context.serve, undefined);
+});
+
+Deno.test("createModelTestContext: exposes a serve instance for share collection tests", () => {
+  const { context } = createModelTestContext({
+    serve: { instanceId: "6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11" },
+  });
+  assertEquals(
+    context.serve?.instanceId,
+    "6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11",
+  );
+});

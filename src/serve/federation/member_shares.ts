@@ -25,7 +25,10 @@ import {
   ShareDigest,
 } from "../../domain/serve/share_name.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
-import { runMethodOnThisNode } from "../node_local_method_run.ts";
+import {
+  NodeLocalRunError,
+  runMethodOnThisNode,
+} from "../node_local_method_run.ts";
 import type { DeclaredShares } from "./declared_shares.ts";
 
 const logger = getSwampLogger(["serve", "federation", "member"]);
@@ -75,8 +78,22 @@ export interface CollectOnThisNodeOptions {
 export function collectOnThisNode(
   options: CollectOnThisNodeOptions,
 ): ShareCollector {
+  // a run past its timeout may still be going; a share never has two at once
+  const running = new Map<string, Promise<unknown>>();
   return async (declaration, signal) => {
+    const name = declaration.name.value;
+    if (running.has(name)) {
+      throw new NodeLocalRunError(
+        `the previous collection of ${name} is still running`,
+      );
+    }
     const { resources } = await runMethodOnThisNode({
+      onRunStarted: (run) => {
+        const settled = run.then(() => {}, () => {}).finally(() => {
+          if (running.get(name) === settled) running.delete(name);
+        });
+        running.set(name, settled);
+      },
       modelType: declaration.collect.type,
       method: declaration.collect.method,
       definitionName: declaration.name.value,
