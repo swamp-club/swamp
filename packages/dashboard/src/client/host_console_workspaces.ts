@@ -48,6 +48,8 @@ export interface ConsoleWorkspace {
   readonly whose: ConsoleWhose | null;
   readonly heldBy: ConsoleHeldBy | null;
   readonly changedAt: string | null;
+  /** when the host last wrote its status file */
+  readonly observedAt: string | null;
   /** null when the root sent none, so no action is enabled */
   readonly allowed: ConsoleAllowed | null;
 }
@@ -118,6 +120,7 @@ function workspaceOf(entry: unknown): ConsoleWorkspace | null {
     whose: oneOf<ConsoleWhose>(WHOSE, fields.owner),
     heldBy: oneOf<ConsoleHeldBy>(HELD_BY, fields.heldBy),
     changedAt: text(fields.changedAt),
+    observedAt: text(fields.observedAt),
     allowed: allowedOf(fields.allowed),
   };
 }
@@ -189,11 +192,45 @@ export function parseConsoleWorkspaceDetail(
 }
 
 export function stateLabel(state: HostWorkspaceState): string {
-  return state === null
-    ? "not running"
-    : state === "backoff"
-    ? "backing off"
-    : state;
+  switch (state) {
+    case "ready":
+      return "Ready";
+    case "starting":
+      return "Starting";
+    case "backoff":
+      return "Backing off";
+    case "failed":
+      return "Failed";
+    case "stopped":
+      return "Stopped";
+    case null:
+      return "Not running";
+  }
+}
+
+export function workspacePath(name: string): string {
+  return `/w/${name}`;
+}
+
+// changedAt is the wanted file's time, which for a closed terminal is when it started the workspace
+export function stoppedAt(workspace: ConsoleWorkspace): string | null {
+  switch (workspace.heldBy) {
+    case "stopped_by_terminal":
+      return workspace.changedAt;
+    case "terminal_closed":
+      return workspace.observedAt;
+    default:
+      return null;
+  }
+}
+
+export type RestartsTone = "failed" | "warning";
+
+export function restartsTone(workspace: ConsoleWorkspace): RestartsTone | null {
+  if (workspace.state === "failed") return "failed";
+  return workspace.restarts !== null && workspace.restarts > 0
+    ? "warning"
+    : null;
 }
 
 /** The workspaces whose name contains `query`, case ignored. */
@@ -228,7 +265,7 @@ export function stateCounts(
 ): StateCount[] {
   return COUNT_ORDER.map((state) => ({
     state,
-    label: stateLabel(state),
+    label: stateLabel(state).toLowerCase(),
     count: workspaces.filter((w) => w.state === state).length,
   })).filter((c) => c.count > 0);
 }

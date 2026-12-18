@@ -32,7 +32,7 @@ import {
   type PendingSignalRecords,
 } from "./pending_signal.ts";
 import { earlySlots, SignalWait } from "./signal_wait.ts";
-import type { PayloadValidation } from "./signal_wait.ts";
+import type { PayloadValidation, SignalChain } from "./signal_wait.ts";
 import type { AcceptedWaitOutcome } from "./signal_wait_records.ts";
 import {
   claimsReadingSlot,
@@ -214,6 +214,7 @@ export interface EarlySignal {
   acceptEarly: number;
   idempotencyKey?: string;
   authorizedFor?: string;
+  chain?: SignalChain;
 }
 
 export type EarlyArrival =
@@ -364,6 +365,7 @@ export async function holdEarlySignal(
       ...(signal.authorizedFor !== undefined
         ? { authorizedFor: signal.authorizedFor }
         : {}),
+      ...(signal.chain !== undefined ? { chain: { ...signal.chain } } : {}),
     };
     const created = await store.createPendingRecord(record);
     if (created.kind !== "found") return { kind: "unreadable" };

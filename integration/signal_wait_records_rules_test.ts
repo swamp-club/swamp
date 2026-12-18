@@ -216,24 +216,22 @@ Deno.test("an early signal reads who holds a key and writes no key record", asyn
   );
 });
 
-Deno.test("both serve transports deliver a signal through deliverSignalForCaller", async () => {
-  const handlers = await Deno.readTextFile(
-    join(ROOT, "src", "serve", "handlers", "workflow_handlers.ts"),
-  );
-  const http = await Deno.readTextFile(
-    join(ROOT, "src", "serve", "signal_http.ts"),
-  );
+Deno.test("every serve transport delivers a signal through deliverAnswerAndContinue", async () => {
   for (
-    const [name, source] of [["workflow_handlers.ts", handlers], [
-      "signal_http.ts",
-      http,
-    ]]
+    const file of [
+      ["handlers", "workflow_handlers.ts"],
+      ["signal_http.ts"],
+      ["signal_sender.ts"],
+    ]
   ) {
+    const name = file.at(-1)!;
+    const source = await Deno.readTextFile(join(ROOT, "src", "serve", ...file));
     assertEquals(
-      mentions(source, /\bdeliverSignalForCaller\s*\(/),
+      mentions(source, /\bdeliverAnswerAndContinue\s*\(/),
       true,
-      `${name} must deliver a signal through deliverSignalForCaller, the ` +
-        "one place a serve caller is authorized on the wait's workflow.",
+      `${name} must deliver a signal through deliverAnswerAndContinue, which ` +
+        "authorizes the caller on the wait's workflow through " +
+        "deliverSignalForCaller.",
     );
     assertEquals(
       mentions(source, /\bworkflowSignal\s*\(/),

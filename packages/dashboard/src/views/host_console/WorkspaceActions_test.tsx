@@ -41,6 +41,7 @@ const EDGE: ConsoleWorkspace = {
   whose: "host",
   heldBy: "terminal",
   changedAt: null,
+  observedAt: null,
   allowed: { suspend: true, resume: true, delete: true },
 };
 

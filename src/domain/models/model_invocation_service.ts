@@ -532,6 +532,9 @@ export class ModelInvocationService {
           // The nested run's own vault values; the caller's bag is never passed.
           vaultSecrets: secretBag,
           runtimeTags: callerContext.runtimeTags,
+          ...(callerContext.wokenChain !== undefined
+            ? { wokenChain: callerContext.wokenChain }
+            : {}),
           tagOverrides: inheritedTagOverrides,
         },
       );

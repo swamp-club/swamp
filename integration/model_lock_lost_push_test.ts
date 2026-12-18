@@ -1471,7 +1471,7 @@ function remoteBody(
  * holds clone A's uploads until released; the held call ignores the abort
  * signal, as an extension that does not honour it would
  */
-function holdUploads() {
+function holdUploads(options: { landFirst?: boolean } = {}) {
   const gate = Promise.withResolvers<void>();
   const state = { armed: false, fail: false, inflight: [] as Promise<void>[] };
   const wrap = (service: InMemorySyncService) =>
@@ -1484,10 +1484,15 @@ function holdUploads() {
         }
         return (...args: unknown[]) => {
           if (!state.armed) return value.apply(target, args);
+          // landFirst uploads now and gates only its result: no overrun race
+          const landed: Promise<unknown> | undefined = options.landFirst
+            ? value.apply(target, args)
+            : undefined;
+          landed?.catch(() => {});
           const upload = (async () => {
             await gate.promise;
             if (state.fail) throw new Error("upload failed");
-            return await value.apply(target, args);
+            return await (landed ?? value.apply(target, args));
           })();
           state.inflight.push(upload.then(() => {}, () => {}));
           return upload;
@@ -1531,7 +1536,7 @@ const PASSED_DEADLINE = "passed its deadline";
 
 for (const twoPhaseSync of [true, false]) {
   Deno.test(`acquireModelLocks: a push past its deadline holds the lock until its upload lands; a whole late push counts as published and the next run reads that version (twoPhaseSync=${twoPhaseSync})`, async () => {
-    const held = holdUploads();
+    const held = holdUploads({ landFirst: true });
     try {
       await withMockedEnv(
         SHORT_SYNC_TIMEOUT,
@@ -1895,9 +1900,9 @@ for (const twoPhaseSync of [true, false]) {
             });
             held.state.armed = true;
             let outcome: unknown;
-            const warnings = await onWarnings((message) => {
-              if (message.includes(PASSED_DEADLINE)) held.gate.resolve();
-            }, async () => {
+            // the upload stays held past the overrun bound, so neither variant
+            // races it; a late publish has its own test
+            const warnings = await onWarnings(() => {}, async () => {
               outcome = await publishRecordedVersionsBeforeSync({
                 repoDir: c.repoA,
                 outputMode: "json",
@@ -1908,17 +1913,12 @@ for (const twoPhaseSync of [true, false]) {
               warnings.some((w) => w.includes(PASSED_DEADLINE)),
               `the override, not the hour-long default, bounded the push: ${warnings}`,
             );
-            assertEquals(
-              outcome,
-              twoPhaseSync
-                ? {
-                  published: 0,
-                  dropped: 0,
-                  left: 1,
-                  leftBehaviors: [`${modelType.normalized}/${c.modelId}`],
-                }
-                : { published: 1, dropped: 0, left: 0 },
-            );
+            assertEquals(outcome, {
+              published: 0,
+              dropped: 0,
+              left: 1,
+              leftBehaviors: [`${modelType.normalized}/${c.modelId}`],
+            });
           }, { wrapA: held.wrap }),
       );
     } finally {

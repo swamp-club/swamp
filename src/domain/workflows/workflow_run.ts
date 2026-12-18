@@ -42,6 +42,7 @@ import { selectFailedStep } from "./failed_step_selection.ts";
 import type { RunTriggeringPrincipal } from "../vaults/run_vault_access.ts";
 import { DataArtifactRefSchema } from "../models/model_output.ts";
 import type { DataArtifactRef } from "../models/model_output.ts";
+import type { WokenChain } from "../models/lifecycle.ts";
 import { AssertSeveritySchema } from "./step_task.ts";
 import {
   type InheritedPlacement,
@@ -67,7 +68,9 @@ import {
   parseStoredWait,
   persistedWait,
   receiptForCaller,
+  type SignalChain,
   type SignalWait,
+  StoredSignalChainSchema,
   type StoredWait,
   WAIT_TIMEOUT_STEP_ERROR,
   WAIT_UNREADABLE_STEP_ERROR,
@@ -192,6 +195,9 @@ export const StepRunSchema = z.object({
   // kept as read and validated in the domain (see parseStoredWait), as
   // nestedRun is
   wait: z.unknown().optional(),
+  // the latest wake the nested child took, which the parent's later steps carry
+  nestedWake: z.object({ chain: StoredSignalChainSchema }).optional()
+    .catch(undefined),
 });
 
 export type StepRunData = z.infer<typeof StepRunSchema>;
@@ -432,6 +438,9 @@ export const WorkflowRunSchema = z.object({
   }).optional(),
   parentRun: z.unknown().optional(),
   inheritedPlacement: InheritedPlacementSchema.optional(),
+  // a nested run's steps carry the chain its parent step carried until a wake of its own
+  inheritedChain: z.object({ chain: StoredSignalChainSchema }).optional()
+    .catch(undefined),
   // a resume is held to this principal, never to the resumer
   triggeringPrincipal: TriggeringPrincipalSchema.optional(),
   // a resume is held to this list and the workflow's current one, so an edit
@@ -467,6 +476,7 @@ export class StepRun {
     private _approvalTimeout: number | undefined = undefined,
     private _stoppedByAbort: boolean = false,
     private _errorCode: string | undefined = undefined,
+    private _nestedWake: WokenChain | undefined = undefined,
   ) {}
 
   static pending(
@@ -514,6 +524,7 @@ export class StepRun {
       validated.approvalTimeout,
       validated.stoppedByAbort ?? false,
       validated.errorCode,
+      validated.nestedWake && copyWokenChain(validated.nestedWake),
     );
   }
 
@@ -658,6 +669,7 @@ export class StepRun {
     this._nestedRun = undefined;
     this._detachedNestedRun = false;
     this._wait = undefined;
+    this._nestedWake = undefined;
   }
 
   /** a start that could not be committed never ran: the step is pending */
@@ -850,6 +862,14 @@ export class StepRun {
     }
   }
 
+  get nestedWake(): WokenChain | undefined {
+    return this._nestedWake && copyWokenChain(this._nestedWake);
+  }
+
+  recordNestedWake(woken: WokenChain): void {
+    this._nestedWake = copyWokenChain(woken);
+  }
+
   toData(): StepRunData {
     const data: StepRunData = {
       stepName: this.stepName,
@@ -901,6 +921,9 @@ export class StepRun {
     }
     if (this._detachedNestedRun) {
       data.detachedNestedRun = true;
+    }
+    if (this._nestedWake !== undefined) {
+      data.nestedWake = copyWokenChain(this._nestedWake);
     }
     if (this._wait !== undefined) {
       data.wait = persistedWait(this._wait);
@@ -1523,6 +1546,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
   private _autoContinuation: AutoContinuationData | undefined;
   private _startKey: RunStartKeyData | undefined;
   private _inheritedPlacement: InheritedPlacement | undefined;
+  private _inheritedChain: WokenChain | undefined;
   private _initiatedByUsername: string | undefined;
 
   private constructor(
@@ -1766,6 +1790,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
     }
     run._startKey = validated.startKey;
     run._inheritedPlacement = validated.inheritedPlacement;
+    if (validated.inheritedChain) {
+      run._inheritedChain = copyWokenChain(validated.inheritedChain);
+    }
     run._initiatedByUsername = validated.initiatedByUsername;
     run._displayMaskedInputPaths = validated.displayMaskedInputPaths ?? [];
     if (validated.inputsProvenance) {
@@ -1872,6 +1899,10 @@ export class WorkflowRun implements TriggerEvaluationContext {
 
   recordInheritedPlacement(placement: InheritedPlacement): void {
     this._inheritedPlacement = structuredClone(placement);
+  }
+
+  recordInheritedChain(woken: WokenChain): void {
+    this._inheritedChain = copyWokenChain(woken);
   }
 
   recordParentRun(ref: ParentRunRef): void {
@@ -2637,6 +2668,41 @@ export class WorkflowRun implements TriggerEvaluationContext {
     return result;
   }
 
+  /**
+   * the latest wake this run took, its own or a nested child's, by when the
+   * step that took it settled; never the chain the run inherited
+   */
+  latestWake(): WokenChain | undefined {
+    let latest: { at: number; chain?: SignalChain } | undefined;
+    const consider = (at: number, chain: SignalChain | undefined) => {
+      if (latest === undefined || at >= latest.at) {
+        latest = { at, ...(chain ? { chain: { ...chain } } : {}) };
+      }
+    };
+    for (const job of this._jobs) {
+      for (const step of job.steps) {
+        // a held signal's receivedAt is when it was held, not when it woke
+        const at = step.completedAt?.getTime();
+        if (at === undefined) continue;
+        const nested = step.nestedWake;
+        if (nested) consider(at, nested.chain);
+        const receipt = step.signalWait?.receipt;
+        if (receipt && step.status === "succeeded") consider(at, receipt.chain);
+      }
+    }
+    if (latest === undefined) return undefined;
+    return latest.chain ? { chain: latest.chain } : {};
+  }
+
+  /**
+   * the chain of the latest wake, absent for a person's; with no wake, a
+   * nested run's inherited chain, else undefined
+   */
+  wokenChain(): WokenChain | undefined {
+    return this.latestWake() ??
+      (this._inheritedChain && copyWokenChain(this._inheritedChain));
+  }
+
   findSignalWaits(): SignalWaitRef[] {
     const result: SignalWaitRef[] = [];
     for (const job of this._jobs) {
@@ -2857,6 +2923,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
     if (this._inheritedPlacement !== undefined) {
       data.inheritedPlacement = structuredClone(this._inheritedPlacement);
     }
+    if (this._inheritedChain !== undefined) {
+      data.inheritedChain = copyWokenChain(this._inheritedChain);
+    }
 
     return data;
   }
@@ -2984,4 +3053,8 @@ function ownLeafAt(value: unknown, path: readonly string[]): unknown {
     current = (current as Record<string, unknown>)[key];
   }
   return current;
+}
+
+function copyWokenChain(woken: WokenChain): WokenChain {
+  return woken.chain ? { chain: { ...woken.chain } } : {};
 }

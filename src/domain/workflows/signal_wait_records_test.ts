@@ -298,3 +298,21 @@ Deno.test("decideSignal: the receipt keeps the idempotency key the signal carrie
   assert(plain.accepted);
   assertEquals("idempotencyKey" in plain.outcome.receipt, false);
 });
+
+Deno.test("decideSignal: the receipt keeps the chain a service's signal carried, and has none otherwise", () => {
+  const reg = registration();
+  const chain = { id: "behavior-1:v3", depth: 2 };
+  const chained = decideSignal(
+    reg,
+    { verdict: "ship" },
+    "service:lifecycle-trigger",
+    IN_TIME,
+    undefined,
+    chain,
+  );
+  assert(chained.accepted);
+  assertEquals(chained.outcome.receipt.chain, chain);
+  const plain = decideSignal(reg, { verdict: "ship" }, "ada", IN_TIME);
+  assert(plain.accepted);
+  assertEquals("chain" in plain.outcome.receipt, false);
+});

@@ -1298,6 +1298,7 @@ async function gateLifecycle(
   const chain = trustedRunChain(
     context.tagOverrides?.initiatedBy,
     context.runtimeTags,
+    context.wokenChain,
   );
   return {
     state,

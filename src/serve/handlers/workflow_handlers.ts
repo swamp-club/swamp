@@ -363,8 +363,8 @@ import {
   workflowAccessResource,
 } from "./resource_resolution.ts";
 import {
-  continueAfterSignal,
-  deliverSignalForCaller,
+  deliverAnswerAndContinue,
+  type SignalDeliveryResult,
 } from "../signal_delivery.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../../domain/workflows/signal_wait_store.ts";
 import { authorizeWorkflowEdit } from "./workflow_step_authorization.ts";
@@ -2291,7 +2291,7 @@ export async function handleWorkflowSignal(
   payload: WorkflowSignalPayload,
   principal: Principal | null,
 ): Promise<void> {
-  const result = await deliverSignalForCaller(
+  await deliverAnswerAndContinue(
     ctx,
     accessCallerOf(socket, principal),
     "waitId" in payload
@@ -2312,11 +2312,22 @@ export async function handleWorkflowSignal(
         acceptsReceipt: payload.acceptsReceipt === true,
         ...idempotencyKeyOf(payload),
       },
+    captureDecisionSubject(socket, principal),
     {
       onWorkflowResolved: (name) =>
         recordAuditedResource(socket, requestId, "workflow", name, ctx),
+      // The reply goes before the run is continued.
+      answer: (result) => answerWorkflowSignal(socket, ctx, requestId, result),
     },
   );
+}
+
+function answerWorkflowSignal(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  result: SignalDeliveryResult,
+): void {
   switch (result.status) {
     case "delivered":
       if (result.data.workflowName !== undefined) {
@@ -2333,11 +2344,6 @@ export async function handleWorkflowSignal(
         id: requestId,
         payload: { data: result.data },
       });
-      await continueAfterSignal(
-        ctx,
-        result,
-        captureDecisionSubject(socket, principal),
-      );
       return;
     case "pending":
       // Nothing took the signal yet, so there is no run to continue.
@@ -2362,11 +2368,6 @@ export async function handleWorkflowSignal(
         id: requestId,
         payload: { accepted: result.data },
       });
-      await continueAfterSignal(
-        ctx,
-        result,
-        captureDecisionSubject(socket, principal),
-      );
       return;
     case "not_found":
       sendError(socket, requestId, "not_found", result.message, {

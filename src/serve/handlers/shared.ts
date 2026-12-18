@@ -118,10 +118,12 @@ import {
 } from "../../domain/models/control_plane_types.ts";
 import type {
   AccessDecision,
+  AccessDecisionService,
   AccessPrincipal,
   AccessResource,
 } from "../../domain/access/access_decision_service.ts";
 import { adminFallbackDecision } from "../../domain/access/access_decision_service.ts";
+import { isServicePrincipal } from "../../domain/access/service_principal.ts";
 import type { ResourceKind } from "../../domain/access/resource_selector.ts";
 import type { ScheduledExecutionService } from "../../libswamp/workflows/scheduled_execution.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
@@ -1411,7 +1413,23 @@ export async function decideSubjectAccess(
   const loader = ctx.policySnapshotLoader;
   const principal = subject.principal;
   const token = subject.token;
-  if (!loader || !principal || !token) return false;
+  if (!loader || !principal) return false;
+  // a service principal holds no credential, so only serve itself can name one
+  if (!token && isServicePrincipal(principal)) {
+    return subjectAllowed(
+      loader.decisionService,
+      {
+        principal,
+        collectives: [],
+        groups: [],
+        client: undefined,
+        delegation: undefined,
+      },
+      action,
+      resource,
+    );
+  }
+  if (!token) return false;
   const delegationId = delegationOfSessionName(token.name);
   if (delegationId !== undefined) {
     return decideDelegatedSubject(ctx, delegationId, subject, action, resource);
@@ -1449,7 +1467,20 @@ export async function decideSubjectAccess(
     // a server-token record never carries a delegation
     delegation: undefined,
   };
-  const service = loader.decisionService;
+  return subjectAllowed(
+    loader.decisionService,
+    subjectPrincipal,
+    action,
+    resource,
+  );
+}
+
+function subjectAllowed(
+  service: AccessDecisionService,
+  subjectPrincipal: AccessPrincipal,
+  action: Action,
+  resource: AccessResource,
+): boolean {
   const decision = service.decide(subjectPrincipal, action, resource);
   if (decision) return decision.effect === "allow";
   const adminDecision = service.decide(

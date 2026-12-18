@@ -1876,6 +1876,43 @@ Deno.test("decideSubjectAccess: refuses a revoked, expired, rotated, foreign or 
   }
 });
 
+Deno.test("decideSubjectAccess: a service principal with no token is decided from its own grants, as serve itself names it", async () => {
+  const trigger = { kind: "service", id: "lifecycle-trigger" } as const;
+  const signalDeploy = makeGrant({
+    subject: { kind: "service", name: "lifecycle-trigger" },
+    actions: ["signal"],
+    resource: { kind: "workflow", pattern: "deploy" },
+  });
+  const ctx = withTokenRecord(makeCtx([signalDeploy]), null);
+  assertEquals(
+    await decideSubjectAccess(
+      ctx,
+      { principal: trigger },
+      "signal",
+      deployWorkflow,
+    ),
+    true,
+  );
+  assertEquals(
+    await decideSubjectAccess(
+      ctx,
+      { principal: trigger },
+      "approve",
+      deployWorkflow,
+    ),
+    false,
+  );
+  assertEquals(
+    await decideSubjectAccess(
+      withTokenRecord(makeCtx([approveDeploy]), null),
+      { principal: trigger },
+      "signal",
+      deployWorkflow,
+    ),
+    false,
+  );
+});
+
 Deno.test("decideSubjectAccess: refuses a subject with no token or no principal, and allows everything with auth off", async () => {
   const ctx = withTokenRecord(makeCtx([approveDeploy]), {});
   assertEquals(

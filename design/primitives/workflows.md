@@ -987,6 +987,17 @@ _slot_, the generation of the claim it is meant for, and a _lapse_ is the
 record that takes the place of a pending signal no wait took. These are
 distinct from an approval gate and its `waiting_approval` status.
 
+**Who sends a signal.** A person, through the CLI, serve's HTTP route or its
+WebSocket, and serve's own services, through `createSignalSender`
+(`src/serve/signal_sender.ts`), which lifecycle triggers will call. Serve's three
+transports all go through `deliverAnswerAndContinue`
+(`src/serve/signal_delivery.ts`): the same authorization, response audit and
+continuation. A service's signal carries its lifecycle chain on the receipt,
+which no reply, step output or run view shows. The method steps a run executes
+after a wake carry the chain of the signal that settled its latest wait, and a
+person's signal clears it. A wake inside a nested child counts as the parent's
+once the nested step settles (see [signals](../enablers/signals.md)).
+
 **The wait is state on the step, and its outcome is a record of its own.**
 `WorkflowRun` stays the aggregate root and the run record stays the only source
 for history and `steps.*`. `SignalWait` (`src/domain/workflows/signal_wait.ts`)

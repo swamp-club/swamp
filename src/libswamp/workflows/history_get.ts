@@ -19,6 +19,7 @@
 
 import type { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
 import type { StepStart } from "../../domain/workflows/step_start.ts";
+import { receiptForRunView } from "../../domain/workflows/signal_wait.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -148,7 +149,7 @@ export async function showAcceptedSignals(
       try {
         const stored = await signalWaits.store.findOutcome(step.wait.id);
         if (stored.kind === "found" && stored.record.kind === "accepted") {
-          step.wait.receipt = { ...stored.record.receipt };
+          step.wait.receipt = receiptForRunView(stored.record.receipt);
         }
       } catch {
         // Shown as the run record has it.

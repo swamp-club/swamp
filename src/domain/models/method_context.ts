@@ -59,6 +59,7 @@ export interface MethodInvocationContext {
   /** the record of the run this context executes, linked from nested runs */
   outputId?: MethodContext["_currentOutputId"];
   runtimeTags?: MethodContext["runtimeTags"];
+  wokenChain?: MethodContext["wokenChain"];
   tagOverrides?: MethodContext["tagOverrides"];
   dataOutputOverrides?: MethodContext["dataOutputOverrides"];
   onEvent?: MethodContext["onEvent"];
@@ -114,6 +115,9 @@ export function buildMethodContext(
     dataQueryService: common.dataQueryService,
     cloudControlClientFactory: common.cloudControlClientFactory,
     runtimeTags: invocation.runtimeTags,
+    ...(invocation.wokenChain !== undefined
+      ? { wokenChain: invocation.wokenChain }
+      : {}),
     tagOverrides: invocation.tagOverrides,
     dataOutputOverrides: invocation.dataOutputOverrides,
     onEvent: invocation.onEvent,

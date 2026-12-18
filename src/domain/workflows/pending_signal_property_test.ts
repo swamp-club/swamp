@@ -73,6 +73,20 @@ const pendingArb: fc.Arbitrary<PendingSignal> = fc.record({
   submittedBy: fc.string({ minLength: 1, maxLength: 32 }),
   payload: payloadArb,
   acceptEarly: fc.integer({ min: 1, max: 3600 }),
+  chain: fc.record({
+    id: fc.string({ minLength: 1, maxLength: 256 }),
+    depth: fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+  }),
+}, {
+  requiredKeys: [
+    "kind",
+    ...Object.keys(addressArb) as (keyof typeof addressArb)[],
+    "receiptId",
+    "receivedAt",
+    "submittedBy",
+    "payload",
+    "acceptEarly",
+  ],
 });
 const recordArb: fc.Arbitrary<PendingRecord> = fc.oneof(
   pendingArb,

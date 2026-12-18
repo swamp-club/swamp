@@ -222,6 +222,11 @@ import {
   type LentLocks,
   processLockHolderMarker,
 } from "../datastore/lock_holder_marker.ts";
+import type { WokenChain } from "../models/lifecycle.ts";
+import {
+  trustedRunChain,
+  wokenChainTags,
+} from "../models/lifecycle_trigger_firing.ts";
 import type { OutputRepository } from "../models/repositories.ts";
 import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import { ActiveRun, type ActiveRunStatus } from "../models/active_run.ts";
@@ -1103,6 +1108,8 @@ export interface StepExecutionContext {
   authoredStep?: Step;
   workflowTags?: Record<string, string>;
   runtimeTags?: Record<string, string>;
+  /** read from the run as the step starts, since a wait can be taken mid-run */
+  wokenChain?: WokenChain;
   secretRedactor?: SecretRedactor;
   /**
    * The run's record of sensitive values resolved for expressions. Required,
@@ -3207,7 +3214,10 @@ export class DefaultStepExecutor implements StepExecutor {
           logger: runLogger,
           outputId,
           tagOverrides: workflowTagOverrides,
-          runtimeTags: ctx.runtimeTags,
+          runtimeTags: wokenChainTags(ctx.runtimeTags, ctx.wokenChain),
+          ...(ctx.wokenChain !== undefined
+            ? { wokenChain: ctx.wokenChain }
+            : {}),
           dataOutputOverrides: mergeDataOutputOverrides(
             evaluatedDefinition.resources,
             stepDataOutputOverrides,
@@ -3917,6 +3927,7 @@ export class WorkflowExecutionService {
       parentRunId?: string;
       parentRun?: ParentRunRef;
       inheritedPlacement?: InheritedPlacement;
+      inheritedChain?: WokenChain;
       /**
        * The parent run's redactor and sensitive-value record, passed to a
        * nested run so values the parent resolved stay recorded and masked.
@@ -4326,6 +4337,9 @@ export class WorkflowExecutionService {
         }
         if (options?.inheritedPlacement) {
           run.recordInheritedPlacement(options.inheritedPlacement);
+        }
+        if (options?.inheritedChain) {
+          run.recordInheritedChain(options.inheritedChain);
         }
         if (runInputs) {
           run.captureInputs(runInputs);
@@ -7903,6 +7917,7 @@ export class WorkflowExecutionService {
             this.#awaitStart(run.id, job.name, stepName, forEachIndex),
           workflowTags: options.workflowTags,
           runtimeTags: options.runtimeTags,
+          wokenChain: run.wokenChain(),
           secretRedactor: options.secretRedactor,
           sensitiveValues: options.sensitiveValues,
           sanitizedTasks: options.sanitizedTasks,
@@ -8313,6 +8328,7 @@ export class WorkflowExecutionService {
       run.suspend(expressionContext?.inputs);
       return undefined;
     }
+    recordChildWake(stepRun, child);
 
     if (child.status === "succeeded") {
       const outputs = await this.createStepOutputResolver().resolveChildOutputs(
@@ -8813,6 +8829,7 @@ export class WorkflowExecutionService {
       ancestorWorkflowIds: childAncestors,
       parentRunId: run.id,
       inheritedPlacement,
+      ...carriedChain(run, options),
       parentRun: {
         workflowId: workflow.id,
         workflowName: workflow.name,
@@ -8957,6 +8974,9 @@ export class WorkflowExecutionService {
       return undefined;
     }
 
+    if (childRun && stepRun.status === "running") {
+      recordChildWake(stepRun, childRun);
+    }
     if (
       !childRun || childRun.status === "failed" ||
       childRun.status === "cancelled"
@@ -9073,6 +9093,7 @@ export class WorkflowExecutionService {
           datastoreResolver: this.datastoreResolver,
           autoGc: this.autoGc,
           runtimeTags: options.runtimeTags,
+          wokenChain: run.wokenChain(),
           secretRedactor: options.secretRedactor,
           sensitiveValues: options.sensitiveValues,
           sanitizedTasks: options.sanitizedTasks,
@@ -10421,4 +10442,21 @@ function refuseStart(entry: PendingStart): void {
   refused.catch(() => {});
   entry.resolve?.(refused);
   entry.resolve = undefined;
+}
+
+/** a finished child's latest wake is its parent's too, whatever its outcome */
+function recordChildWake(stepRun: StepRun, child: WorkflowRun): void {
+  const wake = child.latestWake();
+  if (wake !== undefined) stepRun.recordNestedWake(wake);
+}
+
+/** the chain the nested step itself carries: the run's latest wake, else its trigger's */
+function carriedChain(
+  run: WorkflowRun,
+  options: { runtimeTags?: Record<string, string> },
+): { inheritedChain?: WokenChain } {
+  const woken = run.wokenChain();
+  if (woken !== undefined) return { inheritedChain: woken };
+  const chain = trustedRunChain(run.initiatedBy, options.runtimeTags);
+  return chain ? { inheritedChain: { chain } } : {};
 }

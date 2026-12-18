@@ -34,6 +34,7 @@ import type { SecretRedactor } from "../secrets/mod.ts";
 import { assertModelSecretsMetadataValid } from "./secret_destinations.ts";
 import { assertNoDataGlobalArguments } from "./data_field_extractor.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
+import type { WokenChain } from "./lifecycle.ts";
 import { CalVer } from "./calver.ts";
 import {
   LIFECYCLE_ERROR_CODES,
@@ -288,6 +289,12 @@ export interface MethodContext {
 
   /** applied after specName and tagOverrides, before data output overrides */
   runtimeTags?: Record<string, string>;
+
+  /**
+   * set inside a workflow run a signal has woken; trusted for the lifecycle
+   * chain because only signal delivery writes it, unlike tags
+   */
+  wokenChain?: WokenChain;
 
   dataOutputOverrides?: Array<{
     specName: string;

@@ -186,22 +186,33 @@ Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and 
     assert(last?.kind === "completed");
     return last.data.workspaces.map((summary) => ({ ...summary }));
   };
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+    state: "stopped",
+    wanted: "active",
+    restarts: 0,
+    reason: null,
+    updatedAt: "2026-11-17T11:00:00.000Z",
+  });
   assertEquals(
-    (await listed(gated)).map(({ name, start, heldBy, changedAt }) => ({
+    (await listed(gated)).map((
+      { name, start, heldBy, changedAt, observedAt },
+    ) => ({
       name,
       start,
       heldBy,
       changedAt,
+      observedAt,
     })),
     [{
       name: "edge-dns",
       start: null,
       heldBy: "not_running",
       changedAt: "2026-11-17T10:00:01.000Z",
+      observedAt: "2026-11-17T11:00:00.000Z",
     }],
   );
   for (const summary of await listed(host.deps())) {
-    for (const key of ["start", "heldBy", "changedAt"]) {
+    for (const key of ["start", "heldBy", "changedAt", "observedAt"]) {
       assert(!(key in summary), `${key} is sent`);
     }
   }

@@ -27,6 +27,7 @@ import { z } from "zod";
 import { RequiredInputsSchemaSchema } from "../definitions/definition.ts";
 import {
   isWaitKey,
+  type SignalChain,
   type SignalReceipt,
   SignalReceiptSchema,
   SignalWait,
@@ -288,6 +289,7 @@ export function decideSignal(
   submittedBy: string,
   now: Date,
   idempotencyKey?: string,
+  chain?: SignalChain,
 ): SignalDecision {
   if (isWaitExpired(registration, now)) {
     return {
@@ -308,6 +310,7 @@ export function decideSignal(
     receivedAt: now.toISOString(),
     submittedBy,
     ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    ...(chain !== undefined ? { chain: { ...chain } } : {}),
   };
   return {
     accepted: true,

@@ -509,3 +509,40 @@ Deno.test("pendingOutcome: a signal held for an authorized caller is taken only 
     "accepted",
   );
 });
+
+Deno.test("pendingOutcome: the chain a held signal carries goes onto the receipt the wait takes", () => {
+  const chain = { id: "behavior-1:v3", depth: 2 };
+  const outcome = pendingOutcome(pending({ chain }), ref());
+  assertEquals(outcome?.receipt.chain, chain);
+  assertEquals(pendingOutcome(pending(), ref())?.receipt.chain, undefined);
+});
+
+Deno.test("pending records: a chain round-trips through the stored form", () => {
+  const record = pending({ chain: { id: "behavior-1:v3", depth: 2 } });
+  assertEquals(
+    decodePendingRecord(encodePendingRecord(record), record),
+    { kind: "found", record },
+  );
+});
+
+Deno.test("pending records: a stored chain out of these limits reads as none, so the held signal is still taken", () => {
+  for (
+    const bad of [{ id: "c".repeat(300), depth: 1 }, { id: "c", depth: 0 }]
+  ) {
+    const stored = JSON.parse(
+      new TextDecoder().decode(encodePendingRecord(pending())),
+    );
+    stored.chain = bad;
+    const decoded = decodePendingRecord(
+      new TextEncoder().encode(JSON.stringify(stored)),
+      pending(),
+    );
+    assert(decoded.kind === "found" && decoded.record.kind === "pending");
+    const { chain, ...rest } = decoded.record;
+    assertEquals([chain, rest], [undefined, pending()]);
+    assertEquals(
+      pendingOutcome(decoded.record, ref())?.receipt.chain,
+      undefined,
+    );
+  }
+});

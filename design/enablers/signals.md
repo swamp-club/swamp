@@ -6,7 +6,7 @@ last-verified: 2026-12-17 @ 171998d6b
 
 # Signals
 
-Proposed. Nothing here has landed. This document is the companion to
+Proposed. S1 has landed; S2 and S3 have not. This document is the companion to
 [lifecycle rules and events](./lifecycle-rules-and-events.md), whose L4 slice
 builds on it.
 
@@ -80,6 +80,15 @@ already there, and only one run of a workflow can wait on a key at a time.
 
 ## S1: swamp sends a signal itself
 
+**Status.** Landed. The port is `SignalSender` in
+`src/domain/models/signal_sender.ts`, owned by the lifecycle context that calls
+it (a port in workflows would make access and workflows depend on each other).
+Serve's implementation is `createSignalSender` in `src/serve/signal_sender.ts`.
+Nothing calls it yet: L4b builds it in `src/cli/commands/serve.ts` and hands it
+to the lifecycle trigger service. Before delivering, it refuses a sender that is
+not a service principal, a `scope` (until S3), an idempotency key or chain out of
+form, and a cancelled send, and stores nothing for any of them.
+
 **The problem.** A lifecycle trigger (L4) needs to send a signal. There is no
 way for swamp's own services to send one, so L4 is built against a port that
 nothing provides.
@@ -89,16 +98,20 @@ shape is in [The SignalSender contract](#the-signalsender-contract). Serve
 provides it.
 
 - **One delivery path.** The sender is a third transport, beside the HTTP route
-  and the WebSocket handler. Today each transport delivers, audits the response
-  and continues the run in its own code. S1 moves that sequence into one
-  function in `src/serve/signal_delivery.ts`: `deliverSignalForCaller`, then
-  the response audit, then `continueAfterSignal`. The HTTP route, the WebSocket
-  handler and the sender all call it, so the three cannot drift apart.
+  and the WebSocket handler. Each transport used to deliver, audit the response
+  and continue the run in its own code. `deliverAnswerAndContinue` in
+  `src/serve/signal_delivery.ts` now runs that sequence:
+  `deliverSignalForCaller`, then the caller's answer hook, then
+  `continueAfterSignal`. The HTTP route, the WebSocket handler and the sender
+  all call it, and `integration/signal_delivery_rules_test.ts` keeps it the only
+  caller of the other two.
 - **The audit is a hook.** The two transports audit a response differently: the
-  HTTP route through `emitResponseAudit`, the WebSocket through the socket's
-  request audit. The shared function takes the response audit from its caller.
-  The sender uses the HTTP route's, with the service principal as the caller,
-  so a denied lifecycle signal is audited as a denied person's signal is.
+  HTTP route through `emitSignalResponseAudit`, the WebSocket through the
+  socket's request audit. The answer hook runs before the run is continued, so
+  the WebSocket sends its reply there, ahead of the continuation, as it always
+  has. The sender uses the HTTP route's audit, with the service principal as
+  the caller, so a denied lifecycle signal is audited as a denied person's
+  signal is.
 - **Continued at once.** The sender has no reply to send, so the shared
   function continues a woken run as soon as delivery returns. The run does not
   wait for the continuation sweep.
@@ -133,12 +146,18 @@ provides it.
 through a workflow is only bounded if the chain survives the trip. So:
 
 - The sender's request carries the chain id and depth.
-- The run the signal starts or wakes takes both as run tags
-  (`TRIGGER_CHAIN_TAG` and `TRIGGER_DEPTH_TAG` in
-  `src/domain/models/lifecycle_trigger_firing.ts`).
-- Every method step the run executes after that carries them onto its own
-  method run. The workflow executor already passes the run's tags and
-  initiator to each step (`src/domain/workflows/execution_service.ts`).
+- Delivery stores the chain on the signal's receipt, or on the pending signal
+  when it is held, which carries it onto the receipt of the wait that takes it.
+  `receiptForCaller` and `receiptForRunView` leave it out, so no step output,
+  reply or run view shows it.
+- The run's chain is the one on the receipt of the wait it settled last, by
+  when the step settled, not when the signal arrived (`WorkflowRun.wokenChain`).
+  A run's own tags would not do: a resume passes its steps only the tags it was
+  given, and a continuation gives none.
+- Each method step reads it as the step starts, since an early signal can be
+  taken without the run suspending. The step's method run carries it as
+  `TRIGGER_CHAIN_TAG` and `TRIGGER_DEPTH_TAG`
+  (`src/domain/models/lifecycle_trigger_firing.ts`).
 - A transition recorded by such a step then continues the chain.
 
 Two rules keep the chain honest:
@@ -147,14 +166,47 @@ Two rules keep the chain honest:
   when the run was initiated by `service:lifecycle-trigger` (`trustedRunChain`,
   `src/domain/models/lifecycle_trigger_firing.ts`), because anyone can tag a
   run. A run that a lifecycle signal wakes may have been started by a person, so
-  that rule would drop the chain. The woken run records the chain in a field
-  only delivery writes, and `trustedRunChain` accepts a chain from that field
-  too. The HTTP and WebSocket bodies have no chain field, so a person cannot
-  send one.
+  that rule would drop the chain. Only delivery writes the receipt, and
+  `trustedRunChain` takes the run's latest wake as well: once a signal has woken
+  the run, the wake decides. The HTTP and WebSocket bodies have no chain field,
+  so a person cannot send one.
 - **The latest signal decides.** A woken run carries the chain of the signal
   that woke it, for the steps after that wake. A person's signal carries no
   chain, so it clears the chain: the steps after it start a new one, as a
-  person's run does today.
+  person's run does today. A wait that times out or is cancelled is not a wake
+  and changes nothing. The latest wake is the run's, across all its jobs, so a
+  wake in one job decides the chain for steps in another; a nested model
+  invocation from a woken step carries the same chain.
+- **Nested workflows carry the chain.** A nested workflow step hands its child
+  run the chain the step itself carries: the run's latest wake, or the chain a
+  trigger-started run was tagged with. The child records it (`inheritedChain`)
+  so a resume keeps it, and a wake of the child's own replaces it.
+- **A woken child moves its parent on.** When a lifecycle signal wakes a nested
+  child, the parent resumes after the child finishes, as it does for a person's
+  signal. The resume is decided for `service:lifecycle-trigger` from its own
+  grants: a service principal holds no token, and only serve can name one.
+- **A child's wake is its parent's too.** When a nested step settles, the
+  parent step records the latest wake its child took, the child's chain or none
+  for a person's (`nestedWake`), whether the child succeeded or failed. The
+  parent counts it as a wake settled when the nested step settled, the same
+  scale its own waits use, so the parent's later steps carry it until a later
+  wake of the parent's own. The child's `inheritedChain` is not a wake and is
+  never passed back.
+
+An older swamp drops the chain from a receipt, a held signal, a run's
+`inheritedChain` or a step's `nestedWake`, and writes the record back without
+it; a stored chain outside this release's limits reads as none. Either way, the
+next transition starts a new chain at depth 1
+(`src/serve/lifecycle_trigger_service.ts`), so neither `MAX_TRIGGER_DEPTH` nor
+the repeat limit, which is counted per chain, bounds a loop that passes through
+such a binary. Only a transition's own `limit`, which is counted on the
+behavior's record, still does. Upgrade every instance before any lifecycle
+declares a `signal` trigger (L4b).
+
+Reading an out-of-limits chain as none, as `LifecycleRecordSchema` does, keeps
+the run, receipt or held signal readable, so a later release that widens the
+limits can still be rolled back. It does not keep a loop bounded: the rule above
+applies. The sender checks a chain strictly before it is stored.
 
 **Where.** `deliverSignalForCaller` and `continueAfterSignal`
 (`src/serve/signal_delivery.ts`, about lines 385 and 864) and the new shared
@@ -162,10 +214,12 @@ function beside them; the HTTP route's `emitResponseAudit`
 (`src/serve/signal_http.ts`) and the WebSocket signal handler
 (`src/serve/handlers/workflow_handlers.ts`, about line 2294), which both move
 onto it; `workflowSignal` (`src/libswamp/workflows/signal.ts`, about line 1301);
-the run tags a step inherits (`src/domain/workflows/execution_service.ts`);
-`trustedRunChain` (`src/domain/models/lifecycle_trigger_firing.ts`); a new
-`SignalSender` implementation in `src/serve/`, wired in
-`src/cli/commands/serve.ts`.
+the receipt and pending signal schemas (`src/domain/workflows/signal_wait.ts`,
+`src/domain/workflows/pending_signal.ts`); `WorkflowRun.wokenChain` and the step
+context that carries it (`src/domain/workflows/execution_service.ts`);
+`trustedRunChain` (`src/domain/models/lifecycle_trigger_firing.ts`);
+`createSignalSender` in `src/serve/signal_sender.ts`, wired in
+`src/cli/commands/serve.ts` by L4b.
 
 **Done when.**
 
