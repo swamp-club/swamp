@@ -597,9 +597,7 @@ when it was continued by a signal (swamp-club#3108). The continuation sweep
 never resumes a parent that waits on a nested run, finished or not, since it
 has no caller to decide that grant for, so a child the sweep continued leaves
 its parent to be resumed by hand, and serve logs the command when that child
-ends, unless a wait of the parent's own is still open and the parent's
-auto-resume policy is on, since a signal for that wait may then continue it.
-A wait of the parent's own that timed out releases nothing past the child: a
+ends. A wait of the parent's own that timed out releases nothing past the child: a
 step that depends only on the nested step would otherwise run on output the
 child's caller drove, with no grant on the parent. The sweep settles such a
 wait while the parent still waits on its child, and once every child has
@@ -1808,8 +1806,8 @@ decides whether that fails the job and the run.
 
 Under `swamp serve` the continuation sweep is one more reader that looks
 (swamp-club#3109). When `continueSettledRun` finds a run held back only by
-its waits or its nested runs (`wait_unsettled`, `nested_run` or
-`nested_run_unread`: no step running, no gate undecided), `settleExpiredWaits` (`src/domain/workflows/signal_wait_cleanup.ts`)
+its waits or its nested runs (`wait_unsettled` or `nested_run`: no step
+running, no gate undecided), `settleExpiredWaits` (`src/domain/workflows/signal_wait_cleanup.ts`)
 settles each wait that is past its deadline, has no outcome and is still
 registered, and a run held back by nothing else then continues as a
 signalled one does: same

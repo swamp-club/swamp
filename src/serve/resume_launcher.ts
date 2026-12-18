@@ -1072,7 +1072,6 @@ const LOCAL_CLAIM_GRACE_MS = 60_000;
 const SETTLES_WAITS: ReadonlySet<ContinuationBlock> = new Set([
   "wait_unsettled",
   "nested_run",
-  "nested_run_unread",
 ]);
 
 const BENIGN_REFUSALS: ReadonlySet<string> = new Set([
@@ -1086,8 +1085,7 @@ const BENIGN_REFUSALS: ReadonlySet<string> = new Set([
 
 /**
  * the sweep has no signaller to authorize the parent's resume, so the parent
- * stays suspended until someone resumes it, unless a wait of its own is still
- * open and a signal for it may continue the parent
+ * stays suspended until someone resumes it
  */
 export async function noteParkedParent(
   ctx: ConnectionContext,
@@ -1104,7 +1102,6 @@ export async function noteParkedParent(
   const link = new NestedRunLink({ runRepo, workflowRepo });
   if (!(await link.isAwaitedByParent(finished))) return false;
   const parent = child.parentRun.ref;
-  if (await parentMayBeSignalled(ctx, parent)) return false;
   logger.info(
     "Run {runId} ended, and its parent run {parentRunId} stays suspended: the sweep has no caller to authorize the parent's resume. Resume it with: swamp workflow resume {parentWorkflow} --run {parentRunId}",
     {
@@ -1114,36 +1111,6 @@ export async function noteParkedParent(
     },
   );
   return true;
-}
-
-async function parentMayBeSignalled(
-  ctx: ConnectionContext,
-  parent: { workflowId: string; workflowName: string; runId: string },
-): Promise<boolean> {
-  const workflowRepo = ctx.repoContext.workflowRepo;
-  const parentRun = await ctx.repoContext.workflowRunRepo.findById(
-    createWorkflowId(parent.workflowId),
-    createWorkflowRunId(parent.runId),
-  );
-  if (!parentRun) return false;
-  let open = false;
-  for (const ref of parentRun.findSignalWaits()) {
-    if (!ref.wait) continue;
-    const outcome = await outcomesOf(ctx).findOutcome(ref.wait.id);
-    if (outcome.kind === "absent") open = true;
-  }
-  if (!open) return false;
-  const resolution = await resolveRecordedWorkflow(
-    workflowRepo,
-    parent.workflowId,
-    parent.workflowName,
-  );
-  if (resolution.status !== "found") return false;
-  const workflow = await workflowRepo.findById(
-    createWorkflowId(resolution.id),
-  );
-  return workflow?.name === resolution.name &&
-    workflow.shouldAutoResume(ctx.serveOptions?.autoResume ?? false);
 }
 
 /**
@@ -1363,7 +1330,8 @@ export async function continueSettledRun(
     return skip("skipped", "nested_run_unread");
   }
   if (
-    verdict.kind === "blocked" && verdict.reason === "nested_run" &&
+    cause.kind === "sweep" && verdict.kind === "blocked" &&
+    verdict.reason === "nested_run" &&
     memo.get(run.id) !== `${suspensionKey}:nested_run` &&
     await timedOutPastFinishedChildren(ctx, run, link)
   ) {
