@@ -59,18 +59,10 @@ export interface NestedChildren {
   childrenState(parent: WorkflowRun): Promise<ChildrenState>;
 }
 
-/**
- * what moves a parent past its finished children: the caller's own grant, or,
- * for a caller with none, a wait of the parent's own that timed out, whose
- * outcome is fixed and asks no one
- */
-export type ChildrenRelease = "caller" | "own_timeout";
-
 export async function decideContinuation(
   run: WorkflowRun,
   outcomes: Pick<SignalWaitStore, "findOutcome">,
   nested?: NestedChildren,
-  release: ChildrenRelease = "caller",
 ): Promise<ContinuationVerdict> {
   if (run.status !== "suspended") return blocked("not_suspended");
   if (run.jobs.some((j) => j.steps.some((s) => s.status === "running"))) {
@@ -80,23 +72,17 @@ export async function decideContinuation(
     return blocked("gate_undecided");
   }
   let children: ChildrenState = "finished";
-  const hasNested = run.findNestedWaits().length > 0;
-  if (hasNested) {
+  if (run.findNestedWaits().length > 0) {
     if (!nested) return blocked("nested_run");
     children = await nested.childrenState(run).catch(() => "unread" as const);
     if (children === "running") return blocked("nested_run");
   }
-  let timedOut = false;
   for (const ref of run.findSignalWaits()) {
     if (!ref.wait) return blocked("wait_unreadable");
     const outcome = await outcomes.findOutcome(ref.wait.id);
     if (outcome.kind === "absent") return blocked("wait_unsettled");
     if (outcome.kind === "unreadable") return blocked("wait_unreadable");
     if (outcome.record.kind === "cancelled") return blocked("run_ended");
-    if (outcome.record.kind === "timed_out") timedOut = true;
-  }
-  if (hasNested && release === "own_timeout" && !timedOut) {
-    return blocked("nested_run");
   }
   if (children === "unread") return blocked("nested_run_unread");
   return RESUMABLE;

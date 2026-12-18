@@ -1450,9 +1450,36 @@ function parentResumes(i: Instance, parentRun: WorkflowRun): number {
   ).length;
 }
 
+function parkedNotes(i: Instance, parentRun: WorkflowRun): number {
+  return i.audit.filter((event) =>
+    event.action === "workflow.auto_resume_skipped" &&
+    (event.detail ?? "").includes(parentRun.id) &&
+    (event.detail ?? "").includes("reason=nested_run")
+  ).length;
+}
+
+async function resumeByHand(
+  f: Fixture,
+  i: Instance,
+  parent: Workflow,
+  parentRun: WorkflowRun,
+): Promise<void> {
+  const resumed = await sendRequest(i.ctx, {
+    type: "workflow.resume",
+    id: `resume-${crypto.randomUUID()}`,
+    payload: { workflowIdOrName: parent.name, runId: parentRun.id },
+  }, null);
+  assertEquals(errorFrame(resumed), undefined, JSON.stringify(resumed));
+  await waitFor(
+    async () => (await loadRun(f, parent, parentRun.id)).status !== "suspended",
+    "the resumed parent ended",
+  );
+  await idle(i);
+}
+
 Deno.test({
   name:
-    "continuation: a parent whose nested run finished first is left while its own wait is open, and the sweep continues it once that wait passes its deadline",
+    "continuation: the sweep times out the own wait of a parent whose nested run finished first, leaves it suspended past the child, and names it once for a manual resume",
   ...opts,
   fn: async () => {
     await withFixture(async (f) => {
@@ -1465,25 +1492,31 @@ Deno.test({
       await sweepContinuations(a.ctx, { takeover: true });
       await idle(a);
       assertEquals(f.executions(), 1);
-      assertEquals(
-        (await sweepContinuations(a.ctx, { takeover: true })).launched,
-        0,
+
+      const late = pastDeadline(parentRun);
+      for (let pass = 0; pass < 2; pass++) {
+        assertEquals(
+          (await sweepContinuations(a.ctx, { takeover: true, now: late }))
+            .launched,
+          0,
+        );
+      }
+      const support = f.repo.repoContext.signalWaits;
+      assert(support?.supported);
+      const outcome = await support.store.findOutcome(
+        parentRun.findSignalWaits()[0].wait!.id,
       );
+      assert(outcome.kind === "found");
+      assertEquals(outcome.record.kind, "timed_out");
       assertEquals(
         (await loadRun(f, parent, parentRun.id)).status,
         "suspended",
       );
+      assertEquals(parkedNotes(a, parentRun), 1);
+      assertEquals(parentResumes(a, parentRun), 0);
 
-      assertEquals(
-        (await sweepContinuations(a.ctx, {
-          takeover: true,
-          now: pastDeadline(parentRun),
-        })).launched,
-        1,
-      );
-      await idle(a);
+      await resumeByHand(f, a, parent, parentRun);
       await assertTimedOutPastChild(f, parent, parentRun);
-      assertEquals(parentResumes(a, parentRun), 1);
       assertEquals(f.executions(), 1);
     });
   },
@@ -1491,7 +1524,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "continuation: a parent whose own wait timed out while its nested run was open is continued by the sweep once that child ends",
+    "continuation: a parent whose own wait timed out while its nested run was open stays suspended when the sweep ends the child, and is named once",
   ...opts,
   fn: async () => {
     await withFixture(async (f) => {
@@ -1506,24 +1539,24 @@ Deno.test({
           .launched,
         0,
       );
-      const support = f.repo.repoContext.signalWaits;
-      assert(support?.supported);
-      const outcome = await support.store.findOutcome(
-        parentRun.findSignalWaits()[0].wait!.id,
-      );
-      assert(outcome.kind === "found");
-      assertEquals(outcome.record.kind, "timed_out");
+      assertEquals(parkedNotes(a, parentRun), 0);
 
       await settleLocally(f, childRun);
-      await waitFor(async () => {
-        await sweepContinuations(a.ctx, { takeover: true, now: late });
-        await idle(a);
-        return (await loadRun(f, parent, parentRun.id)).status !==
-          "suspended";
-      }, "the sweep continued the parent after its child");
-      await assertTimedOutPastChild(f, parent, parentRun);
-      assertEquals(parentResumes(a, parentRun), 1);
+      assertEquals(
+        (await sweepContinuations(a.ctx, { takeover: true, now: late }))
+          .launched,
+        1,
+      );
+      await idle(a);
       assertEquals(f.executions(), 1);
+      await sweepContinuations(a.ctx, { takeover: true, now: late });
+      await sweepContinuations(a.ctx, { takeover: true, now: late });
+      assertEquals(
+        (await loadRun(f, parent, parentRun.id)).status,
+        "suspended",
+      );
+      assertEquals(parkedNotes(a, parentRun), 1);
+      assertEquals(parentResumes(a, parentRun), 0);
     });
   },
 });
@@ -1567,6 +1600,7 @@ Deno.test({
       );
       await assertTimedOutPastChild(f, parent, parentRun);
       assertEquals(parentResumes(a, parentRun), 1);
+      assertEquals(parkedNotes(a, parentRun), 0);
       assertEquals(f.executions(), 1);
     });
   },
