@@ -23,6 +23,10 @@ import {
   countWorkers,
   type FingerprintWorkerFacts,
 } from "../../domain/serve/fingerprint_collector.ts";
+import {
+  FEDERATION_SHARE_GATE_VARIABLE,
+  isFederationShareEnabled,
+} from "../../domain/serve/federation_share_gate.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { MergedServeOptions } from "../../serve/serve_config.ts";
 import { federationMemberEnabled } from "../../serve/federation/federation_hub.ts";
@@ -60,6 +64,8 @@ export interface ServeFederationMemberDeps extends ServeFingerprintSources {
   readonly liveWorkers: () => readonly FingerprintWorkerFacts[];
   readonly ready: () => boolean;
   readonly fetch?: typeof fetch;
+  /** reads the experimental gates; Deno.env by default */
+  readonly env?: (name: string) => string | undefined;
   readonly schedule?: MemberCheckInServiceOptions["schedule"];
 }
 
@@ -79,6 +85,13 @@ export function buildServeFederationMember(
 ): ServeFederationMember | undefined {
   const federation = deps.merged.federation;
   if (!federationMemberEnabled(federation)) return undefined;
+  const sharing = isFederationShareEnabled(deps.env);
+  if (!sharing && federation!.share !== undefined) {
+    logger.warn(
+      "serve.yaml sets federation.share, which is ignored without {gate}=1",
+      { gate: FEDERATION_SHARE_GATE_VARIABLE },
+    );
+  }
   try {
     const hubUrl = federation!.hub!;
     const links = new HubLinkStore(deps.store);

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import {
   buildServeFederationMember,
   memberWorkers,
@@ -69,5 +70,43 @@ Deno.test("buildServeFederationMember: reports whether serve.yaml names a join-t
     } as unknown as ServeFederationMemberDeps;
     const member = buildServeFederationMember(deps);
     assertEquals(member?.joinTokenFileSet, tokenFile !== undefined);
+  }
+});
+
+Deno.test("buildServeFederationMember: federation.share without the gate is a warning that it is ignored", async () => {
+  for (const gate of [undefined, "1"]) {
+    const deps = {
+      merged: {
+        federation: {
+          hub: "https://hub.example.com",
+          share: ["@swamp/instance-sbom/sbom"],
+        },
+      },
+      instanceId: crypto.randomUUID(),
+      store: new MemoryControlPlaneStore(),
+      env: (name: string) =>
+        name === "SWAMP_EXPERIMENTAL_FEDERATION_SHARE" ? gate : undefined,
+    } as unknown as ServeFederationMemberDeps;
+    const records: string[] = [];
+    await configure({
+      sinks: {
+        capture: (record: LogRecord) => records.push(JSON.stringify(record)),
+      },
+      loggers: [{
+        category: ["serve"],
+        lowestLevel: "debug",
+        sinks: ["capture"],
+      }],
+      reset: true,
+    });
+    try {
+      buildServeFederationMember(deps);
+    } finally {
+      await reset();
+    }
+    assertEquals(
+      records.some((line) => line.includes("ignored without")),
+      gate === undefined,
+    );
   }
 });

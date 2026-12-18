@@ -832,3 +832,64 @@ Deno.test("parseExtensionManifest: minSwampVersion is optional (missing, null, e
     );
   }
 });
+
+Deno.test("parseExtensionManifest: shares are optional and parsed with their data and cap", () => {
+  const base = {
+    manifestVersion: 1,
+    name: "@swamp/instance-sbom",
+    version: "2026.12.18.1",
+    models: ["sbom.ts"],
+  };
+  assertEquals(parseExtensionManifest(JSON.stringify(base)).shares, undefined);
+  const parsed = parseExtensionManifest(JSON.stringify({
+    ...base,
+    shares: [
+      {
+        name: "sbom",
+        data: { type: "@swamp/instance-sbom", dataName: "sbom-{instanceId}" },
+      },
+      {
+        name: "lite",
+        data: { type: "@swamp/instance-sbom", dataName: "lite" },
+        maxBytes: 1024,
+      },
+    ],
+  }));
+  assertEquals(parsed.shares, [
+    {
+      name: "sbom",
+      data: { type: "@swamp/instance-sbom", dataName: "sbom-{instanceId}" },
+    },
+    {
+      name: "lite",
+      data: { type: "@swamp/instance-sbom", dataName: "lite" },
+      maxBytes: 1024,
+    },
+  ]);
+});
+
+Deno.test("parseExtensionManifest: refuses a share with a bad name, data name, cap or a duplicate", () => {
+  const base = {
+    manifestVersion: 1,
+    name: "@swamp/instance-sbom",
+    version: "2026.12.18.1",
+    models: ["sbom.ts"],
+  };
+  const data = { type: "@swamp/instance-sbom", dataName: "sbom" };
+  const refused = [
+    [{ name: "SBOM", data }],
+    [{ name: "sbom", data: { ...data, dataName: "../sbom" } }],
+    [{ name: "sbom", data: { ...data, type: " " } }],
+    [{ name: "sbom", data, maxBytes: 0 }],
+    [{ name: "sbom", data, maxBytes: 32 * 1024 * 1024 + 1 }],
+    [{ name: "sbom", data }, { name: "sbom", data }],
+    [{ name: "sbom" }],
+  ];
+  for (const shares of refused) {
+    assertThrows(
+      () => parseExtensionManifest(JSON.stringify({ ...base, shares })),
+      Error,
+      "shares",
+    );
+  }
+});
