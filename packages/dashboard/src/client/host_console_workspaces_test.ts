@@ -18,15 +18,19 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import type { HostWorkspaceState } from "./host_workspace_list.ts";
 import type { HostConsoleViews } from "../../../../src/serve/protocol.ts";
 import {
   consoleViewsOf,
+  type ConsoleWorkspace,
   creatorLabel,
+  filterWorkspaces,
   heldByLabel,
   NO_CONSOLE_VIEWS,
   parseConsoleViews,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
+  stateCounts,
   stateLabel,
   wantedLabel,
   whoseLabel,
@@ -169,10 +173,58 @@ Deno.test("whoseLabel: Your repo, Created here, and Unknown, never owner", () =>
 
 Deno.test("stateLabel and wantedLabel: not running before the host wrote a state", () => {
   assertEquals(stateLabel(null), "not running");
-  assertEquals(stateLabel("backoff"), "backoff");
+  assertEquals(stateLabel("backoff"), "backing off");
+  assertEquals(stateLabel("ready"), "ready");
   assertEquals(wantedLabel("active"), "running");
   assertEquals(wantedLabel("deleted"), "removed");
   assertEquals(wantedLabel(null), "unknown");
+});
+
+function workspaceIn(
+  name: string,
+  state: HostWorkspaceState,
+): ConsoleWorkspace {
+  return {
+    name,
+    address: null,
+    wanted: "active",
+    state,
+    restarts: 0,
+    reason: null,
+    whose: "host",
+    heldBy: "background",
+    changedAt: null,
+    allowed: null,
+  };
+}
+
+Deno.test("filterWorkspaces: matches part of a name, case ignored, and a blank query keeps all", () => {
+  const list = [
+    workspaceIn("cost-reports", "ready"),
+    workspaceIn("edge-dns", "ready"),
+    workspaceIn("Infra", "backoff"),
+  ];
+  assertEquals(filterWorkspaces(list, " DNS ").map((w) => w.name), [
+    "edge-dns",
+  ]);
+  assertEquals(filterWorkspaces(list, "inf").map((w) => w.name), ["Infra"]);
+  assertEquals(filterWorkspaces(list, "  "), list);
+  assertEquals(filterWorkspaces(list, "lake"), []);
+});
+
+Deno.test("stateCounts: each state with workspaces, in a fixed order, not running last", () => {
+  const list = [
+    workspaceIn("a", "stopped"),
+    workspaceIn("b", null),
+    workspaceIn("c", "ready"),
+    workspaceIn("d", "backoff"),
+    workspaceIn("e", "ready"),
+  ];
+  assertEquals(
+    stateCounts(list).map((c) => [c.label, c.count]),
+    [["ready", 2], ["backing off", 1], ["stopped", 1], ["not running", 1]],
+  );
+  assertEquals(stateCounts([]), []);
 });
 
 Deno.test("creatorLabel: drops the user: prefix and keeps anything else as sent", () => {

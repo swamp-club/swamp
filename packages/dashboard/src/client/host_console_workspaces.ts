@@ -189,7 +189,48 @@ export function parseConsoleWorkspaceDetail(
 }
 
 export function stateLabel(state: HostWorkspaceState): string {
-  return state === null ? "not running" : state;
+  return state === null
+    ? "not running"
+    : state === "backoff"
+    ? "backing off"
+    : state;
+}
+
+/** The workspaces whose name contains `query`, case ignored. */
+export function filterWorkspaces(
+  workspaces: readonly ConsoleWorkspace[],
+  query: string,
+): readonly ConsoleWorkspace[] {
+  const q = query.trim().toLowerCase();
+  return q === ""
+    ? workspaces
+    : workspaces.filter((w) => w.name.toLowerCase().includes(q));
+}
+
+export interface StateCount {
+  readonly state: HostWorkspaceState;
+  readonly label: string;
+  readonly count: number;
+}
+
+const COUNT_ORDER: readonly HostWorkspaceState[] = [
+  "ready",
+  "starting",
+  "backoff",
+  "failed",
+  "stopped",
+  null,
+];
+
+/** How many workspaces are in each state, in a fixed order, leaving out states with none. */
+export function stateCounts(
+  workspaces: readonly ConsoleWorkspace[],
+): StateCount[] {
+  return COUNT_ORDER.map((state) => ({
+    state,
+    label: stateLabel(state),
+    count: workspaces.filter((w) => w.state === state).length,
+  })).filter((c) => c.count > 0);
 }
 
 export function heldByLabel(heldBy: ConsoleHeldBy | null): string {
