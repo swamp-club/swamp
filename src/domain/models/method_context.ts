@@ -77,6 +77,7 @@ export interface MethodInvocationContext {
   inFlightDataWrites?: MethodContext["inFlightDataWrites"];
   vaultSecrets?: MethodContext["vaultSecrets"];
   unresolvedMethodArgs?: MethodContext["unresolvedMethodArgs"];
+  serve?: MethodContext["serve"];
   /**
    * Extension-files root for `ctx.extensionFile()`. Read from
    * `ModelDefinition.extensionFilesRoot` at each call site. Undefined for
@@ -139,6 +140,7 @@ export function buildMethodContext(
     createCelEnvironment: common.createCelEnvironment,
     ...(invocation.outputId !== undefined &&
       { _currentOutputId: invocation.outputId }),
+    ...(invocation.serve !== undefined && { serve: invocation.serve }),
   };
 }
 
