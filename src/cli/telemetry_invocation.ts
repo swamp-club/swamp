@@ -50,9 +50,12 @@ export const SENT_ARGUMENTS: ReadonlySet<string> = new Set([
   "enabled",
   "extension",
   "grant_id",
+  // `serve member share get <member> <instance>`: a member name and an instance id
+  "instance",
   // `inbox read [message_id]`: an inbox message id, readable only by its
   // owner.
   "message_id",
+  "member",
   "method_name",
   "model_id_or_name",
   "model_or_type",
