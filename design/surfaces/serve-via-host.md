@@ -387,6 +387,13 @@ non-zero once the workspace is `failed`. An exit 75 before ready, as from a busy
 writer lease or an unreachable auth server, is retried by the host until
 Ctrl-C, and the owner keeps showing why.
 
+While a workspace is in `backoff`, a gated host also writes `<name>.retry.yaml`
+beside its status file: when the host next starts it, and the `updatedAt` of
+the status write it belongs to (`writeHostedWorkspaceRetry` in
+`src/infrastructure/persistence/hosted_workspace_status_file.ts`). Only a console
+root reads it ([The details panel](./host-console.md#the-details-panel)); every
+other reader passes over the name, and it is removed with the status file.
+
 ### A second `swamp serve`
 
 A gated `swamp serve` in a repo whose workspace already runs, resumed or held

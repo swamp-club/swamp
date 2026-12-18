@@ -19,7 +19,12 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import { useState } from "react";
+import {
+  type ConsoleWorkspace,
+  filterWorkspaces,
+  stateCounts,
+} from "../../client/host_console_workspaces.ts";
 import type { LogTail } from "../../client/host_console_log.ts";
 import type {
   ActionEvent,
@@ -50,6 +55,7 @@ export function WorkspacesView(
     onNewWorkspace,
     log,
     onLogRetry,
+    initialFilter = "",
   }: {
     /** the last list read: undefined while unread; null when none could be read */
     list: readonly ConsoleWorkspace[] | null | undefined;
@@ -66,18 +72,43 @@ export function WorkspacesView(
     /** the selected workspace's log */
     log: LogTail;
     onLogRetry: () => void;
+    initialFilter?: string;
   },
 ) {
+  const [filter, setFilter] = useState(initialFilter);
   const selectedWorkspace = selected === null || !list
     ? null
     : list.find((w) => w.name === selected) ?? null;
+  const showsTable = !!list && (list.length > 0 || selected !== null);
+  const filtering = filter.trim() !== "";
+  const shown = list ? filterWorkspaces(list, filter) : [];
+  const counts = showsTable && list ? stateCounts(list) : [];
   return (
     <>
       <div className="page-header">
-        <h1>Workspaces</h1>
-        <button type="button" className="btn-sm" onClick={onNewWorkspace}>
-          New workspace
-        </button>
+        <div className="host-console-heading">
+          <h1>Workspaces</h1>
+          {counts.length > 0 && (
+            <p className="host-console-counts">
+              {counts.map((c) => `${c.count} ${c.label}`).join(" · ")}
+            </p>
+          )}
+        </div>
+        <div className="header-right">
+          {showsTable && (
+            <input
+              type="search"
+              className="host-console-filter"
+              placeholder="Filter by name"
+              aria-label="Filter workspaces by name"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+          )}
+          <button type="button" className="btn-sm" onClick={onNewWorkspace}>
+            New workspace
+          </button>
+        </div>
       </div>
       {authMode === "none" && <AuthNoneBanner />}
       {unreadable && list && <ListStale />}
@@ -85,7 +116,7 @@ export function WorkspacesView(
         ? <div className="loading">Loading workspaces…</div>
         : list === null
         ? <ListUnreadable />
-        : list.length === 0 && selected === null
+        : !showsTable
         ? <EmptyWorkspaces copy={copy} />
         : (
           <div
@@ -96,15 +127,30 @@ export function WorkspacesView(
             <div className="panel host-console-list">
               <div className="panel-header">
                 <div className="panel-title">
-                  Workspaces <span className="panel-count">{list.length}</span>
+                  Workspaces{" "}
+                  <span className="panel-count">
+                    {filtering
+                      ? `${shown.length} of ${list.length}`
+                      : list.length}
+                  </span>
                 </div>
               </div>
-              <WorkspaceTable
-                workspaces={list}
-                selected={selected}
-                onSelect={onSelect}
-              />
-              <HeldByLegend />
+              {filtering && shown.length === 0
+                ? (
+                  <p className="host-console-no-match">
+                    No workspaces match {filter.trim()}.
+                  </p>
+                )
+                : (
+                  <>
+                    <WorkspaceTable
+                      workspaces={shown}
+                      selected={selected}
+                      onSelect={onSelect}
+                    />
+                    <HeldByLegend />
+                  </>
+                )}
             </div>
             {selected !== null && (
               <WorkspaceDetails

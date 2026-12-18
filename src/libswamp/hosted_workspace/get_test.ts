@@ -31,6 +31,7 @@ import {
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
 import {
   removeHostedWorkspaceStatus,
+  writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import {
@@ -178,6 +179,7 @@ Deno.test("hostedWorkspaceGet: the root's repo is never one of the workspaces, t
 });
 
 const CHANGED_AT = "2026-11-17T09:00:00.000Z";
+const OBSERVED_AT = "2026-11-17T10:00:00.000Z";
 
 async function getData(
   deps: Parameters<typeof hostedWorkspaceGet>[1],
@@ -249,13 +251,23 @@ Deno.test("hostedWorkspaceGet: a gated root says who holds the workspace, from i
         wanted: "suspended",
         restarts: 0,
         reason,
-        updatedAt: "2026-11-17T10:00:00.000Z",
+        updatedAt: OBSERVED_AT,
       });
     }
     const data = await getData(deps, "edge-dns");
     assertEquals(
-      { start: data.start, heldBy: data.heldBy, changedAt: data.changedAt },
-      { start, heldBy, changedAt: CHANGED_AT },
+      {
+        start: data.start,
+        heldBy: data.heldBy,
+        changedAt: data.changedAt,
+        observedAt: data.observedAt,
+      },
+      {
+        start,
+        heldBy,
+        changedAt: CHANGED_AT,
+        observedAt: reason === undefined ? null : OBSERVED_AT,
+      },
     );
   }
 });
@@ -331,8 +343,14 @@ Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it ca
       start: unreadableStatus.start,
       heldBy: unreadableStatus.heldBy,
       changedAt: unreadableStatus.changedAt,
+      observedAt: unreadableStatus.observedAt,
     },
-    { start: "attached", heldBy: null, changedAt: CHANGED_AT },
+    {
+      start: "attached",
+      heldBy: null,
+      changedAt: CHANGED_AT,
+      observedAt: null,
+    },
   );
 
   await Deno.writeTextFile(join(host.dir, wantedFileName("edge-dns")), "[");
@@ -342,8 +360,9 @@ Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it ca
       start: unreadableWanted.start,
       heldBy: unreadableWanted.heldBy,
       changedAt: unreadableWanted.changedAt,
+      observedAt: unreadableWanted.observedAt,
     },
-    { start: null, heldBy: null, changedAt: null },
+    { start: null, heldBy: null, changedAt: null, observedAt: null },
   );
 });
 
@@ -363,9 +382,52 @@ Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change ti
     start: "attached",
   }));
   const data = await getData(deps, "edge-dns");
-  for (const key of ["start", "heldBy", "changedAt", "creator"]) {
+  for (
+    const key of [
+      "start",
+      "heldBy",
+      "changedAt",
+      "observedAt",
+      "retryAt",
+      "creator",
+    ]
+  ) {
     assert(!(key in data), `${key} is sent`);
   }
+});
+
+Deno.test("hostedWorkspaceGet: a gated root sends when the host tries a backoff again, and null once it has moved on", async () => {
+  await using host = await testHost();
+  const deps = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  assertEquals((await getData(deps, "edge-dns")).retryAt, null);
+  const backoff = {
+    state: "backoff",
+    wanted: "active",
+    restarts: 1,
+    reason: "exited with code 1",
+    updatedAt: "2026-11-17T10:00:00.000Z",
+  } as const;
+  const retryAt = "2026-11-17T10:00:08.000Z";
+  await writeHostedWorkspaceRetry(host.dir, "edge-dns", {
+    retryAt,
+    updatedAt: backoff.updatedAt,
+  });
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", backoff);
+  assertEquals((await getData(deps, "edge-dns")).retryAt, retryAt);
+  assert(!("retryAt" in await getData(host.deps(), "edge-dns")));
+
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+    ...backoff,
+    state: "starting",
+    reason: null,
+    updatedAt: "2026-11-17T10:00:08.500Z",
+  });
+  assertEquals((await getData(deps, "edge-dns")).retryAt, null);
 });
 
 Deno.test("hostedWorkspaceGet: a gated root says a registered repo with no wanted file is not running", async () => {

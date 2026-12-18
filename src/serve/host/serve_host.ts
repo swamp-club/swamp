@@ -337,6 +337,7 @@ async function startLocked(
 
   const statusWriter = createStatusWriter({
     workspacesDir: config.stateDir,
+    retryFile: attachedStart,
   });
   const workspaceLogs = options.serveViaHost
     ? createWorkspaceLogs({ stateDir: config.stateDir })

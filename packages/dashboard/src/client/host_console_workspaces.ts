@@ -48,6 +48,10 @@ export interface ConsoleWorkspace {
   readonly whose: ConsoleWhose | null;
   readonly heldBy: ConsoleHeldBy | null;
   readonly changedAt: string | null;
+  /** when the host last wrote its status file */
+  readonly observedAt: string | null;
+  /** when the host next starts it; null outside backoff or from an older root */
+  readonly retryAt: string | null;
   /** null when the root sent none, so no action is enabled */
   readonly allowed: ConsoleAllowed | null;
 }
@@ -87,6 +91,11 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
 }
 
+function time(value: unknown): string | null {
+  const read = text(value);
+  return read !== null && !Number.isNaN(Date.parse(read)) ? read : null;
+}
+
 function count(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) &&
       value >= 0
@@ -118,6 +127,8 @@ function workspaceOf(entry: unknown): ConsoleWorkspace | null {
     whose: oneOf<ConsoleWhose>(WHOSE, fields.owner),
     heldBy: oneOf<ConsoleHeldBy>(HELD_BY, fields.heldBy),
     changedAt: text(fields.changedAt),
+    observedAt: text(fields.observedAt),
+    retryAt: time(fields.retryAt),
     allowed: allowedOf(fields.allowed),
   };
 }
@@ -188,8 +199,96 @@ export function parseConsoleWorkspaceDetail(
   };
 }
 
+export function retryText(
+  state: HostWorkspaceState,
+  retryAt: string | null,
+  nowMs: number,
+): string | null {
+  if (state !== "backoff" || retryAt === null) return null;
+  const at = Date.parse(retryAt);
+  if (Number.isNaN(at)) return null;
+  // shown until a list read changes the state, which the host does at this time
+  if (at <= nowMs) return "The host is trying again now.";
+  return `The host tries again in ${Math.ceil((at - nowMs) / 1000)}s.`;
+}
+
 export function stateLabel(state: HostWorkspaceState): string {
-  return state === null ? "not running" : state;
+  switch (state) {
+    case "ready":
+      return "Ready";
+    case "starting":
+      return "Starting";
+    case "backoff":
+      return "Backing off";
+    case "failed":
+      return "Failed";
+    case "stopped":
+      return "Stopped";
+    case null:
+      return "Not running";
+  }
+}
+
+export function workspacePath(name: string): string {
+  return `/w/${name}`;
+}
+
+// changedAt is the wanted file's time, which for a closed terminal is when it started the workspace
+export function stoppedAt(workspace: ConsoleWorkspace): string | null {
+  switch (workspace.heldBy) {
+    case "stopped_by_terminal":
+      return workspace.changedAt;
+    case "terminal_closed":
+      return workspace.observedAt;
+    default:
+      return null;
+  }
+}
+
+export type RestartsTone = "failed" | "warning";
+
+export function restartsTone(workspace: ConsoleWorkspace): RestartsTone | null {
+  if (workspace.state === "failed") return "failed";
+  return workspace.restarts !== null && workspace.restarts > 0
+    ? "warning"
+    : null;
+}
+
+/** The workspaces whose name contains `query`, case ignored. */
+export function filterWorkspaces(
+  workspaces: readonly ConsoleWorkspace[],
+  query: string,
+): readonly ConsoleWorkspace[] {
+  const q = query.trim().toLowerCase();
+  return q === ""
+    ? workspaces
+    : workspaces.filter((w) => w.name.toLowerCase().includes(q));
+}
+
+export interface StateCount {
+  readonly state: HostWorkspaceState;
+  readonly label: string;
+  readonly count: number;
+}
+
+const COUNT_ORDER: readonly HostWorkspaceState[] = [
+  "ready",
+  "starting",
+  "backoff",
+  "failed",
+  "stopped",
+  null,
+];
+
+/** How many workspaces are in each state, in a fixed order, leaving out states with none. */
+export function stateCounts(
+  workspaces: readonly ConsoleWorkspace[],
+): StateCount[] {
+  return COUNT_ORDER.map((state) => ({
+    state,
+    label: stateLabel(state).toLowerCase(),
+    count: workspaces.filter((w) => w.state === state).length,
+  })).filter((c) => c.count > 0);
 }
 
 export function heldByLabel(heldBy: ConsoleHeldBy | null): string {

@@ -354,8 +354,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   },
   {
     name: "start",
-    shortDescription:
-      "Get from a task to an agent working on it. Opens a local page where you",
+    shortDescription: "Get from a task to an agent working on it.",
     aliases: [],
     hidden: false,
     module: "src/cli/commands/start.ts",
@@ -365,7 +364,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   {
     name: "dashboard",
     shortDescription:
-      "Open this repo's dashboard in your browser, with no swamp serve",
+      "Open this repo's dashboard in your browser, with no swamp serve running.",
     aliases: [],
     hidden: false,
     module: "src/cli/commands/dashboard.ts",

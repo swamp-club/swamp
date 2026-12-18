@@ -25,6 +25,7 @@ import {
   HOSTED_WORKSPACE_WANTED,
   type HostedWorkspaceWanted,
 } from "../../domain/serve/hosted_workspace.ts";
+import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import {
   messageOf,
@@ -44,14 +45,16 @@ const OBSERVED_SERVE_STATES = [
   "failed",
 ] as const satisfies readonly ObservedServeState[];
 
+const isoTime = z.union([z.string().min(1), z.date()]).transform((value) =>
+  value instanceof Date ? value.toISOString() : value
+);
+
 const StatusFileSchema = z.object({
   state: z.enum(OBSERVED_SERVE_STATES),
   wanted: z.enum(HOSTED_WORKSPACE_WANTED),
   restarts: z.number().int().nonnegative(),
   reason: z.string().nullable(),
-  updatedAt: z.union([z.string().min(1), z.date()]).transform((value) =>
-    value instanceof Date ? value.toISOString() : value
-  ),
+  updatedAt: isoTime,
 }).strict();
 
 export interface HostedWorkspaceStatus {
@@ -80,6 +83,67 @@ export async function removeHostedWorkspaceStatus(
   name: string,
 ): Promise<void> {
   await removeIfPresent(join(workspacesDir, statusFileName(name)));
+  try {
+    await removeIfPresent(join(workspacesDir, retryFileName(name)));
+  } catch {
+    // a retry file left behind never pairs with a later status, so it must not stop a removal
+  }
+}
+
+// its own file, since a new key in the strict status file would make older readers refuse it
+export const RETRY_FILE_SUFFIX = ".retry.yaml";
+
+export const MAX_RETRY_FILE_BYTES = 1024;
+
+const RetryFileSchema = z.object({
+  retryAt: isoTime,
+  updatedAt: isoTime,
+}).strict();
+
+/** when the host next starts a workspace in backoff, paired to the status write with the same updatedAt */
+export interface HostedWorkspaceRetry {
+  readonly retryAt: string;
+  readonly updatedAt: string;
+}
+
+function retryFileName(name: string): string {
+  return `${parseWorkspaceName(name)}${RETRY_FILE_SUFFIX}`;
+}
+
+export async function writeHostedWorkspaceRetry(
+  workspacesDir: string,
+  name: string,
+  retry: HostedWorkspaceRetry,
+): Promise<void> {
+  const { retryAt, updatedAt } = retry;
+  await atomicWriteTextFile(
+    join(workspacesDir, retryFileName(name)),
+    stringifyYaml({ retryAt, updatedAt }),
+  );
+}
+
+// a retry file left by an earlier write carries another updatedAt, so it never applies to this status;
+// any failure reads as null, since the time is a hint and an error would name a host path
+export async function readHostedWorkspaceRetryAt(
+  workspacesDir: string,
+  name: string,
+  status: HostedWorkspaceStatus,
+): Promise<string | null> {
+  if (status.state !== "backoff") return null;
+  const path = join(workspacesDir, retryFileName(name));
+  try {
+    if (!(await Deno.lstat(path)).isFile) return null;
+    const text = await readCapped(path, MAX_RETRY_FILE_BYTES);
+    if (text === null || text === "not a file") return null;
+    const parsed = RetryFileSchema.safeParse(parseYaml(text));
+    if (!parsed.success) return null;
+    if (parsed.data.updatedAt !== status.updatedAt) return null;
+    return Number.isNaN(Date.parse(parsed.data.retryAt))
+      ? null
+      : parsed.data.retryAt;
+  } catch {
+    return null;
+  }
 }
 
 export type HostedWorkspaceStatusRead =

@@ -44,6 +44,8 @@ const EDGE: ConsoleWorkspace = {
   whose: "host",
   heldBy: "terminal",
   changedAt: "2026-11-17T10:00:00.000Z",
+  observedAt: "2026-11-17T10:00:05.000Z",
+  retryAt: null,
   allowed: { suspend: true, resume: true, delete: true },
 };
 
@@ -57,7 +59,30 @@ const COST: ConsoleWorkspace = {
   whose: "operator",
   heldBy: "terminal_closed",
   changedAt: null,
+  observedAt: "2026-11-17T12:00:00.000Z",
+  retryAt: null,
   allowed: { suspend: false, resume: false, delete: false },
+};
+
+const INFRA: ConsoleWorkspace = {
+  ...EDGE,
+  name: "infra",
+  address: "https://host.example/w/infra",
+  state: "backoff",
+  restarts: 4,
+  whose: "operator",
+};
+
+const FRESH: ConsoleWorkspace = {
+  ...EDGE,
+  name: "fresh",
+  address: "https://host.example/w/fresh",
+  wanted: "suspended",
+  state: null,
+  restarts: 0,
+  heldBy: "not_running",
+  changedAt: null,
+  observedAt: null,
 };
 
 function render(
@@ -94,6 +119,11 @@ Deno.test("WorkspacesView: the table shows each workspace's state with its reaso
       ">State<",
       ">Held by<",
       ">Whose<",
+      ">Restarts<",
+      ">/w/cost<",
+      ">/w/edge-dns<",
+      ">Ready<",
+      ">Stopped<",
       "Terminal closed",
       "Its terminal closed, so the host stopped it.",
       "Your repo",
@@ -189,6 +219,14 @@ Deno.test("WorkspacesView: a legend under the table explains every Held by label
   }
 });
 
+Deno.test("WorkspacesView: the legend goes with the table when a filter matches nothing, and stays when one matches", () => {
+  assert(!render({ initialFilter: "lake" }).includes("runs until suspended"));
+  assertStringIncludes(
+    render({ initialFilter: "EDGE" }),
+    "runs until suspended",
+  );
+});
+
 Deno.test("WorkspacesView: no legend while loading or when the list could not be read", () => {
   for (const props of [{ list: undefined }, { list: null, unreadable: true }]) {
     assert(!render(props).includes("runs until suspended"));
@@ -279,4 +317,151 @@ Deno.test("WorkspacesView: the page header offers New workspace, and the details
   const html = render({ selected: "edge-dns" });
   assertStringIncludes(html, ">Keep running</button>");
   assertStringIncludes(html, 'aria-label="Actions"');
+});
+
+Deno.test("WorkspacesView: under the heading, a count of each state that has workspaces", () => {
+  const html = render({ list: [COST, EDGE, FRESH, INFRA] });
+  assertStringIncludes(
+    html,
+    '<p class="host-console-counts">1 ready · 1 backing off · 1 stopped · 1 not running</p>',
+  );
+  assertStringIncludes(text(html), "backing off");
+  assert(!text(html).includes(" backoff"));
+});
+
+Deno.test("WorkspacesView: the page header has a name filter beside New workspace", () => {
+  const html = render();
+  assertStringIncludes(
+    html,
+    'aria-label="Filter workspaces by name" value=""/><button type="button" class="btn-sm">New workspace</button>',
+  );
+  assertStringIncludes(html, 'placeholder="Filter by name"');
+});
+
+Deno.test("WorkspacesView: a filter narrows the table by name, case ignored, and counts what matches", () => {
+  const html = render({
+    list: [COST, EDGE, INFRA],
+    initialFilter: " EDGE",
+  });
+  assertStringIncludes(html, 'href="/dashboard/workspaces/edge-dns"');
+  assert(!html.includes('href="/dashboard/workspaces/cost"'));
+  assert(!html.includes('href="/dashboard/workspaces/infra"'));
+  assertStringIncludes(html, '<span class="panel-count">1 of 3</span>');
+  assertStringIncludes(
+    html,
+    '<p class="host-console-counts">1 ready · 1 backing off · 1 stopped</p>',
+  );
+});
+
+Deno.test("WorkspacesView: a filter that matches nothing says so in place of the table", () => {
+  const html = render({ initialFilter: "lake" });
+  assertStringIncludes(text(html), "No workspaces match lake.");
+  assert(!html.includes("<table"));
+  assertStringIncludes(html, '<span class="panel-count">0 of 2</span>');
+});
+
+Deno.test("WorkspacesView: a selected workspace the filter hides keeps its details, actions and log", () => {
+  const html = render({ selected: "edge-dns", initialFilter: "cost" });
+  assert(!html.includes('href="/dashboard/workspaces/edge-dns"'));
+  assertStringIncludes(html, "Workspace edge-dns");
+  assertStringIncludes(html, 'aria-label="Actions"');
+  assertStringIncludes(html, 'aria-label="Log of edge-dns"');
+});
+
+Deno.test("WorkspacesView: no filter or count while loading, unreadable or empty", () => {
+  for (
+    const html of [
+      render({ list: undefined, initialFilter: "x" }),
+      render({ list: null, unreadable: true, initialFilter: "x" }),
+      render({ list: [], initialFilter: "x" }),
+    ]
+  ) {
+    assert(!html.includes("host-console-filter"));
+    assert(!html.includes("host-console-counts"));
+    assert(!html.includes("No workspaces match"));
+  }
+});
+
+Deno.test("WorkspacesView: a selection on an empty list shows no count and no match message", () => {
+  const html = render({ list: [], selected: "removed" });
+  assertStringIncludes(html, "This workspace is no longer on the host.");
+  assertStringIncludes(html, "host-console-filter");
+  assert(!html.includes("host-console-counts"));
+  assert(!html.includes("No workspaces match"));
+});
+
+Deno.test("WorkspacesView: the stopped line reads the status file's time for a closed terminal and the wanted file's for a terminal's stop", () => {
+  const closed = render();
+  assertStringIncludes(closed, 'dateTime="2026-11-17T12:00:00.000Z"');
+  assertStringIncludes(text(closed), "stopped");
+  assert(!closed.includes('dateTime="2026-11-17T10:00:05.000Z"'));
+
+  const byTerminal = render({
+    list: [{
+      ...COST,
+      heldBy: "stopped_by_terminal",
+      changedAt: "2026-11-17T09:00:00.000Z",
+    }],
+  });
+  assertStringIncludes(byTerminal, 'dateTime="2026-11-17T09:00:00.000Z"');
+  assert(!byTerminal.includes('dateTime="2026-11-17T12:00:00.000Z"'));
+
+  const terminal = render({ list: [EDGE] });
+  assert(!terminal.includes("host-console-stopped"));
+});
+
+Deno.test("WorkspacesView: restarts are amber above none, red for a failed workspace, and a dash when unknown", () => {
+  const cell = (workspace: ConsoleWorkspace) => {
+    const match = render({ list: [workspace] }).match(
+      /<span class="(host-console-restarts[^"]*)">([^<]*)<\/span>/,
+    );
+    return match === null ? null : [match[1], match[2]];
+  };
+  assertEquals(cell(COST), ["host-console-restarts", "0"]);
+  assertEquals(cell(EDGE), ["host-console-restarts is-warning", "1"]);
+  assertEquals(cell({ ...EDGE, state: "failed", restarts: 5 }), [
+    "host-console-restarts is-failed",
+    "5",
+  ]);
+  assertEquals(cell({ ...COST, restarts: null }), [
+    "host-console-restarts",
+    "—",
+  ]);
+});
+
+Deno.test("WorkspacesView: the details of a workspace in backoff count down to the host's next try", () => {
+  const backoff = (retryAt: string): ConsoleWorkspace => ({
+    ...EDGE,
+    state: "backoff",
+    reason: "Its serve exited, and the host starts it again shortly.",
+    retryAt,
+  });
+  const ahead = text(render({
+    list: [COST, backoff("2999-01-01T00:00:00.000Z")],
+    selected: "edge-dns",
+  }));
+  assert(/The host tries again in \d+s\./.test(ahead), ahead);
+
+  const passed = text(render({
+    list: [COST, backoff("2026-01-01T00:00:00.000Z")],
+    selected: "edge-dns",
+  }));
+  assertStringIncludes(passed, "The host is trying again now.");
+
+  const table = text(render({
+    list: [COST, backoff("2999-01-01T00:00:00.000Z")],
+  }));
+  assert(
+    !table.includes("The host tries again"),
+    "the table shows no countdown",
+  );
+});
+
+Deno.test("WorkspacesView: no countdown for a workspace out of backoff, whatever retry time it carries", () => {
+  const html = text(render({
+    list: [COST, { ...EDGE, retryAt: "2999-01-01T00:00:00.000Z" }],
+    selected: "edge-dns",
+  }));
+  assert(!html.includes("The host tries again"), html);
+  assert(!html.includes("trying again now"), html);
 });

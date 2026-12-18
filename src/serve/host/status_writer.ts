@@ -20,6 +20,7 @@
 import { hostedWantedOf } from "../../domain/serve/hosted_workspace.ts";
 import {
   type HostedWorkspaceStatus,
+  writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
@@ -31,6 +32,8 @@ const logger = getSwampLogger(["serve", "host", "status"]);
 export type StatusFileWrite = (
   name: string,
   status: HostedWorkspaceStatus,
+  /** set only in backoff, and written only by a writer with retryFile */
+  retryAt: string | null,
 ) => Promise<void>;
 
 export const DEFAULT_STATUS_RETRY_MS = 5_000;
@@ -41,6 +44,8 @@ export interface StatusWriterOptions {
   readonly workspacesDir: string;
   readonly now?: () => Date;
   readonly write?: StatusFileWrite;
+  /** a gated host writes each backoff's retry time beside the status file */
+  readonly retryFile?: boolean;
   readonly retryMs?: number;
   readonly maxConcurrentWrites?: number;
 }
@@ -61,6 +66,8 @@ export interface StatusWriter {
 
 interface Slot {
   latest: ServeStatus | null;
+  /** epoch ms of the last updatedAt handed out */
+  lastWrittenAt: number;
   problem: string | null;
   forgotten: boolean;
   dirty: boolean;
@@ -76,8 +83,24 @@ interface Slot {
 export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
   const now = options.now ?? (() => new Date());
   const write: StatusFileWrite = options.write ??
-    ((name, status) =>
-      writeHostedWorkspaceStatus(options.workspacesDir, name, status));
+    (async (name, status, retryAt) => {
+      // first, so a reader that sees this backoff also sees its time
+      if (options.retryFile === true && retryAt !== null) {
+        try {
+          await writeHostedWorkspaceRetry(options.workspacesDir, name, {
+            retryAt,
+            updatedAt: status.updatedAt,
+          });
+        } catch (error) {
+          // a hint: one never written reads as null, and must not hold back the status
+          logger.warn(
+            "Writing the retry time of workspace {name} failed: {error}",
+            { name, error },
+          );
+        }
+      }
+      await writeHostedWorkspaceStatus(options.workspacesDir, name, status);
+    });
   const slots = new Map<string, Slot>();
   const retryMs = options.retryMs ?? DEFAULT_STATUS_RETRY_MS;
   const permits = new Semaphore(
@@ -90,6 +113,7 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
     if (slot === undefined) {
       slot = {
         latest: null,
+        lastWrittenAt: Number.NEGATIVE_INFINITY,
         problem: null,
         forgotten: false,
         dirty: false,
@@ -118,13 +142,22 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
   const contentOf = (
     slot: Slot,
     status: ServeStatus,
-  ): HostedWorkspaceStatus => ({
-    state: shuttingDown ? "stopped" : status.observed,
-    wanted: hostedWantedOf(status.wanted),
-    restarts: status.restarts,
-    reason: shuttingDown ? slot.problem : reasonOf(slot.problem, status),
-    updatedAt: now().toISOString(),
-  });
+  ): HostedWorkspaceStatus => {
+    // strictly later each write, so a retry file left by an earlier write can never pair with this one
+    slot.lastWrittenAt = Math.max(now().getTime(), slot.lastWrittenAt + 1);
+    return {
+      state: shuttingDown ? "stopped" : status.observed,
+      wanted: hostedWantedOf(status.wanted),
+      restarts: status.restarts,
+      reason: shuttingDown ? slot.problem : reasonOf(slot.problem, status),
+      updatedAt: new Date(slot.lastWrittenAt).toISOString(),
+    };
+  };
+
+  const retryAtOf = (status: ServeStatus): string | null =>
+    shuttingDown || status.observed !== "backoff" || status.retryAt === null
+      ? null
+      : new Date(status.retryAt).toISOString();
 
   // one write in flight per workspace; a burst coalesces into its last status
   const schedule = (name: string, slot: Slot) => {
@@ -148,7 +181,11 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
           if (slot.forgotten || slot.latest === null) break;
           // cleared only now, so statuses reported while queued coalesce into this write
           slot.dirty = false;
-          await write(name, contentOf(slot, slot.latest));
+          await write(
+            name,
+            contentOf(slot, slot.latest),
+            retryAtOf(slot.latest),
+          );
           slot.failure = null;
         } catch (caught) {
           failed = true;

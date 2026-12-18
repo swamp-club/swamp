@@ -19,16 +19,21 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
+import type { ReactNode } from "react";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import {
   type ConsoleWorkspace,
   heldByLabel,
+  restartsTone,
   stateLabel,
+  stoppedAt,
   whoseLabel,
+  workspacePath,
 } from "../../client/host_console_workspaces.ts";
 import type { HostWorkspaceState } from "../../client/host_workspace_list.ts";
 import { consolePath } from "../../client/console_route.ts";
 import { isPlainLeftClick } from "../../routes.ts";
+import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
 
 /** The pill's colour for a workspace state; the text is always the state. */
 export function statePill(state: HostWorkspaceState): string {
@@ -47,7 +52,12 @@ export function statePill(state: HostWorkspaceState): string {
   }
 }
 
-export function WorkspaceState({ workspace }: { workspace: ConsoleWorkspace }) {
+export function WorkspaceState(
+  { workspace, children }: {
+    workspace: ConsoleWorkspace;
+    children?: ReactNode;
+  },
+) {
   return (
     <span className="host-console-state">
       <StatusPill
@@ -57,6 +67,37 @@ export function WorkspaceState({ workspace }: { workspace: ConsoleWorkspace }) {
       {workspace.reason !== null && (
         <span className="host-console-reason">{workspace.reason}</span>
       )}
+      {children}
+    </span>
+  );
+}
+
+function HeldBy({ workspace }: { workspace: ConsoleWorkspace }) {
+  const at = stoppedAt(workspace);
+  return (
+    <div className="host-console-cell">
+      <span>{heldByLabel(workspace.heldBy)}</span>
+      {at !== null && (
+        <span className="host-console-stopped">
+          stopped{" "}
+          <time dateTime={at} title={formatAbsoluteTime(at)}>
+            {formatRelativeTime(at)}
+          </time>
+        </span>
+      )}
+    </div>
+  );
+}
+
+function Restarts({ workspace }: { workspace: ConsoleWorkspace }) {
+  const tone = restartsTone(workspace);
+  return (
+    <span
+      className={tone === null
+        ? "host-console-restarts"
+        : `host-console-restarts is-${tone}`}
+    >
+      {workspace.restarts === null ? "—" : workspace.restarts}
     </span>
   );
 }
@@ -77,6 +118,7 @@ export function WorkspaceTable(
             <th>State</th>
             <th>Held by</th>
             <th>Whose</th>
+            <th>Restarts</th>
           </tr>
         </thead>
         <tbody>
@@ -87,23 +129,33 @@ export function WorkspaceTable(
               aria-selected={workspace.name === selected}
             >
               <td>
-                <a
-                  className="host-console-name mono"
-                  href={consolePath(workspace.name)}
-                  onClick={(e) => {
-                    if (!isPlainLeftClick(e)) return;
-                    e.preventDefault();
-                    onSelect(workspace.name);
-                  }}
-                >
-                  {workspace.name}
-                </a>
+                <div className="host-console-cell">
+                  <a
+                    className="host-console-name mono"
+                    href={consolePath(workspace.name)}
+                    onClick={(e) => {
+                      if (!isPlainLeftClick(e)) return;
+                      e.preventDefault();
+                      onSelect(workspace.name);
+                    }}
+                  >
+                    {workspace.name}
+                  </a>
+                  <span className="host-console-path mono">
+                    {workspacePath(workspace.name)}
+                  </span>
+                </div>
               </td>
               <td>
                 <WorkspaceState workspace={workspace} />
               </td>
-              <td>{heldByLabel(workspace.heldBy)}</td>
+              <td>
+                <HeldBy workspace={workspace} />
+              </td>
               <td>{whoseLabel(workspace.whose)}</td>
+              <td>
+                <Restarts workspace={workspace} />
+              </td>
             </tr>
           ))}
         </tbody>

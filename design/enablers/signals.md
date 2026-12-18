@@ -185,15 +185,23 @@ Two rules keep the chain honest:
   child, the parent resumes after the child finishes, as it does for a person's
   signal. The resume is decided for `service:lifecycle-trigger` from its own
   grants: a service principal holds no token, and only serve can name one.
+- **A child's wake is its parent's too.** When a nested step settles, the
+  parent step records the latest wake its child took, the child's chain or none
+  for a person's (`nestedWake`), whether the child succeeded or failed. The
+  parent counts it as a wake settled when the nested step settled, the same
+  scale its own waits use, so the parent's later steps carry it until a later
+  wake of the parent's own. The child's `inheritedChain` is not a wake and is
+  never passed back.
 
-An older swamp drops the chain from a receipt, a held signal or a run's
-`inheritedChain`, and writes the record back without it; a stored chain outside
-this release's limits reads as none. Either way, the next transition starts a
-new chain at depth 1 (`src/serve/lifecycle_trigger_service.ts`), so neither
-`MAX_TRIGGER_DEPTH` nor the repeat limit, which is counted per chain, bounds a
-loop that passes through such a binary. Only a transition's own `limit`, which
-is counted on the behavior's record, still does. Upgrade every instance before
-any lifecycle declares a `signal` trigger (L4b).
+An older swamp drops the chain from a receipt, a held signal, a run's
+`inheritedChain` or a step's `nestedWake`, and writes the record back without
+it; a stored chain outside this release's limits reads as none. Either way, the
+next transition starts a new chain at depth 1
+(`src/serve/lifecycle_trigger_service.ts`), so neither `MAX_TRIGGER_DEPTH` nor
+the repeat limit, which is counted per chain, bounds a loop that passes through
+such a binary. Only a transition's own `limit`, which is counted on the
+behavior's record, still does. Upgrade every instance before any lifecycle
+declares a `signal` trigger (L4b).
 
 Reading an out-of-limits chain as none, as `LifecycleRecordSchema` does, keeps
 the run, receipt or held signal readable, so a later release that widens the

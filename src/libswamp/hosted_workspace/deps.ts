@@ -43,6 +43,7 @@ import { scanWorkspaces } from "../../infrastructure/persistence/hosted_workspac
 import {
   type HostedWorkspaceStatus,
   type HostedWorkspaceStatusRead,
+  readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -318,6 +319,10 @@ export interface HostedWorkspaceSummary {
   readonly heldBy?: HostedWorkspaceHeldBy | null;
   /** sent by a gated host's root only; null when the wanted file names no time or cannot be read */
   readonly changedAt?: string | null;
+  /** sent by a gated host's root only: when the host last wrote its status file; null when there is none or it cannot be read */
+  readonly observedAt?: string | null;
+  /** sent by a gated host's root only: when the host next starts it, set only in backoff */
+  readonly retryAt?: string | null;
   /** sent by a gated host's root on list only: what this caller may change */
   readonly allowed?: HostedWorkspaceAllowed;
 }
@@ -378,7 +383,14 @@ async function readHostedWorkspace(
     restarts: found?.restarts ?? null,
     reason,
     ...(owner === undefined ? {} : { owner }),
-    ...(deps.attachedStart ? holderOf(wanted, wantedShown, status) : {}),
+    ...(deps.attachedStart
+      ? {
+        ...holderOf(wanted, wantedShown, status),
+        retryAt: found === null
+          ? null
+          : await readHostedWorkspaceRetryAt(deps.workspacesDir, name, found),
+      }
+      : {}),
   };
   return { summary, wanted };
 }
@@ -387,9 +399,13 @@ function holderOf(
   wanted: HostedWorkspaceRead,
   wantedShown: HostedWorkspaceWanted | null,
   status: HostedWorkspaceStatusRead,
-): Pick<HostedWorkspaceSummary, "start" | "heldBy" | "changedAt"> {
+): Pick<
+  HostedWorkspaceSummary,
+  "start" | "heldBy" | "changedAt" | "observedAt"
+> {
+  const observedAt = status.kind === "found" ? status.status.updatedAt : null;
   if (wanted.kind === "unreadable" || wantedShown === null) {
-    return { start: null, heldBy: null, changedAt: null };
+    return { start: null, heldBy: null, changedAt: null, observedAt };
   }
   const record = wanted.kind === "found" ? wanted.workspace : null;
   const start = record?.start ?? null;
@@ -398,7 +414,12 @@ function holderOf(
     wanted: wantedShown,
     statusReason: status.kind === "found" ? status.status.reason : undefined,
   });
-  return { start, heldBy, changedAt: record?.changedAt ?? null };
+  return {
+    start,
+    heldBy,
+    changedAt: record?.changedAt ?? null,
+    observedAt,
+  };
 }
 
 // the host's reason can hold host paths and the serve's own stderr, which a
