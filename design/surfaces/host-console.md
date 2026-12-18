@@ -136,7 +136,9 @@ can manage these workspaces. It names where to set an auth mode: `host-root`'s
 own `.swamp/serve.yaml`.
 
 With no workspaces, the page says "No workspaces yet. Run `swamp serve` in a
-repo to serve it here", with a button that copies the command.
+repo to serve it here, at `/w/<name>`", that it runs while that terminal stays
+open, and that New workspace creates an empty one, with a button that copies the
+command (`EmptyWorkspaces` in `ConsoleNotices.tsx`).
 
 ## The workspace table
 
@@ -197,6 +199,13 @@ is rewritten when the host stops and starts again, so after a host restart
 
 **Restarts** is the summary's `restarts`, amber above 0 and red when the
 workspace is failed, and a dash when the host has written no status.
+
+A legend under the table gives each Held by value a line in its own words, not
+the Held by table's (Terminal says it stops when that terminal exits). It says
+Unknown is a workspace whose wanted or status file the host could not read, and
+that Keep running turns a terminal workspace into a background one
+(`HeldByLegend`, which takes each label from `heldByLabel`). It shows only with
+the table, so not when the name filter matches nothing.
 
 **Whose** comes from the summary's existing `owner` field. "Your repo" is one
 the operator registered (`operator`). "Created here" is one a request created
@@ -272,7 +281,10 @@ or null when it has none; the panel then shows the subject.
 
 No host path, folder or raw stderr reaches the page except through the log. The
 log has its own permission: `read` on `workspace-log:<name>`
-([Reading a workspace's log](#reading-a-workspaces-log)).
+([Reading a workspace's log](#reading-a-workspaces-log)). The log's header says
+so, that the root's admins pass unless a deny refuses them, and that each read
+is audited; in auth mode `none` it says instead that anyone who can reach the
+host may read it.
 
 The log tail follows `workspace.log` for the selected workspace while the panel
 is open and the workspace is listed, asking for the last 200 lines. Choosing
@@ -364,12 +376,12 @@ All are small and additive. None of them touch an ungated host.
 Only a root started with `--host-console` answers it; any other serve refuses
 it with `not_a_host_root`. It needs `read` on `workspace-log:<name>`, a kind of
 its own, so no `workspace` grant reaches a log; the root's admins pass with no
-grant, and a deny on `workspace-log:<pattern>` refuses them too. A ceiling cannot
-name `workspace-log`, so a caller through an integration or a delegation never
-reads a log. Each request is
-audited on `workspace-log:<name>` once its first reply is sent (`handleWorkspaceLog` in
-`src/serve/handlers/workspace_handlers.ts`, `hostedWorkspaceLog` in
-`src/libswamp/hosted_workspace/log.ts`).
+grant, and a deny on `workspace-log:<pattern>` refuses them too. In auth mode
+`none` every read is allowed, and still audited. A ceiling cannot name
+`workspace-log`, so a caller through an integration or a delegation never reads
+a log. Each request is audited on `workspace-log:<name>` once its first reply
+is sent (`handleWorkspaceLog` in `src/serve/handlers/workspace_handlers.ts`,
+`hostedWorkspaceLog` in `src/libswamp/hosted_workspace/log.ts`).
 
 A workspace's log holds its serve's records and stderr, which can include
 paths and whatever the workspace printed. Reading it lets a root admin see that

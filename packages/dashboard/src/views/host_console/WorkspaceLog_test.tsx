@@ -30,9 +30,14 @@ import {
 import { RequestError } from "../../client/stream.ts";
 import { WorkspaceLog } from "./WorkspaceLog.tsx";
 
-function render(tail: LogTail): string {
+function render(tail: LogTail, authMode: string | null = "oauth"): string {
   return renderToStaticMarkup(
-    <WorkspaceLog name="edge-dns" tail={tail} onRetry={() => {}} />,
+    <WorkspaceLog
+      name="edge-dns"
+      tail={tail}
+      onRetry={() => {}}
+      authMode={authMode}
+    />,
   );
 }
 
@@ -92,6 +97,43 @@ Deno.test("WorkspaceLog: a denial names the grant and offers no retry", () => {
   );
   assert(!html.includes("Follow again"));
   assertStringIncludes(html, ">Stopped<");
+});
+
+Deno.test("WorkspaceLog: the header names the grant a read needs and that each read is audited, whatever the tail", () => {
+  for (
+    const tail of [
+      LOG_LOADING,
+      tailOf(reply([{ message: "up" }])),
+      tailOf(failed("unauthorized")),
+    ]
+  ) {
+    const said = text(render(tail));
+    assertStringIncludes(
+      said,
+      "Reading it needs read on workspace-log:edge-dns",
+    );
+    assertStringIncludes(
+      said,
+      "admins pass unless a deny refuses them. Each read is audited.",
+    );
+    assert(!/root admins only/i.test(said), said);
+  }
+});
+
+Deno.test("WorkspaceLog: an auth mode not yet known takes the grant wording", () => {
+  assertStringIncludes(
+    text(render(LOG_LOADING, null)),
+    "Reading it needs read on workspace-log:edge-dns",
+  );
+});
+
+Deno.test("WorkspaceLog: in auth mode none the header names no grant and still says reads are audited", () => {
+  const said = text(render(tailOf(reply([{ message: "up" }])), "none"));
+  assertStringIncludes(
+    said,
+    "In auth mode none, anyone who can reach the host may read it. Each read is audited.",
+  );
+  assert(!said.includes("workspace-log:"), said);
 });
 
 Deno.test("WorkspaceLog: an unavailable log or a failed read offers Follow again", () => {

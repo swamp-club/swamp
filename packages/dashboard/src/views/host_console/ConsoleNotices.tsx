@@ -19,6 +19,11 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
+import { Fragment, type ReactNode } from "react";
+import {
+  type ConsoleHeldBy,
+  heldByLabel,
+} from "../../client/host_console_workspaces.ts";
 import { EmptyState } from "../../components/EmptyState.tsx";
 import { CopyableSnippet, type CopyFn } from "../AuditStates.tsx";
 
@@ -47,10 +52,52 @@ export function EmptyWorkspaces({ copy }: { copy: CopyFn }) {
     <div className="panel host-console-empty">
       <EmptyState title="No workspaces yet">
         Run <span className="mono">swamp serve</span>{" "}
-        in a repo to serve it here.
+        in a repo to serve it here, at{" "}
+        <span className="mono">/w/&lt;name&gt;</span>. It runs while that
+        terminal stays open. Or create an empty one with New workspace.
       </EmptyState>
       <CopyableSnippet code="swamp serve" label="Command" copy={copy} />
     </div>
+  );
+}
+
+// keyed by the type, so a new Held by value fails the type check until it has a line
+const HELD_BY_MEANINGS: Record<ConsoleHeldBy, ReactNode> = {
+  terminal: (
+    <>
+      started by{" "}
+      <span className="mono">swamp serve</span>; it stops when that terminal
+      exits.
+    </>
+  ),
+  stopped_by_terminal: (
+    <>
+      its <span className="mono">swamp serve</span> was stopped with Ctrl-C.
+    </>
+  ),
+  terminal_closed: "its terminal exited, so the host stopped it.",
+  background: "runs until suspended.",
+  not_running: "suspended, being removed, or not yet started by the host.",
+};
+
+const UNKNOWN_MEANING = "the host could not read its wanted or status file.";
+
+export function HeldByLegend() {
+  const lines: [ConsoleHeldBy | null, ReactNode][] = [
+    ...(Object.entries(HELD_BY_MEANINGS) as [ConsoleHeldBy, ReactNode][]),
+    [null, UNKNOWN_MEANING],
+  ];
+  return (
+    <p className="host-console-note">
+      {lines.map(([heldBy, meaning]) => (
+        <Fragment key={heldBy ?? "unknown"}>
+          {`${heldByLabel(heldBy)}: `}
+          {meaning}
+          {" "}
+        </Fragment>
+      ))}
+      Keep running turns a terminal workspace into a background one.
+    </p>
   );
 }
 

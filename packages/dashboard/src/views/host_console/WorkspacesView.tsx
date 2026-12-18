@@ -34,6 +34,7 @@ import type { CopyFn } from "../AuditStates.tsx";
 import {
   AuthNoneBanner,
   EmptyWorkspaces,
+  HeldByLegend,
   ListStale,
   ListUnreadable,
 } from "./ConsoleNotices.tsx";
@@ -141,11 +142,14 @@ export function WorkspacesView(
                   </p>
                 )
                 : (
-                  <WorkspaceTable
-                    workspaces={shown}
-                    selected={selected}
-                    onSelect={onSelect}
-                  />
+                  <>
+                    <WorkspaceTable
+                      workspaces={shown}
+                      selected={selected}
+                      onSelect={onSelect}
+                    />
+                    <HeldByLegend />
+                  </>
                 )}
             </div>
             {selected !== null && (
@@ -159,6 +163,7 @@ export function WorkspacesView(
                 onAction={onAction}
                 log={log}
                 onLogRetry={onLogRetry}
+                authMode={authMode}
               />
             )}
           </div>

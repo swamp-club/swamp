@@ -21,7 +21,11 @@
 /** @jsxImportSource react */
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import {
+  type ConsoleHeldBy,
+  type ConsoleWorkspace,
+  heldByLabel,
+} from "../../client/host_console_workspaces.ts";
 import { IDLE } from "../../client/workspace_actions.ts";
 import { LOG_LOADING } from "../../client/host_console_log.ts";
 import { WorkspacesView } from "./WorkspacesView.tsx";
@@ -169,6 +173,77 @@ Deno.test("WorkspacesView: no workspaces shows the empty state with swamp serve 
   assertStringIncludes(html, "No workspaces yet");
   assertStringIncludes(html, "swamp serve");
   assert(!html.includes("<table"));
+});
+
+Deno.test("WorkspacesView: the empty state names the address, the terminal and New workspace, with no legend", () => {
+  const html = render({ list: [] });
+  const said = text(html);
+  assertStringIncludes(html, "/w/&lt;name&gt;");
+  assertStringIncludes(said, "It runs while that terminal stays open.");
+  assertStringIncludes(said, "Or create an empty one with New workspace.");
+  assert(!said.includes("runs until suspended"), said);
+});
+
+// keyed by the type, so a new Held by value fails the type check until it is listed
+const EVERY_HELD_BY: Record<ConsoleHeldBy, true> = {
+  background: true,
+  not_running: true,
+  stopped_by_terminal: true,
+  terminal_closed: true,
+  terminal: true,
+};
+
+Deno.test("WorkspacesView: a legend under the table explains every Held by label and Keep running", () => {
+  const labels = [
+    ...(Object.keys(EVERY_HELD_BY) as ConsoleHeldBy[]).map(heldByLabel),
+    heldByLabel(null),
+  ];
+  for (const props of [{}, { list: [], selected: "edge-dns" }]) {
+    const said = text(render(props));
+    for (const label of labels) {
+      assertStringIncludes(said, `${label}:`);
+    }
+    for (
+      const expected of [
+        "Terminal: started by swamp serve ; it stops when that terminal exits.",
+        "Stopped by its terminal: its swamp serve was stopped with Ctrl-C.",
+        "Terminal closed: its terminal exited, so the host stopped it.",
+        "Background: runs until suspended.",
+        "Not running: suspended, being removed, or not yet started by the host.",
+        "Unknown: the host could not read its wanted or status file.",
+        "Keep running turns a terminal workspace into a background one.",
+      ]
+    ) {
+      assertStringIncludes(said, expected);
+    }
+  }
+});
+
+Deno.test("WorkspacesView: the legend goes with the table when a filter matches nothing, and stays when one matches", () => {
+  assert(!render({ initialFilter: "lake" }).includes("runs until suspended"));
+  assertStringIncludes(
+    render({ initialFilter: "EDGE" }),
+    "runs until suspended",
+  );
+});
+
+Deno.test("WorkspacesView: no legend while loading or when the list could not be read", () => {
+  for (const props of [{ list: undefined }, { list: null, unreadable: true }]) {
+    assert(!render(props).includes("runs until suspended"));
+  }
+});
+
+Deno.test("WorkspacesView: the selected workspace's log follows the root's auth mode", () => {
+  assertStringIncludes(
+    text(render({ selected: "edge-dns" })),
+    "needs read on workspace-log:edge-dns",
+  );
+  const none = text(render({ selected: "edge-dns", authMode: "none" }));
+  assertStringIncludes(
+    none,
+    "In auth mode none, anyone who can reach the host",
+  );
+  assert(!none.includes("workspace-log:"), none);
 });
 
 Deno.test("WorkspacesView: a list that could not be read is an error, not the empty state", () => {
