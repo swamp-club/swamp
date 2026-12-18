@@ -23,6 +23,7 @@ import type {
   MigrateV3Event,
   MigrateV3Excluded,
   MigrateV3FingerprintTrust,
+  MigrateV3LeftInV3,
 } from "../../libswamp/datastores/migrate_v3.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { Renderer } from "../renderer.ts";
@@ -110,6 +111,43 @@ function logGrantWarnings(
   for (const warning of warnings ?? []) {
     logger
       .warn`On v3, ${warning.subject} needs read on data:${warning.pattern}, which v2 did not require; to keep their access: ${warning.command}`;
+  }
+}
+
+function logLeftInV3(
+  logger: ReturnType<typeof getSwampLogger>,
+  left: MigrateV3LeftInV3,
+): void {
+  for (const entry of left.firstCommits) {
+    if (entry.principal !== undefined) {
+      logger
+        .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.subject} by ${entry.principal}`;
+    } else {
+      logger
+        .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.subject} by a process on ${entry.host}`;
+    }
+  }
+  if (left.commits > left.firstCommits.length) {
+    logger.warn`… and ${left.commits - left.firstCommits.length} more commits`;
+  }
+  if (left.folded > 0) {
+    logger
+      .warn`${left.folded} commits after the switch were already compacted in v3 and cannot be listed one by one`;
+  }
+  for (const key of left.firstControlPlaneKeys) {
+    logger.warn`Left in v3: control plane key ${key}, changed after the switch`;
+  }
+  if (left.controlPlaneKeys > left.firstControlPlaneKeys.length) {
+    logger.warn`… and ${
+      left.controlPlaneKeys - left.firstControlPlaneKeys.length
+    } more control plane keys`;
+  }
+  if (left.controlPlaneUnchecked === true) {
+    logger
+      .warn`Control plane keys v3 changed were not checked: the cut-over stopped before recording its time`;
+  }
+  if (left.commits + left.folded + left.controlPlaneKeys > 0) {
+    logger.info`The full list is in ${left.file}`;
   }
 }
 
@@ -359,6 +397,10 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             logger
               .info`Switched to v3 at ${data.targetPath}: ${data.versions} data versions and ${data.records} other records, ${data.changedSinceRehearsal} changed since the rehearsal`;
             logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
+            if (data.switchCursor !== undefined) {
+              logger
+                .info`v3's commit log was at cursor ${data.switchCursor} at the switch; swamp datastore log --since ${data.switchCursor} lists every commit after it`;
+            }
             logFreezeShortcuts(logger, data.fingerprintTrust, data.build);
             logLeftBehind(logger, data.excluded);
             logDamage(logger, data.damage, data.runId);
@@ -384,6 +426,13 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             ) {
               logger
                 .warn`${data.commitsAfterSwitch} commits were written on v3 after the switch; they stay in the v3 datastore and are not on v2`;
+            }
+            if (data.leftInV3 !== undefined) {
+              logLeftInV3(logger, data.leftInV3);
+            }
+            if (data.leftInV3Unlisted !== undefined) {
+              logger
+                .warn`What stays in v3 could not be listed, so the revert went ahead without the list; v3's commits are still in the v3 directory: ${data.leftInV3Unlisted}`;
             }
             if (data.commitsUncounted) {
               logger

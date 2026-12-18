@@ -131,6 +131,7 @@ const CASES: MigrateV3Data[] = [
     records: 7,
     changedSinceRehearsal: 1,
     freezeMs: 61_500,
+    switchCursor: 4182,
   },
   {
     action: "revert",
@@ -211,9 +212,142 @@ Deno.test("datastoreMigrateV3Renderer log: cut-over, revert and started say what
     "Cutting over migration run-1: v2 at /repo/.swamp to v3 at /repo/.swamp-v3; once the cut-over's checks pass, v2 is frozen until v3 is verified and switched in",
     "Switched to v3 at /repo/.swamp-v3: 3 data versions and 7 other records, 1 changed since the rehearsal",
     "Writes were frozen for 61.5s",
+    "v3's commit log was at cursor 4182 at the switch; swamp datastore log --since 4182 lists every commit after it",
     "To switch back: swamp datastore migrate-v3 revert --run run-1",
     "Switched back to v2: 15 paths restored",
     "Records written in the checkout after the switch were set aside in /repo/.swamp/migrate-v3/run-1/v3-after-switch",
+  ]);
+});
+
+Deno.test("datastoreMigrateV3Renderer log: a filesystem revert warns with each commit and control plane key it leaves in v3, the folded count and the file", async () => {
+  const commit = (cursor: number) => ({
+    cursor,
+    at: "2026-12-17T10:00:00.000Z",
+    principal: "user:alice",
+    host: "mac-1",
+    namespace: "",
+    kind: "model" as const,
+    effect: "runtime" as const,
+    subject: "@swamp/aws-ec2 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+    ops: 2,
+    keys: [],
+  });
+  const { messages } = await logged((handlers) =>
+    handlers.completed({
+      kind: "completed",
+      data: {
+        action: "revert",
+        runId: "run-1",
+        restored: 15,
+        commitsAfterSwitch: 23,
+        leftInV3: {
+          file: "/repo/.swamp/migrate-v3/run-1/left-in-v3.json",
+          commits: 21,
+          folded: 2,
+          controlPlaneKeys: 1,
+          firstCommits: Array.from({ length: 20 }, (_, i) => commit(4183 + i)),
+          firstControlPlaneKeys: ["_control/schedule-pauses/nightly"],
+        },
+      },
+    })
+  );
+  const texts = messages.map((m) => m.message);
+  assertEquals(
+    texts.filter((t) => t.startsWith("Left in v3: commit")).length,
+    20,
+  );
+  assertEquals(
+    texts.includes(
+      "Left in v3: commit 4183 at 2026-12-17T10:00:00.000Z, @swamp/aws-ec2 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b by user:alice",
+    ),
+    true,
+  );
+  assertEquals(texts.includes("… and 1 more commits"), true);
+  assertEquals(
+    texts.includes(
+      "2 commits after the switch were already compacted in v3 and cannot be listed one by one",
+    ),
+    true,
+  );
+  assertEquals(
+    texts.includes(
+      "Left in v3: control plane key _control/schedule-pauses/nightly, changed after the switch",
+    ),
+    true,
+  );
+  assertEquals(
+    texts.at(-1),
+    "The full list is in /repo/.swamp/migrate-v3/run-1/left-in-v3.json",
+  );
+});
+
+Deno.test("datastoreMigrateV3Renderer log: a revert whose list failed, or whose control plane was not checked, says so", async () => {
+  const { messages } = await logged((handlers) => {
+    handlers.completed({
+      kind: "completed",
+      data: {
+        action: "revert",
+        runId: "run-1",
+        restored: 15,
+        commitsAfterSwitch: 2,
+        leftInV3Unlisted: "corrupt commit",
+      },
+    });
+    handlers.completed({
+      kind: "completed",
+      data: {
+        action: "revert",
+        runId: "run-1",
+        restored: 15,
+        leftInV3: {
+          file: "/repo/.swamp/migrate-v3/run-1/left-in-v3.json",
+          commits: 0,
+          folded: 0,
+          controlPlaneKeys: 0,
+          controlPlaneUnchecked: true,
+          firstCommits: [],
+          firstControlPlaneKeys: [],
+        },
+      },
+    });
+  });
+  const texts = messages.map((m) => m.message);
+  assertEquals(
+    texts.includes(
+      "What stays in v3 could not be listed, so the revert went ahead without the list; v3's commits are still in the v3 directory: corrupt commit",
+    ),
+    true,
+  );
+  assertEquals(
+    texts.includes(
+      "Control plane keys v3 changed were not checked: the cut-over stopped before recording its time",
+    ),
+    true,
+  );
+});
+
+Deno.test("datastoreMigrateV3Renderer log: a revert that leaves nothing in v3 names no file", async () => {
+  const { messages } = await logged((handlers) =>
+    handlers.completed({
+      kind: "completed",
+      data: {
+        action: "revert",
+        runId: "run-1",
+        restored: 15,
+        commitsAfterSwitch: 0,
+        leftInV3: {
+          file: "/repo/.swamp/migrate-v3/run-1/left-in-v3.json",
+          commits: 0,
+          folded: 0,
+          controlPlaneKeys: 0,
+          firstCommits: [],
+          firstControlPlaneKeys: [],
+        },
+      },
+    })
+  );
+  assertEquals(messages.map((m) => m.message), [
+    "Switched back to v2: 15 paths restored",
   ]);
 });
 

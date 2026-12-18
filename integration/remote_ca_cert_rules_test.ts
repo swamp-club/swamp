@@ -34,6 +34,7 @@ import type { AnyCommand } from "../src/cli/cli_schema.ts";
 import { authLoginCommand } from "../src/cli/commands/auth_login.ts";
 import { repoInitCommand } from "../src/cli/commands/repo_init.ts";
 import { datastoreMigrateV3Command } from "../src/cli/commands/datastore_migrate_v3.ts";
+import { datastoreLogCommand } from "../src/cli/commands/datastore_log.ts";
 import { SRC_DIR } from "./arch_fitness_helpers.ts";
 
 await initializeLogging({});
@@ -45,6 +46,7 @@ await initializeLogging({});
 const EXEMPT = new Map<AnyCommand, string>([
   [authLoginCommand, "--server is the swamp-club URL, not a serve instance"],
   [repoInitCommand, "--server is stored in .swamp.yaml; nothing connects"],
+  [datastoreLogCommand, "--server is refused before anything connects"],
   ...["rehearse", "cutover", "revert", "verify", "finish"].map((step) =>
     [
       datastoreMigrateV3Command.getCommand(step) as AnyCommand,

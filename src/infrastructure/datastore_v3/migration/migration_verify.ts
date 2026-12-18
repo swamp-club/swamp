@@ -76,7 +76,7 @@ async function* v2FloorsOf(
 }
 
 /** the target's control plane keys, through the store serve reads them with */
-async function* controlPlaneKeysOf(
+export async function* controlPlaneKeysOf(
   root: string,
   switchedAtMs: number | undefined,
   signal: AbortSignal,

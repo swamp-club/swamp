@@ -2142,6 +2142,15 @@ export {
   quarantineStatusOf,
 } from "./datastores/status.ts";
 export {
+  DATASTORE_LOG_DEFAULT_LIMIT,
+  DATASTORE_LOG_MAX_LIMIT,
+  datastoreLog,
+  type DatastoreLogData,
+  type DatastoreLogDeps,
+  type DatastoreLogEvent,
+  type DatastoreLogInput,
+} from "./datastores/log.ts";
+export {
   datastoreQuarantineAccept,
   type DatastoreQuarantineAcceptData,
   type DatastoreQuarantineAcceptDeps,
@@ -2280,6 +2289,7 @@ export {
   type MigrateV3Finding,
   type MigrateV3FingerprintTrust,
   type MigrateV3Input,
+  type MigrateV3LeftInV3,
   type MigrateV3RehearseData,
   type MigrateV3RevertData,
   type MigrateV3VerifyData,

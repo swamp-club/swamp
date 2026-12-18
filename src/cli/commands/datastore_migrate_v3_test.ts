@@ -897,3 +897,11 @@ Deno.test("grantWarningsBeforeCutover: closes the catalog it opened, when the gr
     assertEquals(closed, 1, fails ? "after a failed read" : "after a read");
   }
 });
+
+Deno.test("migrate-v3 revert: help says a filesystem revert needs no flag and lists what stays in v3", () => {
+  const revert = createDatastoreMigrateV3Command().getCommand("revert")!;
+  assertStringIncludes(revert.getDescription(), "left-in-v3.json");
+  const flag = revert.getOption("discard-v3-commits")!;
+  assertStringIncludes(flag.description, "bucket or extension datastore");
+  assertStringIncludes(flag.description, "A filesystem revert needs no flag");
+});

@@ -303,6 +303,7 @@ Deno.test("openV3Datastore: chunk GC and compaction run on an empty datastore", 
       assertEquals(await handle.describe(), {
         storedCommits: 0,
         compactedThrough: 0,
+        headCursor: 0,
       });
     } finally {
       await handle.close();
@@ -557,6 +558,7 @@ Deno.test("openV3Datastore: compactBefore folds a quiet history up to the cutoff
       assertEquals(await handle.describe(), {
         storedCommits: 1,
         compactedThrough: 3,
+        headCursor: 4,
       });
       assertEquals((await handle.collectChunks(signal())).deleted, 0);
       now += DAY_MS + 60 * 60 * 1000;
@@ -582,6 +584,7 @@ Deno.test("openV3Datastore: compactBefore folds a quiet history up to the cutoff
       assertEquals(await handle.describe(), {
         storedCommits: 1,
         compactedThrough: 4,
+        headCursor: 5,
       });
       const again = await handle.compactBefore(new Date(now), signal());
       assertEquals(again.report, undefined);
@@ -634,6 +637,7 @@ Deno.test("openV3Datastore: a compaction stopped between batches keeps what it f
       assertEquals(await handle.describe(), {
         storedCommits: 2500,
         compactedThrough: 1000,
+        headCursor: 3500,
       });
     } finally {
       await handle.close();
@@ -668,6 +672,7 @@ Deno.test("openV3Datastore: compactIfDue folds commits written moments ago once 
       assertEquals(await handle.describe(), {
         storedCommits: 2500,
         compactedThrough: 500,
+        headCursor: 3000,
       });
       assertEquals(await handle.commitStore.append(await commit(1)), {
         kind: "duplicate",

@@ -217,6 +217,13 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/datastore_gc.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // `datastore log` reads the commit log of the storage .swamp.yaml names.
+  "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  "src/cli/commands/datastore_log.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  "src/libswamp/datastores/log.ts -> src/domain/datastore_v3/commit_log_entry.ts",
+  "src/libswamp/datastores/log.ts -> src/domain/datastore_v3/commit_store.ts",
+  // a filesystem revert lists the commits it leaves in v3
+  "src/libswamp/datastores/migrate_v3.ts -> src/domain/datastore_v3/commit_log_entry.ts",
   // swamp-club#4195: a serve-mode checkout's status lists the explicit
   // leases it holds, from its own record of them.
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/explicit_model_leases.ts",
@@ -639,12 +646,12 @@ const PINNED_V3_CHECKPOINTS: readonly string[] = [
   "src/infrastructure/datastore_v3/base_files_owner_index.ts:40",
   // A restored temp file, never replicated, checkpointed so it holds the whole
   // database before an install renames it into place.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4824",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4870",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5092",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5138",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5127",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:5173",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {
@@ -1238,6 +1245,8 @@ Deno.test("datastore v3: only v3_datastore.ts names commits.db", async () => {
  */
 const PINNED_V3_DATASTORE_FOR_CALLERS: readonly string[] = [
   "src/cli/commands/datastore_gc.ts",
+  // after requireInitializedRepoReadOnly, as datastore status
+  "src/cli/commands/datastore_log.ts",
   "src/cli/commands/datastore_status.ts",
   "src/cli/commands/serve.ts",
   // swamp-club#3473: after requireInitializedRepo made the copy current.
