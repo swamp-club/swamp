@@ -58,6 +58,7 @@ export function WorkspaceDetails(
     onAction,
     log,
     onLogRetry,
+    authMode,
   }: {
     name: string;
     /** null once the list no longer has the selected name */
@@ -69,6 +70,8 @@ export function WorkspaceDetails(
     onAction: (event: ActionEvent) => void;
     log: LogTail;
     onLogRetry: () => void;
+    /** the root's auth mode; null until known */
+    authMode: string | null;
   },
 ) {
   return (
@@ -132,7 +135,12 @@ export function WorkspaceDetails(
               onEvent={onAction}
               copy={copy}
             />
-            <WorkspaceLog name={name} tail={log} onRetry={onLogRetry} />
+            <WorkspaceLog
+              name={name}
+              tail={log}
+              onRetry={onLogRetry}
+              authMode={authMode}
+            />
           </>
         )}
     </section>

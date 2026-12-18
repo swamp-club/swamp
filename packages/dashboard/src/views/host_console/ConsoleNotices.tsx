@@ -47,10 +47,24 @@ export function EmptyWorkspaces({ copy }: { copy: CopyFn }) {
     <div className="panel host-console-empty">
       <EmptyState title="No workspaces yet">
         Run <span className="mono">swamp serve</span>{" "}
-        in a repo to serve it here.
+        in a repo to serve it here, at{" "}
+        <span className="mono">/w/&lt;name&gt;</span>. It runs while that
+        terminal stays open. Or create an empty one with New workspace.
       </EmptyState>
       <CopyableSnippet code="swamp serve" label="Command" copy={copy} />
     </div>
+  );
+}
+
+/** the words match heldByLabel and the Keep running action */
+export function HeldByLegend() {
+  return (
+    <p className="host-console-note">
+      Terminal: started by{" "}
+      <span className="mono">swamp serve</span>; it stops when that terminal
+      exits. Background: runs until suspended. Keep running turns a terminal
+      workspace into a background one.
+    </p>
   );
 }
 

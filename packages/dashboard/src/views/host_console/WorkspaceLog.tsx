@@ -123,11 +123,32 @@ function problemOf(tail: LogTail, name: string): string | null {
   return null;
 }
 
+// auth mode none allows every request, so no grant applies there
+function WhoMayRead(
+  { name, authMode }: { name: string; authMode: string | null },
+) {
+  return (
+    <p className="host-console-note">
+      {authMode === "none"
+        ? "In auth mode none, anyone who can reach the host may read it."
+        : (
+          <>
+            Reading it needs read on{" "}
+            <span className="mono">workspace-log:{name}</span>; the root's
+            admins pass.
+          </>
+        )} Each read is audited.
+    </p>
+  );
+}
+
 export function WorkspaceLog(
-  { name, tail, onRetry }: {
+  { name, tail, onRetry, authMode }: {
     name: string;
     tail: LogTail;
     onRetry: () => void;
+    /** the root's auth mode; null until known */
+    authMode: string | null;
   },
 ) {
   const problem = problemOf(tail, name);
@@ -142,6 +163,7 @@ export function WorkspaceLog(
         <h3 className="host-console-log-title">Log</h3>
         <span className="host-console-log-status">{status}</span>
       </div>
+      <WhoMayRead name={name} authMode={authMode} />
       <p className="sw-sr-only" role="status" aria-live="polite">
         {problem ?? ""}
       </p>

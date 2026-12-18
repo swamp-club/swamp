@@ -141,6 +141,48 @@ Deno.test("WorkspacesView: no workspaces shows the empty state with swamp serve 
   assert(!html.includes("<table"));
 });
 
+Deno.test("WorkspacesView: the empty state names the address, the terminal and New workspace, with no legend", () => {
+  const said = text(render({ list: [] }));
+  assertStringIncludes(said, "serve it here, at /w/&lt;name&gt; .");
+  assertStringIncludes(said, "It runs while that terminal stays open.");
+  assertStringIncludes(said, "Or create an empty one with New workspace.");
+  assert(!said.includes("runs until suspended"), said);
+});
+
+Deno.test("WorkspacesView: a legend under the table explains Terminal, Background and Keep running", () => {
+  for (const props of [{}, { list: [], selected: "edge-dns" }]) {
+    const said = text(render(props));
+    assertStringIncludes(
+      said,
+      "Terminal: started by swamp serve ; it stops when that terminal exits.",
+    );
+    assertStringIncludes(said, "Background: runs until suspended.");
+    assertStringIncludes(
+      said,
+      "Keep running turns a terminal workspace into a background one.",
+    );
+  }
+});
+
+Deno.test("WorkspacesView: no legend while loading or when the list could not be read", () => {
+  for (const props of [{ list: undefined }, { list: null, unreadable: true }]) {
+    assert(!render(props).includes("runs until suspended"));
+  }
+});
+
+Deno.test("WorkspacesView: the selected workspace's log follows the root's auth mode", () => {
+  assertStringIncludes(
+    text(render({ selected: "edge-dns" })),
+    "needs read on workspace-log:edge-dns",
+  );
+  const none = text(render({ selected: "edge-dns", authMode: "none" }));
+  assertStringIncludes(
+    none,
+    "In auth mode none, anyone who can reach the host",
+  );
+  assert(!none.includes("workspace-log:"), none);
+});
+
 Deno.test("WorkspacesView: a list that could not be read is an error, not the empty state", () => {
   const html = render({ list: null, unreadable: true });
   assertStringIncludes(html, "could not be read");
