@@ -40,6 +40,7 @@ import {
   revertSwitchedBucketRun,
   switchBucketRun,
 } from "./bucket_switch.ts";
+import type { LeftInV3Summary } from "./left_in_v3.ts";
 import type { V2BucketFreezePoint } from "./v2_bucket_reader.ts";
 
 const SEED_ID = "run-0001";
@@ -96,6 +97,9 @@ interface World {
     liveServes: string[];
     /** runs inside the restore, as a concurrent v3 writer would */
     during?: () => Promise<void>;
+    /** what a revert's listing finds, and how often one was asked for */
+    left?: { leftInV3: LeftInV3Summary } | { leftInV3Unlisted: string };
+    listsAsked?: number;
   };
   /** a v3 writer: commits only while the prefix is open to ordinary use */
   tryCommit(): Promise<boolean>;
@@ -269,13 +273,17 @@ async function withWorld(
       world.setAside++;
       return Promise.resolve();
     },
-    inspectV3: async (cursor) => {
+    inspectV3: async (cursor, options) => {
+      if (options?.listLeftInV3 === true) {
+        world.v3.listsAsked = (world.v3.listsAsked ?? 0) + 1;
+      }
       const seen = {
         restored: world.v3.restored,
         // a restore that held nothing shows no commits, whatever exists
         commitsPast: world.v3.restored && cursor === 4 ? world.v3.commits : 0,
         liveServes: [...world.v3.liveServes],
         restoreMs: 12,
+        ...(options?.listLeftInV3 === true ? world.v3.left ?? {} : {}),
       };
       await world.v3.during?.();
       return seen;
@@ -793,6 +801,54 @@ Deno.test("revertSwitchedBucketRun: after a switch it refuses while a v3 serve r
     });
     assertEquals(outcome, { switched: true, commitsAfterSwitch: 3 });
     await assertBackOnV2(world, "reverted");
+  });
+});
+
+Deno.test("revertSwitchedBucketRun: a revert asks for the list of what stays in v3, names its file when it refuses, and reports it when the commits are discarded; finish never asks", async () => {
+  const left: LeftInV3Summary = {
+    file: "/repo/.swamp/migrate-v3/main/left-in-v3.json",
+    commits: 3,
+    folded: 0,
+    controlPlaneKeys: 1,
+    firstCommits: [],
+    firstControlPlaneKeys: ["_control/schedule-pauses/a"],
+  };
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    await switchBucketRun(freeze, world.deps);
+    world.v3.commits = 3;
+    world.v3.left = { leftInV3: left };
+    await assertRejects(
+      () => revertSwitchedBucketRun(world.deps),
+      Error,
+      `(listed in ${left.file})`,
+    );
+    const outcome = await revertSwitchedBucketRun(world.deps, {
+      discardV3Commits: true,
+    });
+    assertEquals(outcome, {
+      switched: true,
+      commitsAfterSwitch: 3,
+      leftInV3: left,
+    });
+    assertEquals(world.v3.listsAsked, 2);
+  });
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    await switchBucketRun(freeze, world.deps);
+    world.v3.commits = 2;
+    world.v3.left = { leftInV3Unlisted: "the copy would not open" };
+    const outcome = await revertSwitchedBucketRun(world.deps, {
+      discardV3Commits: true,
+    });
+    assertEquals(outcome.leftInV3Unlisted, "the copy would not open");
+    await assertBackOnV2(world, "reverted");
+  });
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    await switchBucketRun(freeze, world.deps);
+    await finishBucketRun(world.deps);
+    assertEquals(world.v3.listsAsked, undefined);
   });
 });
 

@@ -1917,6 +1917,11 @@ maintenance timer. A follower forwards each one to the leader with the caller's
 credentials. The audit log records a history compaction as resource kind
 `datastore`, name `history`.
 
+`datastore.log` (`swamp datastore log --server`) also needs `admin` on
+`access:*`: a commit names subjects a member's data-read grants may not cover,
+and the listing does not filter by them. A follower forwards it to the leader,
+and the audit log records it as resource kind `datastore`, name `log`.
+
 ### Separation of duties
 
 To forbid self-approval, write a `deny`, once for each subject that holds `run`,

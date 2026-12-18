@@ -26,10 +26,20 @@ import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.t
 import { replicaRootOf } from "../litestream/replica_setting.ts";
 import {
   assertV3BucketHost,
+  V3_BUCKET_SOLO_SEGMENT,
   v3BridgedReplicaRoot,
   v3BucketLocalRoot,
   v3BucketReplicaOf,
 } from "../v3_datastore_binding.ts";
+import {
+  v3BucketNamespacedStoreAt,
+  type V3DatastoreConfig,
+} from "../v3_repo_context.ts";
+import {
+  changedBucketControlPlaneKeys,
+  type LeftInV3Summary,
+  writeLeftInV3,
+} from "./left_in_v3.ts";
 import { datastoreWriterLeaseStore } from "../datastore_writer_lease_store.ts";
 import { readReplicaIdentity } from "../litestream/replica_bridge.ts";
 import {
@@ -160,6 +170,9 @@ export interface PublishedV3 {
   readonly restoreMs: number;
   /** ends v3's writer lease the read took; until then no member can commit */
   readonly release?: () => Promise<void>;
+  /** asked for by a revert: what stays in v3, listed from the restored copy */
+  readonly leftInV3?: LeftInV3Summary;
+  readonly leftInV3Unlisted?: string;
 }
 
 export interface BucketSwitchDeps {
@@ -186,7 +199,10 @@ export interface BucketSwitchDeps {
   /** moves the checkout's v3 copy aside, leaving the prefix inert */
   readonly setAsideV3Copy: () => Promise<void>;
   /** the published v3 lineage past `cursor`, by a fresh restore */
-  readonly inspectV3: (cursor: number) => Promise<PublishedV3>;
+  readonly inspectV3: (
+    cursor: number,
+    options?: { readonly listLeftInV3?: boolean },
+  ) => Promise<PublishedV3>;
   /** what the operator must read; loud, not logged at debug */
   readonly say: (line: string) => void;
   /** refuses while any other swamp process runs on this machine */
@@ -439,6 +455,8 @@ export interface BucketRevertOutcome {
   readonly commitsAfterSwitch?: number;
   /** the published lineage could not be restored, so v3's own commits were not counted */
   readonly commitsUncounted?: boolean;
+  readonly leftInV3?: LeftInV3Summary;
+  readonly leftInV3Unlisted?: string;
 }
 
 /**
@@ -475,7 +493,9 @@ export async function revertSwitchedBucketRun(
           : Promise.resolve("already_clear" as const);
       let published: PublishedV3;
       try {
-        published = await deps.inspectV3(run.bucket.seed?.cursor ?? 0);
+        published = await deps.inspectV3(run.bucket.seed?.cursor ?? 0, {
+          listLeftInV3: true,
+        });
       } catch (error) {
         await reopen();
         throw error;
@@ -494,13 +514,18 @@ export async function revertSwitchedBucketRun(
         const stranded = commitsUncounted || (commitsAfterSwitch ?? 0) > 0;
         if (stranded && options.discardV3Commits !== true) {
           await reopen();
-          throw new UserError(
-            (commitsUncounted
-              ? "v3's own commits since the switch could not be counted"
-              : `v3 holds ${commitsAfterSwitch} commit(s) of its own since the switch`) +
-              ", which a revert leaves behind in v3. Carry them into v2 first, " +
-              "or revert again with --discard-v3-commits. Nothing was changed.",
-          );
+          const message = (commitsUncounted
+            ? "v3's own commits since the switch could not be counted"
+            : `v3 holds ${commitsAfterSwitch} commit(s) of its own since the switch`) +
+            ", which a revert leaves behind in v3" +
+            (published.leftInV3 !== undefined
+              ? ` (listed in ${published.leftInV3.file})`
+              : "") +
+            ". Carry them into v2 first, " +
+            "or revert again with --discard-v3-commits. Nothing was changed.";
+          throw published.leftInV3 !== undefined
+            ? markErrorPaths(new UserError(message), [published.leftInV3.file])
+            : new UserError(message);
         }
         await finishRevert(deps, run, switched);
       } finally {
@@ -510,6 +535,12 @@ export async function revertSwitchedBucketRun(
         switched: reached,
         ...(commitsAfterSwitch !== undefined ? { commitsAfterSwitch } : {}),
         ...(commitsUncounted ? { commitsUncounted: true } : {}),
+        ...(published.leftInV3 !== undefined
+          ? { leftInV3: published.leftInV3 }
+          : {}),
+        ...(published.leftInV3Unlisted !== undefined
+          ? { leftInV3Unlisted: published.leftInV3Unlisted }
+          : {}),
       };
     }
   }
@@ -752,6 +783,10 @@ export interface BucketRunContext {
   readonly refuseOtherProcesses: () => Promise<void>;
   /** stands in for the Litestream-backed restore of the published lineage */
   readonly inspectV3ForTesting?: BucketSwitchDeps["inspectV3"];
+  /** the build the seed carried; its _control is a revert's control plane baseline */
+  readonly stagingDir?: string;
+  /** the cut-over's read found no control plane, so the build carried none */
+  readonly carriedNoControlPlane?: boolean;
 }
 
 function switchDepsOf(
@@ -790,16 +825,47 @@ function switchDepsOf(
     setAsideV3Copy: () =>
       setAsideBucketCopy(context.repoDir, runDir, v3Provider, target.type),
     inspectV3: context.inspectV3ForTesting ??
-      (async (cursor) =>
+      (async (cursor, options) =>
         inspectPublishedV3(target, cursor, join(runDir, "inspect"), {
           signal: context.signal,
           seedId: (await runAccessOf(context.repoDir, context.runId).load())
             .bucket.seed?.seedId,
           holdWriter: true,
+          ...(options?.listLeftInV3 === true
+            ? {
+              list: async (store, location) =>
+                writeLeftInV3({
+                  runDir,
+                  runId: context.runId,
+                  targetPath: location.path,
+                  store,
+                  switchCursor: cursor,
+                  controlPlaneKeys: await bucketControlPlaneKeys(
+                    context,
+                    location,
+                  ),
+                }),
+            }
+            : {}),
         })),
     say: context.say,
     refuseOtherProcesses: context.refuseOtherProcesses,
   };
+}
+
+/** undefined, so reported unchecked, without the seed's build or a bucket store */
+async function bucketControlPlaneKeys(
+  context: BucketRunContext,
+  location: V3DatastoreConfig,
+): Promise<string[] | undefined> {
+  const store = v3BucketNamespacedStoreAt(location);
+  if (context.stagingDir === undefined || store === undefined) return undefined;
+  return await changedBucketControlPlaneKeys(
+    store,
+    context.stagingDir,
+    location.namespace || V3_BUCKET_SOLO_SEGMENT,
+    context.carriedNoControlPlane === true,
+  );
 }
 
 /** the checkout's local copy of the v3 prefix, if one was made, goes into the run */
@@ -1118,6 +1184,8 @@ export async function revertSwitchedBucketRunFor(
     ...(slice.inspectV3ForTesting !== undefined
       ? { inspectV3ForTesting: slice.inspectV3ForTesting }
       : {}),
+    stagingDir: run.stagingDir,
+    carriedNoControlPlane: run.bucket.readReport?.controlPlaneFiles === 0,
   };
   const outcome = await revertSwitchedBucketRun(
     switchDepsOf(
@@ -1136,6 +1204,10 @@ export async function revertSwitchedBucketRunFor(
       ? { commitsAfterSwitch: outcome.commitsAfterSwitch }
       : {}),
     ...(outcome.commitsUncounted ? { commitsUncounted: true } : {}),
+    ...(outcome.leftInV3 !== undefined ? { leftInV3: outcome.leftInV3 } : {}),
+    ...(outcome.leftInV3Unlisted !== undefined
+      ? { leftInV3Unlisted: outcome.leftInV3Unlisted }
+      : {}),
     // a run that never reached v3 can cut over again; a switched one went back
     finishedCutover: !outcome.switched,
   };

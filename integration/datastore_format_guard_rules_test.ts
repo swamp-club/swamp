@@ -88,6 +88,10 @@ const GUARDED_PINNED = [
   "src/cli/commands/datastore_gc.ts:datastoreGcCommand",
   // the config comes from requireInitializedRepoReadOnly, format-checked
   "src/cli/commands/datastore_log.ts:datastoreLogCommand",
+  // a revert lists the restored copy of a v3 target the seed formatted itself
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts:inspectPublishedV3",
+  // serve's own datastore, format-checked when serve started
+  "src/serve/handlers/admin_handlers.ts:handleDatastoreLog",
   // through serve it reads the checkout's copy, resolved and format-checked by
   // resolveDatastoreForRepo
   "src/cli/commands/datastore_status.ts:datastoreStatusCommand (x2)",

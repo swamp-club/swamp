@@ -311,7 +311,14 @@ import {
   type DatastoreReleaseData,
 } from "../../libswamp/datastores/release.ts";
 import { normalizeOwnerAddress } from "../../domain/datastore_v3/datastore_owner.ts";
-import type { DatastoreClaimPayload } from "../protocol.ts";
+import type {
+  DatastoreClaimPayload,
+  DatastoreLogPayload,
+} from "../protocol.ts";
+import {
+  datastoreLog,
+  type DatastoreLogData,
+} from "../../libswamp/datastores/log.ts";
 import { UserError } from "../../domain/errors.ts";
 import { containsExpressions } from "../../domain/expressions/contains_expressions.ts";
 import { createDefaultExtensionArchiveCache } from "../../infrastructure/persistence/extension_archive_cache.ts";
@@ -753,6 +760,77 @@ export async function handleDatastoreStatus(
   } catch (error) {
     const message = sanitizeErrorForClient(error);
     sendError(socket, requestId, "datastore_status_failed", message);
+  }
+}
+
+export async function handleDatastoreLog(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: DatastoreLogPayload | undefined,
+  principal: Principal | null,
+): Promise<void> {
+  // a commit names subjects a member's data-read grants may not cover
+  if (
+    !authorizeOrReject(socket, requestId, principal, "admin", {
+      kind: "access",
+      name: "*",
+      fields: {},
+    }, ctx).allowed
+  ) return;
+  if (resolverEngine(ctx.datastoreResolver) !== "v3") {
+    sendError(
+      socket,
+      requestId,
+      "datastore_log_v2",
+      "This serve's datastore is v2, which keeps no commit log; swamp datastore migrate-v3 moves it to v3.",
+    );
+    return;
+  }
+  try {
+    const location = await v3DatastoreConfigOf(
+      ctx.repoDir,
+      ctx.datastoreResolver.config(),
+    );
+    const store = v3DatastoreFor(ctx.repoDir, location).commitStore;
+    let result: DatastoreLogData | undefined;
+    let refused: { code: string; message: string } | undefined;
+    await consumeStream(
+      datastoreLog(handlerLibSwampContext(ctx), {
+        source: location.path,
+        history: () => store.history(),
+        changesSince: (cursor, limit) => store.changesSince(cursor, limit),
+        newestChanges: (limit) => store.newestChanges(limit),
+        storedCursorRange: () => store.storedCursorRange(),
+      }, {
+        ...(payload?.since !== undefined ? { since: payload.since } : {}),
+        ...(payload?.limit !== undefined ? { limit: payload.limit } : {}),
+      }),
+      {
+        completed: (e) => {
+          result = e.data;
+        },
+        error: (e) => {
+          refused = { code: e.error.code, message: e.error.message };
+        },
+      },
+    );
+    if (refused !== undefined) {
+      sendError(socket, requestId, refused.code, refused.message);
+      return;
+    }
+    send(socket, {
+      type: "datastore.log",
+      id: requestId,
+      payload: { data: result! },
+    });
+  } catch (error) {
+    sendError(
+      socket,
+      requestId,
+      "datastore_log_failed",
+      sanitizeErrorForClient(error),
+    );
   }
 }
 

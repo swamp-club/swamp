@@ -1513,6 +1513,7 @@ const PINNED_ENGINE_READERS: readonly string[] = [
   "src/cli/commands/datastore_status.ts: datastoreStatusCommand",
   "src/cli/commands/serve.ts: serveCommand",
   "src/serve/handlers/admin_handlers.ts: handleDatastoreStatus",
+  "src/serve/handlers/admin_handlers.ts: handleDatastoreLog",
   // a claim and a release apply only to a v3 datastore's commit log, CLI and
   // serve
   "src/cli/commands/datastore_claim.ts: datastoreClaimCommand",

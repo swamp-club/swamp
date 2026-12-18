@@ -105,6 +105,7 @@ import { createModelOutputDataRenderer } from "../src/presentation/renderers/mod
 import { createDatastoreClaimRenderer } from "../src/presentation/renderers/datastore_claim.ts";
 import { createDatastoreReleaseRenderer } from "../src/presentation/renderers/datastore_release.ts";
 import { createDatastoreHistoryCompactRenderer } from "../src/presentation/renderers/datastore_compact_history.ts";
+import { createDatastoreLogRenderer } from "../src/presentation/renderers/datastore_log.ts";
 import { createNamespaceListRenderer } from "../src/presentation/renderers/datastore_namespace_list.ts";
 
 import { createDoctorSecretsRenderer } from "../src/presentation/renderers/doctor_secrets.ts";
@@ -1036,6 +1037,19 @@ const CASES: Record<string, Case> = {
     minimal: { data: {} },
     render: (r: { data: never }) =>
       done(createDatastoreReleaseRenderer("log"), r.data),
+  },
+  "datastore log": {
+    schema: schemas.DatastoreLogReplySchema,
+    minimal: {
+      data: {
+        source: "/srv/repo/.swamp",
+        headCursor: 0,
+        compactedThrough: 0,
+        entries: [],
+      },
+    },
+    render: (r: { data: never }) =>
+      done(createDatastoreLogRenderer("log"), r.data),
   },
   "datastore history compact on v2": {
     schema: schemas.DatastoreHistoryCompactReplySchema,
@@ -2181,4 +2195,33 @@ Deno.test("serveSectionOf: a reply that cannot be read leaves the serve section 
     kind: "absent",
     reason: "serve sent a reply this client cannot read",
   });
+});
+
+Deno.test("reply schema of datastore log: a full page parses, and a page past the limit or keys past the cap are refused", () => {
+  const entry = (cursor: number, keys: number) => ({
+    cursor,
+    at: "2026-12-18T00:00:00.000Z",
+    principal: "user:alice",
+    host: "serve-1",
+    namespace: "",
+    kind: "model",
+    effect: "runtime",
+    subject: "aws/ec2 0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a01",
+    ops: 40,
+    keys: Array.from({ length: keys }, (_, k) => `data/aws/ec2/x/${k}/raw`),
+    keysTruncated: true,
+  });
+  const page = (entries: number, keys = 20) => ({
+    data: {
+      source: "/srv/repo/.swamp",
+      since: 0,
+      headCursor: 2000,
+      compactedThrough: 0,
+      entries: Array.from({ length: entries }, (_, i) => entry(i + 1, keys)),
+      nextCursor: entries,
+    },
+  });
+  assert(schemas.DatastoreLogReplySchema.safeParse(page(1000)).success);
+  assert(!schemas.DatastoreLogReplySchema.safeParse(page(1001)).success);
+  assert(!schemas.DatastoreLogReplySchema.safeParse(page(1, 21)).success);
 });

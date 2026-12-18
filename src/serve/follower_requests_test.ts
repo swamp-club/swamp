@@ -171,6 +171,11 @@ Deno.test("follower requests: a history compaction goes to the leader, which alo
   );
 });
 
+Deno.test("follower requests: a commit log listing goes to the leader, whose log is whole", () => {
+  assertEquals(FOLLOWER_FORWARDED_REQUESTS.has("datastore.log"), true);
+  assertEquals(FOLLOWER_READ_REQUESTS.has("datastore.log"), false);
+});
+
 Deno.test("followerRefusal: a version check for the leader is forwarded, and only on a follower", () => {
   const follower: FollowerGate = {
     role: "follower",

@@ -40,6 +40,8 @@ export interface DatastoreLogData {
   readonly entries: readonly CommitLogEntry[];
   /** pass as --since for the next page; absent on the last page and without --since */
   readonly nextCursor?: number;
+  /** on a newest page with older commits stored: pass as --since to list them */
+  readonly olderCursor?: number;
 }
 
 export type DatastoreLogEvent =
@@ -54,11 +56,44 @@ export interface DatastoreLogDeps {
     limit: number,
   ) => Promise<readonly CommitChange[]>;
   readonly newestChanges: (limit: number) => Promise<readonly CommitChange[]>;
+  /** read together, so olderCursor never names a point a compaction moved past */
+  readonly storedCursorRange: () => Promise<
+    {
+      readonly oldest?: number;
+      readonly newest?: number;
+      readonly compactedThrough: number;
+    }
+  >;
 }
 
 export interface DatastoreLogInput {
   readonly since?: number;
   readonly limit?: number;
+}
+
+/** the one check of a listing's bounds, for the CLI's local and serve paths alike */
+export function datastoreLogInputRefusal(
+  input: DatastoreLogInput,
+): SwampError | undefined {
+  const limit = input.limit ?? DATASTORE_LOG_DEFAULT_LIMIT;
+  if (
+    !Number.isSafeInteger(limit) || limit < 1 ||
+    limit > DATASTORE_LOG_MAX_LIMIT
+  ) {
+    return {
+      code: "validation_failed",
+      message:
+        `--limit must be a whole number from 1 to ${DATASTORE_LOG_MAX_LIMIT}: ${limit}`,
+    };
+  }
+  const since = input.since;
+  if (since !== undefined && (!Number.isSafeInteger(since) || since < 0)) {
+    return {
+      code: "validation_failed",
+      message: `--since must be a cursor, a whole number from 0: ${since}`,
+    };
+  }
+  return undefined;
 }
 
 export async function* datastoreLog(
@@ -70,33 +105,13 @@ export async function* datastoreLog(
     "swamp.datastore.log",
     {},
     (async function* () {
+      const refusal = datastoreLogInputRefusal(input);
+      if (refusal !== undefined) {
+        yield { kind: "error", error: refusal };
+        return;
+      }
       const limit = input.limit ?? DATASTORE_LOG_DEFAULT_LIMIT;
-      if (
-        !Number.isSafeInteger(limit) || limit < 1 ||
-        limit > DATASTORE_LOG_MAX_LIMIT
-      ) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message:
-              `--limit must be a whole number from 1 to ${DATASTORE_LOG_MAX_LIMIT}: ${limit}`,
-          },
-        };
-        return;
-      }
       const since = input.since;
-      if (since !== undefined && (!Number.isSafeInteger(since) || since < 0)) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message:
-              `--since must be a cursor, a whole number from 0: ${since}`,
-          },
-        };
-        return;
-      }
       let changes: readonly CommitChange[];
       try {
         changes = since === undefined
@@ -116,7 +131,10 @@ export async function* datastoreLog(
       }
       // read after the page, so a commit landing meanwhile never hides the next
       const history = await deps.history();
+      // the stored rows, not the head: a truncation leaves the head past them
+      const stored = await deps.storedCursorRange();
       const entries = changes.map(commitLogEntryOf);
+      const first = entries.at(0)?.cursor;
       const last = entries.at(-1)?.cursor;
       ctx.logger.debug`Listed ${entries.length} commits of ${deps.source}`;
       yield {
@@ -128,8 +146,12 @@ export async function* datastoreLog(
           compactedThrough: history.compactedThrough,
           entries,
           ...(since !== undefined && last !== undefined &&
-              entries.length === limit && last < history.headCursor
+              stored.newest !== undefined && last < stored.newest
             ? { nextCursor: last }
+            : {}),
+          ...(since === undefined && first !== undefined &&
+              stored.oldest !== undefined && stored.oldest < first
+            ? { olderCursor: stored.compactedThrough }
             : {}),
         },
       };

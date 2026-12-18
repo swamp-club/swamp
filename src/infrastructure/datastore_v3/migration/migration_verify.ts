@@ -29,6 +29,7 @@ import {
 import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts";
 import { ModelType } from "../../../domain/models/model_type.ts";
 import { createHash } from "node:crypto";
+import { isCarriedControlKey } from "../../../domain/datastore/control_plane_carry.ts";
 import {
   V3_BUCKET_NAMESPACED_PREFIX,
   V3_BUCKET_SOLO_SEGMENT,
@@ -75,8 +76,34 @@ async function* v2FloorsOf(
   }
 }
 
+/**
+ * carried keys a filesystem v3 wrote after `afterMs`, judged by modification
+ * time alone; a key removed between the listing and its lstat is skipped
+ */
+export async function controlPlaneKeysModifiedAfter(
+  root: string,
+  afterMs: number,
+): Promise<string[]> {
+  const store = v3NamespacedStore(new FileSystemControlPlaneStore(root), "");
+  const keys: string[] = [];
+  for (const key of await store.list("")) {
+    if (key.endsWith(".tmp") || !isCarriedControlKey(key)) continue;
+    let info: Deno.FileInfo;
+    try {
+      info = await Deno.lstat(
+        join(root, "_control", ...V3_SOLO_CONTROL_SEGMENTS, ...key.split("/")),
+      );
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) continue;
+      throw error;
+    }
+    if ((info.mtime?.getTime() ?? 0) > afterMs) keys.push(`_control/${key}`);
+  }
+  return keys;
+}
+
 /** the target's control plane keys, through the store serve reads them with */
-export async function* controlPlaneKeysOf(
+async function* controlPlaneKeysOf(
   root: string,
   switchedAtMs: number | undefined,
   signal: AbortSignal,

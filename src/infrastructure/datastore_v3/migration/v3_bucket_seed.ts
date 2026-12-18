@@ -46,10 +46,13 @@ import {
   confirmV3ReplicatedWithin,
   ensureV3CopyCurrent,
   holdV3Writer,
+  type V3DatastoreConfig,
   v3DatastoreConfigOf,
   v3DatastoreFor,
   v3ServeControlPlaneAt,
 } from "../v3_repo_context.ts";
+import type { SqliteCommitStore } from "../sqlite_commit_store.ts";
+import type { LeftInV3Summary } from "./left_in_v3.ts";
 import { CLOCK_SKEW_MARGIN_MS, serveHeartbeatFresh } from "./bucket_freeze.ts";
 import { v3WriterFence } from "../v3_writer_lock.ts";
 import { v3ReplicaCheckOf } from "../litestream/v3_copy.ts";
@@ -824,6 +827,8 @@ export interface PublishedV3State {
   readonly restoreMs: number;
   /** with holdWriter: ends the hold; until then no other member can commit */
   readonly release?: () => Promise<void>;
+  readonly leftInV3?: LeftInV3Summary;
+  readonly leftInV3Unlisted?: string;
 }
 
 /**
@@ -840,6 +845,11 @@ export async function inspectPublishedV3(
     readonly seedId?: string;
     /** take v3's writer lease, fencing every other writer, and keep it */
     readonly holdWriter?: boolean;
+    /** lists what stays in v3 from the restored copy, while it is still open */
+    readonly list?: (
+      store: SqliteCommitStore,
+      location: V3DatastoreConfig,
+    ) => Promise<LeftInV3Summary>;
     readonly now?: () => number;
   } = {},
 ): Promise<PublishedV3State> {
@@ -894,11 +904,32 @@ export async function inspectPublishedV3(
     } finally {
       connection.close();
     }
+    let listed: { leftInV3: LeftInV3Summary } | {
+      leftInV3Unlisted: string;
+    } | undefined;
+    if (options.list !== undefined && liveServes.length === 0) {
+      // a list that fails never stops the read; the revert says why
+      try {
+        listed = {
+          leftInV3: await options.list(
+            v3DatastoreFor(dir, location).commitStore,
+            location,
+          ),
+        };
+      } catch (error) {
+        listed = {
+          leftInV3Unlisted: error instanceof Error
+            ? error.message
+            : String(error),
+        };
+      }
+    }
     const state = {
       restored: true,
       commitsPast,
       liveServes,
       restoreMs: Math.round(performance.now() - started),
+      ...(listed ?? {}),
     };
     if (options.holdWriter !== true || liveServes.length > 0) return state;
     kept = true;

@@ -5918,6 +5918,8 @@ const FORWARDED_FOR_FRESHNESS: ReadonlySet<string> = new Set([
   // so every viewer reads the leader's checkout
   "file.read",
   "file.list",
+  // a follower folds commits from its log; the leader's is whole
+  "datastore.log",
 ]);
 
 Deno.test("READ_REQUEST_TYPES: no request serve treats as a write is called a read", () => {

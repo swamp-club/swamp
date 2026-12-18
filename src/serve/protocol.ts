@@ -27,6 +27,7 @@ import type {
   RepoFileListData,
   RepoFileReadData,
 } from "../domain/apps/repo_file_reader.ts";
+import type { DatastoreLogData } from "../libswamp/datastores/log.ts";
 
 export interface WorkflowRunPayload {
   /** kinds newer than old clients, sent only when listed */
@@ -959,6 +960,11 @@ export interface WorkspaceLogPayload {
 
 export type DatastoreStatusPayload = Record<string, never>;
 
+export interface DatastoreLogPayload {
+  since?: number;
+  limit?: number;
+}
+
 export type ExtensionListPayload = Record<string, never>;
 
 export interface ExtensionSearchPayload {
@@ -1431,6 +1437,7 @@ export type ServerRequest =
   | { type: "datastore.claim"; id: string; payload: DatastoreClaimPayload }
   | { type: "datastore.release"; id: string }
   | { type: "datastore.history.compact"; id: string }
+  | { type: "datastore.log"; id: string; payload?: DatastoreLogPayload }
   | { type: "vault.migrate"; id: string; payload: VaultMigratePayload }
   | { type: "extension.list"; id: string; payload?: ExtensionListPayload }
   | { type: "app.list"; id: string }
@@ -2438,6 +2445,10 @@ export interface DatastoreHistoryCompactResponse {
     };
 }
 
+export interface DatastoreLogResponse {
+  data: DatastoreLogData;
+}
+
 export interface DatastoreSetupExtensionResponse {
   data: Record<string, unknown>;
 }
@@ -3001,6 +3012,7 @@ export type ServerMessage =
     id: string;
     payload: DatastoreHistoryCompactResponse;
   }
+  | { type: "datastore.log"; id: string; payload: DatastoreLogResponse }
   | { type: "vault.migrate"; id: string; payload: VaultMigrateResponse }
   | { type: "extension.list"; id: string; payload: ExtensionListResponse }
   | { type: "app.list"; id: string; payload: AppListResponse }

@@ -24,8 +24,16 @@ import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 
+export interface DatastoreLogRendererOptions {
+  /** the serve read through, without credentials, so a hint pasted reads the same log */
+  server?: string;
+}
+
 class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
+  constructor(private readonly options: DatastoreLogRendererOptions) {}
+
   handlers(): EventHandlers<DatastoreLogEvent> {
+    const server = this.options.server;
     const logger = getSwampLogger(["datastore", "log"]);
     return {
       completed: (e) => {
@@ -44,27 +52,30 @@ class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
           const { cursor, at, subject, effect, ops, namespace } = entry;
           if (entry.principal !== undefined && namespace === "") {
             logger
-              .info`${cursor} at ${at}: ${subject} (${effect}) by ${entry.principal}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} (${effect}) by ${entry.principal}; ops: ${ops}`;
           } else if (entry.principal !== undefined) {
             logger
-              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by ${entry.principal}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by ${entry.principal}; ops: ${ops}`;
           } else if (namespace === "") {
             logger
-              .info`${cursor} at ${at}: ${subject} (${effect}) by a process on ${entry.host}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} (${effect}) by a process on ${entry.host}; ops: ${ops}`;
           } else {
             logger
-              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by a process on ${entry.host}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by a process on ${entry.host}; ops: ${ops}`;
           }
         }
-        if (data.nextCursor !== undefined) {
+        if (data.nextCursor !== undefined && server === undefined) {
           logger
             .info`More commits follow: swamp datastore log --since ${data.nextCursor}`;
-        } else if (
-          data.since === undefined &&
-          data.entries[0].cursor > data.compactedThrough + 1
-        ) {
+        } else if (data.nextCursor !== undefined) {
           logger
-            .info`Older commits are stored: swamp datastore log --since ${data.compactedThrough}`;
+            .info`More commits follow: swamp datastore log --since ${data.nextCursor} --server ${server}`;
+        } else if (data.olderCursor !== undefined && server === undefined) {
+          logger
+            .info`Older commits are stored: swamp datastore log --since ${data.olderCursor}`;
+        } else if (data.olderCursor !== undefined) {
+          logger
+            .info`Older commits are stored: swamp datastore log --since ${data.olderCursor} --server ${server}`;
         }
       },
       error: (e) => {
@@ -89,11 +100,12 @@ class JsonDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
 
 export function createDatastoreLogRenderer(
   mode: OutputMode,
+  options: DatastoreLogRendererOptions = {},
 ): Renderer<DatastoreLogEvent> {
   switch (mode) {
     case "json":
       return new JsonDatastoreLogRenderer();
     case "log":
-      return new LogDatastoreLogRenderer();
+      return new LogDatastoreLogRenderer(options);
   }
 }

@@ -181,7 +181,9 @@ export function commandTargetOf(
   });
 }
 
-function serverWithoutCredentials(server: string): string | undefined {
+export function serverWithoutCredentials(
+  server: string,
+): string | undefined {
   let url: URL;
   try {
     url = new URL(server);
@@ -311,6 +313,7 @@ export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "data.subscribe",
   "data.versions",
   "datastore.namespace.list",
+  "datastore.log",
   "datastore.status",
   "extension.info",
   "extension.list",

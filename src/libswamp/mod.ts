@@ -2149,6 +2149,7 @@ export {
   type DatastoreLogDeps,
   type DatastoreLogEvent,
   type DatastoreLogInput,
+  datastoreLogInputRefusal,
 } from "./datastores/log.ts";
 export {
   datastoreQuarantineAccept,

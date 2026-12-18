@@ -160,7 +160,11 @@ Deno.test({
   sanitizeResources: false,
   fn: async () => {
     await withRepo(undefined, async ({ dir }) => {
-      await assertRejects(() => log(dir, []), UserError, "datastore is v2");
+      await assertRejects(
+        () => log(dir, []),
+        UserError,
+        "swamp datastore migrate-v3",
+      );
     });
   },
 });
@@ -184,7 +188,87 @@ Deno.test({
 });
 
 Deno.test({
-  name: "datastore log: --server is refused before anything is read",
+  name:
+    "datastore log: --token, --token-file and --ca-cert without --server are refused before anything is read",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withRepo({ commits: 1 }, async ({ dir }) => {
+      for (
+        const flags of [
+          ["--token", "secret"],
+          ["--token-file", "/nonexistent/token"],
+          ["--ca-cert", "/nonexistent/ca.pem"],
+        ]
+      ) {
+        await assertRejects(
+          () => log(dir, flags),
+          UserError,
+          "apply only with --server",
+        );
+      }
+    });
+  },
+});
+
+Deno.test("datastoreLogThroughServe: sends the bounds as a datastore.log request, renders the reply, and keeps --server in the hints", async () => {
+  const { datastoreLogThroughServe } = await import("./datastore_log.ts");
+  const sent: unknown[] = [];
+  const printed: string[] = [];
+  const originalLog = console.log;
+  console.log = (...parts: unknown[]) => printed.push(parts.join(" "));
+  try {
+    await datastoreLogThroughServe(
+      { server: "https://user:pw@serve.example", token: "t.secret" },
+      { since: 2, limit: 1 },
+      "json",
+      (_target, request) => {
+        sent.push(request);
+        return Promise.resolve({
+          data: {
+            source: "/srv/repo/.swamp",
+            since: 2,
+            headCursor: 5,
+            compactedThrough: 0,
+            entries: [],
+            nextCursor: 3,
+          },
+        } as never);
+      },
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  assertEquals(sent, [{
+    type: "datastore.log",
+    payload: { since: 2, limit: 1 },
+  }]);
+  assertEquals(JSON.parse(printed.join("\n")).nextCursor, 3);
+});
+
+Deno.test("datastoreLogThroughServe: a limit out of range is refused before serve is asked", async () => {
+  const { datastoreLogThroughServe } = await import("./datastore_log.ts");
+  let asked = false;
+  await assertRejects(
+    () =>
+      datastoreLogThroughServe(
+        { server: "https://serve.example", token: "t.secret" },
+        { limit: 1001 },
+        "json",
+        () => {
+          asked = true;
+          return Promise.reject(new Error("unreachable"));
+        },
+      ),
+    UserError,
+    "--limit must be a whole number from 1 to 1000",
+  );
+  assertEquals(asked, false);
+});
+
+Deno.test({
+  name:
+    "datastore log: --repo-dir with --server is refused, serve lists its own datastore",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -192,7 +276,7 @@ Deno.test({
       await assertRejects(
         () => log(dir, ["--server", "http://127.0.0.1:1"]),
         UserError,
-        "not through serve",
+        "--repo-dir does not apply with --server",
       );
     });
   },

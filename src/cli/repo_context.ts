@@ -839,6 +839,7 @@ export interface RepoValidationContext {
   lockfilePath: string;
   managedConfig?: boolean;
   vaultsDir: string;
+  v3Location?: V3DatastoreConfig;
 }
 
 export interface DatastoreResolutionResult {
@@ -1352,6 +1353,7 @@ export async function requireInitializedRepoReadOnly(
     lockfilePath,
     managedConfig: managedActive,
     vaultsDir,
+    ...(v3 !== undefined ? { v3Location: v3 } : {}),
   };
 }
 

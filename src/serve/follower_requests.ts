@@ -46,6 +46,8 @@ export const FOLLOWER_FORWARDED_REQUESTS: ReadonlySet<string> = new Set([
   "datastore.claim",
   "datastore.release",
   "datastore.history.compact",
+  // a read, sent on because the leader's log is whole; a follower's omits what it folded
+  "datastore.log",
   "datastore.setup.extension",
   "worker.verify",
   "model.evaluate",

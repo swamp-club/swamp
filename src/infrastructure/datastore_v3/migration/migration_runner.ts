@@ -69,11 +69,11 @@ import {
 } from "../v3_datastore_binding.ts";
 import { sha256Hex } from "../../persistence/config_staging.ts";
 import { syncDirectoryStrict } from "../../persistence/sync_directory.ts";
-import { controlPlaneKeysOf, verifyMigration } from "./migration_verify.ts";
 import {
-  type CommitLogEntry,
-  commitLogEntryOf,
-} from "../../../domain/datastore_v3/commit_log_entry.ts";
+  controlPlaneKeysModifiedAfter,
+  verifyMigration,
+} from "./migration_verify.ts";
+import { type LeftInV3Summary, writeLeftInV3 } from "./left_in_v3.ts";
 import type { MigrationMismatch } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
@@ -380,132 +380,6 @@ export interface RevertReport {
   readonly leftInV3Unlisted?: string;
   /** a cut-over that died is undone, and the run can cut over again */
   readonly finishedCutover: boolean;
-}
-
-/** written into the run before a filesystem revert moves anything */
-export const LEFT_IN_V3_FILE = "left-in-v3.json";
-
-const LEFT_IN_V3_SHOWN = 20;
-const LEFT_IN_V3_PAGE = 1000;
-const LEFT_IN_V3_FLUSH_BYTES = 1 << 16;
-
-export interface LeftInV3 {
-  readonly runId: string;
-  readonly targetPath: string;
-  readonly switchCursor: number;
-  readonly headCursor: number;
-  /** commits after the switch already compacted into the base, so not listed */
-  readonly folded: number;
-  /** control plane keys written on v3 after the cut-over, by modification time */
-  readonly controlPlaneKeys: readonly string[];
-  /** the cut-over stopped before recording its time, so no key could be judged */
-  readonly controlPlaneUnchecked?: true;
-  readonly commits: readonly CommitLogEntry[];
-}
-
-export interface LeftInV3Summary {
-  readonly file: string;
-  readonly commits: number;
-  readonly folded: number;
-  readonly controlPlaneKeys: number;
-  readonly controlPlaneUnchecked?: true;
-  readonly firstCommits: readonly CommitLogEntry[];
-  readonly firstControlPlaneKeys: readonly string[];
-}
-
-async function changedControlPlaneKeys(
-  run: MigrationRunRecord,
-): Promise<string[] | undefined> {
-  // the switching time predates the control plane copy, so it cannot judge
-  const switchedAt = run.cutover?.at;
-  if (switchedAt === undefined) return undefined;
-  const keys: string[] = [];
-  for await (
-    const key of controlPlaneKeysOf(
-      run.targetPath,
-      Date.parse(switchedAt),
-      new AbortController().signal,
-    )
-  ) {
-    // v3's own records (leader, leases, writer) never go back to a v2 serve
-    const carried = isCarriedControlKey(key.path.slice("_control/".length));
-    if (key.changedAfterSwitch && carried) keys.push(key.path);
-  }
-  return keys;
-}
-
-/** streamed: a busy v3 can hold many commits after the switch */
-async function writeLeftInV3(
-  repoDir: string,
-  run: MigrationRunRecord,
-  store: SqliteCommitStore,
-  switchCursor: number,
-): Promise<LeftInV3Summary> {
-  const history = await store.history();
-  const folded = Math.max(0, history.compactedThrough - switchCursor);
-  const controlPlane = await changedControlPlaneKeys(run);
-  const head: Omit<LeftInV3, "commits"> = {
-    runId: run.runId,
-    targetPath: run.targetPath,
-    switchCursor,
-    headCursor: history.headCursor,
-    folded,
-    controlPlaneKeys: controlPlane ?? [],
-    ...(controlPlane === undefined
-      ? { controlPlaneUnchecked: true as const }
-      : {}),
-  };
-  const dir = runDirOf(repoDir, run.runId);
-  await Deno.mkdir(dir, { recursive: true });
-  const tmp = join(dir, `${LEFT_IN_V3_FILE}.${crypto.randomUUID()}.tmp`);
-  const file = await Deno.open(tmp, { write: true, createNew: true });
-  const encoder = new TextEncoder();
-  let pending = "";
-  const flush = async () => {
-    const bytes = encoder.encode(pending);
-    pending = "";
-    for (let at = 0; at < bytes.length;) {
-      at += await file.write(bytes.subarray(at));
-    }
-  };
-  const firstCommits: CommitLogEntry[] = [];
-  let commits = 0;
-  try {
-    pending = `${JSON.stringify(head).slice(0, -1)},"commits":[`;
-    for (let after = Math.max(switchCursor, history.compactedThrough);;) {
-      const page = await store.changesSince(after, LEFT_IN_V3_PAGE);
-      for (const change of page) {
-        const entry = commitLogEntryOf(change);
-        pending += `${commits === 0 ? "" : ","}${JSON.stringify(entry)}`;
-        if (firstCommits.length < LEFT_IN_V3_SHOWN) firstCommits.push(entry);
-        commits++;
-        if (pending.length >= LEFT_IN_V3_FLUSH_BYTES) await flush();
-      }
-      if (page.length < LEFT_IN_V3_PAGE) break;
-      after = page[page.length - 1].cursor;
-    }
-    pending += "]}";
-    await flush();
-    await file.sync();
-  } catch (error) {
-    file.close();
-    await Deno.remove(tmp).catch(() => {});
-    throw error;
-  }
-  file.close();
-  await Deno.rename(tmp, join(dir, LEFT_IN_V3_FILE));
-  await syncDirectoryStrict(dir);
-  return {
-    file: join(dir, LEFT_IN_V3_FILE),
-    commits,
-    folded,
-    controlPlaneKeys: head.controlPlaneKeys.length,
-    ...(controlPlane === undefined
-      ? { controlPlaneUnchecked: true as const }
-      : {}),
-    firstCommits,
-    firstControlPlaneKeys: head.controlPlaneKeys.slice(0, LEFT_IN_V3_SHOWN),
-  };
 }
 
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -2045,7 +1919,21 @@ export async function revertMigration(
         // written before anything moves, so a revert that stops part way and
         // runs again still finds the list; a list that fails never blocks it
         try {
-          leftInV3 = await writeLeftInV3(repoDir, run, store, switchCursor);
+          const switchedAt = run.cutover?.at;
+          leftInV3 = await writeLeftInV3({
+            runDir: runDirOf(repoDir, runId),
+            runId,
+            targetPath: run.targetPath,
+            store,
+            switchCursor,
+            controlPlaneKeys: switchedAt === undefined
+              // the switching time predates the control plane copy, so it cannot judge
+              ? undefined
+              : await controlPlaneKeysModifiedAfter(
+                run.targetPath,
+                Date.parse(switchedAt),
+              ),
+          });
         } catch (error) {
           leftInV3Unlisted = error instanceof Error
             ? error.message
