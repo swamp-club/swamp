@@ -785,6 +785,8 @@ export interface BucketRunContext {
   readonly inspectV3ForTesting?: BucketSwitchDeps["inspectV3"];
   /** the build the seed carried; its _control is a revert's control plane baseline */
   readonly stagingDir?: string;
+  /** the cut-over's read found no control plane, so the build carried none */
+  readonly carriedNoControlPlane?: boolean;
 }
 
 function switchDepsOf(
@@ -839,7 +841,7 @@ function switchDepsOf(
                   store,
                   switchCursor: cursor,
                   controlPlaneKeys: await bucketControlPlaneKeys(
-                    context.stagingDir,
+                    context,
                     location,
                   ),
                 }),
@@ -853,15 +855,16 @@ function switchDepsOf(
 
 /** undefined, so reported unchecked, without the seed's build or a bucket store */
 async function bucketControlPlaneKeys(
-  stagingDir: string | undefined,
+  context: BucketRunContext,
   location: V3DatastoreConfig,
 ): Promise<string[] | undefined> {
   const store = v3BucketNamespacedStoreAt(location);
-  if (stagingDir === undefined || store === undefined) return undefined;
+  if (context.stagingDir === undefined || store === undefined) return undefined;
   return await changedBucketControlPlaneKeys(
     store,
-    stagingDir,
+    context.stagingDir,
     location.namespace || V3_BUCKET_SOLO_SEGMENT,
+    context.carriedNoControlPlane === true,
   );
 }
 
@@ -1182,6 +1185,7 @@ export async function revertSwitchedBucketRunFor(
       ? { inspectV3ForTesting: slice.inspectV3ForTesting }
       : {}),
     stagingDir: run.stagingDir,
+    carriedNoControlPlane: run.bucket.readReport?.controlPlaneFiles === 0,
   };
   const outcome = await revertSwitchedBucketRun(
     switchDepsOf(

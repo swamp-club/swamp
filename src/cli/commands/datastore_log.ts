@@ -26,25 +26,27 @@ import {
   DATASTORE_LOG_MAX_LIMIT,
   datastoreLog,
   type DatastoreLogData,
+  type DatastoreLogInput,
+  datastoreLogInputRefusal,
 } from "../../libswamp/datastores/log.ts";
 import { createDatastoreLogRenderer } from "../../presentation/renderers/datastore_log.ts";
 import {
-  type CommandContext,
   createContext,
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
-  formatCommandTarget,
   requestServerResponse,
   resolveServerTokenFromOptions,
+  serverWithoutCredentials,
   withRemoteOptions,
 } from "../remote_run.ts";
 import { v3DatastoreFor } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
 import { v3SharedCommitsDbPath } from "../../infrastructure/datastore_v3/v3_datastore.ts";
 import { resolverEngine } from "../../domain/datastore/datastore_path_resolver.ts";
 import { UserError } from "../../domain/errors.ts";
+import type { OutputMode } from "../../presentation/output/output.ts";
 import type { DatastoreLogResponse } from "../../serve/protocol.ts";
 import { DatastoreLogReplySchema } from "../../serve/reply_schemas.ts";
 
@@ -96,7 +98,12 @@ export const datastoreLogCommand = withRemoteOptions(
   // only the flag: serve's own checkout carries a serverAddress, and a
   // migration reads its log with serve stopped
   if (options.server !== undefined) {
-    await logThroughServe(options, input, cliCtx);
+    if (options.repoDir !== undefined) {
+      throw new UserError(
+        "--repo-dir does not apply with --server: serve lists its own datastore's commit log.",
+      );
+    }
+    await datastoreLogThroughServe(options, input, cliCtx.outputMode);
     return;
   }
   if (
@@ -138,31 +145,24 @@ export const datastoreLogCommand = withRemoteOptions(
   );
 });
 
-async function logThroughServe(
+/** the --server path, with the request a seam so a test needs no serve */
+export async function datastoreLogThroughServe(
   options: AnyOptions,
-  input: { readonly since?: number; readonly limit: number },
-  cliCtx: CommandContext,
+  input: DatastoreLogInput,
+  outputMode: OutputMode,
+  request: typeof requestServerResponse<DatastoreLogResponse> =
+    requestServerResponse,
 ): Promise<void> {
-  if (
-    !Number.isSafeInteger(input.limit) || input.limit < 1 ||
-    input.limit > DATASTORE_LOG_MAX_LIMIT
-  ) {
-    throw new UserError(
-      `--limit must be a whole number from 1 to ${DATASTORE_LOG_MAX_LIMIT}: ${input.limit}`,
-    );
-  }
-  if (input.since !== undefined && input.since < 0) {
-    throw new UserError(
-      `--since must be a cursor, a whole number from 0: ${input.since}`,
-    );
-  }
+  const refusal = datastoreLogInputRefusal(input);
+  if (refusal !== undefined) throw new UserError(refusal.message);
   const server = options.server as string;
   const token = await resolveServerTokenFromOptions(server, options);
-  const response = await requestServerResponse<DatastoreLogResponse>(
+  const response = await request(
     { server, token },
     { type: "datastore.log", payload: input },
     DatastoreLogReplySchema,
   );
+  const display = serverWithoutCredentials(server);
   await consumeStream(
     (async function* () {
       yield {
@@ -170,8 +170,9 @@ async function logThroughServe(
         data: response.data as DatastoreLogData,
       };
     })(),
-    createDatastoreLogRenderer(cliCtx.outputMode, {
-      commandTarget: formatCommandTarget({ server }),
-    }).handlers(),
+    createDatastoreLogRenderer(
+      outputMode,
+      display !== undefined ? { server: display } : {},
+    ).handlers(),
   );
 }

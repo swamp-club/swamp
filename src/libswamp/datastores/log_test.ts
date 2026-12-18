@@ -72,7 +72,9 @@ function deps(head: number, point = 0): DatastoreLogDeps & { calls: string[] } {
     },
     storedCursorRange: () =>
       Promise.resolve(
-        head > point ? { oldest: point + 1, newest: head } : {},
+        head > point
+          ? { oldest: point + 1, newest: head, compactedThrough: point }
+          : { compactedThrough: point },
       ),
   };
 }
@@ -132,7 +134,8 @@ Deno.test("datastoreLog: commits landing while the page is read still leave a ne
         compactedThrough: 0,
         headCursor: head,
       }),
-    storedCursorRange: () => Promise.resolve({ oldest: 1, newest: head }),
+    storedCursorRange: () =>
+      Promise.resolve({ oldest: 1, newest: head, compactedThrough: 0 }),
   };
   const event = await run(d, { since: 3, limit: 2 });
   if (event.kind !== "completed") throw new Error("expected completed");

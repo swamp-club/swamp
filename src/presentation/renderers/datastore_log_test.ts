@@ -147,7 +147,7 @@ Deno.test("datastore log renderer: a read through serve keeps --server in the hi
   });
   try {
     const handlers = createDatastoreLogRenderer("log", {
-      commandTarget: " --server https://serve.example",
+      server: "https://serve.example",
     }).handlers();
     handlers.completed({ kind: "completed", data: DATA });
     handlers.completed({

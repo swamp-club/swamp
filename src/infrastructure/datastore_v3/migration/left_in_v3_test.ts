@@ -146,7 +146,7 @@ Deno.test("changedBucketControlPlaneKeys: finds carried keys rewritten, added an
       "leader/current": "serve-1",
       "leases/2/complete": "x",
     });
-    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_"), [
+    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_", true), [
       "_control/schedule-pauses/gone",
       "_control/schedule-pauses/new",
       "_control/schedule-states/a",
@@ -154,17 +154,22 @@ Deno.test("changedBucketControlPlaneKeys: finds carried keys rewritten, added an
   });
 });
 
-Deno.test("changedBucketControlPlaneKeys: a build that carried no control plane judges every carried key v3 holds as new; without the build, nothing is judged", async () => {
+Deno.test("changedBucketControlPlaneKeys: a build that carried no control plane judges every carried key v3 holds as new; without the build, or with its control plane lost, nothing is judged", async () => {
   await withDir(async (dir) => {
     const v3 = memoryStore({
       "schedule-pauses/a": "paused",
       "leader/current": "serve-1",
     });
-    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_"), [
+    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_", true), [
       "_control/schedule-pauses/a",
     ]);
     assertEquals(
-      await changedBucketControlPlaneKeys(v3, join(dir, "gone"), "_"),
+      await changedBucketControlPlaneKeys(v3, join(dir, "gone"), "_", true),
+      undefined,
+    );
+    // the cut-over read keys, yet the build holds no _control: it was lost
+    assertEquals(
+      await changedBucketControlPlaneKeys(v3, dir, "_", false),
       undefined,
     );
   });
@@ -179,7 +184,7 @@ Deno.test("changedBucketControlPlaneKeys: a staged key listed on v3 but removed 
       list: () => Promise.resolve(["schedule-pauses/racing"]),
       get: () => Promise.resolve(null),
     };
-    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_"), [
+    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_", true), [
       "_control/schedule-pauses/racing",
     ]);
   });
@@ -198,11 +203,12 @@ Deno.test("changedBucketControlPlaneKeys: a failed read waits for the reads in f
         return Promise.reject(new Error("bucket read failed"));
       },
     };
-    const comparison = changedBucketControlPlaneKeys(v3, dir, "_").finally(
-      () => {
-        settled = true;
-      },
-    );
+    const comparison = changedBucketControlPlaneKeys(v3, dir, "_", true)
+      .finally(
+        () => {
+          settled = true;
+        },
+      );
     await brokenAsked.promise;
     // ample turns for a rejection to travel out, were it not held back
     for (let turn = 0; turn < 50; turn++) await Promise.resolve();

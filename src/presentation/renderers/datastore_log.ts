@@ -25,15 +25,15 @@ import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 
 export interface DatastoreLogRendererOptions {
-  /** the read's own flags (--server), so a hint pasted reads the same log */
-  commandTarget?: string;
+  /** the serve read through, without credentials, so a hint pasted reads the same log */
+  server?: string;
 }
 
 class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
   constructor(private readonly options: DatastoreLogRendererOptions) {}
 
   handlers(): EventHandlers<DatastoreLogEvent> {
-    const target = this.options.commandTarget ?? "";
+    const server = this.options.server;
     const logger = getSwampLogger(["datastore", "log"]);
     return {
       completed: (e) => {
@@ -64,12 +64,18 @@ class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
               .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by a process on ${entry.host}; ops: ${ops}`;
           }
         }
-        if (data.nextCursor !== undefined) {
+        if (data.nextCursor !== undefined && server === undefined) {
           logger
-            .info`More commits follow: ${`swamp datastore log --since ${data.nextCursor}${target}`}`;
+            .info`More commits follow: swamp datastore log --since ${data.nextCursor}`;
+        } else if (data.nextCursor !== undefined) {
+          logger
+            .info`More commits follow: swamp datastore log --since ${data.nextCursor} --server ${server}`;
+        } else if (data.olderCursor !== undefined && server === undefined) {
+          logger
+            .info`Older commits are stored: swamp datastore log --since ${data.olderCursor}`;
         } else if (data.olderCursor !== undefined) {
           logger
-            .info`Older commits are stored: ${`swamp datastore log --since ${data.olderCursor}${target}`}`;
+            .info`Older commits are stored: swamp datastore log --since ${data.olderCursor} --server ${server}`;
         }
       },
       error: (e) => {

@@ -606,17 +606,25 @@ Deno.test("SqliteCommitStore.history: the head cursor is the last cursor issued,
 
 Deno.test("SqliteCommitStore.storedCursorRange: spans the stored rows above the compaction point, not the head a truncation leaves behind", async () => {
   await withStore(async (store) => {
-    assertEquals(await store.storedCursorRange(), {});
+    assertEquals(await store.storedCursorRange(), { compactedThrough: 0 });
     for (let seq = 1; seq <= 4; seq++) {
       await store.append(leaseCommit(seq, 1));
     }
     const mark = store.highWaterMark();
     await store.append(leaseCommit(5, 1));
     await store.truncateAfter(mark);
-    assertEquals(await store.storedCursorRange(), { oldest: 1, newest: 4 });
+    assertEquals(await store.storedCursorRange(), {
+      oldest: 1,
+      newest: 4,
+      compactedThrough: 0,
+    });
     assertEquals((await store.history()).headCursor, 5);
     await store.compactHistory(2);
-    assertEquals(await store.storedCursorRange(), { oldest: 3, newest: 4 });
+    assertEquals(await store.storedCursorRange(), {
+      oldest: 3,
+      newest: 4,
+      compactedThrough: 2,
+    });
   });
 });
 

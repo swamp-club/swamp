@@ -56,14 +56,44 @@ export interface DatastoreLogDeps {
     limit: number,
   ) => Promise<readonly CommitChange[]>;
   readonly newestChanges: (limit: number) => Promise<readonly CommitChange[]>;
+  /** read together, so olderCursor never names a point a compaction moved past */
   readonly storedCursorRange: () => Promise<
-    { readonly oldest?: number; readonly newest?: number }
+    {
+      readonly oldest?: number;
+      readonly newest?: number;
+      readonly compactedThrough: number;
+    }
   >;
 }
 
 export interface DatastoreLogInput {
   readonly since?: number;
   readonly limit?: number;
+}
+
+/** the one check of a listing's bounds, for the CLI's local and serve paths alike */
+export function datastoreLogInputRefusal(
+  input: DatastoreLogInput,
+): SwampError | undefined {
+  const limit = input.limit ?? DATASTORE_LOG_DEFAULT_LIMIT;
+  if (
+    !Number.isSafeInteger(limit) || limit < 1 ||
+    limit > DATASTORE_LOG_MAX_LIMIT
+  ) {
+    return {
+      code: "validation_failed",
+      message:
+        `--limit must be a whole number from 1 to ${DATASTORE_LOG_MAX_LIMIT}: ${limit}`,
+    };
+  }
+  const since = input.since;
+  if (since !== undefined && (!Number.isSafeInteger(since) || since < 0)) {
+    return {
+      code: "validation_failed",
+      message: `--since must be a cursor, a whole number from 0: ${since}`,
+    };
+  }
+  return undefined;
 }
 
 export async function* datastoreLog(
@@ -75,33 +105,13 @@ export async function* datastoreLog(
     "swamp.datastore.log",
     {},
     (async function* () {
+      const refusal = datastoreLogInputRefusal(input);
+      if (refusal !== undefined) {
+        yield { kind: "error", error: refusal };
+        return;
+      }
       const limit = input.limit ?? DATASTORE_LOG_DEFAULT_LIMIT;
-      if (
-        !Number.isSafeInteger(limit) || limit < 1 ||
-        limit > DATASTORE_LOG_MAX_LIMIT
-      ) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message:
-              `--limit must be a whole number from 1 to ${DATASTORE_LOG_MAX_LIMIT}: ${limit}`,
-          },
-        };
-        return;
-      }
       const since = input.since;
-      if (since !== undefined && (!Number.isSafeInteger(since) || since < 0)) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message:
-              `--since must be a cursor, a whole number from 0: ${since}`,
-          },
-        };
-        return;
-      }
       let changes: readonly CommitChange[];
       try {
         changes = since === undefined
@@ -141,7 +151,7 @@ export async function* datastoreLog(
             : {}),
           ...(since === undefined && first !== undefined &&
               stored.oldest !== undefined && stored.oldest < first
-            ? { olderCursor: history.compactedThrough }
+            ? { olderCursor: stored.compactedThrough }
             : {}),
         },
       };

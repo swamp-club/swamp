@@ -181,7 +181,9 @@ export function commandTargetOf(
   });
 }
 
-function serverWithoutCredentials(server: string): string | undefined {
+export function serverWithoutCredentials(
+  server: string,
+): string | undefined {
   let url: URL;
   try {
     url = new URL(server);

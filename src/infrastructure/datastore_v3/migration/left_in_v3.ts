@@ -152,6 +152,8 @@ export async function changedBucketControlPlaneKeys(
   /** the run's build; its _control holds what the seed carried, if anything */
   stagingDir: string,
   segment: string,
+  /** the cut-over read no control plane, so a build without _control is no loss */
+  carriedNone: boolean,
 ): Promise<string[] | undefined> {
   try {
     await Deno.stat(stagingDir);
@@ -171,8 +173,9 @@ export async function changedBucketControlPlaneKeys(
       staged.set(key, join(stagedRoot, ...key.split("/")));
     }
   } catch (error) {
-    // a build with no control plane carried none: every key v3 holds is new
     if (!(error instanceof Deno.errors.NotFound)) throw error;
+    // gone though the cut-over carried keys: there is nothing to judge by
+    if (!carriedNone) return undefined;
   }
   const changed = new Set<string>();
   const live = (await v3.list("")).filter(isCarriedControlKey);
