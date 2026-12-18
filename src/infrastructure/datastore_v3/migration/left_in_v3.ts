@@ -26,6 +26,7 @@ import type { WritableDatastoreControlPlaneStore } from "../../../domain/datasto
 import { isCarriedControlKey } from "../../../domain/datastore/control_plane_carry.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
 import { syncDirectoryStrict } from "../../persistence/sync_directory.ts";
+import { V3_BUCKET_NAMESPACED_PREFIX } from "../v3_datastore_binding.ts";
 import type { SqliteCommitStore } from "../sqlite_commit_store.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "migrate"]);
@@ -148,16 +149,31 @@ export async function writeLeftInV3(input: {
  */
 export async function changedBucketControlPlaneKeys(
   v3: Pick<WritableDatastoreControlPlaneStore, "list" | "get">,
-  stagedRoot: string,
+  /** the run's build; its _control holds what the seed carried, if anything */
+  stagingDir: string,
+  /** the namespace segment the v3 store reads its keys under */
+  segment: string,
 ): Promise<string[] | undefined> {
+  try {
+    await Deno.stat(stagingDir);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
+  const stagedRoot = join(
+    stagingDir,
+    "_control",
+    V3_BUCKET_NAMESPACED_PREFIX,
+    segment,
+  );
   const staged = new Map<string, string>();
   try {
     for await (const key of stagedKeys(stagedRoot, stagedRoot)) {
       staged.set(key, join(stagedRoot, ...key.split("/")));
     }
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return undefined;
-    throw error;
+    // a build with no control plane carried none: every key v3 holds is new
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
   const changed = new Set<string>();
   const live = (await v3.list("")).filter(isCarriedControlKey);

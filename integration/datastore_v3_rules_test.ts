@@ -1323,7 +1323,7 @@ const PINNED_BUCKET_NAMESPACED_STORE_USERS: readonly string[] = [
   "src/infrastructure/datastore_v3/migration/migration_runner.ts",
   "src/infrastructure/datastore_v3/migration/migration_verify.ts",
   // a bucket revert reads the seed's staged copy of that same path as its baseline
-  "src/infrastructure/datastore_v3/migration/bucket_switch.ts",
+  "src/infrastructure/datastore_v3/migration/left_in_v3.ts",
 ];
 
 Deno.test("datastore v3: a bucket datastore's namespaced records live only under ns/", async () => {

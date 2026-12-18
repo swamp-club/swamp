@@ -134,8 +134,7 @@ async function stage(root: string, files: Record<string, string>) {
 
 Deno.test("changedBucketControlPlaneKeys: finds carried keys rewritten, added and removed on v3 against the staged copy, and leaves v3's own records out", async () => {
   await withDir(async (dir) => {
-    const staged = join(dir, "_control", "ns", "_");
-    await stage(staged, {
+    await stage(join(dir, "_control", "ns", "_"), {
       "schedules/a": "same",
       "schedule-states/a": "before",
       "schedule-pauses/gone": "paused",
@@ -147,7 +146,7 @@ Deno.test("changedBucketControlPlaneKeys: finds carried keys rewritten, added an
       "leader/current": "serve-1",
       "leases/2/complete": "x",
     });
-    assertEquals(await changedBucketControlPlaneKeys(v3, staged), [
+    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_"), [
       "_control/schedule-pauses/gone",
       "_control/schedule-pauses/new",
       "_control/schedule-states/a",
@@ -155,13 +154,17 @@ Deno.test("changedBucketControlPlaneKeys: finds carried keys rewritten, added an
   });
 });
 
-Deno.test("changedBucketControlPlaneKeys: without the staged copy, nothing is judged", async () => {
+Deno.test("changedBucketControlPlaneKeys: a build that carried no control plane judges every carried key v3 holds as new; without the build, nothing is judged", async () => {
   await withDir(async (dir) => {
+    const v3 = memoryStore({
+      "schedule-pauses/a": "paused",
+      "leader/current": "serve-1",
+    });
+    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_"), [
+      "_control/schedule-pauses/a",
+    ]);
     assertEquals(
-      await changedBucketControlPlaneKeys(
-        memoryStore({ "schedules/a": "x" }),
-        join(dir, "missing"),
-      ),
+      await changedBucketControlPlaneKeys(v3, join(dir, "gone"), "_"),
       undefined,
     );
   });

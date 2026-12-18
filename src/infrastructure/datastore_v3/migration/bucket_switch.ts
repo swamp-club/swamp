@@ -26,7 +26,6 @@ import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.t
 import { replicaRootOf } from "../litestream/replica_setting.ts";
 import {
   assertV3BucketHost,
-  V3_BUCKET_NAMESPACED_PREFIX,
   V3_BUCKET_SOLO_SEGMENT,
   v3BridgedReplicaRoot,
   v3BucketLocalRoot,
@@ -843,7 +842,8 @@ function switchDepsOf(
                     ? undefined
                     : await changedBucketControlPlaneKeys(
                       v3BucketNamespacedStoreAt(location)!,
-                      stagedControlRoot(context.stagingDir, location),
+                      context.stagingDir,
+                      location.namespace || V3_BUCKET_SOLO_SEGMENT,
                     ),
                 }),
             }
@@ -852,19 +852,6 @@ function switchDepsOf(
     say: context.say,
     refuseOtherProcesses: context.refuseOtherProcesses,
   };
-}
-
-/** the staged keys as the v3 bucket's namespaced store keys them */
-function stagedControlRoot(
-  stagingDir: string,
-  location: V3DatastoreConfig,
-): string {
-  return join(
-    stagingDir,
-    "_control",
-    V3_BUCKET_NAMESPACED_PREFIX,
-    location.namespace || V3_BUCKET_SOLO_SEGMENT,
-  );
 }
 
 /** the checkout's local copy of the v3 prefix, if one was made, goes into the run */
