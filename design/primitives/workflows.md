@@ -995,7 +995,8 @@ transports all go through `deliverAnswerAndContinue`
 continuation. A service's signal carries its lifecycle chain on the receipt,
 which no reply, step output or run view shows. The method steps a run executes
 after a wake carry the chain of the signal that settled its latest wait, and a
-person's signal clears it (see [signals](../enablers/signals.md)).
+person's signal clears it. A wake inside a nested child counts as the parent's
+once the nested step settles (see [signals](../enablers/signals.md)).
 
 **The wait is state on the step, and its outcome is a record of its own.**
 `WorkflowRun` stays the aggregate root and the run record stays the only source

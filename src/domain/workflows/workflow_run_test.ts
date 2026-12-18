@@ -5114,3 +5114,97 @@ Deno.test("WorkflowRun.wokenChain: a stored chain out of these limits reads as n
     undefined,
   );
 });
+
+function settleNested(
+  run: WorkflowRun,
+  stepName: string,
+  chain?: { id: string; depth: number },
+): void {
+  const step = run.getJob("main")!.getStep(stepName)!;
+  step.start();
+  step.recordNestedWake(chain ? { chain } : {});
+  step.succeed();
+}
+
+Deno.test("WorkflowRun.latestWake: a nested child's wake recorded on a settled step counts, through the stored form", () => {
+  const lifecycle = twoWaitRun();
+  settleNested(lifecycle, "first", CHAIN);
+  assertEquals(lifecycle.latestWake(), { chain: CHAIN });
+  assertEquals(WorkflowRun.fromData(lifecycle.toData()).wokenChain(), {
+    chain: CHAIN,
+  });
+
+  const person = twoWaitRun();
+  person.recordInheritedChain({ chain: CHAIN });
+  settleNested(person, "first");
+  assertEquals(WorkflowRun.fromData(person.toData()).wokenChain(), {});
+
+  const unsettled = twoWaitRun();
+  unsettled.getJob("main")!.getStep("first")!.recordNestedWake({
+    chain: CHAIN,
+  });
+  assertEquals(unsettled.latestWake(), undefined);
+});
+
+Deno.test("WorkflowRun.latestWake: a nested wake and the run's own wait, whichever step settled last decides, the later step on a tie", () => {
+  const run = twoWaitRun();
+  settleNested(run, "first", CHAIN);
+  wake(run, "second");
+  const at = (first: string, second: string) =>
+    completedAt(run, {
+      first: `2026-01-01T00:00:${first}.000Z`,
+      second: `2026-01-01T00:00:${second}.000Z`,
+    }).wokenChain();
+  assertEquals(at("20", "10"), { chain: CHAIN });
+  assertEquals(at("20", "30"), {});
+  assertEquals(at("20", "20"), {});
+
+  const nestedLast = twoWaitRun();
+  wake(nestedLast, "first");
+  settleNested(nestedLast, "second", CHAIN);
+  assertEquals(
+    completedAt(nestedLast, {
+      first: "2026-01-01T00:00:20.000Z",
+      second: "2026-01-01T00:00:20.000Z",
+    }).wokenChain(),
+    { chain: CHAIN },
+  );
+});
+
+Deno.test("WorkflowRun.latestWake: never the chain the run inherited from its parent", () => {
+  const run = twoWaitRun();
+  run.recordInheritedChain({ chain: CHAIN });
+  assertEquals(run.latestWake(), undefined);
+  assertEquals(run.wokenChain(), { chain: CHAIN });
+});
+
+Deno.test("StepRun.resetToPending: a retried nested step forgets its child's wake", () => {
+  const run = twoWaitRun();
+  settleNested(run, "first", CHAIN);
+  const step = run.getJob("main")!.getStep("first")!;
+  step.resetToPending();
+  assertEquals(step.nestedWake, undefined);
+  assertEquals(run.latestWake(), undefined);
+});
+
+Deno.test("StepRun.fromData: a malformed nested wake reads as none, and its chain out of these limits as cleared", () => {
+  const run = twoWaitRun();
+  run.recordInheritedChain({ chain: CHAIN });
+  settleNested(run, "first", CHAIN);
+  const data = run.toData() as unknown as Record<string, unknown>;
+  const step = (data.jobs as { steps: Record<string, unknown>[] }[])[0]
+    .steps[0];
+
+  step.nestedWake = { chain: { id: "c", depth: 0 } };
+  const outOfLimits = WorkflowRun.fromData(
+    data as unknown as ReturnType<WorkflowRun["toData"]>,
+  );
+  assertEquals(outOfLimits.wokenChain(), {});
+
+  step.nestedWake = "not-an-object";
+  const malformed = WorkflowRun.fromData(
+    data as unknown as ReturnType<WorkflowRun["toData"]>,
+  );
+  assertEquals(malformed.latestWake(), undefined);
+  assertEquals(malformed.wokenChain(), { chain: CHAIN });
+});

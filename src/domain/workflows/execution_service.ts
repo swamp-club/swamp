@@ -8328,6 +8328,7 @@ export class WorkflowExecutionService {
       run.suspend(expressionContext?.inputs);
       return undefined;
     }
+    recordChildWake(stepRun, child);
 
     if (child.status === "succeeded") {
       const outputs = await this.createStepOutputResolver().resolveChildOutputs(
@@ -8973,6 +8974,9 @@ export class WorkflowExecutionService {
       return undefined;
     }
 
+    if (childRun && stepRun.status === "running") {
+      recordChildWake(stepRun, childRun);
+    }
     if (
       !childRun || childRun.status === "failed" ||
       childRun.status === "cancelled"
@@ -10438,6 +10442,12 @@ function refuseStart(entry: PendingStart): void {
   refused.catch(() => {});
   entry.resolve?.(refused);
   entry.resolve = undefined;
+}
+
+/** the wake a finished child took moves its parent too, whatever the child's outcome */
+function recordChildWake(stepRun: StepRun, child: WorkflowRun): void {
+  const wake = child.latestWake();
+  if (wake !== undefined) stepRun.recordNestedWake(wake);
 }
 
 /** the chain the nested step itself carries: the run's latest wake, else its trigger's */

@@ -195,6 +195,9 @@ export const StepRunSchema = z.object({
   // kept as read and validated in the domain (see parseStoredWait), as
   // nestedRun is
   wait: z.unknown().optional(),
+  // the latest wake the nested child took, which the parent's later steps carry
+  nestedWake: z.object({ chain: StoredSignalChainSchema }).optional()
+    .catch(undefined),
 });
 
 export type StepRunData = z.infer<typeof StepRunSchema>;
@@ -473,6 +476,7 @@ export class StepRun {
     private _approvalTimeout: number | undefined = undefined,
     private _stoppedByAbort: boolean = false,
     private _errorCode: string | undefined = undefined,
+    private _nestedWake: WokenChain | undefined = undefined,
   ) {}
 
   static pending(
@@ -520,6 +524,7 @@ export class StepRun {
       validated.approvalTimeout,
       validated.stoppedByAbort ?? false,
       validated.errorCode,
+      validated.nestedWake && copyWokenChain(validated.nestedWake),
     );
   }
 
@@ -664,6 +669,7 @@ export class StepRun {
     this._nestedRun = undefined;
     this._detachedNestedRun = false;
     this._wait = undefined;
+    this._nestedWake = undefined;
   }
 
   /** a start that could not be committed never ran: the step is pending */
@@ -856,6 +862,14 @@ export class StepRun {
     }
   }
 
+  get nestedWake(): WokenChain | undefined {
+    return this._nestedWake && copyWokenChain(this._nestedWake);
+  }
+
+  recordNestedWake(woken: WokenChain): void {
+    this._nestedWake = copyWokenChain(woken);
+  }
+
   toData(): StepRunData {
     const data: StepRunData = {
       stepName: this.stepName,
@@ -907,6 +921,9 @@ export class StepRun {
     }
     if (this._detachedNestedRun) {
       data.detachedNestedRun = true;
+    }
+    if (this._nestedWake !== undefined) {
+      data.nestedWake = copyWokenChain(this._nestedWake);
     }
     if (this._wait !== undefined) {
       data.wait = persistedWait(this._wait);
@@ -2652,31 +2669,38 @@ export class WorkflowRun implements TriggerEvaluationContext {
   }
 
   /**
-   * the chain of the signal that settled the latest wait, absent for a
-   * person's; with no wake, a nested run's inherited chain, else undefined
+   * the latest wake this run took, its own or a nested child's, by when the
+   * step that took it settled; never the chain the run inherited
    */
-  wokenChain(): WokenChain | undefined {
+  latestWake(): WokenChain | undefined {
     let latest: { at: number; chain?: SignalChain } | undefined;
+    const consider = (at: number, chain: SignalChain | undefined) => {
+      if (latest === undefined || at >= latest.at) {
+        latest = { at, ...(chain ? { chain: { ...chain } } : {}) };
+      }
+    };
     for (const job of this._jobs) {
       for (const step of job.steps) {
-        const receipt = step.signalWait?.receipt;
         // a held signal's receivedAt is when it was held, not when it woke
         const at = step.completedAt?.getTime();
-        if (!receipt || step.status !== "succeeded" || at === undefined) {
-          continue;
-        }
-        if (latest === undefined || at >= latest.at) {
-          latest = {
-            at,
-            ...(receipt.chain ? { chain: { ...receipt.chain } } : {}),
-          };
-        }
+        if (at === undefined) continue;
+        const nested = step.nestedWake;
+        if (nested) consider(at, nested.chain);
+        const receipt = step.signalWait?.receipt;
+        if (receipt && step.status === "succeeded") consider(at, receipt.chain);
       }
     }
-    if (latest === undefined) {
-      return this._inheritedChain && copyWokenChain(this._inheritedChain);
-    }
+    if (latest === undefined) return undefined;
     return latest.chain ? { chain: latest.chain } : {};
+  }
+
+  /**
+   * the chain of the latest wake, absent for a person's; with no wake, a
+   * nested run's inherited chain, else undefined
+   */
+  wokenChain(): WokenChain | undefined {
+    return this.latestWake() ??
+      (this._inheritedChain && copyWokenChain(this._inheritedChain));
   }
 
   findSignalWaits(): SignalWaitRef[] {

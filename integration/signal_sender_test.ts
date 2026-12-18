@@ -629,3 +629,284 @@ Deno.test({
       assertEquals(await recordedChain(repo), CHAIN);
     }),
 });
+
+function waitingChild(
+  steps: { method?: string; acceptEarly?: number } = {},
+): Workflow {
+  return Workflow.create({
+    name: `child-${crypto.randomUUID().slice(0, 8)}`,
+    jobs: [Job.create({
+      name: "main",
+      steps: [
+        Step.create({
+          name: "wait-approved",
+          task: StepTask.waitForSignal(
+            3600,
+            SCHEMA,
+            "approved",
+            steps.acceptEarly,
+          ),
+        }),
+        ...(steps.method
+          ? [Step.create({
+            name: `run-${steps.method}`,
+            task: StepTask.model("signalled", steps.method),
+            dependsOn: [{
+              step: "wait-approved",
+              condition: TriggerCondition.succeeded(),
+            }],
+          })]
+          : []),
+      ],
+    })],
+  });
+}
+
+/**
+ * a parent that runs its stages in order: the nested child, a wait of its own
+ * by key, and the method whose transition is recorded
+ */
+function parentInOrder(
+  childName: string,
+  stages: string[],
+  allowFailure = false,
+): Workflow {
+  const steps: Step[] = [];
+  for (const stage of stages) {
+    const previous = steps.at(-1)?.name;
+    const after = previous
+      ? {
+        dependsOn: [{
+          step: previous,
+          condition: previous === "call-child" && allowFailure
+            ? TriggerCondition.completed()
+            : TriggerCondition.succeeded(),
+        }],
+      }
+      : {};
+    if (stage === "child") {
+      steps.push(Step.create({
+        name: "call-child",
+        task: StepTask.workflow(childName),
+        allowFailure,
+        ...after,
+      }));
+    } else if (stage === "activate") {
+      steps.push(Step.create({
+        name: "run-activate",
+        task: StepTask.model("signalled", "activate"),
+        ...after,
+      }));
+    } else {
+      steps.push(Step.create({
+        name: `wait-${stage}`,
+        task: StepTask.waitForSignal(3600, SCHEMA, stage),
+        ...after,
+      }));
+    }
+  }
+  return Workflow.create({
+    name: `parent-${crypto.randomUUID().slice(0, 8)}`,
+    jobs: [Job.create({ name: "main", steps })],
+  });
+}
+
+async function personSends(
+  serve: Serve,
+  workflow: Workflow,
+  key: string,
+): Promise<string> {
+  const requestId = crypto.randomUUID();
+  const result = await deliverAnswerAndContinue(
+    serve.ctx,
+    PERSON,
+    { requestId, workflow: workflow.name, key, payload: { verdict: "ship" } },
+    { principal: PERSON.principal },
+    {
+      answer: (each) =>
+        emitSignalResponseAudit(
+          serve.ctx,
+          PERSON,
+          requestId,
+          workflow.name,
+          each,
+        ),
+    },
+  );
+  return result.status;
+}
+
+const TRIGGER_STARTED = {
+  initiatedBy: "service:lifecycle-trigger",
+  runtimeTags: {
+    [TRIGGER_CHAIN_TAG]: CHAIN.id,
+    [TRIGGER_DEPTH_TAG]: String(CHAIN.depth),
+  },
+};
+
+Deno.test({
+  name:
+    "signal sender: the parent's steps after a nested child a lifecycle signal woke carry its chain once the parent resumes",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = waitingChild();
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentInOrder(child.name, ["child", "activate"]);
+      const parentRunId = await startRun(repo, parent);
+      assertEquals(await runStatus(repo, parent, parentRunId), "suspended");
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+
+      assertEquals(await send(serve, child, "approved"), {
+        outcome: "accepted",
+      });
+
+      await finished(repo, serve, parent, parentRunId);
+      assertEquals(await recordedChain(repo), CHAIN);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: the parent's steps after a nested child that took a held lifecycle signal without suspending carry its chain",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = waitingChild({ acceptEarly: 600 });
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentInOrder(child.name, ["child", "activate"]);
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+      assertEquals(await send(serve, child, "approved"), { outcome: "held" });
+
+      const parentRunId = await startRun(repo, parent);
+      assertEquals(await runStatus(repo, parent, parentRunId), "succeeded");
+      assertEquals(await recordedChain(repo), CHAIN);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a person's signal a nested child takes clears the chain of a parent the trigger service started",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = waitingChild({ acceptEarly: 600 });
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentInOrder(child.name, ["child", "activate"]);
+      const serve = serveOf(repo, [SIGNAL_GRANT, PERSON_GRANT]);
+      assertEquals(await personSends(serve, child, "approved"), "accepted");
+
+      const parentRunId = await startRun(repo, parent, TRIGGER_STARTED);
+      assertEquals(await runStatus(repo, parent, parentRunId), "succeeded");
+      assertEquals(await recordedChain(repo), undefined);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a woken child that then fails still passes its chain to a parent that allows the failure",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      // deactivate from draft is refused, so the child fails after its wake
+      const child = waitingChild({ method: "deactivate" });
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentInOrder(child.name, ["child", "activate"], true);
+      const parentRunId = await startRun(repo, parent);
+      assertEquals(await runStatus(repo, parent, parentRunId), "suspended");
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+
+      assertEquals(await send(serve, child, "approved"), {
+        outcome: "accepted",
+      });
+
+      await finished(repo, serve, parent, parentRunId);
+      assertEquals(await recordedChain(repo), CHAIN);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a person's signal the parent takes after its child's lifecycle wake clears the chain",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = waitingChild();
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentInOrder(child.name, ["child", "own", "activate"]);
+      const parentRunId = await startRun(repo, parent);
+      const serve = serveOf(repo, [SIGNAL_GRANT, PERSON_GRANT]);
+
+      assertEquals(await send(serve, child, "approved"), {
+        outcome: "accepted",
+      });
+      await waitFor(
+        async () =>
+          (await repo.ctx.repoContext.workflowRunRepo.findById(
+            createWorkflowId(parent.id),
+            createWorkflowRunId(parentRunId),
+          ))?.getJob("main")?.getStep("wait-own")?.isSignalWait === true,
+        "the parent waits on its own signal",
+      );
+      await serve.registry.get(parentRunId)?.completion;
+
+      assertEquals(await personSends(serve, parent, "own"), "delivered");
+      await finished(repo, serve, parent, parentRunId);
+      assertEquals(await recordedChain(repo), undefined);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a lifecycle wake of the child after a person's signal to the parent carries the child's chain",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = waitingChild();
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentInOrder(child.name, ["own", "child", "activate"]);
+      const parentRunId = await startRun(repo, parent);
+      const serve = serveOf(repo, [SIGNAL_GRANT, PERSON_GRANT]);
+
+      assertEquals(await personSends(serve, parent, "own"), "delivered");
+      await waitFor(
+        async () =>
+          (await repo.ctx.repoContext.workflowRunRepo.findById(
+            createWorkflowId(parent.id),
+            createWorkflowRunId(parentRunId),
+          ))?.getJob("main")?.getStep("call-child")?.isNestedWait === true,
+        "the parent waits on its child",
+      );
+      await serve.registry.get(parentRunId)?.completion;
+
+      assertEquals(await send(serve, child, "approved"), {
+        outcome: "accepted",
+      });
+      await finished(repo, serve, parent, parentRunId);
+      assertEquals(await recordedChain(repo), CHAIN);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a lifecycle signal that wakes a grandchild carries its chain to the top parent's later steps",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const grandchild = waitingChild();
+      await repo.ctx.repoContext.workflowRepo.save(grandchild);
+      const middle = parentOf(grandchild.name);
+      await repo.ctx.repoContext.workflowRepo.save(middle);
+      const top = parentInOrder(middle.name, ["child", "activate"]);
+      const topRunId = await startRun(repo, top);
+      assertEquals(await runStatus(repo, top, topRunId), "suspended");
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+
+      assertEquals(await send(serve, grandchild, "approved"), {
+        outcome: "accepted",
+      });
+
+      await finished(repo, serve, top, topRunId);
+      assertEquals(await recordedChain(repo), CHAIN);
+    }),
+});
