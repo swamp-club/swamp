@@ -34,8 +34,7 @@ const IMPORT_PATTERN =
 // skipped only where nothing could be followed.
 const MIGHT_IMPORT = /(?:import|export)\b[\s\S]*?\bfrom\s*["']\.\.?\//;
 
-// Keyed by extension and content, which fix the parse, so an entry never goes
-// stale; the budget bounds the source held, as the warm scan resolves per entry.
+// The budget bounds the source held across the warm scan's per-entry resolves.
 const MAX_MEMO_CHARS = 16 * 1024 * 1024;
 const importSitesMemo = new Map<
   string,
@@ -76,11 +75,8 @@ function followsFrom(content: string, quote: number): boolean {
     !/[\w$]/.test(content[i - 5] ?? "");
 }
 
-/**
- * relative specifiers `content` imports with `import ... from` or
- * `export ... from`, read from its syntax tree; only a module that does not
- * parse is read as text, where a string, template or comment can pass for one
- */
+// Only a module that does not parse is read as text, where a string, template or
+// comment can pass for an import.
 function relativeImportsIn(content: string, path: string): string[] {
   if (!MIGHT_IMPORT.test(content)) return [];
   const sites = importSitesOf(content, path);

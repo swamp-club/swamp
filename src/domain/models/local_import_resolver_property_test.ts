@@ -80,6 +80,10 @@ Deno.test("resolveLocalImports: follows exactly the real relative imports, where
       { numRuns: 100 },
     );
   } finally {
-    await Deno.remove(dir, { recursive: true }).catch(() => {});
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
   }
 });
