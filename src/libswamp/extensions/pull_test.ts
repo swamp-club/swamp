@@ -5247,6 +5247,7 @@ Deno.test(
       assertStringIncludes(error.message, "swamp extension list");
       const fresh = await LockfileRepository.create(lockfile.lockfilePath);
       assertEquals(fresh.getEntry(middle), null);
+      assertEquals(fresh.getEntry(parent)?.version, SKILL_VERSION);
     });
   },
 );
@@ -5275,6 +5276,36 @@ Deno.test(
       );
       assertEquals(asked, 0);
       assertEquals(lockfile.getEntry(name)?.version, SKILL_VERSION);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: under a trusted policy, a registry that cannot be reached is reported as itself",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive({
+          name,
+          skills: { s: { "SKILL.md": "s" } },
+        }),
+      };
+      const downloads: string[] = [];
+      await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            {
+              ...policyContext(repoDir, lockfile, archives, {}, downloads),
+              getVersionDependencies: () =>
+                Promise.reject(new UserError("registry unreachable")),
+            },
+          ),
+        UserError,
+        "registry unreachable",
+      );
+      assertEquals(downloads, []);
     });
   },
 );

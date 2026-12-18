@@ -2339,9 +2339,11 @@ install. `swamp repo init` does not write the key.
 
 There is no bypass flag. The refusal names each package, its collective and the
 package that requires it, and the fix (`swamp extension trust add <collective>`),
-so the decision is recorded in `.swamp.yaml` where review sees it. `--json`
-output carries `refused: [{ name, version, collective, requiredBy, reason }]`
-and `extension trust list` shows the active mode.
+so the decision is recorded in `.swamp.yaml` where review sees it. A refused
+pull or update's `--json` error carries
+`refused: [{ name, version, collective, requiredBy, reason }]`; `extension
+install` reports the message on the failed entry. `extension trust list` shows
+the active mode.
 
 The policy proves who published every package in the tree, by collective. It
 does not review code, and the registry's repository verification is not part of

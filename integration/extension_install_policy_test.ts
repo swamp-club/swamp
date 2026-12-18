@@ -17,11 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * the real install-context factories read extensionInstallPolicy from
- * .swamp.yaml and refuse against a fake registry before any archive is fetched
- */
-
 import {
   assert,
   assertEquals,
@@ -210,6 +205,7 @@ Deno.test("extension install: a lockfile entry with an untrusted dependency fail
         String(entry.error),
         "swamp extension trust add acme",
       );
+      assert(!String(entry.error).startsWith("ExtensionInstallRefusedError"));
     });
     assertEquals(downloads, []);
   });

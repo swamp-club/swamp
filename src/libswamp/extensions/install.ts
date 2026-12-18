@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import { dirname, join } from "@std/path";
 import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
@@ -301,7 +302,9 @@ export async function* extensionInstall(
             name,
             version,
             status: "failed",
-            error: String(error),
+            error: error instanceof ExtensionInstallRefusedError
+              ? error.message
+              : String(error),
           });
           failed++;
         }

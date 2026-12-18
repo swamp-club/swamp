@@ -2152,7 +2152,6 @@ export async function applyInstall(
   const oldEntry = ctx.lockfileRepository.getEntry(ref.name);
   const oldFiles = oldEntry?.files ?? [];
 
-  // checked before the swap: once the entry lands, a failure rolls forward
   if (ctx.installPolicy) {
     const refused = evaluateInstallTree(ctx.installPolicy, [
       { name: ref.name, version, requiredBy: ctx.parentName ?? null },
@@ -2166,6 +2165,7 @@ export async function applyInstall(
       throw new ExtensionInstallRefusedError(refused, ctx.depth > 0);
     }
   }
+  // checked before the swap: once the entry lands, a failure rolls forward
   if (ctx.refuseUnlockedInstalls) {
     // the update chose its targets before this lock; a removal since then wins
     if (ctx.depth === 0 && oldEntry === null) {
@@ -3343,17 +3343,11 @@ export async function createInstallContext(
   };
 }
 
-/** null for any answer that does not list the version's dependencies */
+/** null when an answer arrived without a list; a failed request throws, so it is reported as itself */
 export function versionDependencies(
   client: Pick<ExtensionApiClient, "getVersion">,
   apiKey: string | undefined,
 ): (name: string, version: string) => Promise<string[] | null> {
-  return async (name, version) => {
-    try {
-      return (await client.getVersion(name, version, apiKey))?.dependencies ??
-        null;
-    } catch {
-      return null;
-    }
-  };
+  return async (name, version) =>
+    (await client.getVersion(name, version, apiKey))?.dependencies ?? null;
 }
