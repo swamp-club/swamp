@@ -29,6 +29,8 @@ export type HostRecordView =
     readonly state: HostState;
     readonly live: boolean;
     readonly uptimeMs: number | null;
+    /** null when the root sent none */
+    readonly capabilities: readonly string[] | null;
   }
   | { readonly kind: "absent" }
   | { readonly kind: "unreadable" };
@@ -47,6 +49,9 @@ const STATES: readonly HostState[] = [
 // longer than any address or version a host writes
 const MAX_ADDRESS_LENGTH = 2048;
 const MAX_VERSION_LENGTH = 128;
+// the root filters by this rule too; the page does not rely on it
+const CAPABILITY_TOKEN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_CAPABILITIES = 16;
 
 function text(value: unknown, max: number): string | undefined {
   return typeof value === "string" && value.trim() !== "" &&
@@ -60,6 +65,13 @@ function oneOf<T extends string>(
   allowed: readonly T[],
 ): T | undefined {
   return allowed.find((entry) => entry === value);
+}
+
+function capabilitiesFrom(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.filter((name): name is string =>
+    typeof name === "string" && CAPABILITY_TOKEN.test(name)
+  ).slice(0, MAX_CAPABILITIES);
 }
 
 /** null for a malformed or unknown reply */
@@ -92,6 +104,8 @@ export function hostRecordFrom(reply: unknown): HostRecordView | null {
     state,
     live: record.live,
     uptimeMs: uptimeMs as number | null,
+    // a bad list hides only itself, not the record
+    capabilities: capabilitiesFrom(record.capabilities),
   };
 }
 

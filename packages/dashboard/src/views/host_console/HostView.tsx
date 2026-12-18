@@ -20,6 +20,7 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
 import { type ReactNode, useCallback, useEffect, useState } from "react";
+import type { AuthMode } from "../../client/connection.ts";
 import {
   hostRecordOfPayload,
   type HostRecordView,
@@ -30,9 +31,12 @@ import {
   instanceStartedAt,
   type ServerVersion,
 } from "../../client/server_version.ts";
-import { useDocumentVisible } from "../../client/run_activity.ts";
+import {
+  useDocumentVisible,
+  visibleIntervalMs,
+} from "../../client/run_activity.ts";
 import { useHealthStream } from "../../client/useHealthStream.ts";
-import { formatShortDateTime } from "../../lib/format.ts";
+import { formatDuration, formatShortDateTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 
@@ -46,7 +50,7 @@ export type HostRead =
     readonly receivedAt: number;
   };
 
-/** the root's own health; denied when serve refuses this caller the stream */
+/** the root's own health; denied when serve refuses this caller the stream. A snapshot carries the time it arrived, to date the uptime by */
 export type RootHealth =
   | { readonly kind: "unknown" }
   | { readonly kind: "denied" }
@@ -54,6 +58,7 @@ export type RootHealth =
     readonly kind: "read";
     readonly ready: boolean;
     readonly uptimeMs: number;
+    readonly receivedAt: number;
   };
 
 interface HostCommand {
@@ -102,6 +107,17 @@ export function hostCommands(
   ];
 }
 
+const CLOCK_INTERVAL_MS = 1000;
+
+/** the uptime the reply gave, counted on since it arrived; a clock stepped back adds nothing */
+export function hostUptimeAt(
+  uptimeMs: number,
+  receivedAt: number,
+  now: number,
+): number {
+  return uptimeMs + Math.max(0, now - receivedAt);
+}
+
 function recordLabel(record: HostRecordView & { kind: "found" }): string {
   if (record.live) return "Live";
   return record.state === "stopped"
@@ -118,7 +134,7 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
-function HostRecordFacts({ read }: { read: HostRead }) {
+function HostRecordFacts({ read, now }: { read: HostRead; now: number }) {
   if (read.kind === "loading") return <div className="loading">Loading</div>;
   if (read.kind === "failed" || read.record === null) {
     return (
@@ -159,7 +175,16 @@ function HostRecordFacts({ read }: { read: HostRead }) {
         <Row term="Started">
           {formatShortDateTime(
             instanceStartedAt(record.uptimeMs, read.receivedAt),
+          )}, up {formatDuration(
+            hostUptimeAt(record.uptimeMs, read.receivedAt, now),
           )}
+        </Row>
+      )}
+      {record.capabilities !== null && (
+        <Row term="Capabilities">
+          {record.capabilities.length === 0
+            ? "None"
+            : <span className="mono">{record.capabilities.join(", ")}</span>}
         </Row>
       )}
     </dl>
@@ -167,14 +192,24 @@ function HostRecordFacts({ read }: { read: HostRead }) {
 }
 
 function RootFacts(
-  { health, serverVersion, now }: {
+  { health, serverVersion, authMode }: {
     health: RootHealth;
     serverVersion: ServerVersion | null;
-    now: number;
+    authMode: AuthMode | null;
   },
 ) {
   return (
     <dl className="host-console-facts">
+      <Row term="Workspace">host-root, at /</Row>
+      <Row term="Auth mode">
+        {authMode === null ? "Not read yet" : (
+          <span
+            className={authMode === "none" ? "mono host-console-warn" : "mono"}
+          >
+            {authMode}
+          </span>
+        )}
+      </Row>
       <Row term="Health">
         {health.kind === "read"
           ? (health.ready ? "Ready" : "Degraded")
@@ -184,7 +219,9 @@ function RootFacts(
       </Row>
       {health.kind === "read" && (
         <Row term="Started">
-          {formatShortDateTime(instanceStartedAt(health.uptimeMs, now))}
+          {formatShortDateTime(
+            instanceStartedAt(health.uptimeMs, health.receivedAt),
+          )}
         </Row>
       )}
       {serverVersion !== null && (
@@ -204,14 +241,16 @@ function RootFacts(
 }
 
 export function HostView(
-  { read, health, serverVersion, copy, onRefresh, now = Date.now() }: {
-    read: HostRead;
-    health: RootHealth;
-    serverVersion: ServerVersion | null;
-    copy: CopyFn;
-    onRefresh: () => void;
-    now?: number;
-  },
+  { read, health, serverVersion, authMode, copy, onRefresh, now = Date.now() }:
+    {
+      read: HostRead;
+      health: RootHealth;
+      serverVersion: ServerVersion | null;
+      authMode: AuthMode | null;
+      copy: CopyFn;
+      onRefresh: () => void;
+      now?: number;
+    },
 ) {
   const startedBy = read.kind === "read" && read.record?.kind === "found"
     ? read.record.startedBy
@@ -233,13 +272,17 @@ export function HostView(
         <div className="panel-header">
           <div className="panel-title">Host</div>
         </div>
-        <HostRecordFacts read={read} />
+        <HostRecordFacts read={read} now={now} />
       </section>
       <section className="panel host-console-host" aria-label="Root">
         <div className="panel-header">
           <div className="panel-title">This page's serve</div>
         </div>
-        <RootFacts health={health} serverVersion={serverVersion} now={now} />
+        <RootFacts
+          health={health}
+          serverVersion={serverVersion}
+          authMode={authMode}
+        />
       </section>
       <section className="panel host-console-host" aria-label="Commands">
         <div className="panel-header">
@@ -266,9 +309,10 @@ export function HostView(
 
 /** reads host.get when it opens and on Refresh; it does not poll */
 export function HostPage(
-  { request, serverVersion, copy }: {
+  { request, serverVersion, authMode, copy }: {
     request: (type: string) => Promise<unknown>;
     serverVersion: ServerVersion | null;
+    authMode: AuthMode | null;
     copy: CopyFn;
   },
 ) {
@@ -295,7 +339,20 @@ export function HostPage(
     };
   }, [request, generation]);
   const onRefresh = useCallback(() => setGeneration((n) => n + 1), []);
-  const stream = useHealthStream(useDocumentVisible());
+  const visible = useDocumentVisible();
+  const now = useNow(visibleIntervalMs(CLOCK_INTERVAL_MS, visible));
+  const stream = useHealthStream(visible);
+  // the clock ticks between snapshots, so the root's start is dated by the snapshot's arrival
+  const [arrival, setArrival] = useState(() => ({
+    snapshot: stream.health,
+    at: Date.now(),
+  }));
+  if (arrival.snapshot !== stream.health) {
+    setArrival({ snapshot: stream.health, at: Date.now() });
+  }
+  const healthReceivedAt = arrival.snapshot === stream.health
+    ? arrival.at
+    : Date.now();
   const health: RootHealth = stream.denied
     ? { kind: "denied" }
     : stream.health === null
@@ -304,14 +361,29 @@ export function HostPage(
       kind: "read",
       ready: stream.health.ready,
       uptimeMs: stream.health.uptimeMs,
+      receivedAt: healthReceivedAt,
     };
   return (
     <HostView
       read={read}
       health={health}
       serverVersion={serverVersion}
+      authMode={authMode}
       copy={copy}
       onRefresh={onRefresh}
+      now={now}
     />
   );
+}
+
+/** the current time, ticking every intervalMs while non-null */
+function useNow(intervalMs: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    if (intervalMs === null) return;
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs]);
+  return now;
 }

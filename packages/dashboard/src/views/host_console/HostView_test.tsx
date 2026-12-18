@@ -22,7 +22,14 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HostRecordView } from "../../client/host_record.ts";
-import { hostCommands, type HostRead, HostView } from "./HostView.tsx";
+import { instanceStartedAt } from "../../client/server_version.ts";
+import { formatShortDateTime } from "../../lib/format.ts";
+import {
+  hostCommands,
+  type HostRead,
+  hostUptimeAt,
+  HostView,
+} from "./HostView.tsx";
 
 const copy = () => Promise.resolve(true);
 const NOW = Date.UTC(2026, 11, 17, 12, 0, 0);
@@ -35,6 +42,7 @@ const FOUND: HostRecordView = {
   state: "listening",
   live: true,
   uptimeMs: 3_600_000,
+  capabilities: ["attached-start"],
 };
 
 const readOf = (record: HostRecordView | null): HostRead => ({
@@ -49,12 +57,18 @@ function render(
   return renderToStaticMarkup(
     <HostView
       read={readOf(FOUND)}
-      health={{ kind: "read", ready: true, uptimeMs: 60_000 }}
+      health={{
+        kind: "read",
+        ready: true,
+        uptimeMs: 60_000,
+        receivedAt: NOW,
+      }}
       serverVersion={{
         version: "20261217.0.0",
         gitSha: "abc1234",
         shortVersion: "20261217.0.0",
       }}
+      authMode="token"
       copy={copy}
       onRefresh={() => {}}
       now={NOW}
@@ -102,6 +116,85 @@ Deno.test("HostView: an address is text, never a link, and reaches no copied com
   }
 });
 
+Deno.test("HostView: a capability is text, never a link", () => {
+  const capability = "https://evil.example";
+  const html = render({
+    read: readOf({ ...FOUND, capabilities: [capability] }),
+  });
+  assertStringIncludes(html, capability);
+  assertEquals(/<a[\s>]/.test(html), false);
+  assertEquals(html.includes(`href="${capability}"`), false);
+});
+
+Deno.test("HostView: the host's uptime is shown beside its start", () => {
+  assertStringIncludes(text(render()), ", up 1h 00m");
+});
+
+Deno.test("HostView: the host's uptime keeps counting after the read, and its start stays put", () => {
+  const later = text(render({ now: NOW + 12 * 60_000 }));
+  assertStringIncludes(later, ", up 1h 12m");
+  const started = (shown: string) => shown.match(/Started (.*?), up/)?.[1];
+  assertEquals(started(later), started(text(render())));
+});
+
+Deno.test("HostView: the root's start is dated by its health snapshot, so the ticking clock does not move it", () => {
+  // a start a second before a minute boundary is where a moving clock would flip it
+  const health = {
+    kind: "read",
+    ready: true,
+    uptimeMs: 61_000,
+    receivedAt: NOW,
+  } as const;
+  const atRead = formatShortDateTime(instanceStartedAt(61_000, NOW));
+  const flipped = formatShortDateTime(instanceStartedAt(61_000, NOW + 4000));
+  assert(atRead !== flipped);
+  for (const later of [0, 1000, 4000, 30_000]) {
+    const shown = text(render({ health, now: NOW + later }));
+    assertStringIncludes(shown, atRead, String(later));
+    assertEquals(shown.includes(flipped), false, String(later));
+  }
+});
+
+Deno.test("hostUptimeAt: counts on from the reply, and a clock stepped back adds nothing", () => {
+  assertEquals(hostUptimeAt(60_000, NOW, NOW + 5000), 65_000);
+  assertEquals(hostUptimeAt(60_000, NOW, NOW - 5000), 60_000);
+});
+
+Deno.test("HostView: the host's capabilities, None for an empty list, and no row when the root sent none", () => {
+  assertStringIncludes(
+    text(render({
+      read: readOf({ ...FOUND, capabilities: ["attached-start", "next-one"] }),
+    })),
+    "Capabilities attached-start, next-one",
+  );
+  assertStringIncludes(
+    text(render({ read: readOf({ ...FOUND, capabilities: [] }) })),
+    "Capabilities None",
+  );
+  assertEquals(
+    render({ read: readOf({ ...FOUND, capabilities: null }) }).includes(
+      "<dt>Capabilities</dt>",
+    ),
+    false,
+  );
+});
+
+Deno.test("HostView: the root panel names host-root at / and its auth mode, marking none", () => {
+  const warned = /<span class="[^"]*host-console-warn[^"]*">none<\/span>/;
+  const none = render({ authMode: "none" });
+  assertStringIncludes(text(none), "Workspace host-root, at /");
+  assert(warned.test(none));
+  for (const authMode of ["token", "oauth"] as const) {
+    const html = render({ authMode });
+    assertStringIncludes(text(html), `Auth mode ${authMode}`);
+    assertEquals(html.includes("host-console-warn"), false, authMode);
+  }
+  assertStringIncludes(
+    text(render({ authMode: null })),
+    "Auth mode Not read yet",
+  );
+});
+
 Deno.test("hostCommands: the daemon commands only for a host the daemon started", () => {
   const daemon = hostCommands("daemon").map((c) => c.command);
   assert(daemon.includes("swamp serve host daemon disable"));
@@ -121,6 +214,7 @@ Deno.test("HostView: a stale record says the host that wrote it is gone, with no
   });
   assertStringIncludes(text(html), "Stale");
   assertEquals(html.includes("<dt>Started</dt>"), false);
+  assertEquals(text(html).includes(" up "), false);
   assertStringIncludes(
     render({ health: { kind: "unknown" } }),
     "<dt>Started</dt>",

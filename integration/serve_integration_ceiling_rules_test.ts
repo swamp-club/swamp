@@ -63,7 +63,7 @@ const NO_CEILING_DECISION: Readonly<Record<string, string>> = {
   "workspace.sign-in":
     "refuses an integration or delegation caller itself, and a code it issues carries no ceiling a workspace would honour",
   "host.get":
-    "the host's own address, version and state, as server.version tells any caller of its own serve; it names no workspace, so a field added to the reply must keep to that",
+    "the host's own address, version, state and capability names, as server.version tells any caller of its own serve; it names no workspace, so a field added to the reply must keep to that",
 };
 
 function minimal(schema: unknown): unknown {

@@ -398,6 +398,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
             <HostPage
               request={request}
               serverVersion={serverVersion}
+              authMode={authMode}
               copy={copyText}
             />
           )

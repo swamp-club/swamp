@@ -521,7 +521,7 @@ Deno.test("serve workspace requests: a console root answers host.get from its st
     assertEquals(data.state, "listening");
     assertEquals(data.live, true);
     assertEquals("pid" in data, false);
-    assertEquals("capabilities" in data, false);
+    assertEquals(data.capabilities, ["attached-start"]);
   });
 });
 
