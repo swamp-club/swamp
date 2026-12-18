@@ -126,8 +126,11 @@ over `maxBytes` is not sent.
 
 The member uploads a document only when its digest changed. On the hub each
 document is data of type `swamp/serve-share`, one behavior per member, readable
-with `data:read` on that type. A share dropped from `serve.yaml` is kept, marked
-`withdrawn`; removing the member, or its instance ageing out, deletes it.
+with `data:read` on that type. Read a share with `data.query` (for example
+`modelType == "swamp/serve-share" && tags.share == "<share>"`), not `data.get`:
+its behavior shares the member's name, so `data.get` finds the member record. A
+share dropped from `serve.yaml` is kept, marked `withdrawn`; removing the
+member, or its instance ageing out, deletes it.
 
 ## Rules
 

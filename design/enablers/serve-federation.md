@@ -522,7 +522,9 @@ bytes uploaded (`ShareDigest`).
   without reading documents. Content is
   `{ memberName, memberId, instanceId, share, digest, receivedAt, withdrawn,
   document }`. Methods `store` (no version for an unchanged digest) and
-  `withdraw`.
+  `withdraw`. Apps read shares with `data.query` on the type and its tags:
+  a share's behavior is named after its member, as the member record's is, so
+  `data.get` by name resolves to the member record.
 - **Cleanup.** Removing a member deletes its shares. Each sweep deletes the
   shares of any instance no longer in its member's record, which also catches a
   member removed while the hub ran without the gate.
