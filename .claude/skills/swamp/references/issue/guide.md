@@ -52,11 +52,6 @@ sibling issue, or update reproduction steps discovered later), use
 `swamp issue ripple <number>` — this posts a comment ("ripple") on the issue.
 `swamp issue comment` is an alias for `ripple`. Add `--close` to close the issue
 after posting, or `--reopen` to reopen it; there is no separate close command.
-If the ripple posts but the status change is refused, the command exits 1 and
-the error's `code` says why: `forbidden` (only the author or a Lab admin may
-close or reopen), `invalid_transition` (already shipped or closed, or reopening
-an open issue), `not_found`, `invalid_api_key` or `status_change_failed`. The
-ripple has already landed, so do not post it again.
 
 **Verify CLI syntax:** Always run `swamp help issue` to confirm exact flags
 before executing — the output is structured JSON.

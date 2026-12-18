@@ -7,8 +7,12 @@ Ripples (described in the intro) have these submission rules:
 - The body is plain markdown; the server enforces a 65,536-character limit and
   rejects profanity.
 - `--close` and `--reopen` are mutually exclusive. The ripple is posted first;
-  the status change is a separate operation. If the status change fails, the
-  ripple is still posted (partial success).
+  the status change is a separate operation. Only the issue's author or a Lab
+  admin may close or reopen it. If the status change is refused, the ripple
+  stays posted and the command exits 1; the error's `code` says why:
+  `forbidden`, `invalid_transition` (already shipped or closed, or reopening an
+  open issue), `not_found`, `invalid_api_key` or `status_change_failed`. Do not
+  post the ripple again; retry only the status change.
 - Before posting, sanitize the body for secrets, identifiers, and paths per
   [references/sanitization.md](references/sanitization.md). Ripple bodies often
   contain quoted error output from working sessions — redact identifying parts
@@ -26,7 +30,8 @@ Ripples (described in the intro) have these submission rules:
 
 With `--close`: adds `"statusChanged": "closed"`. With `--reopen`: adds
 `"statusChanged": "open"`. If the status change fails after a successful ripple,
-`"statusError"` contains the error message instead.
+`"statusError"` and `"statusErrorCode"` are set instead, and the coded error is
+also reported on stderr.
 
 ## Plain Submission Flow (no `--extension`)
 
