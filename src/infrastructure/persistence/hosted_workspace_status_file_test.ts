@@ -220,3 +220,16 @@ Deno.test("removeHostedWorkspaceStatus: removes the retry file with the status f
     assertEquals([...Deno.readDirSync(dir)], []);
   });
 });
+
+Deno.test("removeHostedWorkspaceStatus: a retry file it cannot remove does not stop the removal", async () => {
+  await withTempDir(async (dir) => {
+    const retryPath = join(dir, "edge-dns.retry.yaml");
+    await Deno.mkdir(retryPath);
+    await Deno.writeTextFile(join(retryPath, "inside"), "x");
+    await writeHostedWorkspaceStatus(dir, "edge-dns", BACKOFF);
+    await removeHostedWorkspaceStatus(dir, "edge-dns");
+    assertEquals(await readHostedWorkspaceStatus(dir, "edge-dns"), {
+      kind: "absent",
+    });
+  });
+});

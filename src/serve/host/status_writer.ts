@@ -84,10 +84,18 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
     (async (name, status, retryAt) => {
       // first, so a reader that sees this backoff also sees its time
       if (options.retryFile === true && retryAt !== null) {
-        await writeHostedWorkspaceRetry(options.workspacesDir, name, {
-          retryAt,
-          updatedAt: status.updatedAt,
-        });
+        try {
+          await writeHostedWorkspaceRetry(options.workspacesDir, name, {
+            retryAt,
+            updatedAt: status.updatedAt,
+          });
+        } catch (error) {
+          // a hint: one never written reads as null, and must not hold back the status
+          logger.warn(
+            "Writing when the host tries workspace {name} again failed: {error}",
+            { name, error },
+          );
+        }
       }
       await writeHostedWorkspaceStatus(options.workspacesDir, name, status);
     });

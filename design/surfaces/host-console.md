@@ -352,7 +352,9 @@ All are small and additive. None of them touch an ungated host.
    status in backoff with the same `updatedAt`, so a file left from an earlier
    backoff reads as null, and any file it cannot read, a link or one over
    1 KiB included, also reads as null (`readHostedWorkspaceRetryAt` in
-   `src/infrastructure/persistence/hosted_workspace_status_file.ts`).
+   `src/infrastructure/persistence/hosted_workspace_status_file.ts`). A retry
+   file the host cannot write or remove is logged or left, and never holds
+   back the status write or a workspace's removal.
 
 ## Reading a workspace's log
 

@@ -83,7 +83,11 @@ export async function removeHostedWorkspaceStatus(
   name: string,
 ): Promise<void> {
   await removeIfPresent(join(workspacesDir, statusFileName(name)));
-  await removeIfPresent(join(workspacesDir, retryFileName(name)));
+  try {
+    await removeIfPresent(join(workspacesDir, retryFileName(name)));
+  } catch {
+    // a retry file left behind never pairs with a later status, so it must not stop a removal
+  }
 }
 
 // its own file, since a new key in the strict status file would make older readers refuse it

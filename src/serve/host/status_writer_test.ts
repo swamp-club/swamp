@@ -541,3 +541,21 @@ Deno.test("createStatusWriter: without retryFile no retry file is written", asyn
     assertEquals(await retryAtRead(dir), null);
   });
 });
+
+Deno.test("createStatusWriter: a retry file that cannot be written still lets the status through", async () => {
+  await withTempDir(async (dir) => {
+    // a folder in its place makes the retry file's rename fail
+    await Deno.mkdir(join(dir, "edge-dns.retry.yaml"));
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      retryFile: true,
+      now: () => NOW,
+    });
+    writer.report(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
+    await writer.drain();
+    const read = await readHostedWorkspaceStatus(dir, "edge-dns");
+    assert(read.kind === "found");
+    assertEquals(read.status.state, "backoff");
+    assertEquals(await retryAtRead(dir), null);
+  });
+});
