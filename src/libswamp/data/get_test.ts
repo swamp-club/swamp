@@ -1371,3 +1371,157 @@ Deno.test("dataGet: off Windows the same name is looked up as usual (swamp-club#
   assertEquals(error.message.includes("cannot store"), false);
   assertEquals(lookups, 1);
 });
+
+const SHARE_TYPE = ModelType.create("test/share");
+const SHARE_DEFINITION = Definition.create({
+  id: "00000000-0000-4000-8000-0000000000c2",
+  name: "my-model",
+  version: 1,
+});
+const SHARE_OWNER = {
+  modelType: "test/share",
+  modelId: SHARE_DEFINITION.id,
+  modelName: "my-model",
+};
+
+async function lastEvent(
+  deps: DataGetDeps,
+  input: Partial<Parameters<typeof dataGet>[2]>,
+): Promise<DataGetEvent> {
+  const events = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      includeContent: true,
+      repoDir: ".",
+      ...input,
+    }),
+  );
+  return events[events.length - 1];
+}
+
+Deno.test("dataGet: a behavior type reads the owner of that type when another type shares the name", async () => {
+  const reads: Array<{ type: string; id: string }> = [];
+  const deps = makeDeps({
+    lookupDefinitionOfType: (type, idOrName) =>
+      Promise.resolve(
+        type.equals(SHARE_TYPE) && idOrName === "my-model"
+          ? { definition: SHARE_DEFINITION, type }
+          : null,
+      ),
+    findDataByName: (type, id) => {
+      reads.push({ type: type.normalized, id });
+      return Promise.resolve(makeDataItem());
+    },
+  });
+
+  const data = await readCompleted(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    modelType: "test.share",
+  });
+
+  assertEquals(reads, [{ type: "test/share", id: SHARE_DEFINITION.id }]);
+  assertEquals(data.modelType, "test/share");
+  assertEquals(data.modelId, SHARE_DEFINITION.id);
+  assertEquals(data.warnings?.length, 1);
+});
+
+Deno.test("dataGet: an untyped read by name warns about same-named behaviors of other types", async () => {
+  const deps = makeDeps({
+    findSameNamedOwners: () => Promise.resolve([SHARE_OWNER]),
+  });
+
+  const data = await readCompleted(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+  });
+
+  assertEquals(data.modelType, "model/type");
+  assertEquals(data.warnings?.length, 2);
+  assertStringIncludes(data.warnings![1], "also named my-model (test/share)");
+  assertStringIncludes(data.warnings![1], "--behavior-type");
+});
+
+Deno.test("dataGet: the same-name warning never names a behavior the caller cannot read", async () => {
+  const deps = makeDeps({
+    findSameNamedOwners: () => Promise.resolve([SHARE_OWNER]),
+  });
+
+  const denied = await readCompleted(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    canReadOwner: () => Promise.resolve(false),
+  });
+  const failing = await readCompleted(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    canReadOwner: () => Promise.reject(new Error("lookup failed")),
+  });
+
+  assertEquals(denied.warnings?.length, 1);
+  assertEquals(failing.warnings?.length, 1);
+});
+
+Deno.test("dataGet: an invalid behavior type is refused before any lookup", async () => {
+  let looked = false;
+  const deps = makeDeps({
+    lookupDefinition: () => {
+      looked = true;
+      return Promise.resolve(null);
+    },
+  });
+
+  const last = await lastEvent(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    modelType: "//",
+  });
+
+  assertEquals(
+    last.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+  assertEquals(looked, false);
+});
+
+Deno.test("dataGet: a behavior type with --workflow is refused", async () => {
+  const last = await lastEvent(makeDeps(), {
+    workflowName: "wf",
+    dataName: "output",
+    modelType: "test/share",
+  });
+
+  assertEquals(
+    last.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+});
+
+Deno.test("dataGet: an untyped read that finds no data names the same-named behaviors the caller may read", async () => {
+  const deps = makeDeps({
+    findDataByName: () => Promise.resolve(null),
+    findSameNamedOwners: () => Promise.resolve([SHARE_OWNER]),
+  });
+
+  const readable = await lastEvent(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+  });
+  const denied = await lastEvent(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    canReadOwner: () => Promise.resolve(false),
+  });
+
+  assertEquals(
+    readable.kind === "error" ? readable.error.code : null,
+    "not_found",
+  );
+  assertStringIncludes(
+    readable.kind === "error" ? readable.error.message : "",
+    "also named my-model (test/share)",
+  );
+  assertEquals(
+    denied.kind === "error" && denied.error.message.includes("test/share"),
+    false,
+  );
+});

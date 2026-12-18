@@ -387,6 +387,17 @@ the hard form and removes every version.
   (`src/cli/commands/data_*.ts`). `search` takes free text plus `--type`,
   `--lifetime`, `--owner-type`, `--workflow`, `--behavior`, `--content-type`,
   `--since`, `--output`, `--run`, `--tag KEY=VALUE`, `--streaming`, `--limit`.
+  `get --behavior-type <type>` (`modelType` on serve's `data.get`) confines
+  the name, id and recorded-owner lookups to that type, for a name behaviors of
+  several types share (a federation hub's `swamp/serve-member` and
+  `swamp/serve-share` per member). The type the definition file declares is the
+  one authorized and read, whatever spelling was sent. Without a type, `get`
+  reads the first behavior the name lookup reaches and warns (in its not-found
+  error too), naming the other
+  types that hold data under the name and that the caller may read
+  (`resolveDataOwner` in `src/libswamp/data/recorded_owner.ts`). It does not
+  refuse yet: `list`, `versions`, `delete`, `rename` and the dashboard's data
+  route resolve by name only and take no type.
   `--behavior` on `get`, `list`, `versions`, `delete`, `rename` and `search`
   has `--model` as its alias, and `--owner-type behavior-method` means
   `model-method`, the owner type data records keep storing (swamp-club#3410).

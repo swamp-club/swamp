@@ -128,7 +128,7 @@ whoever may write the workflow and returned only to callers who may read it
 | `workflow_signal` | `workflow.signal` | The delivered or held signal |
 | `data_search` | `data.search` | Readable data items matching text and filters, latest version of each, metadata only: 50 by default, 200 at most |
 | `data_query` | `data.query` | Readable data matching a CEL predicate, or a CEL `select` of each: 50 by default, 200 at most, paged by sort and `nextCursor` |
-| `data_get` | `data.get` | One readable item's metadata and text content |
+| `data_get` | `data.get` (`behaviorType` as `modelType`) | One readable item's metadata and text content |
 | `behavior_search` | `model.search` | Readable behaviors matching `query`: 50 by default, 200 at most, paged here |
 | `behavior_get` | `model.get` | One readable behavior's type, global arguments and methods with their argument schemas, sensitive values masked |
 | `behavior_type_search` | `model.type.search` | Behavior types matching `query`, filtered and paged here |

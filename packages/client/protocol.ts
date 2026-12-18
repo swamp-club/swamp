@@ -118,6 +118,12 @@ export interface ModelMethodRunPayload {
 
 export interface DataGetPayload {
   modelIdOrName?: string;
+  /**
+   * With `modelIdOrName`, read the behavior of this type only, for a name
+   * behaviors of several types share (a federation member's
+   * `swamp/serve-share` beside its `swamp/serve-member`).
+   */
+  modelType?: string;
   dataName?: string;
   workflowName?: string;
   runId?: string;

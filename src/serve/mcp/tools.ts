@@ -649,6 +649,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
       behavior: z.string().min(1).max(512).optional().describe(
         "The behavior that wrote it, by name or id.",
       ),
+      behaviorType: z.string().min(1).max(256).optional().describe(
+        "With behavior, its type, to choose among behaviors of several types that share the name.",
+      ),
       workflow: z.string().min(1).max(512).optional().describe(
         "The workflow whose run wrote it, instead of behavior.",
       ),
@@ -673,9 +676,14 @@ export const MCP_TOOLS: readonly McpTool[] = [
         if (args.runId !== undefined && !byWorkflow) {
           return toolError("invalid_request: runId goes with workflow.");
         }
+        if (args.behaviorType !== undefined && !byBehavior) {
+          return toolError("invalid_request: behaviorType goes with behavior.");
+        }
         const reply = await deps.dispatch(caller, "data.get", {
           dataName: String(args.name),
           ...(byBehavior && { modelIdOrName: args.behavior }),
+          ...(typeof args.behaviorType === "string" &&
+            { modelType: args.behaviorType }),
           ...(byWorkflow && { workflowName: args.workflow }),
           ...(typeof args.runId === "string" && { runId: args.runId }),
           ...(typeof args.version === "number" && { version: args.version }),

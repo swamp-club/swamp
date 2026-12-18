@@ -656,13 +656,14 @@ Deno.test("data_query: a single record over the cap keeps its identity, without 
   assertStringIncludes(String(only.omitted), "data_get");
 });
 
-Deno.test("data_get: needs behavior or workflow, never both, and runId only with workflow", async () => {
+Deno.test("data_get: needs behavior or workflow, never both, runId only with workflow and behaviorType only with behavior", async () => {
   const deps = depsAnswering({ ok: true, payload: {} });
   for (
     const args of [
       { name: "x" },
       { name: "x", behavior: "a", workflow: "b" },
       { name: "x", behavior: "a", runId: crypto.randomUUID() },
+      { name: "x", workflow: "b", behaviorType: "swamp/serve-share" },
     ]
   ) {
     const result = await tool("data_get").run(args, CALLER, deps);
@@ -714,6 +715,24 @@ Deno.test("data_get: sends one whole data.get and drops server paths and CLI hin
     truncated: false,
     contentLength: 7,
   });
+});
+
+Deno.test("data_get: sends behaviorType as the data.get model type", async () => {
+  const deps = depsAnswering({ ok: true, payload: { data: { id: "d1" } } });
+  await tool("data_get").run(
+    { name: "web", behavior: "edge-1", behaviorType: "swamp/serve-share" },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "data.get",
+    payload: {
+      dataName: "web",
+      modelIdOrName: "edge-1",
+      modelType: "swamp/serve-share",
+      includeContent: true,
+    },
+  }]);
 });
 
 Deno.test("data_get: binary content is not returned", async () => {

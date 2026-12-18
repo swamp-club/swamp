@@ -96,6 +96,13 @@ Deno.test("dataGetCommand has --name option", async () => {
   assertEquals(nameOpt !== undefined, true);
 });
 
+Deno.test("dataGetCommand has --behavior-type option", async () => {
+  const { dataGetCommand } = await import("./data_get.ts");
+  const options = dataGetCommand.getOptions();
+  const typeOpt = options.find((o) => o.name === "behavior-type");
+  assertEquals(typeOpt?.flags, ["--behavior-type"]);
+});
+
 function serveAnswering(
   frames: (id: string) => Record<string, unknown>[],
 ): {
@@ -194,4 +201,49 @@ Deno.test("requestRemoteDataGet: a reply missing parts is refused, never shown s
     UserError,
     "sent 1 of the 2 content parts",
   );
+});
+
+Deno.test("requestRemoteDataGet: sends the behavior type and accepts the owner of that type however it was spelled", async () => {
+  const { requestRemoteDataGet } = await import("./data_get.ts");
+  const share = { ...record, modelType: "swamp/serve-share" };
+  const serve = serveAnswering((id) => [
+    { type: "data.get", id, payload: { data: share } },
+  ]);
+  const data = await requestRemoteDataGet(serve, {
+    modelIdOrName: "edge-1",
+    modelType: "swamp.serve-share",
+    dataName: "main",
+  });
+  assertEquals(serve.sent, [{
+    modelIdOrName: "edge-1",
+    modelType: "swamp.serve-share",
+    dataName: "main",
+    inParts: true,
+  }]);
+  assertEquals(data.modelType, "swamp/serve-share");
+});
+
+Deno.test("requestRemoteDataGet: a serve that ignored the behavior type is refused, never shown another type's data", async () => {
+  const { requestRemoteDataGet } = await import("./data_get.ts");
+  const member = {
+    ...record,
+    modelType: "swamp/serve-member",
+    content: "member-secret",
+  };
+  const error = await assertRejects(
+    () =>
+      requestRemoteDataGet(
+        serveAnswering((id) => [
+          { type: "data.get", id, payload: { data: member } },
+        ]),
+        {
+          modelIdOrName: "edge-1",
+          modelType: "swamp/serve-share",
+          dataName: "main",
+        },
+      ),
+    UserError,
+    "predates --behavior-type",
+  );
+  assertEquals(error.message.includes("member-secret"), false);
 });

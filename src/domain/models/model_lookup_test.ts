@@ -28,6 +28,8 @@ import {
   findDefinitionByIdOrNameRecovering,
   findDefinitionOfTypeByIdOrName,
   findDefinitionsByIdGlobal,
+  findTypedDefinitionById,
+  findTypedDefinitionByIdOrName,
   isPartialId,
   isUuid,
   matchByPartialId,
@@ -990,5 +992,150 @@ Deno.test("findDefinitionByIdOrNameRecovering: a given findByName answers both t
 
     assertEquals(found?.definition.id, definition.id);
     assertEquals(asked, ["item-1", "item-1"]);
+  });
+});
+
+async function saveSameNamedPair(
+  repo: YamlDefinitionRepository,
+  name: string,
+): Promise<{ member: Definition; share: Definition }> {
+  const member = Definition.create({ name, globalArguments: {} });
+  const share = Definition.create({ name, globalArguments: {} });
+  await repo.save(ModelType.create("test/lookup-member"), member);
+  await repo.save(ModelType.create("test/lookup-share"), share);
+  return { member, share };
+}
+
+Deno.test("findTypedDefinitionByIdOrName: finds the definition of the asked type when another type shares its name", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const { member, share } = await saveSameNamedPair(repo, "edge-1");
+
+    const shareType = ModelType.create("test/lookup-share");
+    const byName = await findTypedDefinitionByIdOrName(
+      repo,
+      shareType,
+      "edge-1",
+    );
+    const byId = await findTypedDefinitionByIdOrName(
+      repo,
+      ModelType.create("test/lookup-member"),
+      member.id,
+    );
+
+    assertEquals(byName?.definition.id, share.id);
+    assertEquals(byName?.type.normalized, "test/lookup-share");
+    assertEquals(byId?.definition.id, member.id);
+    assertEquals(
+      await findTypedDefinitionByIdOrName(repo, shareType, member.id),
+      null,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionByIdOrName: a separator spelling of the type finds it, an @ spelling does not", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const { share } = await saveSameNamedPair(repo, "edge-1");
+
+    for (const spelling of ["test.lookup-share", "test::lookup-share"]) {
+      const found = await findTypedDefinitionByIdOrName(
+        repo,
+        ModelType.create(spelling),
+        "edge-1",
+      );
+      assertEquals(found?.definition.id, share.id);
+      assertEquals(found?.type.normalized, "test/lookup-share");
+    }
+    assertEquals(
+      await findTypedDefinitionByIdOrName(
+        repo,
+        ModelType.create("@test/lookup-share"),
+        "edge-1",
+      ),
+      null,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionByIdOrName: a file declaring another type is a miss", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const shell = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "misfiled",
+      globalArguments: {},
+    });
+    await repo.save(shell, definition);
+    const path = repo.getPath(shell, definition.id);
+    await Deno.writeTextFile(
+      path,
+      (await Deno.readTextFile(path)).replace(
+        "type: command/shell",
+        "type: test/declared-type",
+      ),
+    );
+
+    assertEquals(
+      await findTypedDefinitionByIdOrName(repo, shell, "misfiled"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shell, definition.id),
+      null,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionByIdOrName: finds an auto-definition", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const type = ModelType.create("test/typed-auto");
+    const definition = Definition.create({
+      name: "auto-typed",
+      globalArguments: {},
+    });
+    await new YamlDefinitionRepository(dir, undefined, autoDir, false).save(
+      type,
+      definition,
+    );
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      undefined,
+      autoDir,
+    );
+
+    assertEquals(
+      (await findTypedDefinitionByIdOrName(repo, type, "auto-typed"))
+        ?.definition.id,
+      definition.id,
+    );
+  });
+});
+
+Deno.test("findTypedDefinitionById: with an expected name accepts only the definition of that type with both", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const { member, share } = await saveSameNamedPair(repo, "edge-1");
+    const shareType = ModelType.create("test/lookup-share");
+
+    assertEquals(
+      (await findTypedDefinitionById(repo, shareType, share.id, "edge-1"))
+        ?.definition.id,
+      share.id,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shareType, member.id, "edge-1"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shareType, share.id, "other"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, shareType, "edge-1"),
+      null,
+    );
   });
 });

@@ -220,6 +220,57 @@ export async function findDefinitionOfTypeByIdOrName(
   return definitionRepo.findById(type, createDefinitionId(idOrName));
 }
 
+// the type the file declares decides, so the spelling a caller used to find
+// it never changes how it is authorized; a file declaring another type is a miss
+function declaredOfType(
+  definition: Definition | null,
+  type: ModelType,
+): DefinitionLookupResult | null {
+  if (!definition) return null;
+  const declared = definition.type ? ModelType.create(definition.type) : type;
+  return declared.normalized === type.normalized
+    ? { definition, type: declared }
+    : null;
+}
+
+/**
+ * by id within one type; ids are not unique, so with expectedName only the
+ * definition of that type with both the name and the id is accepted
+ */
+export async function findTypedDefinitionById(
+  definitionRepo: DefinitionRepository,
+  type: ModelType,
+  id: string,
+  expectedName?: string,
+): Promise<DefinitionLookupResult | null> {
+  if (!isUuid(id)) return null;
+  const definitionId = createDefinitionId(id);
+  if (expectedName !== undefined) {
+    const byName = declaredOfType(
+      await definitionRepo.findByName(type, expectedName),
+      type,
+    );
+    return byName?.definition.id === definitionId ? byName : null;
+  }
+  return declaredOfType(
+    await definitionRepo.findById(type, definitionId),
+    type,
+  );
+}
+
+export async function findTypedDefinitionByIdOrName(
+  definitionRepo: DefinitionRepository,
+  type: ModelType,
+  idOrName: string,
+): Promise<DefinitionLookupResult | null> {
+  const byName = declaredOfType(
+    await definitionRepo.findByName(type, idOrName),
+    type,
+  );
+  if (byName) return byName;
+  return await findTypedDefinitionById(definitionRepo, type, idOrName);
+}
+
 function findByNameFromIndex(
   definitionRepo: DefinitionRepository,
   name: string,

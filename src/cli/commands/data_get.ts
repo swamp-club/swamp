@@ -53,6 +53,8 @@ import type {
   DataGetResponse,
 } from "../../serve/protocol.ts";
 import { assembleDataGetContent } from "../../serve/data_get_parts.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { UserError } from "../../domain/errors.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -69,6 +71,16 @@ export async function requestRemoteDataGet(
     { reply: DataGetReplySchema, part: DataGetPartReplySchema },
   );
   const data = reply.data as unknown as DataGetData;
+  // a serve that predates modelType drops it and reads the first owner of the name
+  if (
+    payload.modelType !== undefined &&
+    !sameModelType(data.modelType, payload.modelType)
+  ) {
+    throw new UserError(
+      `The server read a ${data.modelType} behavior instead of ${payload.modelType}; ` +
+        "it predates --behavior-type, so upgrade it or read with swamp data query.",
+    );
+  }
   if (reply.contentParts === undefined) return data;
   data.content = assembleDataGetContent(
     parts,
@@ -76,6 +88,14 @@ export async function requestRemoteDataGet(
     reply.contentLength,
   );
   return data;
+}
+
+function sameModelType(read: string, asked: string): boolean {
+  try {
+    return ModelType.create(read).equals(ModelType.create(asked));
+  } catch {
+    return false;
+  }
 }
 
 export const dataGetCommand = withRemoteOptions(
@@ -92,6 +112,10 @@ export const dataGetCommand = withRemoteOptions(
     .example(
       "Get using flags",
       "swamp data get --behavior my-server --name system-info",
+    )
+    .example(
+      "Choose among behaviors of several types that share a name",
+      "swamp data get edge-1 <data_name> --behavior-type swamp/serve-share",
     )
     .example(
       "Get a specific version",
@@ -117,6 +141,10 @@ export const dataGetCommand = withRemoteOptions(
     .option(
       "--behavior, --model <behavior:string>",
       "Behavior name or ID (alternative to positional argument; --model is the kept legacy spelling)",
+    )
+    .option(
+      "--behavior-type <type:string>",
+      "Read the behavior of this type, when behaviors of several types share the name",
     )
     .option(
       "--name <name:string>",
@@ -159,6 +187,7 @@ export const dataGetCommand = withRemoteOptions(
       );
       const data = await requestRemoteDataGet({ server, token }, {
         modelIdOrName,
+        modelType: options.behaviorType as string | undefined,
         dataName,
         workflowName: options.workflow as string | undefined,
         runId: options.run as string | undefined,
@@ -204,6 +233,7 @@ export const dataGetCommand = withRemoteOptions(
     await consumeStream(
       dataGet(ctx, deps, {
         modelIdOrName,
+        modelType: options.behaviorType as string | undefined,
         dataName,
         workflowName: options.workflow as string | undefined,
         runId: options.run as string | undefined,

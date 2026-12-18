@@ -496,6 +496,7 @@ const DataGetRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string().optional(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string().optional(),
     workflowName: z.string().optional(),
     runId: z.string().optional(),

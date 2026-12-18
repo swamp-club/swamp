@@ -103,11 +103,22 @@ export function wordedSwampError(
   return markModelWording(error, worded.modelText);
 }
 
-export function behaviorNotFound(idOrName: string): SwampError {
+export function behaviorNotFound(
+  idOrName: string,
+  modelType?: string,
+): SwampError {
   return wordedSwampError(
     "not_found",
-    wordedText((w) => `${w.Noun} not found: ${idOrName}`),
-    { entityType: "Model", idOrName },
+    modelType === undefined
+      ? wordedText((w) => `${w.Noun} not found: ${idOrName}`)
+      : wordedText((w) =>
+        `${w.Noun} not found: ${idOrName} of type ${modelType}`
+      ),
+    {
+      entityType: "Model",
+      idOrName,
+      ...(modelType !== undefined && { modelType }),
+    },
   );
 }
 

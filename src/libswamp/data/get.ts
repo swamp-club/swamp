@@ -17,10 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { ModelType } from "../../domain/models/model_type.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
 import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
+  findTypedDefinitionById,
+  findTypedDefinitionByIdOrName,
 } from "../../domain/models/model_lookup.ts";
 import { WorkflowDataService } from "../../domain/data/workflow_data_service.ts";
 import {
@@ -66,6 +68,7 @@ import {
   recordedOwnerFinder,
   resolveDataOwner,
   runArtifactOwnerLookup,
+  sameNamedOwnerFinder,
 } from "./recorded_owner.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -154,6 +157,11 @@ export interface DataGetInput {
   expectedName?: string;
   /** an orphaned owner the caller found and authorized; only it is read */
   recordedOwner?: RecordedDataOwner;
+  /**
+   * confines the behavior lookup to this type, for a name that behaviors of
+   * several types share
+   */
+  modelType?: string;
   dataName?: string;
   workflowName?: string;
   runId?: string;
@@ -317,7 +325,11 @@ export function createDataGetDeps(
    * here and not as injectedCatalogStore, which would also resolve recorded
    * owners outside serve's authorization
    */
-  options?: { runArtifactCatalog?: CatalogStore },
+  options?: {
+    runArtifactCatalog?: CatalogStore;
+    /** names same-named owners only in a warning the caller's canReadOwner filters */
+    sameNameCatalog?: CatalogStore;
+  },
 ): DataGetDeps {
   const dsPath = (subdir: string): string | undefined =>
     datastoreResolver?.resolvePath(subdir);
@@ -370,9 +382,18 @@ export function createDataGetDeps(
       findDefinitionByIdOrName(definitionRepo, idOrName),
     lookupDefinitionById: (id, expectedName) =>
       findDefinitionByIdGlobal(definitionRepo, id, expectedName),
+    lookupDefinitionOfType: (type, idOrName, { byId, expectedName }) =>
+      byId
+        ? findTypedDefinitionById(definitionRepo, type, idOrName, expectedName)
+        : findTypedDefinitionByIdOrName(definitionRepo, type, idOrName),
     findRecordedOwners: recordedOwnerFinder(
       injectedCatalogStore ?? ownCatalog,
       dataRepo,
+    ),
+    findSameNamedOwners: sameNamedOwnerFinder(
+      options?.sameNameCatalog ?? injectedCatalogStore ?? ownCatalog,
+      dataRepo,
+      definitionRepo,
     ),
     findWorkflow: async (idOrName) =>
       await workflowRepo.findByName(idOrName) ??
@@ -503,6 +524,29 @@ export async function* dataGet(
         };
         return;
       }
+      let modelType: ModelType | undefined;
+      if (input.modelType !== undefined) {
+        if (workflowName) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              "A behavior type narrows a read by behavior, not by --workflow.",
+            ),
+          };
+          return;
+        }
+        try {
+          modelType = ModelType.create(input.modelType);
+        } catch {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              `Not a behavior type: ${input.modelType}`,
+            ),
+          };
+          return;
+        }
+      }
 
       const events = workflowName
         ? workflowScopedGet(deps, input, workflowName, repoDir, version)
@@ -516,6 +560,8 @@ export async function* dataGet(
           input.byId ?? false,
           input.expectedName,
           input.recordedOwner,
+          modelType,
+          input.canReadOwner,
         );
       for await (const event of events) {
         yield event.kind === "error"
@@ -813,6 +859,8 @@ async function* modelScopedGet(
   byId: boolean,
   expectedName?: string,
   recordedOwner?: RecordedDataOwner,
+  requestedType?: ModelType,
+  canReadOwner?: (owner: DataOwnerInfo) => Promise<boolean>,
 ): AsyncIterable<DataGetEvent> {
   if (!dataName) {
     yield {
@@ -830,6 +878,7 @@ async function* modelScopedGet(
     expectedName,
     recordedOwner,
     dataName,
+    modelType: requestedType,
   });
   if (owner.kind === "error") {
     yield { kind: "error", error: owner.error };
@@ -852,17 +901,22 @@ async function* modelScopedGet(
     data = null;
   }
 
+  const namesakes = await readableOwners(owner.others ?? [], canReadOwner);
   if (!data) {
     const versionInfo = version ? ` (version ${version})` : "";
     const error = notFound(
       "Data",
       `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
     );
+    const notes = [
+      ...(skipped === undefined ? [] : [skipped]),
+      ...(namesakes.length > 0 ? [sameNameWarning(owner, namesakes)] : []),
+    ];
     yield {
       kind: "error",
-      error: skipped === undefined
+      error: notes.length === 0
         ? error
-        : { ...error, message: `${error.message}. ${skipped}` },
+        : { ...error, message: [error.message, ...notes].join(". ") },
     };
     return;
   }
@@ -939,6 +993,9 @@ async function* modelScopedGet(
   );
   output.replacementQuery = replacement;
   output.warnings = [deprecationWarning(replacement, version === undefined)];
+  if (namesakes.length > 0) {
+    output.warnings.push(sameNameWarning(owner, namesakes));
+  }
 
   yield { kind: "completed", data: output };
 }
@@ -966,6 +1023,29 @@ function replacementFor(
     withEncoding: !isTextContentType(data.contentType) ||
       contentEncoding === "base64",
   });
+}
+
+async function readableOwners(
+  owners: readonly RecordedDataOwner[],
+  canReadOwner: ((owner: DataOwnerInfo) => Promise<boolean>) | undefined,
+): Promise<RecordedDataOwner[]> {
+  if (!canReadOwner) return [...owners];
+  const readable: RecordedDataOwner[] = [];
+  for (const owner of owners) {
+    // an owner whose check fails is left out, as for workflow alternatives
+    if (await canReadOwner(owner).catch(() => false)) readable.push(owner);
+  }
+  return readable;
+}
+
+function sameNameWarning(
+  read: { modelType: ModelType; modelName: string },
+  others: readonly RecordedDataOwner[],
+): string {
+  const types = others.map((o) => o.modelType).join(", ");
+  return `Behaviors of other types are also named ${read.modelName} (${types}); ` +
+    `this used the ${read.modelType.normalized} one. Pass --behavior-type ` +
+    "(modelType on serve's data.get) to choose.";
 }
 
 function deprecationWarning(
