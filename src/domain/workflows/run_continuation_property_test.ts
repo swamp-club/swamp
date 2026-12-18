@@ -122,7 +122,7 @@ Deno.test("decideContinuation: a run is resumable exactly when it is suspended a
         if (suspended) run.suspend();
 
         const children = {
-          childrenSettled: () =>
+          childrenFinished: () =>
             Promise.resolve(!states.includes("nested_running")),
         };
 

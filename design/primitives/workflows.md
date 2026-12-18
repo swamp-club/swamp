@@ -309,8 +309,11 @@ with the wait outcome records: the run is suspended, no step is still
 running, no gate is undecided, no step waits on a nested run, and every wait
 for a signal has an outcome of any kind. A caller allowed to move a parent
 past a finished child passes `NestedRunLink` as a third argument, and then a
-step waits on a nested run only while that child has not finished (or cannot
-be read): `continueSettledRun` does so for a signal, never for the sweep.
+nested wait no longer blocks once its child is read here and has finished
+(`childrenFinished`). A child that is unfinished, unreadable or missing, or a
+broken link, still blocks: a record not yet copied to this instance reads as
+missing, and resuming over it would fail the step for good.
+`continueSettledRun` passes it for a signal, never for the sweep.
 `continueSettledRun` (`src/serve/resume_launcher.ts`) then applies the same
 `Workflow.shouldAutoResume` policy and launches the resume through
 `startDetachedResume`. It is called from two places:

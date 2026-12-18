@@ -48,8 +48,8 @@ function blocked(reason: ContinuationBlock): ContinuationVerdict {
   return { kind: "blocked", reason };
 }
 
-export interface NestedRunsSettled {
-  childrenSettled(parent: WorkflowRun): Promise<boolean>;
+export interface NestedRunsFinished {
+  childrenFinished(parent: WorkflowRun): Promise<boolean>;
 }
 
 export async function decideContinuation(
@@ -57,7 +57,7 @@ export async function decideContinuation(
   outcomes: Pick<SignalWaitStore, "findOutcome">,
   // without it any nested wait blocks: only a caller allowed to move the
   // parent past a finished child passes one
-  nested?: NestedRunsSettled,
+  nested?: NestedRunsFinished,
 ): Promise<ContinuationVerdict> {
   if (run.status !== "suspended") return blocked("not_suspended");
   if (run.jobs.some((j) => j.steps.some((s) => s.status === "running"))) {
@@ -68,7 +68,7 @@ export async function decideContinuation(
   }
   if (
     run.findNestedWaits().length > 0 &&
-    !(await nested?.childrenSettled(run).catch(() => false))
+    !(await nested?.childrenFinished(run).catch(() => false))
   ) {
     return blocked("nested_run");
   }

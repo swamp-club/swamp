@@ -31,7 +31,7 @@ import {
 } from "./signal_wait_store_test_helpers.ts";
 import {
   decideContinuation,
-  type NestedRunsSettled,
+  type NestedRunsFinished,
 } from "./run_continuation.ts";
 
 const OPENED = new Date("2026-01-01T00:00:00.000Z");
@@ -94,9 +94,9 @@ function awaitChild(run: WorkflowRun, name: string): void {
   });
 }
 
-function children(settled: boolean | Error): NestedRunsSettled {
+function children(settled: boolean | Error): NestedRunsFinished {
   return {
-    childrenSettled: () =>
+    childrenFinished: () =>
       settled instanceof Error
         ? Promise.reject(settled)
         : Promise.resolve(settled),

@@ -269,6 +269,20 @@ export class NestedRunLink {
   }
 
   /**
+   * stricter than `childrenSettled`: a missing child or a broken link is not
+   * taken as finished, since a record not yet copied here reads as missing
+   */
+  async childrenFinished(parent: WorkflowRun): Promise<boolean> {
+    for (const wait of parent.findNestedWaits()) {
+      const resolved = await this.resolveChild(parent, wait);
+      if (resolved.kind !== "resolved" || !isFinishedRun(resolved.child)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * ending parent discards a wait below it as surely as ending the run that
    * holds it; only a child linked both ways is followed
    */
