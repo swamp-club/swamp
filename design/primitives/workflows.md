@@ -307,8 +307,11 @@ decide anything more on (swamp-club#3108). `decideContinuation`
 (`src/domain/workflows/run_continuation.ts`) reads the run record together
 with the wait outcome records: the run is suspended, no step is still
 running, no gate is undecided, no step waits on a nested run, and every wait
-for a signal has an outcome of any kind. `continueSettledRun`
-(`src/serve/resume_launcher.ts`) then applies the same
+for a signal has an outcome of any kind. A caller allowed to move a parent
+past a finished child passes `NestedRunLink` as a third argument, and then a
+step waits on a nested run only while that child has not finished (or cannot
+be read): `continueSettledRun` does so for a signal, never for the sweep.
+`continueSettledRun` (`src/serve/resume_launcher.ts`) then applies the same
 `Workflow.shouldAutoResume` policy and launches the resume through
 `startDetachedResume`. It is called from two places:
 
@@ -584,13 +587,23 @@ step still running, every wait for a signal of its own has an outcome, its
 workflow's auto-resume policy is on, and the caller still holds a grant on
 the parent: `approve` when the child was continued by an approval, `signal`
 when it was continued by a signal (swamp-club#3108). The continuation sweep
-never resumes a parent that waits on a nested run, since it has no caller to
-decide that grant for, so a child the sweep continued leaves its parent to be
-resumed by hand, and serve logs the command when that child ends. That grant is decided again,
+never resumes a parent that waits on a nested run, finished or not, since it
+has no caller to decide that grant for, so a child the sweep continued leaves
+its parent to be resumed by hand, and serve logs the command when that child
+ends. That grant is decided again,
 with no socket, from the caller's server-token record as of the last
 membership refresh (`decideSubjectAccess` in `src/serve/handlers/shared.ts`).
 A parent this instance still drives is awaited first. Each skip is audited as
 `workflow.auto_resume_skipped`; no auto-resume starts once shutdown began.
+
+When the child finishes first and the parent's own signal arrives last, that
+signal continues the parent instead (`continueSettledRun` with a signal cause),
+as an approval of the parent's own gate already does: whoever acts last needs
+a grant on the parent, and the signal's sender was authorized to signal the
+parent's workflow, so the child's caller is not asked about the parent then.
+A parent whose last signal was sent by a local command, or whose
+signal-driven launch was lost, is left to be resumed by hand, since the sweep
+does not move it past its child.
 
 When a parent ends while a step still waits on a child (a reject of its own
 gate, a cancel, a supersede), the parent settles itself first: `cancelAndSettle`

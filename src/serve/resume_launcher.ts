@@ -1233,7 +1233,15 @@ export async function continueSettledRun(
   // A recovered run waits for the resume `workflow recover` asked for: no
   // signal or approval released the steps it reset.
   if (run.awaitsResumeAfterRecovery) return false;
-  let verdict = await decideContinuation(run, outcomesOf(ctx));
+  // a signal's sender was authorized on this run's workflow, so it may move the
+  // run past a finished child; the sweep has no caller to decide that for
+  const nested = cause.kind === "signal"
+    ? new NestedRunLink({
+      runRepo: ctx.repoContext.workflowRunRepo,
+      workflowRepo,
+    })
+    : undefined;
+  let verdict = await decideContinuation(run, outcomesOf(ctx), nested);
   // nothing else looks at a deadline under serve: a run held back only by its
   // waits has the overdue ones settled as timed out here, and the resume fails
   // their steps as a manual one would
@@ -1259,7 +1267,7 @@ export async function continueSettledRun(
       );
     }
     if (waitsTimedOut > 0 || signalsTaken > 0) {
-      verdict = await decideContinuation(run, outcomesOf(ctx));
+      verdict = await decideContinuation(run, outcomesOf(ctx), nested);
     }
   }
   if (verdict.kind !== "resumable") return false;

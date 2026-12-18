@@ -1089,6 +1089,122 @@ Deno.test("continueSettledRun: leaves a run alone until every wait has an outcom
   await registry.registered[0].completion;
 });
 
+/** a parent waiting on its nested child and, beside it, on a signal of its own */
+function parentWaitingOnChildAndSignal(childFinished: boolean): {
+  workflows: Workflow[];
+  parentRun: WorkflowRun;
+  childRun: WorkflowRun;
+  wait: SignalWait;
+} {
+  const { child } = nestedWorkflows(true);
+  const parent = Workflow.create({
+    name: "parent",
+    autoResume: true,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({ name: "call-child", task: StepTask.workflow("child") }),
+          Step.create({
+            name: "review",
+            task: StepTask.waitForSignal(60, WAIT_SCHEMA),
+          }),
+        ],
+      }),
+    ],
+  });
+  const parentRun = WorkflowRun.create(parent);
+  parentRun.start();
+  const job = parentRun.getJob("main")!;
+  job.start();
+  const childRun = WorkflowRun.create(child);
+  childRun.recordParentRun({
+    workflowId: parent.id,
+    workflowName: parent.name,
+    runId: parentRun.id,
+    jobName: "main",
+    stepName: "call-child",
+    nestingDepth: 1,
+    ancestorWorkflowNames: [parent.name],
+  });
+  childRun.start();
+  const gate = childRun.getJob("child-job")!.getStep("gate")!;
+  if (childFinished) {
+    gate.succeed();
+    childRun.getJob("child-job")!.succeed();
+    childRun.complete();
+  } else {
+    gate.start();
+    gate.waitForApproval();
+    childRun.suspend();
+  }
+  const callChild = job.getStep("call-child")!;
+  callChild.start();
+  callChild.waitForNestedRun({
+    workflowId: child.id,
+    workflowName: child.name,
+    runId: childRun.id,
+  });
+  const review = job.getStep("review")!;
+  review.start();
+  const wait = SignalWait.open(WAIT_SCHEMA, 60, new Date());
+  review.waitForSignal(wait);
+  parentRun.suspend();
+  return { workflows: [parent, child], parentRun, childRun, wait };
+}
+
+const SIGNAL = {
+  kind: "signal",
+  principalId: "user:ada",
+  takeover: false,
+} as const;
+
+Deno.test("continueSettledRun: a signal continues a parent whose nested run finished first, and the sweep leaves it alone", async () => {
+  const { workflows, parentRun, childRun, wait } =
+    parentWaitingOnChildAndSignal(true);
+  const { ctx, registry, audit, waits } = continuationHarness(workflows, [
+    parentRun,
+    childRun,
+  ]);
+  await waits.settle(
+    acceptedOutcomeFor(wait, { verdict: "ship" }, { runId: parentRun.id }),
+  );
+  const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
+
+  assertEquals(await continueSettledRun(ctx, target, SWEEP), false);
+  assertEquals(registry.registered.length, 0);
+  assertEquals(audit, []);
+
+  assertEquals(await continueSettledRun(ctx, target, SIGNAL), true);
+  assertEquals(registry.registered.map((r) => r.runId), [parentRun.id]);
+  assertEquals(audit[0].action, "workflow.auto_resume");
+  assertStringIncludes(audit[0].detail ?? "", "cause=signal");
+  await registry.registered[0].completion;
+});
+
+Deno.test("continueSettledRun: a signal leaves a parent alone while its nested run has not finished", async () => {
+  const { workflows, parentRun, childRun, wait } =
+    parentWaitingOnChildAndSignal(false);
+  const { ctx, registry, audit, waits } = continuationHarness(workflows, [
+    parentRun,
+    childRun,
+  ]);
+  await waits.settle(
+    acceptedOutcomeFor(wait, { verdict: "ship" }, { runId: parentRun.id }),
+  );
+
+  assertEquals(
+    await continueSettledRun(
+      ctx,
+      { workflowId: parentRun.workflowId, runId: parentRun.id },
+      SIGNAL,
+    ),
+    false,
+  );
+  assertEquals(registry.registered.length, 0);
+  assertEquals(audit, []);
+});
+
 async function registerWait(
   waits: InMemorySignalWaitStore,
   run: WorkflowRun,

@@ -29,7 +29,10 @@ import {
   InMemorySignalWaitStore,
   unsignalledOutcomeFor,
 } from "./signal_wait_store_test_helpers.ts";
-import { decideContinuation } from "./run_continuation.ts";
+import {
+  decideContinuation,
+  type NestedRunsSettled,
+} from "./run_continuation.ts";
 
 const OPENED = new Date("2026-01-01T00:00:00.000Z");
 const SCHEMA = {
@@ -39,7 +42,7 @@ const SCHEMA = {
   properties: { verdict: { type: "string" as const, enum: ["ship", "fix"] } },
 };
 
-type StepKind = "wait" | "gate" | "work";
+type StepKind = "wait" | "gate" | "work" | "nested";
 
 function runOf(kinds: Record<string, StepKind>): WorkflowRun {
   const run = WorkflowRun.create(
@@ -55,6 +58,8 @@ function runOf(kinds: Record<string, StepKind>): WorkflowRun {
                 ? StepTask.waitForSignal(60, SCHEMA)
                 : kind === "gate"
                 ? StepTask.manualApproval("ok?")
+                : kind === "nested"
+                ? StepTask.workflow("child")
                 : StepTask.modelMethod("model", "method"),
             })
           ),
@@ -77,6 +82,25 @@ function openWait(run: WorkflowRun, name: string): SignalWait {
   step.start();
   step.waitForSignal(wait);
   return wait;
+}
+
+function awaitChild(run: WorkflowRun, name: string): void {
+  const step = stepOf(run, name);
+  step.start();
+  step.waitForNestedRun({
+    workflowId: crypto.randomUUID(),
+    workflowName: "child",
+    runId: crypto.randomUUID(),
+  });
+}
+
+function children(settled: boolean | Error): NestedRunsSettled {
+  return {
+    childrenSettled: () =>
+      settled instanceof Error
+        ? Promise.reject(settled)
+        : Promise.resolve(settled),
+  };
 }
 
 Deno.test("decideContinuation: a run that is not suspended is blocked", async () => {
@@ -202,4 +226,50 @@ Deno.test("decideContinuation: a cancelled wait blocks, since only a run that en
     await decideContinuation(run, store),
     { kind: "blocked", reason: "run_ended" },
   );
+});
+
+Deno.test("decideContinuation: a nested wait blocks when the caller gives no way to read its children", async () => {
+  const run = runOf({ n: "nested" });
+  awaitChild(run, "n");
+  run.suspend();
+  assertEquals(
+    await decideContinuation(run, new InMemorySignalWaitStore()),
+    { kind: "blocked", reason: "nested_run" },
+  );
+});
+
+Deno.test("decideContinuation: a nested wait whose child finished leaves the run to its signal waits", async () => {
+  const run = runOf({ n: "nested", a: "wait" });
+  awaitChild(run, "n");
+  const wait = openWait(run, "a");
+  run.suspend();
+  const store = new InMemorySignalWaitStore();
+  assertEquals(
+    await decideContinuation(run, store, children(true)),
+    { kind: "blocked", reason: "wait_unsettled" },
+  );
+  await store.settle(
+    acceptedOutcomeFor(wait, { verdict: "ship" }, { runId: run.id }),
+  );
+  assertEquals(
+    await decideContinuation(run, store, children(true)),
+    { kind: "resumable" },
+  );
+});
+
+Deno.test("decideContinuation: a nested wait blocks while its child runs or cannot be read", async () => {
+  for (const settled of [false, new Error("unreadable")]) {
+    const run = runOf({ n: "nested", a: "wait" });
+    awaitChild(run, "n");
+    const wait = openWait(run, "a");
+    run.suspend();
+    const store = new InMemorySignalWaitStore();
+    await store.settle(
+      acceptedOutcomeFor(wait, { verdict: "ship" }, { runId: run.id }),
+    );
+    assertEquals(
+      await decideContinuation(run, store, children(settled)),
+      { kind: "blocked", reason: "nested_run" },
+    );
+  }
 });
