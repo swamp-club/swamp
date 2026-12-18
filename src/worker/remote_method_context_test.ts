@@ -26,19 +26,12 @@ import {
 import { join } from "@std/path";
 import {
   createRemoteMethodContext,
-  dispatchMethodArgs,
-  dispatchRedactor,
   UnsupportedOnRemoteWorkerError,
 } from "./remote_method_context.ts";
 import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { streamsLongText } from "../domain/models/long_text_source.ts";
-import { definitionFromExecution } from "./exec_dispatch.ts";
 import { z } from "zod";
-import { DefaultMethodExecutionService } from "../domain/models/method_execution_service.ts";
-import type {
-  MethodDefinition,
-  ResourceOutputSpec,
-} from "../domain/models/model.ts";
+import type { ResourceOutputSpec } from "../domain/models/model.ts";
 import { ResourceSensitiveFieldsInvalidError } from "../domain/vaults/secret_reference_errors.ts";
 import {
   ContentRefNotStampedError,
@@ -53,7 +46,6 @@ import {
   DispatchExecutionSchema,
   type DispatchParams,
   type DispatchSecretLoadReference,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
   RemoteMethod,
   type WithheldAsset,
@@ -79,7 +71,7 @@ function dispatch(): DispatchParams {
     dispatchId: "d-1",
     leaseId: "l-1",
     execution: {
-      protocolVersion: LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
       modelType: MODEL_TYPE.normalized,
       modelId: "m-1",
       methodName: "run",
@@ -388,15 +380,18 @@ Deno.test("remote context: readResource resolves vault references in sensitive f
       { "_swamp.sensitiveFields": JSON.stringify(["refreshToken"]) },
     );
     const value = await h.context.readResource!("state-main");
-    assertEquals(value, { username: "alice", refreshToken: "s3cret" });
+    assertEquals(value, {
+      username: "alice",
+      refreshToken: "refresh-tok-loaded",
+    });
     // the read claims its record at the version getData resolved, so serve
     // verifies it against that record
-    const resolveCall = h.calls.find((c) => c.method === "resolveSecret");
-    assertEquals(resolveCall?.params, {
+    const resolveCall = h.calls.find((c) => c.method === "loadSecrets");
+    assertEquals(resolveCall?.params, [{
       vaultName: "my-vault",
-      secretKey: "refresh-tok",
+      key: "refresh-tok",
       resource: { name: "state-main", version: 4 },
-    });
+    }]);
   });
 });
 
@@ -429,12 +424,17 @@ Deno.test("remote context: readResource resolves an untagged legacy record from 
       STATE_SPECS,
     );
     const value = await h.context.readResource!("state-main");
-    assertEquals(value, { username: "alice", refreshToken: "s3cret" });
+    assertEquals(value, {
+      username: "alice",
+      refreshToken: "refresh-tok-loaded",
+    });
     assertEquals(
-      h.calls.filter((c) => c.method === "resolveSecret").map((c) => c.params),
+      h.calls.filter((c) => c.method === "loadSecrets").flatMap((c) =>
+        c.params
+      ),
       [{
         vaultName: "my-vault",
-        secretKey: "refresh-tok",
+        key: "refresh-tok",
         resource: { name: "state-main", version: 4 },
       }],
     );
@@ -506,18 +506,18 @@ Deno.test("remote context: readResource reads and claims the record a renamed lo
       { "_swamp.sensitiveFields": JSON.stringify(["refreshToken"]) },
     );
     assertEquals(await h.context.readResource!("old-name"), {
-      refreshToken: "s3cret",
+      refreshToken: "refresh-tok-loaded",
     });
     const names = h.calls.filter((c) => c.method === "getData").map((c) =>
       (c.params as { dataName: string }).dataName
     );
     assertEquals(names, ["old-name", "new-name"]);
-    const resolveCall = h.calls.find((c) => c.method === "resolveSecret");
-    assertEquals(resolveCall?.params, {
+    const resolveCall = h.calls.find((c) => c.method === "loadSecrets");
+    assertEquals(resolveCall?.params, [{
       vaultName: "my-vault",
-      secretKey: "refresh-tok",
+      key: "refresh-tok",
       resource: { name: "new-name", version: 4 },
-    });
+    }]);
   });
 });
 
@@ -867,26 +867,12 @@ Deno.test("remote context: deleteResource calls client.deleteResource", async ()
   });
 });
 
-Deno.test("remote context: secretValues populate the redactor", async () => {
-  await withScratch((dir) => {
-    const d = dispatch();
-    d.secretValues = ["super-secret-value"];
-    const h = harness(dir, undefined, undefined, d);
-    assertEquals(h.context.redactor!.hasSecrets, true);
-    assertEquals(
-      h.context.redactor!.redact("output: super-secret-value here"),
-      "output: *** here",
-    );
-    return Promise.resolve();
-  });
-});
-
 Deno.test("remote context: output leaves the worker with secrets scrubbed (swamp-club#3080)", async () => {
   await withScratch((dir) => {
     const d = dispatch();
-    d.secretValues = ["super-secret-value"];
     const events: Record<string, unknown>[] = [];
     const h = harness(dir, undefined, undefined, d, (e) => events.push(e));
+    h.context.redactor!.addSecret("super-secret-value");
     h.context.redactor!.addSecret("learned-on-the-worker");
 
     h.context.logger.info("logged super-secret-value");
@@ -913,7 +899,7 @@ Deno.test("remote context: output leaves the worker with secrets scrubbed (swamp
   });
 });
 
-Deno.test("remote context: empty secretValues leaves redactor without secrets", async () => {
+Deno.test("remote context: a fresh dispatch leaves redactor without secrets", async () => {
   await withScratch((dir) => {
     const h = harness(dir);
     assertEquals(h.context.redactor!.hasSecrets, false);
@@ -1058,121 +1044,6 @@ Deno.test("remote context: readModelData resolves a name once per dispatch, incl
   });
 });
 
-const PREFIX = "0a1b2c3d".repeat(4);
-const SENTINEL = `__SWAMP_VSEC_${PREFIX}_0__`;
-const DATA_SENTINEL = `__SWAMP_VSEC_${PREFIX}_1__`;
-
-function dispatchWithSecretBag(): DispatchParams {
-  const d = dispatch();
-  d.execution.methodArgs = { run: "echo s3cret data-value" };
-  d.unresolvedMethodArgs = { run: `echo ${SENTINEL} ${DATA_SENTINEL}` };
-  d.secretBag = [
-    { sentinel: SENTINEL, value: "s3cret", dataOrigin: false },
-    { sentinel: DATA_SENTINEL, value: "data-value", dataOrigin: true },
-  ];
-  d.secretValues = ["s3cret", "data-value"];
-  return d;
-}
-
-Deno.test("remote context: a shipped secret bag is rebuilt as vaultSecrets (swamp-club#2760)", async () => {
-  await withScratch((dir) => {
-    const h = harness(dir, undefined, undefined, dispatchWithSecretBag());
-    const bag = h.context.vaultSecrets!;
-    assertEquals(bag.toEntries(), dispatchWithSecretBag().secretBag);
-    assertEquals(bag.entryOf(DATA_SENTINEL)?.dataOrigin, true);
-    return Promise.resolve();
-  });
-});
-
-Deno.test("remote context: without a shipped bag there are no vaultSecrets", async () => {
-  await withScratch((dir) => {
-    const h = harness(dir);
-    assertEquals(h.context.vaultSecrets, undefined);
-    return Promise.resolve();
-  });
-});
-
-Deno.test("dispatchMethodArgs: unresolved args with a bag, resolved args otherwise", () => {
-  assertEquals(dispatchMethodArgs(dispatchWithSecretBag()), {
-    run: `echo ${SENTINEL} ${DATA_SENTINEL}`,
-  });
-  const noBag = dispatchWithSecretBag();
-  noBag.secretBag = undefined;
-  assertEquals(dispatchMethodArgs(noBag), { run: "echo s3cret data-value" });
-  const emptyBag = dispatchWithSecretBag();
-  emptyBag.secretBag = [];
-  assertEquals(dispatchMethodArgs(emptyBag), { run: "echo s3cret data-value" });
-});
-
-Deno.test("remote context: the worker resolves shipped args as the orchestrator did (swamp-club#2760)", async () => {
-  await withScratch(async (dir) => {
-    const d = dispatchWithSecretBag();
-    const h = harness(dir, undefined, undefined, d);
-    let seenArgs: Record<string, unknown> | undefined;
-    let seenUnresolved: Record<string, unknown> | undefined;
-    const method: MethodDefinition = {
-      description: "records what it receives",
-      arguments: z.object({ run: z.string() }),
-      execute: (args, context) => {
-        seenArgs = args as Record<string, unknown>;
-        seenUnresolved = context.unresolvedMethodArgs;
-        return Promise.resolve({});
-      },
-    };
-    const definition = definitionFromExecution(
-      d.execution,
-      dispatchMethodArgs(d),
-    );
-
-    await new DefaultMethodExecutionService().execute(
-      definition,
-      method,
-      h.context,
-    );
-
-    assertEquals(seenArgs?.run, d.execution.methodArgs.run);
-    assertEquals(seenUnresolved?.run, d.unresolvedMethodArgs!.run);
-  });
-});
-
-Deno.test("remote context: the worker delivers a shipped JSON-value entry as its value at a whole value, and masks its text (swamp-club#3967)", async () => {
-  await withScratch(async (dir) => {
-    const d = dispatch();
-    d.execution.methodArgs = { port: 8080, label: "p-8080" };
-    d.unresolvedMethodArgs = {
-      port: DATA_SENTINEL,
-      label: `p-${DATA_SENTINEL}`,
-    };
-    d.secretBag = [
-      {
-        sentinel: DATA_SENTINEL,
-        value: "8080",
-        dataOrigin: true,
-        jsonValue: true,
-      },
-    ];
-    d.secretValues = ["8080"];
-    const h = harness(dir, undefined, undefined, d);
-    let seenArgs: Record<string, unknown> | undefined;
-    const method: MethodDefinition = {
-      description: "records what it receives",
-      arguments: z.object({ port: z.number(), label: z.string() }),
-      execute: (args) => {
-        seenArgs = args as Record<string, unknown>;
-        return Promise.resolve({});
-      },
-    };
-    await new DefaultMethodExecutionService().execute(
-      definitionFromExecution(d.execution, dispatchMethodArgs(d)),
-      method,
-      h.context,
-    );
-    assertEquals(seenArgs, { port: 8080, label: "p-8080" });
-    assertEquals(h.context.vaultSecrets!.toEntries(), d.secretBag);
-    assertEquals(h.redact("listening on 8080"), "listening on ***");
-  });
-});
-
 Deno.test("remote context: a redactor the caller supplies is the one the context uses and extends (swamp-club#3526)", async () => {
   await withScratch((dir) => {
     const redactor = new SecretRedactor();
@@ -1195,17 +1066,6 @@ Deno.test("remote context: a redactor the caller supplies is the one the context
     assertEquals(redactor.redact("saw learned-value"), "saw ***");
     return Promise.resolve();
   });
-});
-
-Deno.test("dispatchRedactor: masks the shipped values and leaves text alone without any (swamp-club#3525)", () => {
-  const secret = `s3cret-${crypto.randomUUID()}`;
-  const text = `method failed holding ${secret}`;
-  assertEquals(
-    dispatchRedactor([secret]).redact(text),
-    "method failed holding ***",
-  );
-  assertEquals(dispatchRedactor(undefined).redact(text), text);
-  assertEquals(dispatchRedactor([]).redact(text), text);
 });
 
 function referenceDispatch(

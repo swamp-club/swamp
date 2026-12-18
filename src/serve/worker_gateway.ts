@@ -49,7 +49,6 @@ import {
   type RotateTokenResult,
   type RpcStreamEvent,
   type SessionRefreshResult,
-  shipsReferencesOnly,
   SUPPORTED_REMOTE_PROTOCOL_VERSIONS,
   withoutQuotedNames,
   WorkerCapability,
@@ -1285,9 +1284,7 @@ export class WorkerGateway {
     if (entry.channel === null) {
       throw new WorkerNotDispatchableError(name, "disconnected");
     }
-    // a re-enrolled process may speak another version than the frame was built
-    // for: a v5 worker would run reference-only sentinels as values, and
-    // plaintext must never reach a worker that loads its own
+    // A reconnect can change how this worker reads data.
     if (entry.protocolVersion !== params.execution.protocolVersion) {
       throw new WorkerNotDispatchableError(name, "version_changed");
     }
@@ -1493,7 +1490,11 @@ export class WorkerGateway {
         message:
           `Worker protocol version ${params.protocolVersion} does not match orchestrator version ${REMOTE_PROTOCOL_VERSION} (supported: ${
             SUPPORTED_REMOTE_PROTOCOL_VERSIONS.join(", ")
-          })`,
+          }).${
+            params.protocolVersion < REMOTE_PROTOCOL_VERSION
+              ? " Upgrade the worker to a supported version of swamp and restart it."
+              : " Upgrade serve before connecting this worker."
+          }`,
       });
     }
 
@@ -1802,16 +1803,6 @@ export class WorkerGateway {
               worker: workerName,
               mode: reconnecting ? "reconnect" : "first-connect",
             });
-            if (!shipsReferencesOnly(params.protocolVersion)) {
-              logger.warn(
-                "Worker {worker} enrolled at deprecated protocol version {version}: its dispatches carry secret values in plaintext. Upgrade it to protocol version {current}; typed-secrets 5.3 stops enrolling version {version} workers",
-                {
-                  worker: workerName,
-                  version: params.protocolVersion,
-                  current: REMOTE_PROTOCOL_VERSION,
-                },
-              );
-            }
 
             if (verifyOnEnroll && this.#options.verifyWorker) {
               this.#startEnrollmentVerify(workerName);

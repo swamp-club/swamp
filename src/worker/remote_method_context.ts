@@ -74,7 +74,6 @@ import {
   type DispatchParams,
   type GetDataResult,
   RemoteMethod,
-  shipsReferencesOnly,
   type WithheldAsset,
 } from "../domain/remote/protocol.ts";
 import { SecretLoader, secretReadKey } from "../domain/vaults/secret_loader.ts";
@@ -299,10 +298,6 @@ function createRemoteDataRepository(
   } as UnifiedDataRepository;
 }
 
-export function loadsOwnSecrets(dispatch: DispatchParams): boolean {
-  return shipsReferencesOnly(dispatch.execution.protocolVersion);
-}
-
 export function dispatchSecretLoader(
   client: DataPlaneClient,
   redactor: SecretRedactor,
@@ -314,11 +309,6 @@ export function dispatchSecretLoader(
   }, redactor);
 }
 
-/**
- * with resource, each read claims the dispatch's own resource record so serve
- * can verify it; a version 6 dispatch reads such fields through the protected
- * load route; a method's own vault reads carry no claim
- */
 function createRemoteVaultService(
   options: RemoteContextOptions,
   redactor: SecretRedactor,
@@ -338,20 +328,14 @@ function createRemoteVaultService(
     );
     return values.get(secretReadKey({ vaultName, key }));
   };
-  const claimsThroughRoute = resource !== undefined &&
-    loadsOwnSecrets(options.dispatch);
 
   const proxy = {
     get: async (vaultName: string, secretKey: string) => {
       let value: string | undefined;
       try {
-        value = claimsThroughRoute
+        value = resource
           ? await loadSecret(vaultName, secretKey)
-          : (await resolveSecret({
-            vaultName,
-            secretKey,
-            ...(resource ? { resource } : {}),
-          })).value as string;
+          : (await resolveSecret({ vaultName, secretKey })).value as string;
       } catch (error) {
         if (isSecretNotFoundError(error)) {
           throw new SecretNotFoundError(vaultName, secretKey, { cause: error });
@@ -649,54 +633,13 @@ export interface RemoteMethodContextResult {
   redact: (text: string) => string;
 }
 
-/**
- * the runner uses it from the first frame, so a failure before the context
- * exists is scrubbed too
- */
-export function dispatchRedactor(
-  secretValues: readonly string[] | undefined,
-): SecretRedactor {
-  const redactor = new SecretRedactor();
-  for (const value of secretValues ?? []) {
-    redactor.addSecret(value);
-  }
-  return redactor;
-}
-
-function shipsSecretBag(
-  dispatch: DispatchParams,
-): dispatch is DispatchParams & {
-  unresolvedMethodArgs: Record<string, unknown>;
-  secretBag: NonNullable<DispatchParams["secretBag"]>;
-} {
-  return dispatch.unresolvedMethodArgs !== undefined &&
-    dispatch.secretBag !== undefined && dispatch.secretBag.length > 0;
-}
-
-/**
- * with a shipped secret bag these are the unresolved args, so the worker
- * resolves them and command/shell steps get secrets as environment variables,
- * as in a local run
- */
-export function dispatchMethodArgs(
-  dispatch: DispatchParams,
-): Record<string, unknown> {
-  return shipsSecretBag(dispatch)
-    ? dispatch.unresolvedMethodArgs
-    : dispatch.execution.methodArgs;
-}
-
 export function createRemoteMethodContext(
   options: RemoteContextOptions,
 ): RemoteMethodContextResult {
   const { dispatch, signal } = options;
   const execution = dispatch.execution;
   const modelType = ModelType.create(execution.modelType);
-  // Every secret value the worker receives for this dispatch: the values it
-  // was dispatched with, and each one the vault proxy resolves while the
-  // method runs.
-  const redactor = options.redactor ??
-    dispatchRedactor(dispatch.secretValues);
+  const redactor = options.redactor ?? new SecretRedactor();
   const dataRepository = createRemoteDataRepository(options);
   const vaultService = createRemoteVaultService(options, redactor);
   const definitionRepository = createRemoteDefinitionRepository(options);
@@ -842,13 +785,9 @@ export function createRemoteMethodContext(
     outputRepository,
     vaultService,
     redactor,
-    // version 6 ships its bag as references loaded before the method's parse;
-    // version 5 ships the values
-    vaultSecrets: loadsOwnSecrets(dispatch)
-      ? VaultSecretBag.fromReferenceEntries(dispatch.referenceBag ?? [])
-      : shipsSecretBag(dispatch)
-      ? VaultSecretBag.fromEntries(dispatch.secretBag)
-      : undefined,
+    vaultSecrets: VaultSecretBag.fromReferenceEntries(
+      dispatch.referenceBag ?? [],
+    ),
     dataQueryService,
     writeResource: writers.writeResource,
     readResource,

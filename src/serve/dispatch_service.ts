@@ -48,9 +48,9 @@ import {
   type DispatchExtensionBundle,
   type DispatchParams,
   type DispatchResult,
+  isSupportedRemoteProtocolVersion,
   REMOTE_PROTOCOL_VERSION,
   type RpcStreamEvent,
-  shipsReferencesOnly,
   type WithheldAsset,
 } from "../domain/remote/protocol.ts";
 import { ChannelClosedError, RpcError } from "../domain/remote/rpc_channel.ts";
@@ -202,11 +202,6 @@ interface DispatchFrame {
   protocolVersion: number;
   globalArgs: Record<string, unknown>;
   methodArgs: Record<string, unknown>;
-  secrets: Pick<
-    DispatchParams,
-    "referenceBag" | "secretValues" | "unresolvedMethodArgs" | "secretBag"
-  >;
-  redactorSeeds: string[] | undefined;
 }
 
 function scrubbedOutputEvent(
@@ -322,11 +317,11 @@ export class DispatchService {
   }
 
   #buildDispatchRedactor(
-    secretValues: string[] | undefined,
+    seeds: string[] | undefined,
   ): SecretRedactor | undefined {
-    if (!secretValues || secretValues.length === 0) return undefined;
+    if (!seeds || seeds.length === 0) return undefined;
     const redactor = new SecretRedactor();
-    for (const value of secretValues) {
+    for (const value of seeds) {
       redactor.addSecret(value);
     }
     return redactor;
@@ -631,10 +626,7 @@ export class DispatchService {
           }
         };
         try {
-          // built before anything is acquired, so a version 5 load failure
-          // fails the step with only the reservation to unwind, not as a lost
-          // worker
-          const frame = await this.#frameFor(workerName, request);
+          const frame = this.#frameFor(workerName, request);
           const result = await this.#dispatchOnce(
             workerName,
             request,
@@ -848,10 +840,10 @@ export class DispatchService {
     }, () => this.#dispatchObserved(workerName, request, frame, onRegistered));
   }
 
-  async #frameFor(
+  #frameFor(
     workerName: string,
     request: RemoteStepRequest,
-  ): Promise<DispatchFrame> {
+  ): DispatchFrame {
     const worker = this.#gateway!.worker(workerName);
     // a worker that left the pool after being chosen goes back to the
     // scheduler, as the gateway's own refusal would send it
@@ -859,61 +851,16 @@ export class DispatchService {
       throw new WorkerNotDispatchableError(workerName, "not_in_pool");
     }
     const protocolVersion = worker.protocolVersion ?? REMOTE_PROTOCOL_VERSION;
-    // placed for this worker's shell on every attempt, since a re-dispatch can
-    // choose a worker of another platform
-    const place = (args: Pick<DispatchFrame, "globalArgs" | "methodArgs">) =>
-      request.placeArguments(args, worker.platform);
-    if (shipsReferencesOnly(protocolVersion)) {
-      const placed = place(request);
-      return {
-        protocolVersion,
-        globalArgs: placed.globalArgs,
-        methodArgs: placed.methodArgs,
-        secrets: request.referenceBag
-          ? { referenceBag: request.referenceBag }
-          : {},
-        redactorSeeds: request.redactorSeeds,
-      };
-    }
-    // placed once, on the sentinel form, so a refusal comes before the version
-    // 5 frame reads any vault value; the placer cannot place the resolved text
-    const sentinelPlaced = place(request);
-    const legacy = await request.legacyDelivery?.();
-    const placed = legacy
-      ? {
-        globalArgs: withPlacement(
-          legacy.globalArgs,
-          request.globalArgs,
-          sentinelPlaced.globalArgs,
-          legacy.resolveSecrets,
-        ),
-        methodArgs: withPlacement(
-          legacy.methodArgs,
-          request.methodArgs,
-          sentinelPlaced.methodArgs,
-          legacy.resolveSecrets,
-        ),
-      }
-      : sentinelPlaced;
-    // a worker given a secret bag runs these, not methodArgs
-    const unresolvedMethodArgs = legacy?.unresolvedMethodArgs &&
-      withPlacement(
-        legacy.unresolvedMethodArgs,
-        request.methodArgs,
-        sentinelPlaced.methodArgs,
-        (value) => value,
+    if (!isSupportedRemoteProtocolVersion(protocolVersion)) {
+      throw new Error(
+        `Unsupported worker protocol version ${protocolVersion}. Upgrade and restart worker ${workerName}.`,
       );
-    return {
-      protocolVersion,
-      globalArgs: placed.globalArgs,
-      methodArgs: placed.methodArgs,
-      secrets: {
-        ...(legacy?.secretValues ? { secretValues: legacy.secretValues } : {}),
-        ...(unresolvedMethodArgs ? { unresolvedMethodArgs } : {}),
-        ...(legacy?.secretBag ? { secretBag: legacy.secretBag } : {}),
-      },
-      redactorSeeds: legacy?.secretValues ?? request.redactorSeeds,
-    };
+    }
+    const { globalArgs, methodArgs } = request.placeArguments(
+      request,
+      worker.platform,
+    );
+    return { protocolVersion, globalArgs, methodArgs };
   }
 
   async #dispatchObserved(
@@ -1051,16 +998,13 @@ export class DispatchService {
       tagOverrides: request.tagOverrides,
       dataOutputOverrides: request.dataOutputOverrides,
       dataRepo: request.dataRepo,
-      // a workflow step's arguments arrive resolved, so its references come
-      // from its secret bag; a direct caller's literal expressions are read
-      // from the arguments
+      // Workflow arguments carry sentinels. Direct dispatches can still carry expressions.
       allowedSecrets: withVaultReferences(
         extractVaultReferences(frame.globalArgs, frame.methodArgs),
         request.secretReferences,
       ),
       bagReferences: bagReferenceSet(request.secretReferences),
-      redactor: this.#buildDispatchRedactor(frame.redactorSeeds),
-      protocolVersion: frame.protocolVersion,
+      redactor: this.#buildDispatchRedactor(request.redactorSeeds),
       traceHeaders: request.traceHeaders,
       // the dispatching run's vault scope, so the worker's secret reads and
       // sensitive writes are held to it
@@ -1095,22 +1039,17 @@ export class DispatchService {
         stepName: request.stepName,
       },
       probeMarker: request.probeMarker,
-      ...frame.secrets,
+      ...(request.referenceBag ? { referenceBag: request.referenceBag } : {}),
       // copied only to drop `readonly` for the schema's inferred type
       lockHolder: lockHolder
         ? { ...lockHolder, lockIds: [...lockHolder.lockIds] }
         : undefined,
     };
 
-    // a v6 worker parse event stands for serve parse on v5: calls the hook at
-    // most once, before the result, never forwarded. A failing hook must not
-    // fail a step whose method ran, or a retry reruns it.
+    // A failing hook must not retry a step whose method already ran.
     let validation: Promise<void> | undefined;
     let resultArrived = false;
-    const referencesOnly = shipsReferencesOnly(frame.protocolVersion);
-    // read per line so it holds every value the load route and resolveSecret
-    // served so far; a v6 run's own redactor never sees them, so this is the
-    // scrub after the worker's own
+    // The load route and direct vault reads can extend the redactor between lines.
     const dispatchRedactor = () => {
       const redactor = this.#options.dispatches.forDispatch(
         workerName,
@@ -1120,7 +1059,7 @@ export class DispatchService {
     };
     const onEvent = (event: RpcStreamEvent) => {
       if (event.kind === ARGUMENTS_VALIDATED_EVENT) {
-        if (referencesOnly && !resultArrived && validation === undefined) {
+        if (!resultArrived && validation === undefined) {
           validation = Promise.resolve()
             .then(() => request.onArgumentsValidated?.())
             .catch((error: unknown) => {
@@ -1696,24 +1635,4 @@ export class WorkerLostError extends Error {
     this.hadWrites = hadWrites;
     this.dispatchId = dispatchId;
   }
-}
-
-/**
- * a copy of `target` with each key the placement changed or added written over
- * it; the target is the legacy delivery, which a re-dispatch to a worker of
- * another platform reuses, so it is never written into
- */
-function withPlacement(
-  target: Record<string, unknown>,
-  before: Record<string, unknown>,
-  placed: Record<string, unknown>,
-  resolve: (value: unknown) => unknown,
-): Record<string, unknown> {
-  if (placed === before) return target;
-  const result = { ...target };
-  for (const [key, value] of Object.entries(placed)) {
-    if (Object.hasOwn(before, key) && before[key] === value) continue;
-    result[key] = resolve(value);
-  }
-  return result;
 }

@@ -25,7 +25,10 @@ import {
 } from "../src/domain/remote/stdio_transport.ts";
 import { overlayEnvironment } from "../src/domain/remote/environment_snapshot.ts";
 import { bridgeCapabilityVerbs } from "../src/worker/runner_bridge.ts";
-import { RemoteMethod } from "../src/domain/remote/protocol.ts";
+import {
+  REMOTE_PROTOCOL_VERSION,
+  RemoteMethod,
+} from "../src/domain/remote/protocol.ts";
 import { RunnerBootstrapParamsSchema } from "../src/worker/runner_protocol.ts";
 
 Deno.test("StdioTransport + RpcChannel: end-to-end RPC over stdio pipes", async () => {
@@ -159,7 +162,7 @@ Deno.test("bootstrap params: round-trip through JSON serialization", () => {
       dispatchId: "d-1",
       leaseId: "l-1",
       execution: {
-        protocolVersion: 3,
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
         modelType: "@test/model",
         modelId: "m-1",
         methodName: "run",

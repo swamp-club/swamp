@@ -72,7 +72,6 @@ import {
   ResolveModelParamsSchema,
   type ResolveSecretParams,
   ResolveSecretParamsSchema,
-  shipsReferencesOnly,
 } from "../domain/remote/protocol.ts";
 import { MAX_CAPABILITY_PREDICATE_LENGTH } from "../domain/data/data_query_service.ts";
 import {
@@ -91,7 +90,6 @@ import { parseUntrustedOrThrow } from "../domain/untrusted_parse.ts";
 import {
   assertSecretKeyNotDenied,
   assertVaultNotDenied,
-  ResourceClaimVerifier,
 } from "./dispatch_secret_authorization.ts";
 
 const capLogger = getSwampLogger(["serve", "capability"]);
@@ -164,7 +162,6 @@ export class CapabilityService {
   readonly #dispatches: DispatchRegistry | undefined;
   readonly #createVaultService: () => Promise<VaultService>;
   #vaultService: Promise<VaultService> | null = null;
-  readonly #claims: ResourceClaimVerifier;
   readonly #readPageSize: number;
 
   constructor(options: CapabilityServiceOptions) {
@@ -177,11 +174,6 @@ export class CapabilityService {
     this.#dispatches = options.dispatches;
     this.#createVaultService = options.createVaultService ??
       (() => VaultService.fromRepository(this.#repoDir));
-    this.#claims = new ResourceClaimVerifier({
-      verb: "resolveSecret",
-      repoFor: (dispatch) =>
-        this.#repoForWorker(dispatch.workerName, dispatch.dispatchId),
-    });
   }
 
   #vault(): Promise<VaultService> {
@@ -548,44 +540,14 @@ export class CapabilityService {
           `resolveSecret: worker '${workerName}' has no active dispatch`,
         );
       }
-      // a version 6 runner loads references and sensitive fields through the
-      // protected route, so a claim never arrives for it; a method's own vault
-      // read still does, held to the allowlist below
+    }
+    if (params.resource !== undefined) {
+      throw new Error(
+        `resolveSecret: read a resource's sensitive fields through ${DISPATCH_SECRETS_PATH}, not resolveSecret`,
+      );
+    }
+    if (dispatch) {
       if (
-        params.resource !== undefined &&
-        dispatch.protocolVersion !== undefined &&
-        shipsReferencesOnly(dispatch.protocolVersion)
-      ) {
-        throw new Error(
-          `resolveSecret: a protocol version ${dispatch.protocolVersion} dispatch reads a resource's sensitive fields through ${DISPATCH_SECRETS_PATH}, not resolveSecret`,
-        );
-      }
-      if (params.resource !== undefined) {
-        // A claim admits a secret value only; the reader never asks for an
-        // annotation, so one with a claim is malformed and fails closed.
-        if (params.annotation) {
-          throw new Error(
-            "resolveSecret: a resource claim admits a secret value, not an annotation",
-          );
-        }
-        // A claim adds authority; it never removes access the arguments
-        // already grant. This also preserves reads of legacy records whose
-        // tags predate the write-path guards required for a verified claim.
-        if (
-          !this.#secretInAllowlist(
-            dispatch,
-            params.vaultName,
-            params.secretKey,
-          )
-        ) {
-          await this.#claims.verify(
-            dispatch,
-            params.resource,
-            params.vaultName,
-            params.secretKey,
-          );
-        }
-      } else if (
         !this.#secretInAllowlist(
           dispatch,
           params.vaultName,

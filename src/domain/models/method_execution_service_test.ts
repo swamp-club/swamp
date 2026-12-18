@@ -38,7 +38,6 @@ import {
   assertThrows,
 } from "@std/assert";
 import {
-  type LegacyStepDelivery,
   type RemoteStepRequest,
   setRemoteOnlyMode,
   setRemoteStepDispatcher,
@@ -5399,16 +5398,12 @@ Deno.test("executeWorkflow - an uncoded UserError a method throws comes back as 
   assertEquals(error instanceof UserError, false);
 });
 
-type CapturedRemoteRequest = RemoteStepRequest & {
-  legacy?: LegacyStepDelivery;
-};
-
 async function captureRemoteRequest(
   secretBag: VaultSecretBag | undefined,
   methodArgs: Record<string, unknown>,
   secretLoader?: SecretLoader,
   globalArguments: Record<string, unknown> = {},
-): Promise<CapturedRemoteRequest> {
+): Promise<RemoteStepRequest> {
   const service = new DefaultMethodExecutionService();
   const model = createTestModel({});
   const definition = Definition.create({
@@ -5416,18 +5411,16 @@ async function captureRemoteRequest(
     globalArguments,
     methods: { start: { arguments: methodArgs } },
   });
-  const captured: CapturedRemoteRequest[] = [];
+  const captured: RemoteStepRequest[] = [];
   setRemoteStepDispatcher({
-    executeRemote: async (request) => {
-      // A version 6 worker is sent the request's own arguments; a version 5
-      // one the frame its legacy delivery builds, as serve asks for it.
-      captured.push({ ...request, legacy: await request.legacyDelivery?.() });
-      return {
+    executeRemote: (request) => {
+      captured.push(request);
+      return Promise.resolve({
         outputs: [],
         logs: [],
         durationMs: 1,
         workerName: "w1",
-      };
+      });
     },
     releaseAffinity: () => {},
   });
@@ -5468,23 +5461,11 @@ Deno.test("executeWorkflow - placed step ships its secret bag and unresolved arg
     dataOrigin: false,
     location: "methods.start.arguments.value",
   }]);
-  // The orchestrator loads the bag for a version 5 worker only, once.
-  assertEquals(reads, ["token"]);
-  const legacy = request.legacy!;
-  assertEquals(legacy.methodArgs.value, "token s3cret-value");
-  assertEquals(legacy.unresolvedMethodArgs?.value, `token ${sentinel}`);
-  assertEquals(legacy.secretBag, [{
-    sentinel,
-    value: "s3cret-value",
-    dataOrigin: false,
-  }]);
-  assertEquals(legacy.secretValues?.includes("s3cret-value"), true);
-  // the reference behind the shipped entry, for serve's allowlist and its load
-  // route
+  assertEquals(reads, []);
   assertEquals(request.secretReferences, [{ vaultName: "v", key: "token" }]);
 });
 
-Deno.test("executeWorkflow - a placed step ships a JSON-value data reference with its mark, delivers the value in the resolved args and its text for redaction (swamp-club#3967)", async () => {
+Deno.test("executeWorkflow: a placed step preserves the JSON-value mark on a data reference", async () => {
   const secretBag = new VaultSecretBag(new SecretBagRegistry());
   const sentinel = secretBag.addDataReference(
     { vaultName: "v", key: "port" },
@@ -5500,17 +5481,7 @@ Deno.test("executeWorkflow - a placed step ships a JSON-value data reference wit
 
   assertEquals(request.methodArgs.counter, sentinel);
   assertEquals(request.referenceBag?.[0].jsonValue, true);
-  const legacy = request.legacy!;
-  assertEquals(legacy.methodArgs.counter, 8080);
-  assertEquals(legacy.methodArgs.value, "p-8080");
-  assertEquals(legacy.unresolvedMethodArgs?.counter, sentinel);
-  assertEquals(legacy.secretBag, [{
-    sentinel,
-    value: "8080",
-    dataOrigin: true,
-    jsonValue: true,
-  }]);
-  assertEquals(legacy.secretValues?.includes("8080"), true);
+  assertEquals(request.methodArgs.value, `p-${sentinel}`);
 });
 
 Deno.test("executeWorkflow - placed step without secrets ships no bag fields", async () => {
@@ -5518,53 +5489,7 @@ Deno.test("executeWorkflow - placed step without secrets ships no bag fields", a
   assertEquals(request.methodArgs.value, "plain");
   assertEquals(request.referenceBag, undefined);
   assertEquals(request.secretReferences, undefined);
-  assertEquals(request.legacy?.methodArgs.value, "plain");
-  assertEquals(request.legacy?.unresolvedMethodArgs, undefined);
-  assertEquals(request.legacy?.secretBag, undefined);
-});
-
-Deno.test("executeWorkflow: a version 5 delivery's resolveSecrets resolves the step's sentinels as its arguments are resolved (swamp-club#4887)", async () => {
-  const secretBag = new VaultSecretBag(new SecretBagRegistry());
-  const token = secretBag.addSecret(
-    { vaultName: "v", key: "token" },
-    "methods.start.arguments.value",
-  );
-  const region = secretBag.addSecret(
-    { vaultName: "v", key: "region" },
-    "globalArguments.value",
-  );
-  const port = secretBag.addDataReference(
-    { vaultName: "v", key: "port" },
-    "data.latest of model 'app' record r1 version 1 (data.latest), field 'port'",
-    true,
-  );
-  const { loader } = mockLoader({
-    token: "s3cret-value",
-    region: "eu-west-1",
-    port: "8080",
-  });
-
-  const request = await captureRemoteRequest(
-    secretBag,
-    { value: `token ${token}`, counter: port },
-    loader,
-    { value: region },
-  );
-
-  const { resolveSecrets } = request.legacy!;
-  assertEquals(
-    resolveSecrets({
-      run: `echo ${token}`,
-      env: { R: region, P: port },
-    }),
-    { run: "echo s3cret-value", env: { R: "eu-west-1", P: 8080 } },
-  );
-});
-
-Deno.test("executeWorkflow: a version 5 delivery for a step holding no secret resolves nothing (swamp-club#4887)", async () => {
-  const request = await captureRemoteRequest(undefined, { value: "plain" });
-  const value = { run: "echo plain" };
-  assertEquals(request.legacy?.resolveSecrets(value) === value, true);
+  assertEquals(request.methodArgs.value, "plain");
 });
 
 Deno.test("executeWorkflow: a placed step retains references found only in global arguments", async () => {
@@ -5586,7 +5511,6 @@ Deno.test("executeWorkflow: a placed step retains references found only in globa
     { value: sentinel },
   );
   assertEquals(request.globalArgs, { value: sentinel });
-  assertEquals(request.legacy?.globalArgs, { value: "global-secret" });
   assertEquals(request.secretReferences, [{ vaultName: "v", key: "token" }]);
 });
 
@@ -6005,16 +5929,7 @@ Deno.test("executeWorkflow - a placed step ships the run's entries its arguments
   // A reference the step's arguments do not carry is never loaded.
   assertEquals(reads, []);
   assertEquals(request.referenceBag?.map((entry) => entry.reference), [REF]);
-  const legacy = request.legacy!;
-  assertEquals(legacy.methodArgs.value, "token early-s3cret");
-  assertEquals(legacy.unresolvedMethodArgs?.value, `token ${early}`);
-  assertEquals(legacy.secretBag, [{
-    sentinel: early,
-    value: "early-s3cret",
-    dataOrigin: true,
-  }]);
-  assertEquals(legacy.secretValues?.includes("early-s3cret"), true);
-  assertEquals(legacy.secretValues?.includes("unrelated-s3cret"), false);
+  assertEquals(request.methodArgs.value, `token ${early}`);
 });
 
 interface Delivered {
@@ -6962,15 +6877,14 @@ Deno.test("executeWorkflow: a placed step calls onArgumentsValidated once its ar
     return Promise.resolve();
   };
   setRemoteStepDispatcher({
-    executeRemote: async (request) => {
-      await request.legacyDelivery?.();
+    executeRemote: () => {
       order.push("dispatched");
-      return {
+      return Promise.resolve({
         outputs: [],
         logs: [],
         durationMs: 1,
         workerName: "w1",
-      };
+      });
     },
     releaseAffinity: () => {},
   });
@@ -7705,7 +7619,7 @@ Deno.test("executeWorkflow: what a transform enclosing a sensitive global argume
   assertEquals(refused.message.includes("HUNTER2-LONG"), false);
 });
 
-Deno.test("executeWorkflow: a placed step ships what a transform enclosing a sensitive global argument delivered among its secret values (swamp-club#3681)", async () => {
+Deno.test("executeWorkflow: only authored sensitive values seed the remote redactor before worker validation", async () => {
   const service = new DefaultMethodExecutionService();
   const model: ModelDefinition = {
     type: ModelType.create("test/remote-delivered-global"),
@@ -7756,10 +7670,6 @@ Deno.test("executeWorkflow: a placed step ships what a transform enclosing a sen
     setRemoteStepDispatcher(null);
   }
   assertEquals(captured.length, 1);
-  const { secretValues } = await captured[0].legacyDelivery!();
-  assertEquals(secretValues?.includes("HUNTER2-LONG"), true);
-  assertEquals(secretValues?.includes("hunter2-long"), true);
-  assertEquals(secretValues?.includes("eu-west-1"), false);
   assertEquals(captured[0].redactorSeeds, ["hunter2-long"]);
 });
 
@@ -8178,7 +8088,6 @@ Deno.test("executeWorkflow: a remote attempt calls onArgumentsValidated once, wh
   let calls = 0;
   setRemoteStepDispatcher({
     executeRemote: async (request) => {
-      await request.legacyDelivery?.();
       await request.onArgumentsValidated?.();
       await request.onArgumentsValidated?.();
       return { outputs: [], logs: [], durationMs: 1, workerName: "w1" };

@@ -56,8 +56,8 @@ import type { VaultExtractionResult } from "../src/domain/expressions/vault_refe
 import { RpcChannel } from "../src/domain/remote/rpc_channel.ts";
 import { bagReferenceId } from "../src/serve/dispatch_registry.ts";
 import {
+  CONTROL_SOCKET_READS_PROTOCOL_VERSION,
   type DispatchParams,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
 } from "../src/domain/remote/protocol.ts";
 import { bridgeCapabilityVerbs } from "../src/worker/runner_bridge.ts";
@@ -73,6 +73,7 @@ import {
   withTempDir,
 } from "./remote_secrets_baseline_harness.ts";
 
+import { ResourceClaimVerifier } from "../src/serve/dispatch_secret_authorization.ts";
 await initializeLogging({});
 
 const WORKER = "w-read-resource";
@@ -148,8 +149,6 @@ async function withFixture(
     {},
     {},
   ),
-  // The current version reads sensitive fields through the protected load
-  // route; a version 5 dispatch reads them through resolveSecret.
   protocolVersion: number = REMOTE_PROTOCOL_VERSION,
   orchestratorOptions: BaselineOrchestratorOptions = {},
 ): Promise<void> {
@@ -179,7 +178,6 @@ async function withFixture(
             bagReferenceId(ref.vaultName, ref.secretKey)
           ),
         ),
-        protocolVersion,
       });
       const record = o.gateway.sessions.issueForDispatch(WORKER, dispatchId);
 
@@ -360,23 +358,30 @@ Deno.test({
           note: "n",
         });
 
+        const active = f.o.dispatches.forDispatch(WORKER, f.dispatchId);
+        assertExists(active);
+        const verifier = new ResourceClaimVerifier({
+          verb: "load",
+          repoFor: () => f.o.repoContext.unifiedDataRepo,
+        });
         const resolve = (
           secretKey: string,
           resource?: { name: string; version: number },
         ) =>
-          f.o.capabilityService.resolveSecret(WORKER, {
-            vaultName: BASELINE_VAULT,
-            secretKey,
-            dispatchId: f.dispatchId,
-            ...(resource ? { resource } : {}),
-          });
+          resource
+            ? verifier.verify(active, resource, BASELINE_VAULT, secretKey)
+            : f.o.capabilityService.resolveSecret(WORKER, {
+              vaultName: BASELINE_VAULT,
+              secretKey,
+              dispatchId: f.dispatchId,
+            });
         await assertRejects(
           () => resolve(key),
           Error,
           `resolveSecret: secret '${key}' is not referenced by the dispatched step`,
         );
         const refused = (k: string, name: string, reason: string) =>
-          `resolveSecret: secret '${k}' is not a tagged sensitive field of resource '${name}' (${reason})`;
+          `load: secret '${k}' is not a tagged sensitive field of resource '${name}' (${reason})`;
         await assertRejects(
           () => resolve(key, { name: "missing", version: 1 }),
           Error,
@@ -402,8 +407,6 @@ Deno.test({
           refused(key, "tagged", "no such resource of the dispatched behavior"),
         );
       },
-      undefined,
-      LEGACY_PLAINTEXT_PROTOCOL_VERSION,
     );
   },
 });
@@ -416,13 +419,10 @@ Deno.test({
   fn: async () => {
     const key = `rr-preplanted-${crypto.randomUUID()}`;
     for (
-      const [version, reason] of [
-        [
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-          "the record predates verified sensitive-field writes",
-        ],
-        [REMOTE_PROTOCOL_VERSION, "resource_claim_refused"],
-      ] as const
+      const version of [
+        CONTROL_SOCKET_READS_PROTOCOL_VERSION,
+        REMOTE_PROTOCOL_VERSION,
+      ]
     ) {
       await withFixture(
         async (f) => {
@@ -450,7 +450,7 @@ Deno.test({
             await assertRejects(
               () => f.context.readResource!(name),
               Error,
-              reason,
+              "resource_claim_refused",
             );
           }
         },
@@ -585,13 +585,17 @@ Deno.test({
             }
             return metadata;
           };
+          const verifier = new ResourceClaimVerifier({
+            verb: "load",
+            repoFor: () => repo,
+          });
           const resolve = (secretKey: string) =>
-            f.o.capabilityService.resolveSecret(WORKER, {
-              dispatchId: f.dispatchId,
+            verifier.verify(
+              dispatch,
+              { name: "state", version: resource.version },
               vaultName,
               secretKey,
-              resource: { name: "state", version: resource.version },
-            });
+            );
           await assertRejects(
             () => resolve(target),
             Error,
@@ -606,13 +610,11 @@ Deno.test({
             Error,
             "its sensitive fields do not reference it",
           );
-          assertEquals(await resolve(key), { value: original });
+          await resolve(key);
         } finally {
           ephemeral.dispose();
         }
       },
-      undefined,
-      LEGACY_PLAINTEXT_PROTOCOL_VERSION,
     );
   },
 });
@@ -676,19 +678,23 @@ Deno.test({
           await Deno.symlink(atLevel(otherVersion), linked, {
             type: level === "content" ? "file" : "dir",
           });
+          const active = f.o.dispatches.forDispatch(WORKER, f.dispatchId);
+          assertExists(active);
+          const verifier = new ResourceClaimVerifier({
+            verb: "load",
+            repoFor: () => f.o.repoContext.unifiedDataRepo,
+          });
           await assertRejects(
             () =>
-              f.o.capabilityService.resolveSecret(WORKER, {
+              verifier.verify(
+                active,
+                { name: "state", version: own.version },
                 vaultName,
-                secretKey: key,
-                dispatchId: f.dispatchId,
-                resource: { name: "state", version: own.version },
-              }),
+                key,
+              ),
             PathTraversalError,
           );
         },
-        undefined,
-        LEGACY_PLAINTEXT_PROTOCOL_VERSION,
       );
     }
   },
@@ -716,40 +722,6 @@ Deno.test({
       staticRefs: [{ vaultName: BASELINE_VAULT, secretKey: key }],
       hasDynamicRefs: false,
     });
-  },
-});
-
-Deno.test({
-  name:
-    "remote secrets baseline: readResource: an untagged record resolves from the resource schema remotely as locally (swamp-club#3530)",
-  sanitizeOps: false,
-  sanitizeResources: false,
-  fn: async () => {
-    const key = `rr-untagged-${crypto.randomUUID()}`;
-    const secret = canary("rr-untagged");
-    // no allowlist at all, so the resolveSecret for the schema-sensitive field
-    // is allowed; under a dispatch's default empty allowlist serve refuses it
-    // and the read fails loudly
-    await withFixture(
-      async (f) => {
-        await f.o.putSecret(key, secret);
-        await seedResource(f.o, f.typeA, f.modelIdA, "untagged", {
-          password: vaultRef(key),
-          note: "n",
-        });
-
-        assertEquals(await f.context.readResource!("untagged"), {
-          password: secret,
-          note: "n",
-        });
-        assertEquals(await readLocally(f, "untagged"), {
-          password: secret,
-          note: "n",
-        });
-      },
-      null,
-      LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-    );
   },
 });
 
@@ -856,13 +828,13 @@ async function writeState(
 
 Deno.test({
   name:
-    "remote secrets baseline: readResource: a deleted vault key rejects with secret_not_found over resolveSecret and the load route",
+    "remote secrets baseline: a deleted vault key rejects with secret_not_found on both supported protocols",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
     for (
       const version of [
-        LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+        CONTROL_SOCKET_READS_PROTOCOL_VERSION,
         REMOTE_PROTOCOL_VERSION,
       ]
     ) {

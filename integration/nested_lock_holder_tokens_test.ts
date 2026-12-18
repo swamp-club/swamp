@@ -41,7 +41,10 @@ import {
   SWAMP_LOCK_ANCESTOR_PIDS,
   SWAMP_LOCK_HOLDER_TOKENS,
 } from "../src/domain/datastore/lock_holder_marker.ts";
-import { DispatchParamsSchema } from "../src/domain/remote/protocol.ts";
+import {
+  DispatchParamsSchema,
+  REMOTE_PROTOCOL_VERSION,
+} from "../src/domain/remote/protocol.ts";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
 import { RepoService } from "../src/domain/repo/repo_service.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -197,7 +200,7 @@ function nestedEnvOnWorker(
     dispatchId: "d-1",
     leaseId: "l-1",
     execution: {
-      protocolVersion: 1,
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
       modelType: "test/nested-lock",
       modelId: "m-1",
       methodName: "execute",

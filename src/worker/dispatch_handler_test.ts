@@ -25,9 +25,7 @@ import {
 import {
   buildRunnerEnvironment,
   runnerSpawnOptions,
-  scrubRunnerStderr,
 } from "./dispatch_handler.ts";
-import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { RpcChannel, type RpcError } from "../domain/remote/rpc_channel.ts";
 import {
   DataPlaneCapability,
@@ -511,36 +509,6 @@ Deno.test("runnerSpawnOptions: the built environment replaces the worker's inste
   assertEquals(options.args, ["worker", "exec-dispatch"]);
 });
 
-Deno.test("scrubRunnerStderr: masks shipped values on every line and keeps the re-log's line split (swamp-club#3526)", () => {
-  const redactor = new SecretRedactor();
-  redactor.addSecret("shipped-secret");
-
-  assertEquals(
-    scrubRunnerStderr(
-      "\n[INF] method log line shipped-secret\n\nconsole line shipped-secret\n",
-      redactor,
-    ),
-    ["[INF] method log line ***", "", "console line ***"],
-  );
-});
-
-Deno.test("scrubRunnerStderr: returns no lines for blank stderr and passes lines through when nothing is shipped", () => {
-  const empty = new SecretRedactor();
-  assertEquals(scrubRunnerStderr("   \n", empty), []);
-  assertEquals(scrubRunnerStderr("plain line\n", empty), ["plain line"]);
-});
-
-Deno.test("scrubRunnerStderr: masks a secret that spans lines, as a PEM key written raw to stderr does", () => {
-  const redactor = new SecretRedactor();
-  const key = "-----BEGIN KEY-----\nabc123\n-----END KEY-----";
-  redactor.addSecret(key);
-
-  assertEquals(
-    scrubRunnerStderr(`error: leaked ${key}\nnext line\n`, redactor),
-    ["error: leaked ***", "next line"],
-  );
-});
-
 Deno.test("registerDispatchHandler: a references-only dispatch that carries a plaintext field is refused before a runner is spawned (typed-secrets 5.2)", async () => {
   const { worker, orchestrator } = channelPair();
   const events: WorkerDispatchEvent[] = [];
@@ -573,7 +541,7 @@ Deno.test("registerDispatchHandler: a references-only dispatch that carries a pl
   );
   assertStringIncludes(
     error?.message ?? "",
-    `Refusing a protocol version ${REMOTE_PROTOCOL_VERSION} dispatch that carries secretValues`,
+    "forbidden plaintext fields",
   );
   assertEquals(error?.message.includes("s3cret"), false);
   assertEquals(spawned, 0);

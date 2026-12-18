@@ -54,7 +54,7 @@ defineModel({
     fail: {
       description: "logs and throws its secret argument",
       kind: "action",
-      arguments: z.object({ secret: z.string() }),
+      arguments: z.object({ secret: z.string().meta({ sensitive: true }) }),
       execute: (args, context: MethodContext) => {
         const { secret } = args as { secret: string };
         context.logger.info("method log line {value}", { value: secret });

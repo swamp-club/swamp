@@ -81,7 +81,6 @@ import {
   RpcError,
 } from "../domain/remote/rpc_channel.ts";
 import {
-  type LegacyStepDelivery,
   remoteOutputsOf,
   type RemoteStepRequest,
 } from "../domain/remote/remote_dispatch.ts";
@@ -1990,12 +1989,12 @@ Deno.test("executeRemote: a refused affinity step fails when its pinned worker h
 // a failed first affinity step settles waiting steps by why it failed, never as
 // a lost worker named 'unknown'; w2 has more free capacity so an unbound step
 // picks it, a bound one goes to w1
-function affinityFailureHarness(options?: { w1ProtocolVersion?: number }) {
+function affinityFailureHarness() {
   return createHarness({
     workers: [
       snapshot({
         name: "w1",
-        protocolVersion: options?.w1ProtocolVersion ?? REMOTE_PROTOCOL_VERSION,
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
       }),
       snapshot({ name: "w2", capacity: 2 }),
     ],
@@ -2038,34 +2037,6 @@ Deno.test("executeRemote: a waiting affinity step runs on the worker its first s
   const result = await good;
   assertEquals(result.workerName, "w1");
   assertEquals(h.dispatchCalls.map((c) => c.name), ["w1", "w1"]);
-});
-
-Deno.test("executeRemote: a version 5 first affinity step refused in its frame binds its waiting step to the chosen worker (swamp-club#4113)", async () => {
-  const h = affinityFailureHarness({ w1ProtocolVersion: 5 });
-  const affinityKey = `run-${crypto.randomUUID()}:job-j`;
-  const frameHeld = Promise.withResolvers<void>();
-  let framesBuilt = 0;
-
-  const bad = h.service.executeRemote(stepRequest({
-    placement: { labels: {}, platform: "linux", affinityKey, target: "w1" },
-    stepName: "bad",
-    legacyDelivery: async () => {
-      framesBuilt++;
-      await frameHeld.promise;
-      throw new Error("Method arguments validation failed: Too small");
-    },
-  }));
-  const good = h.service.executeRemote(stepRequest({
-    placement: { labels: {}, platform: "linux", affinityKey },
-    stepName: "good",
-  }));
-  await waitFor(() => framesBuilt === 1, "the first step's frame building");
-  frameHeld.resolve();
-
-  await assertRejects(() => bad, Error, "Method arguments validation failed");
-  const result = await good;
-  assertEquals(result.workerName, "w1");
-  assertEquals(h.dispatchCalls.map((c) => c.name), ["w1"]);
 });
 
 Deno.test("executeRemote: a later affinity step runs on the worker a failed first step bound (swamp-club#4113)", async () => {
@@ -2672,56 +2643,7 @@ Deno.test("DispatchService: revoking the worker's token mid-dispatch fails the s
   gateway.dispose();
 });
 
-Deno.test("DispatchService: a version 5 worker receives the frame the legacy delivery builds, with its plaintext (swamp-club#2760)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  const registered: Array<Record<string, unknown>> = [];
-  h.setBehavior((name) => {
-    for (const entry of h.dispatches.forWorker(name)) {
-      registered.push({ ...entry });
-    }
-    return Promise.resolve<DispatchResult>({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-
-  await h.service.executeRemote(stepRequest({
-    methodArgs: { run: `echo ${sentinel}` },
-    legacyDelivery: () =>
-      Promise.resolve({
-        globalArgs: {},
-        methodArgs: { run: "echo s3cret" },
-        unresolvedMethodArgs: { run: `echo ${sentinel}` },
-        secretBag: [{ sentinel, value: "s3cret", dataOrigin: false }],
-        secretValues: ["s3cret"],
-        resolveSecrets: (value) => value,
-      }),
-  }));
-
-  const params = h.dispatchCalls[0].params;
-  assertEquals(params.execution.protocolVersion, 5);
-  assertEquals(params.execution.methodArgs, { run: "echo s3cret" });
-  assertEquals(params.unresolvedMethodArgs, { run: `echo ${sentinel}` });
-  assertEquals(params.secretBag, [{
-    sentinel,
-    value: "s3cret",
-    dataOrigin: false,
-  }]);
-  assertEquals(params.secretValues, ["s3cret"]);
-  assertEquals(params.referenceBag, undefined);
-  // The bag goes to the worker only; the dispatch registry never holds it.
-  assertEquals(registered.length, 1);
-  assertEquals("secretBag" in registered[0], false);
-  assertEquals("unresolvedMethodArgs" in registered[0], false);
-  assertEquals(registered[0].protocolVersion, 5);
-});
-
-Deno.test("DispatchService: a version 6 worker receives the arguments with their sentinels and the references behind them, and nothing is loaded (typed-secrets 5.2)", async () => {
+Deno.test("DispatchService: a worker receives the arguments with their sentinels and the references behind them, and nothing is loaded (typed-secrets 5.2)", async () => {
   const h = createHarness();
   const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
   const referenceBag = [{
@@ -2741,20 +2663,14 @@ Deno.test("DispatchService: a version 6 worker receives the arguments with their
       durationMs: 1,
     });
   });
-  let legacyCalls = 0;
   await h.service.executeRemote(stepRequest({
     globalArgs: { region: "us-east" },
     methodArgs: { run: `echo ${sentinel}` },
     referenceBag,
     secretReferences: [{ vaultName: "v", key: "token" }],
     redactorSeeds: ["literal-sensitive"],
-    legacyDelivery: () => {
-      legacyCalls++;
-      return Promise.reject(new Error("a version 6 frame loads nothing"));
-    },
   }));
 
-  assertEquals(legacyCalls, 0);
   const params = h.dispatchCalls[0].params;
   assertEquals(params.execution.protocolVersion, REMOTE_PROTOCOL_VERSION);
   assertEquals(params.execution.globalArgs, { region: "us-east" });
@@ -2764,7 +2680,6 @@ Deno.test("DispatchService: a version 6 worker receives the arguments with their
   for (const field of ["secretValues", "secretBag", "unresolvedMethodArgs"]) {
     assertEquals(field in params, false);
   }
-  assertEquals(registered[0].protocolVersion, REMOTE_PROTOCOL_VERSION);
   assertEquals([...registered[0].bagReferences ?? []], [
     bagReferenceId("v", "token"),
   ]);
@@ -2774,62 +2689,13 @@ Deno.test("DispatchService: a version 6 worker receives the arguments with their
   );
 });
 
-Deno.test("DispatchService: a step re-dispatched across versions sends each worker its own frame, and the legacy delivery runs at most once (typed-secrets 5.2)", async () => {
-  const h = createHarness({
-    workers: [
-      snapshot({ name: "old-1", protocolVersion: 5 }),
-      snapshot({ name: "old-2", protocolVersion: 5 }),
-      snapshot({ name: "new", protocolVersion: 6 }),
-    ],
-  });
-  const sentinel = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-  let legacyCalls = 0;
-  let legacy: Promise<LegacyStepDelivery> | undefined;
-  h.setBehavior((name) => {
-    if (h.dispatchCalls.length < 3) {
-      h.pool.delete(name);
-      return Promise.reject(new WorkerNotDispatchableError(name, "draining"));
-    }
-    return Promise.resolve<DispatchResult>({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-  await h.service.executeRemote(stepRequest({
-    methodArgs: { run: `echo ${sentinel}` },
-    legacyDelivery: () =>
-      legacy ??= (legacyCalls++,
-        Promise.resolve({
-          globalArgs: {},
-          methodArgs: { run: "echo s3cret" },
-          secretValues: ["s3cret"],
-          resolveSecrets: (value) => value,
-        })),
-  }));
-  assertEquals(h.dispatchCalls.length, 3);
-  for (const { name, params } of h.dispatchCalls) {
-    if (name.startsWith("old")) {
-      assertEquals(params.execution.protocolVersion, 5);
-      assertEquals(params.execution.methodArgs, { run: "echo s3cret" });
-    } else {
-      assertEquals(params.execution.protocolVersion, 6);
-      assertEquals(params.execution.methodArgs, { run: `echo ${sentinel}` });
-      assertEquals(plaintextFieldsOf(params), []);
-    }
-  }
-  assertEquals(legacyCalls, 1);
-});
-
 Deno.test("DispatchService: a worker that re-enrolled at another version before the send gets a frame built for its new version (typed-secrets 5.2)", async () => {
   const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
+    workers: [snapshot({ name: "w1", protocolVersion: 6 })],
   });
-  let legacyCalls = 0;
   h.setBehavior((name, params) => {
-    if (params.execution.protocolVersion === 5) {
-      h.pool.set(name, snapshot({ name, protocolVersion: 6 }));
+    if (params.execution.protocolVersion === 6) {
+      h.pool.set(name, snapshot({ name, protocolVersion: 7 }));
       return Promise.reject(
         new WorkerNotDispatchableError(name, "version_changed"),
       );
@@ -2841,39 +2707,41 @@ Deno.test("DispatchService: a worker that re-enrolled at another version before 
       durationMs: 1,
     });
   });
-  await h.service.executeRemote(stepRequest({
-    legacyDelivery: () => {
-      legacyCalls++;
-      return Promise.resolve({
-        globalArgs: {},
-        methodArgs: { value: 1 },
-        secretValues: ["s3cret"],
-        resolveSecrets: (value) => value,
-      });
-    },
-  }));
+  await h.service.executeRemote(stepRequest());
   assertEquals(
     h.dispatchCalls.map((call) => call.params.execution.protocolVersion),
-    [5, 6],
+    [6, 7],
   );
   assertEquals(plaintextFieldsOf(h.dispatchCalls[1].params), []);
-  assertEquals(legacyCalls, 1);
 });
 
-Deno.test("DispatchService: a version 5 frame that cannot be built fails the step before any lease, registration or send, and frees the worker (typed-secrets 5.2)", async () => {
+Deno.test("DispatchService: a stale v5 worker is refused before acquiring a lease or sending a dispatch", async () => {
   const h = createHarness({
     workers: [snapshot({ name: "w1", protocolVersion: 5 })],
   });
   await assertRejects(
+    () => h.service.executeRemote(stepRequest()),
+    Error,
+    "Unsupported worker protocol version 5",
+  );
+  assertEquals(h.dispatchCalls, []);
+  assertEquals(h.transitions.filter((t) => t.methodName === "acquire"), []);
+  assertEquals(h.dispatches.forWorker("w1"), []);
+});
+
+Deno.test("DispatchService: a placement refusal fails before acquiring a lease and frees the worker", async () => {
+  const h = createHarness({
+    workers: [snapshot({ name: "w1" })],
+  });
+  await assertRejects(
     () =>
       h.service.executeRemote(stepRequest({
-        legacyDelivery: () =>
-          Promise.reject(
-            new Error("Method arguments validation failed: bad"),
-          ),
+        placeArguments: () => {
+          throw new Error("placement refused");
+        },
       })),
     Error,
-    "Method arguments validation failed: bad",
+    "placement refused",
   );
   assertEquals(h.dispatchCalls.length, 0);
   assertEquals(
@@ -2885,7 +2753,7 @@ Deno.test("DispatchService: a version 5 frame that cannot be built fails the ste
   assertEquals(h.dispatchCalls.length, 1);
 });
 
-Deno.test("DispatchService: a version 6 worker's arguments_validated event calls the hook once before the result, and is never forwarded (swamp-club#3681)", async () => {
+Deno.test("DispatchService: a worker's arguments_validated event calls the hook once before the result, and is never forwarded (swamp-club#3681)", async () => {
   const h = createHarness();
   const order: string[] = [];
   const forwarded: RpcStreamEvent[] = [];
@@ -2910,32 +2778,9 @@ Deno.test("DispatchService: a version 6 worker's arguments_validated event calls
   }));
   assertEquals(order, ["result", "validated"]);
   assertEquals(forwarded.map((event) => event.kind), ["method_event"]);
-
-  // A version 5 worker's event stands for nothing: its frame's builder
-  // already called the hook.
-  const v5 = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  let v5Calls = 0;
-  v5.setBehavior((_name, _params, options) => {
-    options?.onEvent?.({ kind: ARGUMENTS_VALIDATED_EVENT });
-    return Promise.resolve<DispatchResult>({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-  await v5.service.executeRemote(stepRequest({
-    onArgumentsValidated: () => {
-      v5Calls++;
-      return Promise.resolve();
-    },
-  }));
-  assertEquals(v5Calls, 0);
 });
 
-Deno.test("DispatchService: a hook that fails after a version 6 worker validated leaves the step the method's outcome, its console output forwarded, and a method's own failure is reported", async () => {
+Deno.test("DispatchService: a hook that fails after a worker validated leaves the step the method's outcome, its console output forwarded, and a method's own failure is reported", async () => {
   const h = createHarness();
   h.setBehavior((_name, _params, options) => {
     options?.onEvent?.({ kind: ARGUMENTS_VALIDATED_EVENT });
@@ -3652,191 +3497,6 @@ Deno.test("DispatchService: a worker gone before its frame is built sends the st
   }));
   assertEquals(platforms, ["linux"]);
   assertEquals(h.dispatchCalls.length, 1);
-});
-
-const V5_SENTINEL = `__SWAMP_VSEC_${"0a1b2c3d".repeat(4)}_0__`;
-const V5_SENTINEL_RUN = `m="${V5_SENTINEL}"; printf %s "$m"`;
-
-/** refuses run text other than the sentinel form, as dataSplicePlacer does */
-function sentinelOnlyPlacer(where: "global" | "method") {
-  return (
-    args: {
-      globalArgs: Record<string, unknown>;
-      methodArgs: Record<string, unknown>;
-    },
-    platform: string,
-  ) => {
-    const run = where === "global" ? args.globalArgs.run : args.methodArgs.run;
-    if (run !== V5_SENTINEL_RUN) {
-      throw new Error("shell_data_placement_refused");
-    }
-    const reference = platform === "windows"
-      ? "$env:__SWAMP_IN_0"
-      : "${__SWAMP_IN_0}";
-    const placedRun = `m="${reference}"; printf %s "$m"`;
-    const env = { __SWAMP_IN_0: V5_SENTINEL };
-    return where === "global"
-      ? {
-        globalArgs: { ...args.globalArgs, run: placedRun },
-        methodArgs: { ...args.methodArgs, env },
-      }
-      : {
-        globalArgs: args.globalArgs,
-        methodArgs: { ...args.methodArgs, run: placedRun, env },
-      };
-  };
-}
-
-function resolveV5Sentinel(value: unknown): unknown {
-  return JSON.parse(JSON.stringify(value).replaceAll(V5_SENTINEL, "s3cret"));
-}
-
-const V5_RESOLVED_RUN = V5_SENTINEL_RUN.replace(V5_SENTINEL, "s3cret");
-
-Deno.test("DispatchService: a version 5 frame carries the placement made on the sentinel form, with values resolved, instead of placing the resolved text (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  await h.service.executeRemote(stepRequest({
-    globalArgs: { region: "raw" },
-    methodArgs: { run: V5_SENTINEL_RUN },
-    placeArguments: sentinelOnlyPlacer("method"),
-    legacyDelivery: () =>
-      Promise.resolve({
-        globalArgs: { region: "parsed" },
-        methodArgs: { run: V5_RESOLVED_RUN },
-        unresolvedMethodArgs: { run: V5_SENTINEL_RUN },
-        secretBag: [{
-          sentinel: V5_SENTINEL,
-          value: "s3cret",
-          dataOrigin: false,
-        }],
-        secretValues: ["s3cret"],
-        resolveSecrets: resolveV5Sentinel,
-      }),
-  }));
-
-  const params = h.dispatchCalls[0].params;
-  assertEquals(params.execution.protocolVersion, 5);
-  assertEquals(params.execution.globalArgs, { region: "parsed" });
-  assertEquals(params.execution.methodArgs, {
-    run: 'm="${__SWAMP_IN_0}"; printf %s "$m"',
-    env: { __SWAMP_IN_0: "s3cret" },
-  });
-  assertEquals(params.unresolvedMethodArgs, {
-    run: 'm="${__SWAMP_IN_0}"; printf %s "$m"',
-    env: { __SWAMP_IN_0: V5_SENTINEL },
-  });
-});
-
-Deno.test("DispatchService: a version 5 frame whose run is a global argument gets the placed run among its globals and the generated env in the args its worker runs (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  await h.service.executeRemote(stepRequest({
-    globalArgs: { run: V5_SENTINEL_RUN },
-    methodArgs: {},
-    placeArguments: sentinelOnlyPlacer("global"),
-    legacyDelivery: () =>
-      Promise.resolve({
-        globalArgs: { run: V5_RESOLVED_RUN },
-        methodArgs: {},
-        unresolvedMethodArgs: {},
-        secretBag: [{
-          sentinel: V5_SENTINEL,
-          value: "s3cret",
-          dataOrigin: false,
-        }],
-        secretValues: ["s3cret"],
-        resolveSecrets: resolveV5Sentinel,
-      }),
-  }));
-
-  const params = h.dispatchCalls[0].params;
-  assertEquals(params.execution.globalArgs, {
-    run: 'm="${__SWAMP_IN_0}"; printf %s "$m"',
-  });
-  assertEquals(params.execution.methodArgs, {
-    env: { __SWAMP_IN_0: "s3cret" },
-  });
-  assertEquals(params.unresolvedMethodArgs, {
-    env: { __SWAMP_IN_0: V5_SENTINEL },
-  });
-});
-
-Deno.test("DispatchService: a placement refused on the sentinel form fails a version 5 step before its frame loads anything (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [snapshot({ name: "w1", protocolVersion: 5 })],
-  });
-  let legacyCalls = 0;
-  await assertRejects(
-    () =>
-      h.service.executeRemote(stepRequest({
-        methodArgs: { run: "echo authored-differently" },
-        placeArguments: sentinelOnlyPlacer("method"),
-        legacyDelivery: () => {
-          legacyCalls++;
-          return Promise.reject(new Error("loaded a vault"));
-        },
-      })),
-    Error,
-    "shell_data_placement_refused",
-  );
-  assertEquals(legacyCalls, 0);
-  assertEquals(h.dispatchCalls, []);
-});
-
-Deno.test("DispatchService: a version 5 step re-dispatched to a worker of another platform is placed for each, from one legacy delivery left as it was built (swamp-club#4887)", async () => {
-  const h = createHarness({
-    workers: [
-      snapshot({ name: "w1", platform: "linux", protocolVersion: 5 }),
-      snapshot({ name: "w2", platform: "windows", protocolVersion: 5 }),
-    ],
-  });
-  let attempts = 0;
-  h.setBehavior((name) => {
-    attempts++;
-    if (attempts === 1) {
-      h.pool.delete(name);
-      h.service.notifyGraceExpired(snapshot({ name }));
-      return Promise.reject(new ChannelClosedError("control socket closed"));
-    }
-    return Promise.resolve({
-      status: "success",
-      outputs: [],
-      logs: [],
-      durationMs: 1,
-    });
-  });
-  const delivered = {
-    globalArgs: {},
-    methodArgs: { run: V5_RESOLVED_RUN },
-    unresolvedMethodArgs: { run: V5_SENTINEL_RUN },
-    secretBag: [{ sentinel: V5_SENTINEL, value: "s3cret", dataOrigin: false }],
-    secretValues: ["s3cret"],
-    resolveSecrets: resolveV5Sentinel,
-  };
-  let legacy: Promise<typeof delivered> | undefined;
-  let legacyCalls = 0;
-  await h.service.executeRemote(stepRequest({
-    placement: { labels: {} },
-    methodArgs: { run: V5_SENTINEL_RUN },
-    placeArguments: sentinelOnlyPlacer("method"),
-    legacyDelivery: () =>
-      legacy ??= (legacyCalls++, Promise.resolve(delivered)),
-  }));
-
-  assertEquals(legacyCalls, 1);
-  assertEquals(h.dispatchCalls.map((c) => c.name), ["w1", "w2"]);
-  assertEquals(
-    h.dispatchCalls.map((c) => c.params.execution.methodArgs.run),
-    [
-      'm="${__SWAMP_IN_0}"; printf %s "$m"',
-      'm="$env:__SWAMP_IN_0"; printf %s "$m"',
-    ],
-  );
-  assertEquals(delivered.methodArgs, { run: V5_RESOLVED_RUN });
-  assertEquals(delivered.unresolvedMethodArgs, { run: V5_SENTINEL_RUN });
 });
 
 Deno.test("DispatchService.queueTimeoutMs: reports the reloaded value, and the default when cleared", () => {

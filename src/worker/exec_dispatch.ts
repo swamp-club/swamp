@@ -37,7 +37,6 @@ import {
   type DispatchExecution,
   type DispatchOutput,
   type DispatchResult,
-  plaintextFieldsOf,
 } from "../domain/remote/protocol.ts";
 import { RpcChannel } from "../domain/remote/rpc_channel.ts";
 import {
@@ -53,11 +52,9 @@ import { WorkerBundleCache } from "./bundle_cache.ts";
 import { mergeExtensionMembers } from "./extension_merge.ts";
 import {
   createRemoteMethodContext,
-  dispatchMethodArgs,
-  dispatchRedactor,
   dispatchSecretLoader,
-  loadsOwnSecrets,
 } from "./remote_method_context.ts";
+import { SecretRedactor } from "../domain/secrets/mod.ts";
 import {
   RUNNER_ARGUMENTS_VALIDATED,
   type RunnerBootstrapParams,
@@ -141,8 +138,16 @@ export async function runDispatchRunner(
     stdin,
     (data) => {
       if (bootstrapParams === null) {
-        bootstrapParams = RunnerBootstrapParamsSchema.parse(JSON.parse(data));
-        bootstrapResolve!();
+        try {
+          bootstrapParams = RunnerBootstrapParamsSchema.parse(JSON.parse(data));
+          bootstrapResolve!();
+        } catch (error) {
+          bootstrapReject!(
+            error instanceof Error
+              ? error
+              : new Error("Invalid runner bootstrap"),
+          );
+        }
       } else {
         channel.handleRaw(data);
       }
@@ -181,21 +186,10 @@ export async function runDispatchRunner(
   // one redactor for the dispatch, registered process-wide so stderr and
   // console output are masked before a line leaves; CLI entry points keep it
   // until exit because buffered traces flush later
-  const redactor = dispatchRedactor(dispatch.secretValues);
+  const redactor = new SecretRedactor();
   const redactorHandle = runFileSink.registerRedactor(redactor);
 
   try {
-    // A version 6 dispatch loads its own secrets and carries none; one that
-    // does is refused before anything reads it.
-    const referencesOnly = loadsOwnSecrets(dispatch);
-    const plaintext = referencesOnly ? plaintextFieldsOf(dispatch) : [];
-    if (plaintext.length > 0) {
-      throw new Error(
-        `Refusing a protocol version ${execution.protocolVersion} dispatch that carries ${
-          plaintext.join(", ")
-        }: such a dispatch carries vault references only`,
-      );
-    }
     // Built inside the try so a TLS client failure fails this dispatch
     // instead of crashing the runner before it reports a result.
     const client = new DataPlaneClient({
@@ -247,8 +241,8 @@ export async function runDispatchRunner(
 
     const methodArgs = dispatch.probeMarker !== undefined &&
         execution.modelType === "swamp/fleet-probe"
-      ? { ...dispatchMethodArgs(dispatch), probeMarker: dispatch.probeMarker }
-      : dispatchMethodArgs(dispatch);
+      ? { ...execution.methodArgs, probeMarker: dispatch.probeMarker }
+      : execution.methodArgs;
 
     const definition = definitionFromExecution(execution, methodArgs);
 
@@ -276,20 +270,17 @@ export async function runDispatchRunner(
     // references load once through the protected route before arguments are
     // validated on this worker; serve learns the parse passed from the runner
     // itself, never from a method's events
-    const run = referencesOnly
-      ? () =>
-        executor.executeDispatched(
-          definition,
-          modelDef,
-          execution.methodName,
-          remote.context,
-          {
-            secretLoader: dispatchSecretLoader(client, redactor, signal),
-            onArgumentsValidated: () =>
-              reportArgumentsValidated(channel, signal),
-          },
-        )
-      : () => executor.execute(definition, method, remote.context);
+    const run = () =>
+      executor.executeDispatched(
+        definition,
+        modelDef,
+        execution.methodName,
+        remote.context,
+        {
+          secretLoader: dispatchSecretLoader(client, redactor, signal),
+          onArgumentsValidated: () => reportArgumentsValidated(channel, signal),
+        },
+      );
     const methodResult = await observeExecutionWork("worker.execute", {
       "swamp.dispatch.id": dispatch.dispatchId,
       "swamp.lease.id": dispatch.leaseId,
