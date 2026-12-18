@@ -104,7 +104,9 @@ export function parseSignalAddress(
   const { workflow, key, scope } = options;
   if (scope !== undefined && (workflow === undefined || key === undefined)) {
     throw new UserError(
-      "--scope goes with --workflow and --key: a wait ID already names one wait.",
+      waitId !== undefined
+        ? "--scope goes with --workflow and --key: a wait ID already names one wait."
+        : "--scope goes with --workflow and --key: it names one item of a key.",
     );
   }
   if (scope !== undefined && !isWaitScope(scope)) {
@@ -257,14 +259,18 @@ export function renderPendingSignalResult(
     return;
   }
   writeOutput(
-    "No wait holds the key yet. A step that opens its wait by then takes the signal and does not wait; after that the signal is ignored.",
+    `No wait holds the key${
+      data.scope !== undefined ? " for that scope" : ""
+    } yet. A step that opens its wait by then takes the signal and does not wait; after that the signal is ignored.`,
   );
   // A retry after a lost reply is held as a second signal. The wait that
   // last held the key says whether the first one landed.
   const last = data.lastWait;
   if (last?.settledAs === "accepted") {
     writeOutput(
-      `The last wait under the key was settled by ${
+      `The last wait under the key${
+        data.scope !== undefined ? " for that scope" : ""
+      } was settled by ${
         last.receipt
           ? `signal ${escapeControlCharacters(last.receipt.id)}`
           : "a signal"

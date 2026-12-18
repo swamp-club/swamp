@@ -180,8 +180,8 @@ Deno.test("scopeOfInputs: a refusal says why and never echoes the value", () => 
     [{}, "no value"],
     [{ change: null }, "no value"],
     [{ change: 4242 }, "not a string"],
-    [{ change: "" }, "not 1 to"],
-    [{ change: "secret\nvalue" }, "not 1 to"],
+    [{ change: "" }, "must be 1 to"],
+    [{ change: "secret\nvalue" }, "must be 1 to"],
   ];
   for (const [inputs, reason] of cases) {
     const read = scopeOfInputs(inputs, "change");

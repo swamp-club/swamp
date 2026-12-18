@@ -124,7 +124,7 @@ export function scopeOfInputs(
     return { ok: false, reason: `input ${name} is not a string` };
   }
   if (!isWaitScope(value)) {
-    return { ok: false, reason: `input ${name} is not ${WAIT_SCOPE_FORM}` };
+    return { ok: false, reason: `input ${name} must be ${WAIT_SCOPE_FORM}` };
   }
   return { ok: true, scope: value };
 }

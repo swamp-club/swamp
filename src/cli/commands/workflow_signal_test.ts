@@ -605,6 +605,12 @@ Deno.test("renderPendingSignalResult: log mode says the signal is held, not deli
   );
   assertEquals(lines.length, 1);
   assertStringIncludes(lines[0], "No wait holds the key yet");
+  assertStringIncludes(
+    captureStdout(() =>
+      renderPendingSignalResult(hintTestContext(), { ...HELD, scope: "CHG-1" })
+    )[0],
+    "No wait holds the key for that scope yet",
+  );
   assertEquals(lines[0].includes("resume"), false);
   assertEquals(
     captureStdout(() =>

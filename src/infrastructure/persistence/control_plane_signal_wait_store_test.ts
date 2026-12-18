@@ -47,7 +47,10 @@ import {
   waitKeyRecordKey,
   type WaitKeyRequest,
 } from "../../domain/workflows/wait_key_claim.ts";
-import { scopedWaitKey } from "../../domain/workflows/wait_scope.ts";
+import {
+  scopedWaitKey,
+  waitScopeHash,
+} from "../../domain/workflows/wait_scope.ts";
 
 const OPENED = new Date("2026-01-01T00:00:00.000Z");
 const SCHEMA = {
@@ -714,4 +717,97 @@ Deno.test("ControlPlaneSignalWaitStore: a sweep of a lapsed slot asks for the sa
   assertEquals(await requestsOfASweep(500), few);
   assertEquals(few.length, 4);
   assert(few.every((request) => !request.includes("wf-0")));
+});
+
+const SCOPED_AND_NOT = [undefined, "CHG-1", "CHG-2"];
+
+const keyAt = (scope: string | undefined) =>
+  scopedWaitKey({ workflowId: "wf-1", key: "verdict", scope });
+
+Deno.test("ControlPlaneSignalWaitStore.highestKeyRecord: a key and each of its scopes have their own highest record, whichever is higher", async () => {
+  for (const order of [SCOPED_AND_NOT, SCOPED_AND_NOT.toReversed()]) {
+    const store = new ControlPlaneSignalWaitStore(memoryStore());
+    const highest = new Map<string | undefined, WaitKeyRecord>();
+    for (const [i, scope] of order.entries()) {
+      for (let generation = 1; generation <= i + 1; generation++) {
+        const record = {
+          ...keyClaim(generation),
+          ...(scope !== undefined ? { scope } : {}),
+        };
+        await store.createKeyRecord(record);
+        highest.set(scope, record);
+      }
+    }
+    for (const [scope, record] of highest) {
+      assertEquals(await store.highestKeyRecord(keyAt(scope)), {
+        kind: "found",
+        record,
+      });
+    }
+    assertEquals(await store.highestKeyRecord(keyAt("CHG-3")), {
+      kind: "none",
+    });
+  }
+});
+
+Deno.test("ControlPlaneSignalWaitStore.highestKeyRecord: an unscoped key with only scoped records is free, not unreadable", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  await store.createKeyRecord({ ...keyClaim(1), scope: "CHG-1" });
+  assertEquals(await store.highestKeyRecord(keyAt(undefined)), {
+    kind: "none",
+  });
+});
+
+Deno.test("ControlPlaneSignalWaitStore.highestPendingRecord: a slot and the same slot of each scope have their own highest record", async () => {
+  for (const order of [SCOPED_AND_NOT, SCOPED_AND_NOT.toReversed()]) {
+    const store = new ControlPlaneSignalWaitStore(memoryStore());
+    for (const [i, scope] of order.entries()) {
+      const record = pendingSignal({
+        number: i + 1,
+        ...(scope !== undefined ? { scope } : {}),
+      });
+      await store.createPendingRecord(record);
+    }
+    for (const [i, scope] of order.entries()) {
+      const found = await store.highestPendingRecord({
+        ...keyAt(scope),
+        slot: 1,
+      });
+      assert(found.kind === "found");
+      assertEquals([found.record.number, found.record.scope], [i + 1, scope]);
+    }
+  }
+});
+
+Deno.test("ControlPlaneSignalWaitStore: listKeyScopes and listPendingScopes name the scopes of one key, each once, and no unscoped record, other key or other workflow", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  const at = (
+    place: { workflowId?: string; key?: string; scope?: string },
+    count: number,
+  ) => ({ ...place, number: count, generation: count });
+  for (
+    const { number, generation, ...place } of [
+      at({}, 1),
+      at({ scope: "claimed" }, 1),
+      at({ scope: "claimed" }, 2),
+      at({ key: "other", scope: "other key" }, 1),
+      at({ key: "verdict-2", scope: "longer key" }, 1),
+      at({ workflowId: "wf-2", scope: "other workflow" }, 1),
+    ]
+  ) {
+    await store.createKeyRecord({ ...keyClaim(generation), ...place });
+    await store.createPendingRecord(pendingSignal({ ...place, number }));
+  }
+  await store.createKeyRecord({ ...keyClaim(1), scope: "key only" });
+  await store.createPendingRecord(pendingSignal({ scope: "pending only" }));
+
+  assertEquals(
+    await store.listKeyScopes("wf-1", "verdict"),
+    new Set([waitScopeHash("claimed"), waitScopeHash("key only")]),
+  );
+  assertEquals(
+    await store.listPendingScopes("wf-1", "verdict"),
+    new Set([waitScopeHash("claimed"), waitScopeHash("pending only")]),
+  );
+  assertEquals(await store.listKeyScopes("wf-1", "none"), new Set());
 });

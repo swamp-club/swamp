@@ -381,6 +381,12 @@ Deno.test("waitKeyRefusal: says who holds the key, or why nothing could be claim
     waitKeyRefusal("verdict", { kind: "held", claim }),
     `key verdict is held by the open wait ${claim.waitId} of step review in run ${claim.runId}`,
   );
+  const scoped = waitKeyRefusal("verdict", {
+    kind: "held",
+    claim: { ...claim, scope: "CHG-1" },
+  });
+  assert(scoped.startsWith("key verdict is held for the same scope by"));
+  assertEquals(scoped.includes("CHG-1"), false);
   assert(
     waitKeyRefusal("verdict", { kind: "unreadable", generation: 3 })
       .includes("record 3 of key verdict cannot be read"),

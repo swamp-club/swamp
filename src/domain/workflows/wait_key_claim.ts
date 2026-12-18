@@ -347,7 +347,9 @@ export function waitKeyRefusal(
 ): string {
   switch (refusal.kind) {
     case "held":
-      return `key ${key} is held by the open wait ${refusal.claim.waitId} of step ${refusal.claim.stepName} in run ${refusal.claim.runId}`;
+      return `key ${key} is held${
+        refusal.claim.scope !== undefined ? " for the same scope" : ""
+      } by the open wait ${refusal.claim.waitId} of step ${refusal.claim.stepName} in run ${refusal.claim.runId}`;
     case "unreadable":
       return `record ${refusal.generation} of key ${key} cannot be read, so its holder is unknown`;
     case "contended":

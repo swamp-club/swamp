@@ -19,7 +19,10 @@
 
 import { z } from "zod";
 import { isIdempotencyKey } from "../domain/workflows/signal_wait.ts";
-import { isWaitScope } from "../domain/workflows/wait_scope.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../domain/workflows/wait_scope.ts";
 import { ANONYMOUS_PRINCIPAL } from "./http_caller_auth.ts";
 import { HTTP_ACTION_TYPES } from "./protocol.ts";
 
@@ -161,9 +164,18 @@ export type ActionRequest =
     readonly message: string;
   };
 
-function firstIssue(error: z.ZodError, type?: string): string {
+function firstIssue(
+  error: z.ZodError,
+  type?: string,
+  payload?: unknown,
+): string {
   // a union's issue names no field, and the two forms are the useful answer
   if (type === "workflow.signal") {
+    const { waitId, scope } = (payload ?? {}) as Record<string, unknown>;
+    if (
+      waitId === undefined && scope !== undefined &&
+      !(typeof scope === "string" && isWaitScope(scope))
+    ) return `scope must be ${WAIT_SCOPE_FORM}, or left out`;
     return "Provide waitId, or workflow and key with scope where the key has one, with payload and idempotencyKey";
   }
   const issue = error.issues[0];
@@ -195,7 +207,7 @@ export function parseActionRequest(
     return {
       ok: false,
       reason: "invalid_request",
-      message: firstIssue(parsed.error, type),
+      message: firstIssue(parsed.error, type, payload),
     };
   }
   const requestId = crypto.randomUUID();

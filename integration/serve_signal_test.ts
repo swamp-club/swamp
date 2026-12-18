@@ -27,6 +27,8 @@ import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
+import { MAX_UNCLAIMED_PENDING_SCOPES } from "../src/domain/workflows/early_signal.ts";
+import { waitScopeHash } from "../src/domain/workflows/wait_scope.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
 import {
   createWorkflowId,
@@ -2359,6 +2361,53 @@ Deno.test({
       const ctx = ctxWith(repo, [workflowGrant(["signal", "read"])]);
       const data = dataOf(await signalForScope(ctx, workflow, "main"));
       assertEquals(data.scope, "main");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal scope: a key whose early signals are full refuses a new one as 409 too_many_pending on both routes, and still delivers to an open wait",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      resetRateLimitState();
+      const workflow = await saveScoped(repo);
+      assert(sawSuspended(await runForChange(repo, workflow, "CHG-1")));
+      const ctx = ctxWith(repo, [workflowGrant(["signal", "read"])]);
+      const waits = ctx.repoContext.signalWaits!;
+      assert(waits.supported);
+      const full = new Set(
+        Array.from(
+          { length: MAX_UNCLAIMED_PENDING_SCOPES },
+          (_, i) => waitScopeHash(`made up ${i}`),
+        ),
+      );
+      Object.assign(waits.store, {
+        listPendingScopes: () => Promise.resolve(full),
+      });
+
+      const refused = await postByKey(ctx, {
+        workflow: workflow.name,
+        key: KEY,
+        scope: "zq",
+        payload: { verdict: "ship" },
+      });
+      assertEquals(refused.status, 409);
+      assertEquals(
+        (refused.body as Record<string, unknown>).status,
+        "too_many_pending",
+      );
+      assertEquals(JSON.stringify(refused.body).includes("zq"), false);
+      assertEquals(
+        (refusalOf(await signalForScope(ctx, workflow, "zq"))
+          .details as Record<string, unknown>).refusal,
+        "too_many_pending",
+      );
+      assertEquals(await waits.store.listPendingAddresses(), []);
+
+      const open = dataOf(await signalForScope(ctx, workflow, "CHG-1"));
+      assertEquals(open.scope, "CHG-1");
     });
   },
 });

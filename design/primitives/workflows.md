@@ -2142,7 +2142,10 @@ every iteration would claim it.
   changes the scope it waits for. Once the wait is open it does not.
 - A sender that may signal a workflow can fill the limit on early signals of a
   scoped key, which then refuses new ones until those lapse and are swept, about
-  two days. Runs that are waiting still take their signals.
+  two days. Runs that are waiting still take their signals. While the limit is
+  reached, the refusal also tells a sender that may not read the workflow that
+  no run is waiting for the scope it named; below it, such a sender is answered
+  alike either way.
 - `swamp serve` continues a signalled run by its own `auto-resume` setting only
   for a workflow that declares no inputs. A scoped workflow always declares one,
   so it sets `autoResume: true` itself, or is resumed by hand.

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { ANONYMOUS_PRINCIPAL } from "./http_caller_auth.ts";
 import {
   type ActionRequest,
@@ -203,7 +203,9 @@ Deno.test("parseActionRequest: a signal's scope is passed on as sent, and refuse
     }, named);
   assertEquals(frameOf(signal({ scope: " CHG-1 " })).payload.scope, " CHG-1 ");
   for (const scope of ["", "a\nb", "x".repeat(257), 7]) {
-    assertEquals(signal({ scope }).ok, false);
+    const refused = signal({ scope });
+    assert(!refused.ok && refused.reason === "invalid_request");
+    assertStringIncludes(refused.message, "scope must be 1 to 256");
   }
   assertEquals(
     parseActionRequest({
