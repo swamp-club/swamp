@@ -106,6 +106,23 @@ Deno.test("sourceSnapshotChanged: without recorded modules, covers the entry's r
   });
 });
 
+Deno.test("captureSourceSnapshot: without recorded modules, leaves out import text in a template", async () => {
+  await withSources(async (dir, entry, helper) => {
+    await Deno.writeTextFile(
+      entry,
+      [
+        'import { h } from "./_lib/helper.ts";',
+        'export const generated = `import { x } from "./example.ts";`;',
+        "export const v = h;",
+        "",
+      ].join("\n"),
+    );
+    await Deno.writeTextFile(join(dir, "example.ts"), "export const x = 1;\n");
+    const snapshot = await captureSourceSnapshot(entry, NO_MODULES);
+    assertEquals(snapshot.files, [entry, helper]);
+  });
+});
+
 Deno.test("StaleExtensionSourceError: names the type and extension and says how to recover", () => {
   const error = new StaleExtensionSourceError("@acme/thing", "@acme/ext");
   assertEquals(error.name, "StaleExtensionSourceError");

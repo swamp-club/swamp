@@ -180,6 +180,42 @@ Deno.test("computeSourceFingerprint: tracks transitive dependency changes", asyn
   }
 });
 
+Deno.test("computeSourceFingerprint: leaves out a module named only by import text in a template", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_bf_fp_tpl_" });
+  try {
+    const entry = join(dir, "entry.ts");
+    const dep = join(dir, "dep.ts");
+    await Deno.writeTextFile(dep, "export const greeting = 'hello';");
+    await Deno.writeTextFile(
+      entry,
+      [
+        "import { greeting } from './dep.ts';",
+        'export const generated = `import { x } from "./example.ts";`;',
+        "export const g = greeting;",
+      ].join("\n"),
+    );
+    const before = await computeSourceFingerprint(
+      entry,
+      dir,
+      noRecordedModules,
+    );
+
+    await Deno.writeTextFile(join(dir, "example.ts"), "export const x = 1;");
+    assertEquals(
+      await computeSourceFingerprint(entry, dir, noRecordedModules),
+      before,
+    );
+
+    await Deno.writeTextFile(dep, "export const greeting = 'goodbye';");
+    assertNotEquals(
+      await computeSourceFingerprint(entry, dir, noRecordedModules),
+      before,
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("computeSourceFingerprint: ignores non-local (npm/jsr) imports", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp_bf_fp_npm_" });
   try {

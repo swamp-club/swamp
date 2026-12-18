@@ -109,3 +109,162 @@ Deno.test("resolveLocalImports: does not resolve json import as .json.ts", async
     assertEquals(result.resolvedFiles.includes(jsonTs), false);
   });
 });
+
+const ISSUE_MODULE = [
+  'export const make = (name: string) => `import { x } from "./${name}.ts";`;',
+  'const example = `import { x } from "./example.ts";`;',
+  'export { y } from "./missing.ts";',
+  "",
+].join("\n");
+
+Deno.test("resolveLocalImports: does not follow import text inside templates", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "gen.ts");
+    await Deno.writeTextFile(entry, ISSUE_MODULE);
+    await Deno.writeTextFile(join(dir, "example.ts"), "export const x = 1;");
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(result.resolvedFiles, [entry, join(dir, "missing.ts")].sort());
+  });
+});
+
+Deno.test("resolveLocalImports: does not follow import text inside a string or a comment", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      [
+        `const s = 'import { a } from "./in-string.ts"';`,
+        `// import { b } from "./in-comment.ts";`,
+        "export const v = s;",
+      ].join("\n"),
+    );
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(result.resolvedFiles, [entry]);
+  });
+});
+
+Deno.test("resolveLocalImports: follows a real import that follows import text in a template", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      'const t = `import a`;\nimport { b } from "./real.ts";\nexport { b, t };\n',
+    );
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(result.resolvedFiles, [entry, join(dir, "real.ts")].sort());
+  });
+});
+
+Deno.test("resolveLocalImports: follows multi-line imports after CRLF, a BOM and non-ASCII text", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      [
+        "\uFEFF// héllo wörld ✓ 日本",
+        "import {",
+        "  a,",
+        "} from './a.ts';",
+        'const s = "𝒳";',
+        'export { b } from "./b.ts";',
+        "export const v = [a, s];",
+        "",
+      ].join("\r\n"),
+    );
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(
+      result.resolvedFiles,
+      [entry, join(dir, "a.ts"), join(dir, "b.ts")].sort(),
+    );
+  });
+});
+
+Deno.test("resolveLocalImports: follows every matched import of a module that does not parse", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      [
+        'import { a } from "./a.ts";',
+        `const s = 'import { c } from "./c.ts"';`,
+        "let = ;",
+      ].join("\n"),
+    );
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(
+      result.resolvedFiles,
+      [entry, join(dir, "a.ts"), join(dir, "c.ts")].sort(),
+    );
+  });
+});
+
+Deno.test("resolveLocalImports: still does not follow a side-effect import", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(entry, 'import "./side.ts";\nexport const v = 1;');
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(result.resolvedFiles, [entry]);
+  });
+});
+
+Deno.test("resolveLocalImports: a template path outside the boundary is not a skipped import", async () => {
+  await withTempDir(async (dir) => {
+    const sub = join(dir, "sub");
+    await Deno.mkdir(sub);
+    const entry = join(sub, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      'export const t = `import { a } from "../outside.ts";`;',
+    );
+
+    const result = await resolveLocalImports([entry], sub);
+    assertEquals(result.skippedImports, []);
+  });
+});
+
+Deno.test("resolveLocalImports: reads the same text by its own file's syntax", async () => {
+  await withTempDir(async (dir) => {
+    const source = [
+      'import { a } from "./a.ts";',
+      `const s: string = 'import { z } from "./z.ts"';`,
+      "export const v = [a, s];",
+    ].join("\n");
+    const tsEntry = join(dir, "entry.ts");
+    const jsEntry = join(dir, "entry.js");
+    await Deno.writeTextFile(tsEntry, source);
+    await Deno.writeTextFile(jsEntry, source);
+
+    const ts = await resolveLocalImports([tsEntry], dir);
+    assertEquals(ts.resolvedFiles, [tsEntry, join(dir, "a.ts")].sort());
+    // A type annotation does not parse as JavaScript, so every match counts.
+    const js = await resolveLocalImports([jsEntry], dir);
+    assertEquals(
+      js.resolvedFiles,
+      [jsEntry, join(dir, "a.ts"), join(dir, "z.ts")].sort(),
+    );
+  });
+});
+
+Deno.test("resolveLocalImports: follows an import added to a module it read before", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "gen.ts");
+    await Deno.writeTextFile(entry, ISSUE_MODULE);
+    await resolveLocalImports([entry], dir);
+
+    await Deno.writeTextFile(
+      entry,
+      ISSUE_MODULE + 'export { x } from "./example.ts";\n',
+    );
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(
+      result.resolvedFiles,
+      [entry, join(dir, "example.ts"), join(dir, "missing.ts")].sort(),
+    );
+  });
+});

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, extname, normalize, resolve } from "@std/path";
+import { importedSpecifiersAt } from "@swamp-club/extension-scoring/source";
 
 export interface ImportResolverResult {
   resolvedFiles: string[];
@@ -25,7 +26,56 @@ export interface ImportResolverResult {
 }
 
 const IMPORT_PATTERN =
-  /(?:import|export)\s+[\s\S]*?from\s+["'](\.\.?\/[^"']+)["']/g;
+  /(?:import|export)\s+[\s\S]*?from\s+["'](\.\.?\/[^"']+)["']/dg;
+
+// Keyed by extension and content, which fix the parse, so an entry never goes
+// stale; the budget bounds the source held, as the warm scan resolves per entry.
+const MAX_MEMO_CHARS = 16 * 1024 * 1024;
+const importStartsMemo = new Map<string, ReadonlySet<number> | null>();
+let memoChars = 0;
+
+/**
+ * offsets of the opening quote of every specifier in import position, or null
+ * when the module does not parse
+ */
+function importStartsOf(
+  content: string,
+  path: string,
+): ReadonlySet<number> | null {
+  const key = `${extname(path).toLowerCase()}\0${content}`;
+  const memoized = importStartsMemo.get(key);
+  if (memoized !== undefined) return memoized;
+  const sites = importedSpecifiersAt(content, { path });
+  const starts = sites ? new Set(sites.map((s) => s.start)) : null;
+  if (key.length <= MAX_MEMO_CHARS) {
+    while (memoChars + key.length > MAX_MEMO_CHARS) {
+      const oldest = importStartsMemo.keys().next().value!;
+      importStartsMemo.delete(oldest);
+      memoChars -= oldest.length;
+    }
+    importStartsMemo.set(key, starts);
+    memoChars += key.length;
+  }
+  return starts;
+}
+
+/**
+ * relative specifiers `content` imports with `import ... from` or
+ * `export ... from`; text in a string, template or comment is not an import,
+ * unless the module does not parse and only the text can be read
+ */
+function relativeImportsIn(content: string, path: string): string[] {
+  const matches = [...content.matchAll(IMPORT_PATTERN)];
+  if (matches.length === 0) return [];
+  const starts = importStartsOf(content, path);
+  const imports: string[] = [];
+  for (const match of matches) {
+    const quote = match.indices![1]![0] - 1;
+    if (starts && !starts.has(quote)) continue;
+    imports.push(match[1]);
+  }
+  return imports;
+}
 
 export async function resolveLocalImports(
   entryPoints: string[],
@@ -49,8 +99,7 @@ export async function resolveLocalImports(
       return;
     }
 
-    for (const match of content.matchAll(IMPORT_PATTERN)) {
-      const importPath = match[1];
+    for (const importPath of relativeImportsIn(content, normalized)) {
       const resolved = resolveImportPath(normalized, importPath);
 
       if (!resolved.startsWith(normalizedBoundaryDir)) {
