@@ -35,6 +35,8 @@ import {
   observeExecutionWork,
 } from "../domain/remote/observability.ts";
 import { isAbsolute, join, normalize, resolve } from "@std/path";
+import { grantCreator } from "../domain/models/access/grant_model.ts";
+import { isGrantModelType } from "../domain/models/control_plane_types.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { ExecutionOutputNames } from "../domain/models/execution_output_names.ts";
 import {
@@ -942,6 +944,11 @@ export class DataPlane {
     if (!specName || !name || data === undefined) {
       return errorResponse(400, "Expected { specName, name, data }");
     }
+    // Only serve knows the authenticated initiator, including for older workers.
+    const resource = dispatch.methodName === "create" &&
+        isGrantModelType(dispatch.modelType.normalized)
+      ? { ...data, createdBy: grantCreator(dispatch.initiatedBy) }
+      : data;
     // Validated before the lease is marked: a refused body writes nothing.
     const overrides = parseOverrides(
       ResourceWriteOverridesSchema,
@@ -986,7 +993,7 @@ export class DataPlane {
           const saved = await writeResource(
             specName,
             name,
-            data,
+            resource,
             overrides.value,
           );
           span.setAttributes({

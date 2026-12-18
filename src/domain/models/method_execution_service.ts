@@ -1835,6 +1835,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         fileSpecs: executionRequest.fileSpecs,
         traceHeaders: injectTraceContext(),
         runtimeTags: context.runtimeTags,
+        initiatedBy: context.initiatedBy,
         tagOverrides: context.tagOverrides,
         dataOutputOverrides: context.dataOutputOverrides,
         workflowName: context.tagOverrides?.workflow,

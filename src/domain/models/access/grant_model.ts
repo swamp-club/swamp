@@ -193,6 +193,14 @@ const CreateArgsSchema = z.object({
   ),
 });
 
+export function grantCreator(
+  initiatedBy: string | undefined,
+): Grant["createdBy"] {
+  return initiatedBy && initiatedBy !== "ghost"
+    ? parsePrincipal(initiatedBy)
+    : { kind: "user", id: "local" };
+}
+
 async function create(
   args: z.infer<typeof CreateArgsSchema>,
   context: MethodContext,
@@ -212,9 +220,7 @@ async function create(
   }
 
   const { subject, resource, warnings } = checkGrantCreateInputs(args);
-  const createdBy = context.initiatedBy && context.initiatedBy !== "ghost"
-    ? parsePrincipal(context.initiatedBy)
-    : { kind: "user" as const, id: "local" };
+  const createdBy = grantCreator(context.initiatedBy);
   for (const finding of warnings) {
     context.logger.warn`${finding.message}`;
   }

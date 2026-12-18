@@ -2556,7 +2556,9 @@ Deno.test("executeRemote: dataOutputOverrides and tagOverrides are stored on the
   await h.service.executeRemote(stepRequest({
     dataOutputOverrides: overrides,
     tagOverrides: tags,
+    initiatedBy: "user:caller",
   }));
+  assertEquals(capturedDispatch!.initiatedBy, "user:caller");
   assertEquals(capturedDispatch!.dataOutputOverrides, overrides);
   assertEquals(capturedDispatch!.tagOverrides, tags);
 });

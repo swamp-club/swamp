@@ -60,6 +60,7 @@ export interface RemoteStepRequest {
   fileSpecs?: Record<string, unknown>;
   traceHeaders?: Record<string, string>;
   runtimeTags?: Record<string, string>;
+  initiatedBy?: string;
   tagOverrides?: Record<string, string>;
   dataOutputOverrides?: DataOutputOverride[];
   workflowName?: string;
