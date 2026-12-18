@@ -4373,8 +4373,6 @@ export function handleMessage(
         auditOpts("admin", "datastore", "*"),
       );
       break;
-    // not confirmed nor sync-gated: a fold changes no record, and its batches
-    // commit under the writer fence; only the maintenance timer orders it
     // a read of serve's own commit log, answered from its store as it stands
     case "datastore.log":
       task = audited(
@@ -4388,6 +4386,8 @@ export function handleMessage(
         auditOpts("admin", "datastore", "log"),
       );
       break;
+    // not confirmed nor sync-gated: a fold changes no record, and its batches
+    // commit under the writer fence; only the maintenance timer orders it
     case "datastore.history.compact":
       task = audited(
         handleDatastoreHistoryCompact(

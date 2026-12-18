@@ -31,10 +31,7 @@ import {
   v3BucketLocalRoot,
   v3BucketReplicaOf,
 } from "../v3_datastore_binding.ts";
-import {
-  v3BucketNamespacedStoreAt,
-  type V3DatastoreConfig,
-} from "../v3_repo_context.ts";
+import { v3BucketNamespacedStoreAt } from "../v3_repo_context.ts";
 import {
   changedBucketControlPlaneKeys,
   type LeftInV3Summary,

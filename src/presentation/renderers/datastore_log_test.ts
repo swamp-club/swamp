@@ -131,6 +131,52 @@ Deno.test("datastore log renderer: the newest page says how to reach older store
   assertEquals(all.some((m) => m.includes("Older commits")), false);
 });
 
+Deno.test("datastore log renderer: a read through serve keeps --server in the hints it prints", async () => {
+  const messages: string[] = [];
+  await configure({
+    reset: true,
+    sinks: {
+      kept: (record) => {
+        messages.push(record.message.map((part) => String(part)).join(""));
+      },
+    },
+    loggers: [
+      { category: ["datastore"], sinks: ["kept"], lowestLevel: "info" },
+      { category: ["logtape", "meta"], sinks: [], lowestLevel: "fatal" },
+    ],
+  });
+  try {
+    const handlers = createDatastoreLogRenderer("log", {
+      commandTarget: " --server https://serve.example",
+    }).handlers();
+    handlers.completed({ kind: "completed", data: DATA });
+    handlers.completed({
+      kind: "completed",
+      data: {
+        ...DATA,
+        since: undefined,
+        nextCursor: undefined,
+        olderCursor: 4,
+      },
+    });
+  } finally {
+    await reset();
+  }
+  assertEquals(
+    messages.includes(
+      "More commits follow: swamp datastore log --since 13 --server https://serve.example",
+    ),
+    true,
+    messages.join("\n"),
+  );
+  assertEquals(
+    messages.includes(
+      "Older commits are stored: swamp datastore log --since 4 --server https://serve.example",
+    ),
+    true,
+  );
+});
+
 Deno.test("datastore log renderer: JSON mode prints the data as is", () => {
   const output: string[] = [];
   const origLog = console.log;

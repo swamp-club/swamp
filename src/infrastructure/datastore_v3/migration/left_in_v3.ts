@@ -48,7 +48,7 @@ export interface LeftInV3 {
   readonly folded: number;
   /** carried control plane keys written, added or removed on v3 after the cut-over */
   readonly controlPlaneKeys: readonly string[];
-  /** no baseline was left to judge them by, so none was */
+  /** set when the baseline to compare against was gone, so none was compared */
   readonly controlPlaneUnchecked?: true;
   readonly commits: readonly CommitLogEntry[];
 }
@@ -151,7 +151,6 @@ export async function changedBucketControlPlaneKeys(
   v3: Pick<WritableDatastoreControlPlaneStore, "list" | "get">,
   /** the run's build; its _control holds what the seed carried, if anything */
   stagingDir: string,
-  /** the namespace segment the v3 store reads its keys under */
   segment: string,
 ): Promise<string[] | undefined> {
   try {
@@ -178,13 +177,30 @@ export async function changedBucketControlPlaneKeys(
   const changed = new Set<string>();
   const live = (await v3.list("")).filter(isCarriedControlKey);
   const queue = [...live];
+  let failed = false;
   const worker = async () => {
-    for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
-      const bytes = await v3.get(key);
-      const path = staged.get(key);
-      if (bytes === null) continue;
-      if (path === undefined || !equalBytes(bytes, await Deno.readFile(path))) {
-        changed.add(key);
+    // a failed read ends the others too, so none outlives the copy's release
+    for (
+      let key = queue.shift();
+      key !== undefined && !failed;
+      key = queue.shift()
+    ) {
+      try {
+        const bytes = await v3.get(key);
+        const path = staged.get(key);
+        if (bytes === null) {
+          // listed, then removed before it was read: a removal all the same
+          if (path !== undefined) changed.add(key);
+          continue;
+        }
+        if (
+          path === undefined || !equalBytes(bytes, await Deno.readFile(path))
+        ) {
+          changed.add(key);
+        }
+      } catch (error) {
+        failed = true;
+        throw error;
       }
     }
   };

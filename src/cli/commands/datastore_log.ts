@@ -36,6 +36,7 @@ import {
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
+  formatCommandTarget,
   requestServerResponse,
   resolveServerTokenFromOptions,
   withRemoteOptions,
@@ -169,6 +170,8 @@ async function logThroughServe(
         data: response.data as DatastoreLogData,
       };
     })(),
-    createDatastoreLogRenderer(cliCtx.outputMode).handlers(),
+    createDatastoreLogRenderer(cliCtx.outputMode, {
+      commandTarget: formatCommandTarget({ server }),
+    }).handlers(),
   );
 }

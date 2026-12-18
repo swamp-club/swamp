@@ -51,7 +51,7 @@ interface LogPage {
 
 type Repos = Parameters<Parameters<typeof withV3RowRepos>[1]>[0];
 
-/** one commit per name: a unit of work lands as a single commit */
+/** a unit of work lands as a single commit, so each name gets its own */
 async function commitEach(repos: Repos, names: string[]): Promise<void> {
   const model = await runInRootUnitOfWork(
     repos.a.repoContext,

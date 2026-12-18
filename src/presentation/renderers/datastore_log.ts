@@ -24,8 +24,16 @@ import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 
+export interface DatastoreLogRendererOptions {
+  /** the read's own flags (--server), so a hint pasted reads the same log */
+  commandTarget?: string;
+}
+
 class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
+  constructor(private readonly options: DatastoreLogRendererOptions) {}
+
   handlers(): EventHandlers<DatastoreLogEvent> {
+    const target = this.options.commandTarget ?? "";
     const logger = getSwampLogger(["datastore", "log"]);
     return {
       completed: (e) => {
@@ -58,10 +66,10 @@ class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
         }
         if (data.nextCursor !== undefined) {
           logger
-            .info`More commits follow: swamp datastore log --since ${data.nextCursor}`;
+            .info`More commits follow: ${`swamp datastore log --since ${data.nextCursor}${target}`}`;
         } else if (data.olderCursor !== undefined) {
           logger
-            .info`Older commits are stored: swamp datastore log --since ${data.olderCursor}`;
+            .info`Older commits are stored: ${`swamp datastore log --since ${data.olderCursor}${target}`}`;
         }
       },
       error: (e) => {
@@ -86,11 +94,12 @@ class JsonDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
 
 export function createDatastoreLogRenderer(
   mode: OutputMode,
+  options: DatastoreLogRendererOptions = {},
 ): Renderer<DatastoreLogEvent> {
   switch (mode) {
     case "json":
       return new JsonDatastoreLogRenderer();
     case "log":
-      return new LogDatastoreLogRenderer();
+      return new LogDatastoreLogRenderer(options);
   }
 }

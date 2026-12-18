@@ -169,3 +169,18 @@ Deno.test("changedBucketControlPlaneKeys: a build that carried no control plane 
     );
   });
 });
+
+Deno.test("changedBucketControlPlaneKeys: a staged key listed on v3 but removed before it is read counts as removed", async () => {
+  await withDir(async (dir) => {
+    await stage(join(dir, "_control", "ns", "_"), {
+      "schedule-pauses/racing": "paused",
+    });
+    const v3 = {
+      list: () => Promise.resolve(["schedule-pauses/racing"]),
+      get: () => Promise.resolve(null),
+    };
+    assertEquals(await changedBucketControlPlaneKeys(v3, dir, "_"), [
+      "_control/schedule-pauses/racing",
+    ]);
+  });
+});
