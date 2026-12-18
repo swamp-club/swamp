@@ -270,7 +270,10 @@ never admitted, the hub stopped mid-join and the replay writes it; when it was
 admitted, the record was deleted and the replay gets 401. Members are removed
 with `swamp serve member remove`, never by deleting their data. A token spent
 before `admittedAt` existed still re-admits.
-Remove marks the record removed, then deletes the credential.
+Remove marks the record removed, then deletes the credential. Each sweep also
+deletes any credential whose member record is missing, removed or of another
+member id, so a removal interrupted between the two never leaves a credential
+that verifies, even after the name rejoins; member ids are never reused.
 `src/domain/serve/`, `src/serve/federation/`.
 
 ### The member
@@ -450,7 +453,8 @@ Plain HTTPS JSON on serve's existing listener. It is mounted only on a hub.
   without a protocol bump.
 - In team mode a follower forwards the body to its leader, which applies every
   federation write. A refusal names no leader, since the caller is not
-  authenticated.
+  authenticated. A share upload is the exception: the follower verifies the
+  member credential before it reads the body, and forwards only a verified one.
 - Audit events for join and check-in are `auth` events. A replay is its own
   `federation.member.join.replayed` event. They never carry a token, credential
   or `joinId`, and refused check-ins are coalesced per reason.
@@ -476,9 +480,17 @@ bytes uploaded (`ShareDigest`).
   type: the manifest refuses it, and each node skips such a declaration, or one
   whose full share name is too long, with a warning, keeping its other shares.
   Rules:
-  `src/domain/extensions/manifest_share.ts`; installed declarations are read
-  from the lockfile and pulled manifests at most every 30 s
-  (`src/serve/federation/declared_shares.ts`).
+  `src/domain/extensions/manifest_share.ts`. Declarations come from the
+  repo's own extensions (the loader's extension dirs), mounted extension
+  sources (a source whose `only:` leaves out `models` declares none) and pulled
+  extensions, read at most every 30 s
+  (`src/serve/federation/declared_shares.ts`). Manifests are found as
+  cross-kind discovery finds them. Precedence follows the loader: the repo's
+  own, then sources in `.swamp-sources.yaml` order, then pulled; a shadowed
+  declaration is warned naming both, and warnings are logged again only once
+  they change. A source mounted while serve runs declares its shares within
+  30 s, but collects only once its types load, at an extension reload or
+  restart.
 - **Member config.** `federation.share` lists share names, members only, closed
   like every version 2 mapping, at most 32. A name no installed extension
   declares is warned about once and not sent.
@@ -516,9 +528,15 @@ bytes uploaded (`ShareDigest`).
   over the declared cap; 400 `digest_mismatch` and `invalid_document`. Each is
   audited as `federation.member.share` (coalesced per reason) and counts toward
   the member's failed attempts; a stored document is audited too. The checks
-  run before the body is read and again under the hub's write tail. A team
-  follower forwards an upload under the share's declared cap, or the 64 KiB
-  check-in cap for a share it does not know; the leader checks again.
+  run before the body is read and again under the hub's write tail. Each node
+  holds at most four uploads per member at once; a fifth gets 429 before its
+  body is read. A team follower runs the same checks up to the credential,
+  verifies it against the shared control-plane store, reading no member record,
+  and refuses a bad one with 401 before reading the body. A verified upload is
+  read under the share's declared cap, or the 64 KiB check-in cap for a share
+  the follower does not accept, and forwarded; the leader checks everything
+  again and audits its own refusals. The follower counts the leader's 400, 401,
+  403 and 413 against the member; a 429 or 5xx neither counts nor clears.
 - **Storage.** Built-in type `swamp/serve-share`, user data like
   `swamp/serve-member`: one definition per member, one data item per share and
   instance (`share-<hash of the name>-<instanceId>`), tagged `share`,
@@ -540,7 +558,7 @@ bytes uploaded (`ShareDigest`).
   record. The instance is an exact id or a prefix naming one instance
   (`ambiguous_instance` names the matches); `--share` is needed only when the
   instance holds several (`ambiguous_share`). Log mode prints a summary with
-  the document's size; `--json` prints the stored record with its document and
+  the document's size, and for a withdrawn share when it was withdrawn; `--json` prints the stored record with its document and
   the versions kept. Both read the repository locally or ask a running hub with
   `--server`, and refuse while the gate is off. Apps read shares with
   `data.query`, not these requests.

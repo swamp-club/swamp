@@ -91,7 +91,10 @@ Off unless every serve involved runs with
 a startup warning and is ignored. A share is a JSON document a member sends its
 hub, named `<extension>/<share>` (e.g. `@swamp/instance-sbom/sbom`). The
 extension declares it in its manifest, and it must be installed on the member
-and on the hub (the hub refuses names no installed extension declares):
+and on the hub (the hub refuses names no installed extension declares). The
+repo's own extensions and mounted sources declare shares too; the repo's own win
+over sources, which win over pulled ones, and a source mounted while serve runs
+collects only after an extension reload or restart:
 
 ```yaml
 # extension manifest.yaml
@@ -124,9 +127,12 @@ minutes. `context.serve.instanceId` names the instance running it (set only for
 these runs). A failed run keeps the last document; a missing resource or one
 over `maxBytes` is not sent.
 
-The member uploads a document only when its digest changed. On the hub each
-document is data of type `swamp/serve-share`, one behavior per member, readable
-with `data:read` on that type. Read a share with `data.query` (for example
+The member uploads a document only when its digest changed. Each hub node holds
+at most four uploads per member at once (a fifth gets 429); a hub team follower
+verifies the member credential before reading an upload and forwards only
+verified ones. On the hub each document is data of type `swamp/serve-share`, one
+behavior per member, readable with `data:read` on that type. Read a share with
+`data.query` (for example
 `modelType == "swamp/serve-share" && tags.share == "<share>"`), not `data.get`:
 its behavior shares the member's name, so `data.get` finds the member record. A
 share dropped from `serve.yaml` is kept, marked `withdrawn`; removing the
@@ -143,8 +149,8 @@ swamp serve member share get <member> <instance> [--share <name>] [--version <n>
 
 `<instance>` is an id or an unambiguous prefix (`ambiguous_instance` lists the
 matches); pass `--share` when the instance holds several (`ambiguous_share`).
-Log mode shows a summary; only `--json` prints the document. Apps use
-`data.query`, not these commands.
+Log mode shows a summary, with when a withdrawn share was withdrawn; only
+`--json` prints the document. Apps use `data.query`, not these commands.
 
 ## Rules
 
