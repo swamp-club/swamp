@@ -30,9 +30,9 @@ export interface ImportResolverResult {
 
 const IMPORT_PATTERN =
   /(?:import|export)\s+[\s\S]*?from\s+["'](\.\.?\/[^"']+)["']/g;
-// Admits every module that could hold a relative `from` import, so the parse is
-// skipped only where nothing could be followed.
-const MIGHT_IMPORT = /(?:import|export)\b[\s\S]*?\bfrom\s*["']\.\.?\//;
+// A relative specifier is written starting with `.` or an escape of it, so a
+// module this does not match has no relative `from` import to follow.
+const MIGHT_IMPORT = /\bfrom\s*["'][.\\]/;
 
 // The budget bounds the source held across the warm scan's per-entry resolves.
 const MAX_MEMO_CHARS = 16 * 1024 * 1024;
@@ -48,7 +48,12 @@ function importSitesOf(
 ): readonly ImportedSpecifierAt[] | null {
   const key = `${extname(path).toLowerCase()}\0${content}`;
   const memoized = importSitesMemo.get(key);
-  if (memoized !== undefined) return memoized;
+  if (memoized !== undefined) {
+    // Re-inserting a hit keeps eviction least recently used.
+    importSitesMemo.delete(key);
+    importSitesMemo.set(key, memoized);
+    return memoized;
+  }
   const sites = importedSpecifiersAt(content, { path });
   if (key.length <= MAX_MEMO_CHARS) {
     while (memoChars + key.length > MAX_MEMO_CHARS) {
@@ -66,8 +71,8 @@ function isRelative(specifier: string): boolean {
   return specifier.startsWith("./") || specifier.startsWith("../");
 }
 
-// The `from` keyword before the quote keeps the forms the text scan follows:
-// a side-effect import, `import()` and `typeof import()` stay unfollowed.
+// Requiring `from` before the quote leaves side-effect imports, `import()` and
+// `typeof import()` unfollowed.
 function followsFrom(content: string, quote: number): boolean {
   let i = quote;
   while (i > 0 && /\s/.test(content[i - 1])) i--;
@@ -75,8 +80,8 @@ function followsFrom(content: string, quote: number): boolean {
     !/[\w$]/.test(content[i - 5] ?? "");
 }
 
-// Only a module that does not parse is read as text, where a string, template or
-// comment can pass for an import.
+// Only a module that does not parse is read as text, where a string, template
+// or comment can pass for an import.
 function relativeImportsIn(content: string, path: string): string[] {
   if (!MIGHT_IMPORT.test(content)) return [];
   const sites = importSitesOf(content, path);

@@ -299,3 +299,20 @@ Deno.test("resolveLocalImports: follows from with no space before the quote, not
     assertEquals(result.resolvedFiles, [entry, join(dir, "a.ts")].sort());
   });
 });
+
+Deno.test("resolveLocalImports: follows a relative specifier written with escapes", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      String.raw`import { a } from "\x2e/a.ts";
+export { b } from '\u002e\u002e/up/b.ts';
+export { a };
+`,
+    );
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(result.resolvedFiles.includes(join(dir, "a.ts")), true);
+    assertEquals(result.skippedImports, ["../up/b.ts"]);
+  });
+});
