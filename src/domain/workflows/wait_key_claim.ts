@@ -587,6 +587,9 @@ export async function releaseKeyClaims(
     byKey.set(id, [...(byKey.get(id) ?? []), record]);
   }
   for (const records of byKey.values()) {
+    // a lone release has nothing below it to remove, and every retired scope
+    // keeps one
+    if (records.length === 1 && records[0].kind === "release") continue;
     const selected: WaitKeyRecord[] = [];
     for (const record of records) {
       if (record.kind === "release" || await shouldRemove(record)) {

@@ -456,6 +456,33 @@ Deno.test("releaseKeyClaims: a release a later claim superseded is removed, and 
   );
 });
 
+Deno.test("releaseKeyClaims: scopes whose only record is a release are not looked up again", async () => {
+  const store = new InMemorySignalWaitStore();
+  for (const scope of ["CHG-1", "CHG-2", "CHG-3"]) {
+    await store.createKeyRecord({
+      kind: "release",
+      workflowId: "wf-1",
+      key: "verdict",
+      scope,
+      generation: 2,
+      recordedAt: NOW.toISOString(),
+    });
+  }
+  const before = await store.listKeyRecords();
+  const lookups: unknown[] = [];
+  const highest = store.highestKeyRecord.bind(store);
+  store.highestKeyRecord = (at) => {
+    lookups.push(at);
+    return highest(at);
+  };
+  assertEquals(await releaseKeyClaims(store, () => true, NOW), {
+    removed: 0,
+    released: 0,
+  });
+  assertEquals(lookups, []);
+  assertEquals(await store.listKeyRecords(), before);
+});
+
 Deno.test("releaseKeyClaims: a key whose highest record cannot be read is left as it is", async () => {
   const store = new InMemorySignalWaitStore();
   const old = await acquire(store);

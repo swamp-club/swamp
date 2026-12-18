@@ -136,8 +136,8 @@ export type WaitOutcome = z.infer<typeof WaitOutcomeSchema>;
 export type AcceptedWaitOutcome = Extract<WaitOutcome, { kind: "accepted" }>;
 
 /**
- * key, scope, early and schema are carried for acceptEarly waits so the settler can
- * give the key's pending signal first, and no outcome stores them
+ * key, scope, early and schema are carried for acceptEarly waits so the settler
+ * can give the key's pending signal first, and no outcome stores them
  */
 export interface WaitRef {
   waitId: string;

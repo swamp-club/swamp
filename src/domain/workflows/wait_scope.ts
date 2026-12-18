@@ -39,8 +39,8 @@ const SCOPE_HASH_LENGTH = 32;
 const SCOPE_SEGMENT = new RegExp(`^s-([0-9a-f]{${SCOPE_HASH_LENGTH}})$`);
 
 /**
- * a shortened hash keeps store paths short; a record names its own scope and is
- * checked against the one asked for, so a collision is unreadable, not shared
+ * shortened to keep store paths short; two scopes with one hash would share a
+ * hold, but a signal is delivered only where the scope itself is equal
  */
 export function waitScopeHash(scope: string): string {
   return createHash("sha256").update(scope, "utf8").digest("hex")

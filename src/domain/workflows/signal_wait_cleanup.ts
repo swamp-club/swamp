@@ -436,10 +436,9 @@ export async function removeSupersededPendingSignal(
 }
 
 /**
- * reads key records, never a run record, so it is safe on every datastore; a
- * slot's highest record is never deleted, since a reused number would let two
- * signallers both store a signal; the exception is a day-old lapse of a scope
- * no wait ever claimed, as senders choose scopes and would leave one for each
+ * never reads a run record, so it is safe on every datastore; a slot's highest
+ * record stays, or two signallers could both store a signal, except a day-old
+ * lapse of a scope no wait claimed, which senders could otherwise multiply
  */
 export async function sweepPendingSignals(
   store: SignalWaitStore,

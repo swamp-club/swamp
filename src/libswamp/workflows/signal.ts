@@ -166,10 +166,9 @@ export type WorkflowSignalEvent =
   | { kind: "error"; error: SwampError };
 
 /**
- * how a signal names its wait: by the wait's id, or by a workflow and a key one
- * of its wait_for_signal steps declares, with the scope when that step sets
- * one; a key is resolved to the id of the wait that holds it before anything is
- * decided
+ * how a signal names its wait: by its id, or by a workflow, a key one of its
+ * steps declares and the scope that step sets, if any; a key is resolved to the
+ * id of the wait that holds it before anything is decided
  */
 export type WorkflowSignalAddress =
   | { waitId: string }
@@ -910,8 +909,8 @@ async function deliver(
   };
 }
 
-// telemetry keeps a typed value of one or two characters, so the scope itself
-// is never put in a message
+// telemetry strips what a user typed from a message unless it is under three
+// characters, so no message repeats the scope
 function namedByKey(
   address: { workflow: string; key: string; scope?: string },
 ): string {
@@ -1332,7 +1331,7 @@ async function arriveEarly(
       return {
         error: refused(
           "too_many_pending",
-          `The signal for ${named} was not held: the key already holds a signal for ${MAX_UNCLAIMED_PENDING_SCOPES} scopes no run has waited for. Nothing was stored. Send it again once its wait is open.`,
+          `The signal for ${named} was not held: the key already keeps early signals for ${MAX_UNCLAIMED_PENDING_SCOPES} scopes no run has waited for. Nothing was stored. Send it again once its wait is open.`,
         ),
       };
     case "unreadable":
