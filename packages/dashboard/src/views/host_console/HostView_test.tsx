@@ -22,7 +22,12 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HostRecordView } from "../../client/host_record.ts";
-import { hostCommands, type HostRead, HostView } from "./HostView.tsx";
+import {
+  hostCommands,
+  type HostRead,
+  hostUptimeAt,
+  HostView,
+} from "./HostView.tsx";
 
 const copy = () => Promise.resolve(true);
 const NOW = Date.UTC(2026, 11, 17, 12, 0, 0);
@@ -116,6 +121,18 @@ Deno.test("HostView: a capability is text, never a link", () => {
 
 Deno.test("HostView: the host's uptime is shown beside its start", () => {
   assertStringIncludes(text(render()), ", up 1h 00m");
+});
+
+Deno.test("HostView: the host's uptime keeps counting after the read, and its start stays put", () => {
+  const later = text(render({ now: NOW + 12 * 60_000 }));
+  assertStringIncludes(later, ", up 1h 12m");
+  const started = (shown: string) => shown.match(/Started (.*?), up/)?.[1];
+  assertEquals(started(later), started(text(render())));
+});
+
+Deno.test("hostUptimeAt: counts on from the reply, and a clock stepped back adds nothing", () => {
+  assertEquals(hostUptimeAt(60_000, NOW, NOW + 5000), 65_000);
+  assertEquals(hostUptimeAt(60_000, NOW, NOW - 5000), 60_000);
 });
 
 Deno.test("HostView: the host's capabilities, None for an empty list, and no row when the root sent none", () => {

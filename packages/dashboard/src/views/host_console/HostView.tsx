@@ -31,7 +31,10 @@ import {
   instanceStartedAt,
   type ServerVersion,
 } from "../../client/server_version.ts";
-import { useDocumentVisible } from "../../client/run_activity.ts";
+import {
+  useDocumentVisible,
+  visibleIntervalMs,
+} from "../../client/run_activity.ts";
 import { useHealthStream } from "../../client/useHealthStream.ts";
 import { formatDuration, formatShortDateTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
@@ -103,6 +106,17 @@ export function hostCommands(
   ];
 }
 
+const CLOCK_INTERVAL_MS = 1000;
+
+/** the uptime the reply gave, counted on since it arrived; a clock stepped back adds nothing */
+export function hostUptimeAt(
+  uptimeMs: number,
+  receivedAt: number,
+  now: number,
+): number {
+  return uptimeMs + Math.max(0, now - receivedAt);
+}
+
 function recordLabel(record: HostRecordView & { kind: "found" }): string {
   if (record.live) return "Live";
   return record.state === "stopped"
@@ -119,7 +133,7 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
-function HostRecordFacts({ read }: { read: HostRead }) {
+function HostRecordFacts({ read, now }: { read: HostRead; now: number }) {
   if (read.kind === "loading") return <div className="loading">Loading</div>;
   if (read.kind === "failed" || read.record === null) {
     return (
@@ -160,7 +174,9 @@ function HostRecordFacts({ read }: { read: HostRead }) {
         <Row term="Started">
           {formatShortDateTime(
             instanceStartedAt(record.uptimeMs, read.receivedAt),
-          )}, up {formatDuration(record.uptimeMs)}
+          )}, up {formatDuration(
+            hostUptimeAt(record.uptimeMs, read.receivedAt, now),
+          )}
         </Row>
       )}
       {record.capabilities !== null && (
@@ -254,7 +270,7 @@ export function HostView(
         <div className="panel-header">
           <div className="panel-title">Host</div>
         </div>
-        <HostRecordFacts read={read} />
+        <HostRecordFacts read={read} now={now} />
       </section>
       <section className="panel host-console-host" aria-label="Root">
         <div className="panel-header">
@@ -322,7 +338,9 @@ export function HostPage(
     };
   }, [request, generation]);
   const onRefresh = useCallback(() => setGeneration((n) => n + 1), []);
-  const stream = useHealthStream(useDocumentVisible());
+  const visible = useDocumentVisible();
+  const now = useNow(visibleIntervalMs(CLOCK_INTERVAL_MS, visible));
+  const stream = useHealthStream(visible);
   const health: RootHealth = stream.denied
     ? { kind: "denied" }
     : stream.health === null
@@ -340,6 +358,19 @@ export function HostPage(
       authMode={authMode}
       copy={copy}
       onRefresh={onRefresh}
+      now={now}
     />
   );
+}
+
+/** the current time, ticking every intervalMs while non-null */
+function useNow(intervalMs: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    if (intervalMs === null) return;
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMs]);
+  return now;
 }
