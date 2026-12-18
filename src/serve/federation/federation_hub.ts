@@ -213,6 +213,8 @@ export type ShareStoreOutcome =
 export interface SweepReport {
   readonly membersWritten: number;
   readonly seenKeysDeleted: number;
+  /** set only on a hub built with shares */
+  readonly sharesDeleted?: number;
 }
 
 // control-plane records several swamp versions read ignore fields they do not know
@@ -413,8 +415,31 @@ export class FederationHub {
         });
       }
       await this.#store.delete(credentialKey(member.memberId));
+      await this.#deleteShares(
+        (shares) => shares.filter((s) => s.memberId === member.memberId),
+        validName.value,
+      );
       return member;
     });
+  }
+
+  // a failure here leaves the shares to the next sweep, which deletes any whose instance is gone
+  async #deleteShares(
+    pick: (shares: StoredShare[]) => StoredShare[],
+    memberName?: string,
+  ): Promise<number | undefined> {
+    const shares = this.#shares;
+    if (shares === undefined) return undefined;
+    try {
+      const doomed = pick(await shares.records.list(memberName));
+      await shares.records.delete(doomed);
+      return doomed.length;
+    } catch (error) {
+      logger.warn("Shares not deleted: {error}", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return 0;
+    }
   }
 
   /**
@@ -848,6 +873,7 @@ export class FederationHub {
       }
       let membersWritten = 0;
       const live = new Set<string>();
+      const liveInstances = new Map<string, Set<string>>();
       for (const member of await this.#members.list()) {
         // the hub's own keys stay until the TTL; its status is not derived
         if (!member.isRemoved && member.role === "hub") {
@@ -858,6 +884,10 @@ export class FederationHub {
         const result = member.applySeen(
           seenByMember.get(member.memberId) ?? new Map(),
           now,
+        );
+        liveInstances.set(
+          member.memberId,
+          new Set(result.member.instanceIds()),
         );
         if (result.changed) {
           await this.#run(member.name, {
@@ -876,7 +906,17 @@ export class FederationHub {
         if (live.has(memberId)) continue;
         for (const key of keys.values()) await drop(key);
       }
-      return { membersWritten, seenKeysDeleted };
+      // a share lives as long as its instance is in its member's record
+      const sharesDeleted = await this.#deleteShares((shares) =>
+        shares.filter((s) =>
+          !(liveInstances.get(s.memberId)?.has(s.instanceId) ?? false)
+        )
+      );
+      return {
+        membersWritten,
+        seenKeysDeleted,
+        ...(sharesDeleted !== undefined ? { sharesDeleted } : {}),
+      };
     });
   }
 

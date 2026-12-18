@@ -21,7 +21,9 @@ import { assertEquals } from "@std/assert";
 import { sampleFingerprint } from "../../domain/serve/federation_test_helpers.ts";
 import { InstanceId } from "../../domain/serve/instance_id.ts";
 import { MemberCredential } from "../../domain/serve/member_credential.ts";
+import { INSTANCE_TTL_MS } from "../../domain/serve/serve_member.ts";
 import { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
+import { FederationHub } from "./federation_hub.ts";
 import {
   createTestHub,
   createTestShareHub,
@@ -144,4 +146,53 @@ Deno.test("FederationHub.storeShare: only for an instance its own member checked
   );
   assertEquals(outcome.kind, "unknown-instance");
   assertEquals(t.shares.calls, []);
+});
+
+Deno.test("FederationHub.removeMember: deletes every share of that member and no other", async () => {
+  const t = createTestShareHub();
+  const gone = await member(t);
+  const kept = await member(t, "edge-2");
+  for (const m of [gone, kept]) {
+    await m.checkIn({ [TEST_SHARE]: A });
+    await m.store(A);
+  }
+  await t.hub.removeMember("edge-1");
+  assertEquals(await t.shares.list("edge-1"), []);
+  assertEquals((await t.shares.list("edge-2")).length, 1);
+});
+
+Deno.test("FederationHub.sweep: deletes the shares of an instance past its TTL and keeps live ones", async () => {
+  const t = createTestShareHub();
+  const m = await member(t);
+  await m.checkIn({ [TEST_SHARE]: A });
+  await m.store(A);
+  assertEquals((await t.hub.sweep()).sharesDeleted, 0);
+  assertEquals((await t.shares.list("edge-1")).length, 1);
+  t.clock.now += INSTANCE_TTL_MS;
+  const report = await t.hub.sweep();
+  assertEquals(report.sharesDeleted, 1);
+  assertEquals(await t.shares.list("edge-1"), []);
+});
+
+Deno.test("FederationHub.sweep: deletes shares left by a member removed where shares were off", async () => {
+  const t = createTestShareHub();
+  const m = await member(t);
+  await m.checkIn({ [TEST_SHARE]: A });
+  await m.store(A);
+  const withoutShares = new FederationHub({
+    store: t.store,
+    hubName: "hub",
+    members: t.members,
+    runMemberMethod: t.members.run,
+    now: () => t.clock.now,
+  });
+  await withoutShares.removeMember("edge-1");
+  assertEquals((await t.shares.list("edge-1")).length, 1);
+  assertEquals((await t.hub.sweep()).sharesDeleted, 1);
+  assertEquals(await t.shares.list("edge-1"), []);
+});
+
+Deno.test("FederationHub.sweep: a hub without shares reports no share count", async () => {
+  const t = createTestHub();
+  assertEquals("sharesDeleted" in await t.hub.sweep(), false);
 });
