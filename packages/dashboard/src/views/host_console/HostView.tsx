@@ -19,13 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import type { AuthMode } from "../../client/connection.ts";
 import {
   hostRecordOfPayload,
@@ -349,7 +343,16 @@ export function HostPage(
   const now = useNow(visibleIntervalMs(CLOCK_INTERVAL_MS, visible));
   const stream = useHealthStream(visible);
   // the clock ticks between snapshots, so the root's start is dated by the snapshot's arrival
-  const healthReceivedAt = useMemo(() => Date.now(), [stream.health]);
+  const [arrival, setArrival] = useState(() => ({
+    snapshot: stream.health,
+    at: Date.now(),
+  }));
+  if (arrival.snapshot !== stream.health) {
+    setArrival({ snapshot: stream.health, at: Date.now() });
+  }
+  const healthReceivedAt = arrival.snapshot === stream.health
+    ? arrival.at
+    : Date.now();
   const health: RootHealth = stream.denied
     ? { kind: "denied" }
     : stream.health === null
