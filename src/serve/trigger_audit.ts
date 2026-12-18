@@ -37,6 +37,7 @@ import {
 } from "../domain/access/service_principal.ts";
 import type { TimerSkipReason } from "../domain/models/lifecycle_timer.ts";
 import type { TriggerSkipReason } from "../domain/models/lifecycle_trigger_firing.ts";
+import type { SignalSendOutcome } from "../domain/models/signal_sender.ts";
 import type { WebhookEvent, WebhookRunAuthorizer } from "./webhook.ts";
 import type { WebhookRejectionCoalescer } from "./webhook_audit_coalescer.ts";
 import type {
@@ -395,6 +396,17 @@ export type LifecycleTriggerAuditEvent =
     readonly errorCode?: string;
   }
   | {
+    readonly kind: "trigger_signalled";
+    readonly behaviorName: string;
+    readonly trigger: string;
+    readonly event: string;
+    readonly depth: number;
+    readonly workflow: string;
+    readonly key: string;
+    readonly scope?: string;
+    readonly result: SignalSendOutcome;
+  }
+  | {
     readonly kind: "trigger_skipped";
     readonly behaviorName: string;
     readonly trigger: string;
@@ -437,6 +449,33 @@ export function auditLifecycleTriggerEvent(
         depth: event.depth,
         runId: event.runId,
         errorCode: event.errorCode,
+      },
+    });
+    return;
+  }
+  if (event.kind === "trigger_signalled") {
+    const { result } = event;
+    const refused = result.outcome === "refused" ? result : undefined;
+    emitTriggerAuditEvent(ctx, {
+      principal: LIFECYCLE_TRIGGER_PRINCIPAL,
+      action: "behavior.lifecycle.trigger.signalled",
+      outcome: refused === undefined ? "success" : "failure",
+      resourceKind: "model",
+      workflowName: event.behaviorName,
+      sourceIp: LOCAL_SOURCE_IP,
+      detail: {
+        // quoted: free text, and detail is space-separated
+        trigger: JSON.stringify(event.trigger),
+        event: event.event,
+        workflow: JSON.stringify(event.workflow),
+        key: JSON.stringify(event.key),
+        scope: event.scope === undefined
+          ? undefined
+          : JSON.stringify(event.scope),
+        outcome: result.outcome,
+        depth: event.depth,
+        errorCode: refused?.code,
+        message: refused && JSON.stringify(refused.message),
       },
     });
     return;

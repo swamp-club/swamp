@@ -205,6 +205,10 @@ import {
   lifecycleTriggerVersionReader,
   lifecycleTriggerWatches,
 } from "../../serve/lifecycle_trigger_wiring.ts";
+import {
+  authorizeTriggerFiring,
+  fireTrigger,
+} from "../../serve/lifecycle_trigger_actions.ts";
 import { reapTriggerFires } from "../../serve/lifecycle_trigger_claims.ts";
 import {
   countChainDepth,
@@ -670,6 +674,8 @@ import {
 } from "../../infrastructure/persistence/push_paths.ts";
 import { runBoundedSync } from "../../infrastructure/persistence/datastore_sync_coordinator.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import { ActiveRunRegistry } from "../../serve/active_run_registry.ts";
 import {
   readinessRefusal,
@@ -6461,16 +6467,20 @@ export const serveCommand = new Command()
         release: (key) =>
           controlPlaneStore ? controlPlaneStore.delete(key) : Promise.resolve(),
         authorize: (firing) =>
-          createBehaviorRunAuthorizer({
-            authMode: authConfig.mode,
-            policySnapshotLoader,
-            findBehavior: (idOrName) =>
-              findDefinitionByIdOrName(repoContext.definitionRepo, idOrName),
-            restrictedModelTypes: connectionCtx.authConfig.restrictedModelTypes,
-          })(
-            LIFECYCLE_TRIGGER_PRINCIPAL,
-            firing.behavior.id,
-            firing.trigger.run,
+          authorizeTriggerFiring(
+            firing,
+            (behaviorId, method) =>
+              createBehaviorRunAuthorizer({
+                authMode: authConfig.mode,
+                policySnapshotLoader,
+                findBehavior: (idOrName) =>
+                  findDefinitionByIdOrName(
+                    repoContext.definitionRepo,
+                    idOrName,
+                  ),
+                restrictedModelTypes:
+                  connectionCtx.authConfig.restrictedModelTypes,
+              })(LIFECYCLE_TRIGGER_PRINCIPAL, behaviorId, method),
           ),
         onDenied: (firing, authorization) =>
           emitTriggerDenial(
@@ -6483,53 +6493,69 @@ export const serveCommand = new Command()
             LOCAL_SOURCE_IP,
             { trigger: triggerLabel(firing.trigger), event: firing.event },
           ),
+        // no sender, so no signal leaves serve
         fire: (firing, signal) =>
-          fireAsRegisteredRun(
-            activeRunRegistry,
-            {
-              behavior: firing.behavior,
-              method: firing.trigger.run,
-              label: triggerLabel(firing.trigger),
-            },
-            principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
-            signal,
-            (runSignal, onEvent) =>
-              executeMethodRunWithLock(
-                resolvedRepoDir,
-                repoContext,
-                datastoreConfig,
-                syncService,
-                {
-                  modelType: firing.behavior.type,
-                  modelId: firing.behavior.id,
-                },
-                {
-                  modelIdOrName: firing.behavior.id,
-                  byId: true,
-                  methodName: firing.trigger.run,
-                  inputs: {},
-                  lastEvaluated: false,
-                  runtimeTags: triggerRunTags(firing.trigger, firing.event, {
-                    id: firing.chainId,
-                    depth: firing.depth,
-                  }),
-                  initiatedBy: principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
-                  instanceId,
-                  ...(firing.anchor ? { anchor: firing.anchor } : {}),
-                },
-                runSignal,
-                onEvent,
-                {
-                  syncGate,
-                  vaultAccess: serviceRunVaultScope(
-                    runVaultScopeContext(connectionCtx),
-                    LIFECYCLE_TRIGGER_PRINCIPAL,
-                  ),
-                  runTracker,
-                  defaultVault: repoMarker?.defaultVault,
-                },
+          fireTrigger(firing, signal, {
+            currentDefinition: (behavior) =>
+              repoContext.definitionRepo.findById(
+                ModelType.create(behavior.type),
+                createDefinitionId(behavior.id),
               ),
-          ),
+            behaviorType: (type) => modelRegistry.getOrLoad(type),
+            run: (firing, method, signal) =>
+              fireAsRegisteredRun(
+                activeRunRegistry,
+                {
+                  behavior: firing.behavior,
+                  method,
+                  label: triggerLabel(firing.trigger),
+                },
+                principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
+                signal,
+                (runSignal, onEvent) =>
+                  executeMethodRunWithLock(
+                    resolvedRepoDir,
+                    repoContext,
+                    datastoreConfig,
+                    syncService,
+                    {
+                      modelType: firing.behavior.type,
+                      modelId: firing.behavior.id,
+                    },
+                    {
+                      modelIdOrName: firing.behavior.id,
+                      byId: true,
+                      methodName: method,
+                      inputs: {},
+                      lastEvaluated: false,
+                      runtimeTags: triggerRunTags(
+                        firing.trigger,
+                        firing.event,
+                        {
+                          id: firing.chainId,
+                          depth: firing.depth,
+                        },
+                      ),
+                      initiatedBy: principalToString(
+                        LIFECYCLE_TRIGGER_PRINCIPAL,
+                      ),
+                      instanceId,
+                      ...(firing.anchor ? { anchor: firing.anchor } : {}),
+                    },
+                    runSignal,
+                    onEvent,
+                    {
+                      syncGate,
+                      vaultAccess: serviceRunVaultScope(
+                        runVaultScopeContext(connectionCtx),
+                        LIFECYCLE_TRIGGER_PRINCIPAL,
+                      ),
+                      runTracker,
+                      defaultVault: repoMarker?.defaultVault,
+                    },
+                  ),
+              ),
+          }),
         audit: (event) => auditLifecycleTriggerEvent(connectionCtx, event),
         ...(controlPlaneStore
           ? {

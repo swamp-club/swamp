@@ -16,6 +16,8 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+import { createHash } from "node:crypto";
+import { isIdempotencyKey } from "../domain/workflows/signal_wait.ts";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
 import { FIRE_CLAIM_TTL_MS } from "./fire_claim_ttl.ts";
 
@@ -30,6 +32,21 @@ export function triggerFireKey(
   return `${TRIGGER_FIRES_PREFIX}${behaviorId}/${triggerId}/${
     encodeURIComponent(event)
   }`;
+}
+
+/**
+ * the idempotency key of the signal a firing sends: one firing always gives the
+ * same key, so a retry that already landed is answered as a duplicate
+ */
+export function triggerSignalKey(
+  behaviorId: string,
+  triggerId: string,
+  event: string,
+): string {
+  const plain = `lt:${behaviorId}:${triggerId}:${event}`;
+  if (isIdempotencyKey(plain)) return plain;
+  const parts = JSON.stringify([behaviorId, triggerId, event]);
+  return `lt:${createHash("sha256").update(parts).digest("hex")}`;
 }
 
 /**

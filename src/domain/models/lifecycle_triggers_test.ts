@@ -331,3 +331,36 @@ Deno.test("register: an own lifecycle's trigger on its own type is refused when 
     modelRegistry.invalidateType(type);
   }
 });
+
+const SIGNAL = { workflow: "deploy", key: "ready" };
+
+Deno.test("LifecycleDefinitionSchema: no definition can declare a signal trigger; beside run it is dropped, alone it is refused", () => {
+  const on = { transition: { to: "approved" } };
+  assertThrows(() => release([{ on, signal: SIGNAL }]));
+  assertEquals(release([{ on, run: "ship", signal: SIGNAL }]).triggers, [
+    { on, run: "ship" },
+  ]);
+});
+
+Deno.test("validateLifecycle: a signal trigger built in code is refused", () => {
+  const trigger: LifecycleTrigger = {
+    on: { transition: { to: "approved" } },
+    signal: SIGNAL,
+  };
+  assertEquals(codes({ ...release([]), triggers: [trigger] }), [
+    "trigger_method_unknown",
+  ]);
+});
+
+Deno.test("triggerStates: a scheduled signal fires from its in, or every state that is not final", () => {
+  const lifecycle = release([]);
+  const on = { schedule: "0 9 * * 1" };
+  assertEquals(
+    triggerStates(lifecycle, { on, signal: SIGNAL }),
+    lifecycle.states.filter((s) => !lifecycle.final.includes(s)),
+  );
+  assertEquals(
+    triggerStates(lifecycle, { on, in: ["review"], signal: SIGNAL }),
+    ["review"],
+  );
+});

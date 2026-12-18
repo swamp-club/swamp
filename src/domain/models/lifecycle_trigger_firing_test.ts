@@ -38,6 +38,63 @@ Deno.test("triggerId: the same declaration gives the same id whatever the order 
   assertEquals(triggerId(a).length, 8);
 });
 
+Deno.test("triggerId: a run trigger keeps the id its stored claims are keyed by", () => {
+  assertEquals(
+    [
+      {
+        on: { schedule: "0 9 * * *" },
+        in: ["review", "draft"],
+        run: "remind",
+      },
+      { on: { transition: { to: "approved" } }, run: "close" },
+      {
+        on: {
+          transition: {
+            type: "@acme/release",
+            to: "shipped",
+            target: "${{ self.name }}",
+          },
+        },
+        in: ["approved"],
+        run: "close",
+      },
+    ].map(triggerId),
+    ["3074cbaf", "a021a3ca", "46ecc543"],
+  );
+});
+
+Deno.test("triggerId: every part of a signal tells two triggers apart, but not the order of payload keys", () => {
+  const on = { transition: { to: "approved" } };
+  const signal = {
+    workflow: "deploy",
+    key: "ready",
+    scope: "${{ self.name }}",
+    payload: { a: 1, b: { c: 2, d: 3 } },
+  };
+  const id = triggerId({ on, signal });
+  assertEquals(
+    triggerId({
+      on,
+      signal: { ...signal, payload: { b: { d: 3, c: 2 }, a: 1 } },
+    }),
+    id,
+  );
+  const others = [
+    { ...signal, workflow: "other" },
+    { ...signal, key: "other" },
+    { ...signal, scope: undefined },
+    { ...signal, payload: { a: 2 } },
+  ].map((other) => triggerId({ on, signal: other }));
+  assertEquals(
+    new Set([id, ...others, triggerId({ on, run: "deploy" })]).size,
+    6,
+  );
+  assertEquals(
+    triggerLabel({ on, signal }),
+    "self reaching approved -> signal deploy/ready",
+  );
+});
+
 Deno.test("triggerLabel and triggerRunTags: name the trigger, its event and its depth", () => {
   const scheduled = { on: { schedule: "0 9 * * *" }, run: "remind" };
   const same = { on: { transition: { to: "approved" } }, run: "close" };
