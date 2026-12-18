@@ -316,9 +316,10 @@ not yet copied to this instance reads as missing and resuming over it would
 fail the step for good; it is reported as `nested_run_unread`, but only when
 nothing else holds the run back.
 `continueSettledRun` (`src/serve/resume_launcher.ts`) passes it for a signal,
-never for the sweep, and then applies the same
-`Workflow.shouldAutoResume` policy and launches the resume through
-`startDetachedResume`. It is called from two places:
+and then applies the same `Workflow.shouldAutoResume` policy and launches the
+resume through `startDetachedResume`. For the sweep it passes it only to report
+a parent whose own wait timed out, and never launches on that verdict. It is
+called from two places:
 
 - The instance that accepts a signal calls it once the caller has its reply
   (`continueAfterSignal` in `src/serve/signal_delivery.ts`), charged to the
@@ -345,7 +346,9 @@ never for the sweep, and then applies the same
   (swamp-club#3109, see "Timing out" under Wait for Signal): a run held back
   only by a wait past its deadline has that wait settled as `timed_out` and
   continues, so the step fails with `wait_timeout` and its `failed` handlers
-  run with nobody asking. On its first
+  run with nobody asking. A wait past its deadline on a run held back by a
+  nested run is settled too, but that run is not continued (see "Gates inside
+  a nested workflow"). On its first
   boot after an upgrade it therefore launches every run that was already
   settled and left suspended, when the workflow's policy allows.
 
@@ -595,9 +598,20 @@ when it was continued by a signal (swamp-club#3108). The continuation sweep
 never resumes a parent that waits on a nested run, finished or not, since it
 has no caller to decide that grant for, so a child the sweep continued leaves
 its parent to be resumed by hand, and serve logs the command when that child
-ends. That grant is decided again,
-with no socket, from the caller's server-token record as of the last
-membership refresh (`decideSubjectAccess` in `src/serve/handlers/shared.ts`).
+ends. A wait of the parent's own that timed out releases nothing past the
+child: a step that depends only on the nested step would otherwise run on
+output the child's caller drove, with no grant on the parent. The sweep settles
+such a wait while the parent still waits on its child, and once every child has
+finished, logs the resume command and audits `workflow.auto_resume_skipped`
+with `reason=nested_run`, once per suspension. When a child's record cannot be
+read it says so instead, with `reason=nested_run_unread`. Either comes only
+after the continuation claim and the record comparison a launch makes first, so
+a copy of a run a peer has already resumed is not named. The command carries
+the workflow's current name and the address of this serve, since a v3 datastore
+refuses a resume that does not go through it. A child whose caller holds the
+grant still resumes the parent after the timeout, as above. That grant is
+decided again, with no socket, from the caller's server-token record as of the
+last membership refresh (`decideSubjectAccess` in `src/serve/handlers/shared.ts`).
 A parent this instance still drives is awaited first. Each skip is audited as
 `workflow.auto_resume_skipped`; no auto-resume starts once shutdown began.
 
@@ -610,10 +624,11 @@ Before it decides, `continueAfterSignal` fetches the record of any child the
 instance does not have, as it fetches a missing parent, under the sync gate
 and best effort. A parent held back only by a child whose record still cannot
 be read stays suspended: serve logs the `swamp workflow resume` command for it
-on each such signal, and audits `workflow.auto_resume_skipped` with
-`reason=nested_run_unread` once per suspension. A parent whose last signal was sent by a local command, or
-whose signal-driven launch was lost, is left to be resumed by hand as well,
-since the sweep does not move it past its child.
+on each such signal that passes the same checks, and audits
+`workflow.auto_resume_skipped` with `reason=nested_run_unread` once per
+suspension. A parent whose last signal was sent by a local command, or whose
+signal-driven launch was lost, is left to be resumed by hand as well, since the
+sweep does not move it past its child.
 
 When a parent ends while a step still waits on a child (a reject of its own
 gate, a cancel, a supersede), the parent settles itself first: `cancelAndSettle`
@@ -1797,10 +1812,11 @@ decides whether that fails the job and the run.
 
 Under `swamp serve` the continuation sweep is one more reader that looks
 (swamp-club#3109). When `continueSettledRun` finds a run held back only by
-its waits (`wait_unsettled`: no step running, no gate undecided, no nested
-wait), `settleExpiredWaits` (`src/domain/workflows/signal_wait_cleanup.ts`)
+its waits or its nested runs (`wait_unsettled` or `nested_run`: no step
+running, no gate undecided), `settleExpiredWaits` (`src/domain/workflows/signal_wait_cleanup.ts`)
 settles each wait that is past its deadline, has no outcome and is still
-registered, and the run then continues as a signalled one does: same
+registered, and a run held back by nothing else then continues as a
+signalled one does: same
 auto-resume policy, claim, record comparison and backoff. The resume fails
 the step. The deadline is absolute; how soon after it the handlers run
 depends on serve being up and on the sweep interval, and a wait that expired
@@ -1819,7 +1835,9 @@ that launched the resume settled waits. What the sweep does not do:
   "Continuation claims"), a deadline that passes after boot is noticed as
   before: by the next signal, listing or resume.
 - A nested run whose wait timed out fails, and its parent stays suspended
-  until a manual resume, as after any child the sweep continued.
+  until a manual resume, as after any child the sweep continued. A parent
+  whose own wait timed out is not continued past its nested runs either; it
+  is named for a manual resume (see "Gates inside a nested workflow").
 - An approval gate past its timeout is not failed by the sweep. It stays
   suspended until an approve, a reject or a listing looks.
 - Every instance reads the deadline against its own clock and the first

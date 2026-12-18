@@ -27,6 +27,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import {
   autoResumeAfterApproval,
   autoResumeParentAfterChild,
@@ -2469,4 +2470,243 @@ Deno.test("startDetachedResume: serve's own continuation refuses a workflow rena
   assertEquals(result.ok, false);
   if (!result.ok) assertEquals(result.refusal, "not_found");
   assertEquals(registry.registered.length, 0);
+});
+
+async function captureResumeLogs(
+  fn: () => Promise<void>,
+): Promise<LogRecord[]> {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["serve", "resume"],
+        lowestLevel: "info",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await fn();
+  } finally {
+    await reset();
+    await initializeLogging({ _reset: true });
+  }
+  return records;
+}
+
+function saying(records: LogRecord[], text: string): LogRecord[] {
+  return records.filter((r) => String(r.rawMessage).includes(text));
+}
+
+const PARKED_AFTER_TIMEOUT = "has a wait of its own that timed out";
+
+Deno.test("continueSettledRun: the sweep settles the expired wait of a parent whose nested run finished, does not move it past the child, and names the resume command once a suspension", async () => {
+  const { workflows, parentRun, childRun, wait } =
+    parentWaitingOnChildAndSignal(true);
+  const { ctx, registry, audit, waits } = continuationHarness(workflows, [
+    parentRun,
+    childRun,
+  ]);
+  await registerWait(waits, parentRun, wait);
+  const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
+  const deadline = wait.deadline.getTime();
+
+  const logs = await captureResumeLogs(async () => {
+    assertEquals(
+      await continueSettledRun(ctx, target, SWEEP, () => deadline),
+      false,
+    );
+    assertEquals(waits.outcomes.size, 0);
+    for (let pass = 0; pass < 3; pass++) {
+      assertEquals(
+        await continueSettledRun(ctx, target, SWEEP, () => deadline + 1),
+        false,
+      );
+    }
+  });
+  const outcome = await waits.findOutcome(wait.id);
+  assert(outcome.kind === "found");
+  assertEquals(outcome.record.kind, "timed_out");
+  assertEquals(registry.registered.length, 0);
+  assertEquals(audit.map((a) => a.action), ["workflow.auto_resume_skipped"]);
+  assertStringIncludes(audit[0].detail ?? "", "reason=nested_run");
+  assertEquals(
+    saying(logs, PARKED_AFTER_TIMEOUT).length,
+    1,
+  );
+});
+
+Deno.test("continueSettledRun: the sweep settles the expired wait of a parent whose nested run has not finished, and names the parent only once the child ends", async () => {
+  const { workflows, parentRun, childRun, wait } =
+    parentWaitingOnChildAndSignal(false);
+  const { ctx, registry, audit, waits } = continuationHarness(workflows, [
+    parentRun,
+    childRun,
+  ]);
+  await registerWait(waits, parentRun, wait);
+  const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
+  const late = () => wait.deadline.getTime() + 1;
+
+  assertEquals(await continueSettledRun(ctx, target, SWEEP, late), false);
+  const outcome = await waits.findOutcome(wait.id);
+  assert(outcome.kind === "found");
+  assertEquals(outcome.record.kind, "timed_out");
+  assertEquals(audit, []);
+
+  const childJob = childRun.getJob("child-job")!;
+  childJob.getStep("gate")!.succeed();
+  childJob.succeed();
+  childRun.complete();
+
+  assertEquals(await continueSettledRun(ctx, target, SWEEP, late), false);
+  assertEquals(registry.registered.length, 0);
+  assertEquals(audit.map((a) => a.action), ["workflow.auto_resume_skipped"]);
+  assertStringIncludes(audit[0].detail ?? "", "reason=nested_run");
+});
+
+Deno.test("continueSettledRun: a signal continues a parent past its finished nested run once its other wait timed out", async () => {
+  const { workflows, parentRun, childRun, wait } =
+    parentWaitingOnChildAndSignal(true);
+  const { ctx, registry, audit, waits } = continuationHarness(workflows, [
+    parentRun,
+    childRun,
+  ]);
+  await waits.settle(
+    unsignalledOutcomeFor(wait, "timed_out", { runId: parentRun.id }),
+  );
+  const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
+
+  assertEquals(await continueSettledRun(ctx, target, SIGNAL), true);
+  assertEquals(registry.registered.map((r) => r.runId), [parentRun.id]);
+  assertEquals(audit[0].action, "workflow.auto_resume");
+  await registry.registered[0].completion;
+});
+
+Deno.test("continueSettledRun: the sweep names a timed out parent whose nested run record is not here, once a suspension", async () => {
+  const { workflows, parentRun, wait } = parentWaitingOnChildAndSignal(true);
+  const { ctx, registry, audit, waits } = continuationHarness(workflows, [
+    parentRun,
+  ]);
+  await registerWait(waits, parentRun, wait);
+  const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
+  const late = () => wait.deadline.getTime() + 1;
+
+  const logs = await captureResumeLogs(async () => {
+    for (let pass = 0; pass < 3; pass++) {
+      assertEquals(await continueSettledRun(ctx, target, SWEEP, late), false);
+    }
+  });
+  assertEquals(registry.registered.length, 0);
+  assertEquals(audit.map((a) => a.action), ["workflow.auto_resume_skipped"]);
+  assertStringIncludes(audit[0].detail ?? "", "reason=nested_run_unread");
+  assertEquals(saying(logs, "cannot read").length, 1);
+  assertEquals(
+    saying(logs, PARKED_AFTER_TIMEOUT).length,
+    0,
+  );
+});
+
+Deno.test("continueSettledRun: a timed out parent is not named from a copy a peer has moved on from", async () => {
+  const other = serveHolder("other");
+  for (const childHere of [true, false]) {
+    for (const moved of ["claimed", "behind"] as const) {
+      const { workflows, parentRun, childRun, wait } =
+        parentWaitingOnChildAndSignal(true);
+      const { ctx, registry, audit, waits, claims } = continuationHarness(
+        workflows,
+        childHere ? [parentRun, childRun] : [parentRun],
+        serveHolder("a"),
+        { [other]: "alive" },
+      );
+      await registerWait(waits, parentRun, wait);
+      const remote = withRunRecordCurrency(
+        ctx,
+        () => Promise.resolve(moved !== "behind"),
+      );
+      if (moved === "claimed") {
+        await claims.create({
+          runId: parentRun.id,
+          suspensionKey: await suspensionKeyOf(parentRun),
+          generation: 1,
+          holder: other,
+          claimedAt: new Date().toISOString(),
+        });
+      }
+      const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
+      const late = () => wait.deadline.getTime() + 1;
+      const label = `${moved} childHere=${childHere}`;
+
+      const logs = await captureResumeLogs(async () => {
+        for (const takeover of [false, false, true]) {
+          assertEquals(
+            await continueSettledRun(ctx, target, { ...SWEEP, takeover }, late),
+            false,
+            label,
+          );
+        }
+      });
+      assertEquals(saying(logs, "swamp workflow resume"), [], label);
+      assertEquals(audit, [], label);
+      assertEquals(registry.registered.length, 0, label);
+      assertEquals(remote.asked(), moved === "behind" ? 2 : 0, label);
+    }
+  }
+});
+
+Deno.test("continueSettledRun: the command logged for a timed out parent names the workflow as it is now and the server to ask", async () => {
+  const bound = { host: "127.0.0.1", port: 9090 };
+  for (
+    const [options, server] of [
+      [bound, "http://127.0.0.1:9090"],
+      [{ ...bound, host: "0.0.0.0" }, "http://127.0.0.1:9090"],
+      [{ ...bound, host: "::" }, "http://[::1]:9090"],
+      [{ ...bound, host: "[::]" }, "http://[::1]:9090"],
+      [{ ...bound, host: "[::1]" }, "http://[::1]:9090"],
+      [
+        { ...bound, certFile: "c.pem", keyFile: "k.pem" },
+        "https://127.0.0.1:9090",
+      ],
+      [{ ...bound, address: "https://swamp.test" }, "https://swamp.test"],
+      [{ ...bound, port: 0 }, "<server>"],
+    ] as const
+  ) {
+    for (const childHere of [true, false]) {
+      const { workflows, parentRun, childRun, wait } =
+        parentWaitingOnChildAndSignal(true);
+      const renamed = Workflow.fromData({
+        ...workflows[0].toData(),
+        name: "renamed-parent",
+      });
+      const { ctx, waits } = continuationHarness(
+        [renamed, workflows[1]],
+        childHere ? [parentRun, childRun] : [parentRun],
+      );
+      ctx.serveOptions = {
+        autoResume: false,
+        ...options,
+      } as MergedServeOptions;
+      await registerWait(waits, parentRun, wait);
+
+      const logs = await captureResumeLogs(async () => {
+        await continueSettledRun(
+          ctx,
+          { workflowId: parentRun.workflowId, runId: parentRun.id },
+          SWEEP,
+          () => wait.deadline.getTime() + 1,
+        );
+      });
+      const named = saying(
+        logs,
+        "swamp workflow resume {workflow} --run {runId} --server {server}",
+      );
+      assertEquals(named.map((r) => r.properties), [{
+        runId: parentRun.id,
+        workflow: "renamed-parent",
+        server,
+      }]);
+    }
+  }
 });
