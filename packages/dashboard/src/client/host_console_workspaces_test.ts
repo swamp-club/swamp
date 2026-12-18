@@ -21,15 +21,19 @@ import { assertEquals } from "@std/assert";
 import type { HostConsoleViews } from "../../../../src/serve/protocol.ts";
 import {
   consoleViewsOf,
+  type ConsoleWorkspace,
   creatorLabel,
   heldByLabel,
   NO_CONSOLE_VIEWS,
   parseConsoleViews,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
+  restartsTone,
   stateLabel,
+  stoppedAt,
   wantedLabel,
   whoseLabel,
+  workspacePath,
 } from "./host_console_workspaces.ts";
 
 const EDGE = {
@@ -43,6 +47,7 @@ const EDGE = {
   start: "attached",
   heldBy: "terminal",
   changedAt: "2026-11-17T10:00:00.000Z",
+  observedAt: "2026-11-17T11:00:00.000Z",
   // a flag that is not true is read as not allowed
   allowed: { suspend: true, resume: false, delete: "yes" },
 };
@@ -64,6 +69,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       whose: "operator",
       heldBy: null,
       changedAt: null,
+      observedAt: null,
       allowed: null,
     },
     {
@@ -76,6 +82,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       whose: "host",
       heldBy: "terminal",
       changedAt: "2026-11-17T10:00:00.000Z",
+      observedAt: "2026-11-17T11:00:00.000Z",
       allowed: { suspend: true, resume: false, delete: false },
     },
   ]);
@@ -110,6 +117,7 @@ Deno.test("parseConsoleWorkspaceList: drops an entry without a name and reads an
     whose: null,
     heldBy: null,
     changedAt: null,
+    observedAt: null,
     allowed: null,
   }]);
   assertEquals(Object.keys(listed?.[0] ?? {}).includes("secret"), false);
@@ -167,9 +175,13 @@ Deno.test("whoseLabel: Your repo, Created here, and Unknown, never owner", () =>
   );
 });
 
-Deno.test("stateLabel and wantedLabel: not running before the host wrote a state", () => {
-  assertEquals(stateLabel(null), "not running");
-  assertEquals(stateLabel("backoff"), "backoff");
+Deno.test("stateLabel and wantedLabel: words for each state, and not running before the host wrote one", () => {
+  assertEquals(
+    (["ready", "starting", "backoff", "failed", "stopped", null] as const).map(
+      stateLabel,
+    ),
+    ["Ready", "Starting", "Backing off", "Failed", "Stopped", "Not running"],
+  );
   assertEquals(wantedLabel("active"), "running");
   assertEquals(wantedLabel("deleted"), "removed");
   assertEquals(wantedLabel(null), "unknown");
@@ -223,4 +235,56 @@ Deno.test("consoleViewsOf: unknown until a list is read, neither view for a root
     activity: true,
     access: false,
   });
+});
+
+const STOPPED: ConsoleWorkspace = {
+  name: "cost",
+  address: null,
+  wanted: "suspended",
+  state: "stopped",
+  restarts: 0,
+  reason: null,
+  whose: "operator",
+  heldBy: "stopped_by_terminal",
+  changedAt: "2026-11-17T09:00:00.000Z",
+  observedAt: "2026-11-17T11:00:00.000Z",
+  allowed: null,
+};
+
+Deno.test("workspacePath: the path a workspace is served at, from its name", () => {
+  assertEquals(workspacePath("edge-dns"), "/w/edge-dns");
+});
+
+Deno.test("stoppedAt: the wanted file's time for a terminal's stop, the status file's for a closed terminal", () => {
+  assertEquals(stoppedAt(STOPPED), "2026-11-17T09:00:00.000Z");
+  assertEquals(
+    stoppedAt({ ...STOPPED, heldBy: "terminal_closed" }),
+    "2026-11-17T11:00:00.000Z",
+  );
+  assertEquals(
+    stoppedAt({ ...STOPPED, heldBy: "terminal_closed", observedAt: null }),
+    null,
+  );
+  for (
+    const heldBy of ["terminal", "background", "not_running", null] as const
+  ) {
+    assertEquals(stoppedAt({ ...STOPPED, heldBy }), null, String(heldBy));
+  }
+});
+
+Deno.test("restartsTone: failed for a failed workspace, a warning above none, else nothing", () => {
+  assertEquals(restartsTone(STOPPED), null);
+  assertEquals(restartsTone({ ...STOPPED, restarts: null }), null);
+  assertEquals(
+    restartsTone({ ...STOPPED, state: "backoff", restarts: 4 }),
+    "warning",
+  );
+  assertEquals(
+    restartsTone({ ...STOPPED, state: "failed", restarts: 5 }),
+    "failed",
+  );
+  assertEquals(
+    restartsTone({ ...STOPPED, state: "failed", restarts: 0 }),
+    "failed",
+  );
 });

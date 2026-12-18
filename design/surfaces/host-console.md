@@ -140,10 +140,17 @@ repo to serve it here", with a button that copies the command.
 
 ## The workspace table
 
+The columns are Name, State, Held by, Whose and Restarts. Under each name is the
+path it is served at, `/w/<name>`, built from the name rather than read from the
+address the root sends.
+
 **State** shows `HostWorkspaceState`
-(`packages/dashboard/src/client/host_workspace_list.ts`): ready, starting,
-backoff, failed or stopped, and "not running" before the host has written a
-status. Beside it is the fixed reason text that `workspace.get` already gives.
+(`packages/dashboard/src/client/host_workspace_list.ts`) as words: Ready,
+Starting, Backing off, Failed or Stopped, and Not running before the host has
+written a status (`stateLabel` in
+`packages/dashboard/src/client/host_console_workspaces.ts`). The details panel's
+State uses the same words. Beside it is the fixed reason text that
+`workspace.get` already gives.
 The host's own reason stays in the status file, since it can hold host paths and
 stderr (`reasonShown` in `src/libswamp/hosted_workspace/deps.ts`).
 
@@ -170,6 +177,18 @@ deleted record written before that.
 A closed terminal still shows as Terminal until the host's next rescan, at most
 5 s later, when the host writes the reason `no owner`
 ([Ownership](./serve-via-host.md#ownership)).
+
+Under Stopped by its terminal and Terminal closed the table says how long ago
+the workspace stopped ("stopped 18m ago"). The two read different times.
+Stopped by its terminal reads `changedAt`, since the terminal's Ctrl-C writes
+the wanted file. Terminal closed reads `observedAt`, the time of the host's last
+status write: the host writes only the status file when a terminal closes, so
+`changedAt` there is when the terminal started the workspace. The status file
+is rewritten when the host stops and starts again, so after a host restart
+`observedAt` is the new host's first write, not the moment the terminal closed.
+
+**Restarts** is the summary's `restarts`, amber above 0 and red when the
+workspace is failed, and a dash when the host has written no status.
 
 **Whose** comes from the summary's existing `owner` field. "Your repo" is one
 the operator registered (`operator`). "Created here" is one a request created
@@ -259,7 +278,8 @@ and `WorkspaceLog.tsx`).
 All are small and additive. None of them touch an ungated host.
 
 1. **`--host-console` and `console: true`** in `/auth/info`, as above.
-2. **`HostedWorkspaceSummary` gains `start`, `heldBy` and `changedAt`**
+2. **`HostedWorkspaceSummary` gains `start`, `heldBy`, `changedAt` and
+   `observedAt`**
    (`src/libswamp/hosted_workspace/deps.ts`). `summarizeHostedWorkspace` already
    reads the wanted file and the status file, and works out `heldBy` from them
    as the [table](#the-workspace-table) says. The reason `no owner` becomes a
@@ -271,12 +291,14 @@ All are small and additive. None of them touch an ungated host.
    writes `no owner` over the reason of a serve that kept exiting once its
    terminal gives up.
    `parseHostWorkspaceList` drops fields it does not know, so the switcher is
-   unaffected. Only a root started with `--host-console` sends the three
-   fields, so an ungated root's replies are unchanged. `heldBy` is one of
+   unaffected. Only a root started with `--host-console` sends the four
+   fields, so an ungated root's replies are unchanged. `observedAt` is the
+   status file's `updatedAt`, null when there is no status file or it cannot
+   be read. `heldBy` is one of
    `background`, `not_running`, `stopped_by_terminal`, `terminal_closed` or
    `terminal` (`heldByOf` in `src/domain/serve/workspace_held_by.ts`); it is
-   null when either file cannot be read, and all three are null when the wanted
-   file cannot be read.
+   null when either file cannot be read, and `start`, `heldBy` and `changedAt`
+   are null when the wanted file cannot be read.
 3. **`host.get`** on the root reads the host record
    (`src/domain/serve/host_record.ts`). It returns the address, version,
    `startedBy`, state, uptime from `processStart`, and whether the record is
@@ -416,8 +438,9 @@ Each item is its own issue, filed once this doc merges.
 
 1. A gated host's root is always the host console: `--host-console` and
    `console: true`.
-2. Workspace replies say who holds an attached workspace: `start`, `heldBy` and
-   `changedAt` in the summary, and the shared `no owner` constant.
+2. Workspace replies say who holds an attached workspace: `start`, `heldBy`,
+   `changedAt` and `observedAt` in the summary, and the shared `no owner`
+   constant.
 3. The host console's read-only Workspaces view, after 1 and 2.
 4. The console's workspace actions, after 3.
 5. `host.get` and the Host view. The request can come after 1, the view after 3.

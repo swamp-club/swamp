@@ -42,6 +42,32 @@
   font-size: 12px;
 }
 
+.host-console-state .status-pill {
+  text-transform: none;
+}
+
+.host-console-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.host-console-path,
+.host-console-stopped {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-restarts.is-warning {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.host-console-restarts.is-failed {
+  color: var(--danger);
+  font-weight: 600;
+}
+
 .host-console-details {
   padding-bottom: 16px;
 }
