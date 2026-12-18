@@ -118,11 +118,11 @@ modifying, or removing a schedule takes effect without restart.
   clears it. It does not fire a missed schedule unless the trigger opts in to
   catch-up (below)
 - Jitter: `trigger.jitter: 15` (whole seconds, 1–3600, needs `schedule`) holds
-  each fire a random 0–15 s after its slot, so schedules on the same minute do
-  not start together. The offset stays below the gap to the next slot, the run
-  still records the slot (`swamp.trigger.scheduledFor`), and manual or catch-up
-  runs never wait. A serve.yaml override cannot set jitter; one that replaces
-  `schedule` keeps the workflow's jitter
+  each scheduled run in the queue a random 0–15 s after its slot, so schedules
+  on the same minute do not start together. The offset stays below the gap to
+  the next slot, the run still records the slot (`swamp.trigger.scheduledFor`),
+  and manual or catch-up runs never wait. A serve.yaml override cannot set
+  jitter; one that replaces `schedule` keeps the workflow's jitter
 - Use `--no-schedule` on `swamp serve` to disable scheduled execution
 - The serve dashboard and `/api/v1/health` (needs a token unless auth mode is
   `none`) report scheduled workflows, next fire times and queue state per

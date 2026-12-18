@@ -3047,20 +3047,18 @@ jobs:
   schedule's queue state (`queued`, `oldestQueuedAt`, `lastQueueDelayMs`) is
   reported in the health snapshot (`/api/v1/health`) and the dashboard.
 - **Jitter:** `trigger.jitter` (whole seconds, 1 to 3600, needs `schedule`)
-  holds each fire for a uniform offset after its slot, so workflows on the same
-  cron minute do not all start in the same second. The scheduler draws the
-  offset once per slot and keeps it below the gap to the following slot, so a
-  held fire never overtakes or skips the next one. The fire still carries the
-  canonical slot (`canonicalFireTime` of the release time minus the offset), so
-  cross-instance dedup, the watermark and catch-up see the same slot as without
-  jitter, and `lastQueueDelayMs` counts from the release, not the slot. Only
-  scheduler fires wait: manual, API and webhook runs and catch-up fires start at
-  once. A serve.yaml override that replaces `schedule` keeps the workflow's
-  jitter; overrides cannot set one. A reload of the same expression and zone
-  while a slot is held (a file edit, an override reload) keeps that slot and its
-  offset, capped by the new jitter, so the edit never drops the fire; a changed
-  expression or zone drops it, as time on another schedule is never missed.
-  While a slot is held, the schedule's next run is that slot.
+  holds each fired run in the queue for a uniform offset after its slot, so
+  workflows on the same cron minute do not all start in the same second. The
+  scheduler is untouched: it fires at the slot, the dedup claim and the
+  watermark are taken at once, and only the queued entry waits
+  (`drawJitter` and `heldUntil` in `scheduled_execution.ts`). The offset is
+  drawn below the gap to the next slot, so a held run is always due before the
+  next fire. A reload, a late timer or a host that slept behave exactly as
+  without jitter, and a held run counts as queued, with `lastQueueDelayMs`
+  counted from its release. A drain hands a held run to replay like any queued
+  one, and a replayed run starts at once. Only on-time fires wait: manual, API
+  and webhook runs and catch-up fires start at once. A serve.yaml override that
+  replaces `schedule` keeps the workflow's jitter; overrides cannot set one.
 - **Missed fires and catch-up:** see [Catch-up](#catch-up) below. By default
   serve does not fire a schedule it missed while it was down; it records the
   miss and waits for the next natural cron tick.
