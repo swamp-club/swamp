@@ -39,6 +39,7 @@ import { MemberCredential } from "../../domain/serve/member_credential.ts";
 import type { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
 import { MemberName, MemberNameError } from "../../domain/serve/member_name.ts";
 import type { MemberSighting } from "../../domain/serve/member_live_view.ts";
+import type { ServeShareRecord } from "../../domain/serve/serve_share.ts";
 import { MemberRoster } from "../../domain/serve/member_roster.ts";
 import {
   INSTANCE_TTL_MS,
@@ -106,12 +107,24 @@ export type MemberMethodRunner = (
 /** a stored share as its data tags describe it; no document is read */
 export interface StoredShare {
   readonly modelId: string;
+  /** the definition's name; absent for data whose definition is gone */
+  readonly memberName?: string;
   readonly dataName: string;
   readonly share: string;
   readonly instanceId: string;
   readonly memberId: string;
   readonly digest: string;
   readonly withdrawn: boolean;
+  /** when the hub wrote the latest version */
+  readonly receivedAt: string;
+}
+
+/** one version of a stored share, with every version the hub keeps of it */
+export interface StoredShareRead {
+  readonly record: ServeShareRecord;
+  readonly version: number;
+  /** oldest first */
+  readonly versions: number[];
 }
 
 export type ShareMethodCall =
@@ -135,6 +148,12 @@ export type ShareMethodCall =
 export interface ShareRecords {
   /** every stored share, or only those under that member's definition */
   list(memberName?: string): Promise<StoredShare[]>;
+  /** the latest version unless one is named; null when there is no such share or version */
+  read(
+    memberName: string,
+    dataName: string,
+    version?: number,
+  ): Promise<StoredShareRead | null>;
   run(memberName: string, call: ShareMethodCall): Promise<void>;
   /** deletes each share's data, every version */
   delete(shares: readonly StoredShare[]): Promise<void>;
@@ -659,6 +678,21 @@ export class FederationHub {
 
   get sharesEnabled(): boolean {
     return this.#shares !== undefined;
+  }
+
+  /** a hub built without shares keeps none to list */
+  async listShares(memberName?: string): Promise<StoredShare[]> {
+    if (this.#shares === undefined) return [];
+    return await this.#shares.records.list(memberName);
+  }
+
+  async readShare(
+    memberName: string,
+    dataName: string,
+    version?: number,
+  ): Promise<StoredShareRead | null> {
+    if (this.#shares === undefined) return null;
+    return await this.#shares.records.read(memberName, dataName, version);
   }
 
   /** the byte cap of a share an extension installed on this hub declares; undefined for any other */

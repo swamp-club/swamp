@@ -196,3 +196,27 @@ Deno.test("FederationHub.sweep: a hub without shares reports no share count", as
   const t = createTestHub();
   assertEquals("sharesDeleted" in await t.hub.sweep(), false);
 });
+
+Deno.test("FederationHub.listShares and readShare: read the stored records, and a hub without shares keeps none", async () => {
+  const t = createTestShareHub();
+  const m = await member(t);
+  await m.checkIn({ [TEST_SHARE]: A });
+  await m.store(A, { v: 1 });
+  await m.checkIn({ [TEST_SHARE]: B });
+  await m.store(B, { v: 2 });
+  const [stored] = await t.hub.listShares("edge-1");
+  assertEquals(stored.memberName, "edge-1");
+  assertEquals(stored.digest, B.value);
+  assertEquals((await t.hub.listShares()).length, 1);
+  assertEquals(await t.hub.listShares("edge-2"), []);
+  const latest = await t.hub.readShare("edge-1", stored.dataName);
+  assertEquals(latest?.versions, [1, 2]);
+  assertEquals(latest?.record.document, { v: 2 });
+  const first = await t.hub.readShare("edge-1", stored.dataName, 1);
+  assertEquals(first?.record.document, { v: 1 });
+  assertEquals(await t.hub.readShare("edge-1", stored.dataName, 3), null);
+
+  const plain = createTestHub();
+  assertEquals(await plain.hub.listShares(), []);
+  assertEquals(await plain.hub.readShare("edge-1", stored.dataName), null);
+});

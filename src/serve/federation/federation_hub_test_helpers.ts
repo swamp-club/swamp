@@ -43,6 +43,7 @@ import {
   type ShareMethodCall,
   type ShareRecords,
   type StoredShare,
+  type StoredShareRead,
 } from "./federation_hub.ts";
 
 export class MemoryControlPlaneStore implements ControlPlaneStore {
@@ -213,6 +214,7 @@ export function createTestHub(
 interface ShareVersion {
   readonly record: Record<string, unknown>;
   readonly tags: Record<string, string>;
+  readonly createdAt: string;
 }
 
 /** share records kept by running the real model methods over an in-memory context */
@@ -245,6 +247,7 @@ export class InMemoryShares implements ShareRecords {
         list.push({
           record: structuredClone(data),
           tags: { ...overrides?.tags },
+          createdAt: new Date(TEST_NOW + list.length * 1000).toISOString(),
         });
         items.set(dataName, list);
         return Promise.resolve({
@@ -280,16 +283,35 @@ export class InMemoryShares implements ShareRecords {
         if (latest === undefined) continue;
         out.push({
           modelId: `model-${name}`,
+          memberName: name,
           dataName,
           share: latest.tags.share,
           instanceId: latest.tags.instanceId,
           memberId: latest.tags.memberId,
           digest: latest.tags.digest,
           withdrawn: latest.tags.withdrawn === "true",
+          receivedAt: latest.createdAt,
         });
       }
     }
     return Promise.resolve(out);
+  }
+
+  read(
+    memberName: string,
+    dataName: string,
+    version?: number,
+  ): Promise<StoredShareRead | null> {
+    const versions = this.#items.get(memberName)?.get(dataName) ?? [];
+    const numbers = versions.map((_v, index) => index + 1);
+    const chosen = version ?? numbers.at(-1);
+    const found = chosen === undefined ? undefined : versions[chosen - 1];
+    if (found === undefined) return Promise.resolve(null);
+    return Promise.resolve({
+      record: ServeShareRecordSchema.parse(structuredClone(found.record)),
+      version: chosen!,
+      versions: numbers,
+    });
   }
 
   delete(shares: readonly StoredShare[]): Promise<void> {
