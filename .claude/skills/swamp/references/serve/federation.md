@@ -133,10 +133,11 @@ verifies the member credential before reading an upload and forwards only
 verified ones. On the hub each document is data of type `swamp/serve-share`, one
 behavior per member, readable with `data:read` on that type. Read a share with
 `data.query` (for example
-`modelType == "swamp/serve-share" && tags.share == "<share>"`), not `data.get`:
-its behavior shares the member's name, so `data.get` finds the member record. A
-share dropped from `serve.yaml` is kept, marked `withdrawn`; removing the
-member, or its instance ageing out, deletes it.
+`modelType == "swamp/serve-share" && tags.share == "<share>"`), or with
+`data.get` and `modelType: "swamp/serve-share"`: its behavior shares the
+member's name, so an untyped `data.get` finds the member record. A share dropped
+from `serve.yaml` is kept, marked `withdrawn`; removing the member, or its
+instance ageing out, deletes it.
 
 Read stored shares on the hub (gate on; add `--server <url>` for a running hub,
 which needs `read` on `access:swamp/federation`, plus data `read` on the
