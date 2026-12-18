@@ -179,7 +179,11 @@ export class InMemoryMembers implements MemberRecords {
     return this.#contexts.get(name)?.store.get(SERVE_MEMBER_DATA_NAME);
   }
 
+  /** names whose record reads as unreadable, as repoMemberRecords leaves one out */
+  readonly unreadable = new Set<string>();
+
   #read(name: string): ServeMember | null {
+    if (this.unreadable.has(name)) return null;
     const raw = this.raw(name);
     return raw === undefined ? null : ServeMember.fromJSON(raw);
   }
@@ -311,6 +315,7 @@ export class InMemoryShares implements ShareRecords {
       record: ServeShareRecordSchema.parse(structuredClone(found.record)),
       version: chosen!,
       versions: numbers,
+      updatedAt: found.createdAt,
     });
   }
 

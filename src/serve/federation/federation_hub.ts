@@ -125,6 +125,8 @@ export interface StoredShareRead {
   readonly version: number;
   /** oldest first */
   readonly versions: number[];
+  /** when the hub wrote this version */
+  readonly updatedAt?: string;
 }
 
 export type ShareMethodCall =
@@ -757,6 +759,11 @@ export class FederationHub {
     });
   }
 
+  /** reads only the credential record, so a node whose member records lag never refuses a real member */
+  async verifyCredential(credential: MemberCredential): Promise<boolean> {
+    return await this.#credentialHolds(credential);
+  }
+
   async #credentialHolds(credential: MemberCredential): Promise<boolean> {
     const stored = await this.#readCredential(credential.memberId);
     return stored !== null && credential.verify(stored.hash);
@@ -907,7 +914,9 @@ export class FederationHub {
       let membersWritten = 0;
       const live = new Set<string>();
       const liveInstances = new Map<string, Set<string>>();
-      for (const member of await this.#members.list()) {
+      const members = await this.#members.list();
+      await this.#deleteOrphanedCredentials();
+      for (const member of members) {
         // the hub's own keys stay until the TTL; its status is not derived
         if (!member.isRemoved && member.role === "hub") {
           live.add(member.memberId);
@@ -951,6 +960,22 @@ export class FederationHub {
         ...(sharesDeleted !== undefined ? { sharesDeleted } : {}),
       };
     });
+  }
+
+  // a removal interrupted before its credential delete leaves one that still verifies; ids are never reused.
+  // Only a record read and found removed or replaced deletes: a record that cannot be read keeps its credential.
+  async #deleteOrphanedCredentials(): Promise<void> {
+    for (const key of await this.#store.list(CREDENTIALS_PREFIX)) {
+      const memberId = key.slice(CREDENTIALS_PREFIX.length);
+      if (normalizedUuid(memberId) !== memberId) continue;
+      const stored = await this.#readCredential(memberId);
+      if (stored === null) continue;
+      const member = await this.#members.get(stored.memberName);
+      if (member === null) continue;
+      if (member.isRemoved || member.memberId !== memberId) {
+        await this.#store.delete(key);
+      }
+    }
   }
 
   async #readToken(name: MemberName): Promise<JoinToken | null> {

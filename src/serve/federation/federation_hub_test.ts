@@ -477,6 +477,73 @@ Deno.test("FederationHub.sweep: keeps the hub's own seen record until the TTL, a
   assertEquals(t.store.entries.has(key), false);
 });
 
+Deno.test("FederationHub.sweep: deletes a credential whose member is removed or of another id, and keeps a live one and one with no record", async () => {
+  const t = createTestHub();
+  const live = await joined(t);
+  const credentialKey = (id: string) => `federation/credentials/${id}`;
+  const interruptedRemoval = async (name: string) => {
+    const member = await joined(t, name);
+    const bytes = t.store.entries.get(credentialKey(member.memberId))!;
+    await t.hub.removeMember(name);
+    await t.store.put(credentialKey(member.memberId), bytes);
+    return member;
+  };
+  const removed = await interruptedRemoval("edge-2");
+  const replaced = await interruptedRemoval("edge-3");
+  const rejoined = await joined(t, "edge-3");
+  const ghost = MemberCredential.issue(crypto.randomUUID());
+  await t.store.put(
+    credentialKey(ghost.memberId),
+    new TextEncoder().encode(
+      JSON.stringify({ hash: ghost.hash(), memberName: "ghost" }),
+    ),
+  );
+  const impostor = MemberCredential.issue(crypto.randomUUID());
+  await t.store.put(
+    credentialKey(impostor.memberId),
+    new TextEncoder().encode(
+      JSON.stringify({ hash: impostor.hash(), memberName: "edge-1" }),
+    ),
+  );
+  for (const orphan of [removed, replaced]) {
+    const credential = MemberCredential.parse(orphan.credential);
+    assertEquals(await t.hub.verifyCredential(credential), true);
+  }
+  await t.hub.sweep();
+  assertEquals(
+    await t.store.list("federation/credentials/"),
+    [
+      credentialKey(live.memberId),
+      credentialKey(rejoined.memberId),
+      credentialKey(ghost.memberId),
+    ].sort(),
+  );
+  assertEquals(
+    await t.hub.verifyCredential(MemberCredential.parse(live.credential)),
+    true,
+  );
+});
+
+Deno.test("FederationHub.sweep: a live member whose record cannot be read keeps its credential", async () => {
+  const t = createTestHub();
+  const live = await joined(t);
+  t.members.unreadable.add("edge-1");
+  await t.hub.sweep();
+  t.members.unreadable.delete("edge-1");
+  assertEquals(
+    await t.hub.verifyCredential(MemberCredential.parse(live.credential)),
+    true,
+  );
+  assertEquals(
+    (await t.hub.checkIn(
+      MemberCredential.parse(live.credential),
+      InstanceId.create(crypto.randomUUID()),
+      sampleFingerprint(),
+    )).kind,
+    "checked-in",
+  );
+});
+
 Deno.test("FederationHub.checkIn: a wrong secret, an orphan credential and a removed member are unauthorized", async () => {
   const t = createTestHub();
   const { credential, memberId } = await joined(t);

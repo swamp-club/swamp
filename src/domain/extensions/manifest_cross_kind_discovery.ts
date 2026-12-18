@@ -29,8 +29,8 @@ export const MANIFEST_FILENAMES: ReadonlySet<string> = new Set([
   "manifest.yaml",
   "manifest.yml",
 ]);
-const MANIFEST_MAX_DEPTH = 3;
-const MANIFEST_MAX_BYTES = 64 * 1024;
+export const MANIFEST_MAX_DEPTH = 3;
+export const MANIFEST_MAX_BYTES = 64 * 1024;
 
 const MANIFEST_KIND_KEYS: readonly ExtensionKind[] = [
   "models",
@@ -96,6 +96,31 @@ export async function discoverManifestCrossKindDirs(
   }
 
   return result;
+}
+
+/** every manifest under the dirs, found as cross-kind discovery finds them; a missing dir is skipped */
+export async function discoverManifestPaths(
+  dirs: readonly string[],
+): Promise<string[]> {
+  const found: string[] = [];
+  for (const dir of dirs) {
+    try {
+      await Deno.stat(dir);
+    } catch {
+      continue;
+    }
+    for await (
+      const entry of walk(dir, {
+        maxDepth: MANIFEST_MAX_DEPTH,
+        includeDirs: false,
+        match: [/manifest\.ya?ml$/],
+      })
+    ) {
+      if (!MANIFEST_FILENAMES.has(entry.name)) continue;
+      if (!found.includes(entry.path)) found.push(entry.path);
+    }
+  }
+  return found;
 }
 
 function isSubdirOfAny(

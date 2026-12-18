@@ -267,6 +267,25 @@ Deno.test("limitFailedAttempts: a success clears earlier failures", async () => 
   assertEquals(checkFailedAttempts(key).allowed, true);
 });
 
+Deno.test("limitFailedAttempts: a neutral result neither counts nor clears", async () => {
+  resetRateLimitState();
+  const key = `token:${crypto.randomUUID()}`;
+  const neutral = { ok: false, neutral: true };
+  for (let i = 0; i < 4; i++) {
+    await limitFailedAttempts(key, () => Promise.resolve(failed));
+  }
+  for (let i = 0; i < 10; i++) {
+    const guarded = await limitFailedAttempts(
+      key,
+      () => Promise.resolve(neutral),
+    );
+    assertEquals(guarded.limited, false);
+  }
+  assertEquals(checkFailedAttempts(key).allowed, true);
+  await limitFailedAttempts(key, () => Promise.resolve(failed));
+  assertEquals(checkFailedAttempts(key).allowed, false);
+});
+
 Deno.test("limitFailedAttempts: attempts in flight past the cap are refused untried until one settles", async () => {
   resetRateLimitState();
   const key = `token:${crypto.randomUUID()}`;

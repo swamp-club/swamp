@@ -60,6 +60,8 @@ export interface ServeFederationHubDeps {
   readonly datastoreConfig: DatastoreConfig;
   readonly datastoreEngine: DatastoreEngine;
   readonly lockfilePath: string;
+  /** the repo's own extension dirs, whose manifests declare shares too */
+  readonly ownExtensionDirs: readonly string[];
   /** the settings in force, after any reload */
   readonly settings: () => MergedServeOptions;
   readonly auditEmitter: () => AuditEmitter | undefined;
@@ -108,6 +110,7 @@ export function buildServeFederationHub(
             installedShareDeclarations({
               repoDir: deps.repoDir,
               lockfilePath: deps.lockfilePath,
+              localDirs: deps.ownExtensionDirs,
             }),
           ),
         },

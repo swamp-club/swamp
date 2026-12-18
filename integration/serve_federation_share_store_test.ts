@@ -155,6 +155,9 @@ Deno.test("repoShareRecords: lists each share with its member and time, and read
     const first = await records.read("edge-1", mine.dataName, 1);
     assertEquals(first?.record.document, { n: 1 });
     assertEquals(first?.record.digest, "a".repeat(64));
+    for (const read of [latest, first]) {
+      assertEquals(Number.isNaN(Date.parse(read?.updatedAt ?? "")), false);
+    }
 
     assertEquals(await records.read("edge-1", mine.dataName, 3), null);
     assertEquals(await records.read("edge-2", mine.dataName), null);

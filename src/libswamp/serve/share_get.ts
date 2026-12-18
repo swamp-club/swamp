@@ -50,6 +50,8 @@ export interface ShareGetData {
   /** every version the hub keeps, oldest first */
   readonly versions: number[];
   readonly dataName: string;
+  /** when the hub wrote this version; an older serve's reply leaves it out */
+  readonly updatedAt?: string;
 }
 
 export type ShareGetEvent = FederationAdminEvent<ShareGetData>;
@@ -168,6 +170,7 @@ export function shareGet(
         version: read.version,
         versions: [...read.versions],
         dataName: stored.dataName,
+        ...(read.updatedAt !== undefined ? { updatedAt: read.updatedAt } : {}),
       };
     },
   );

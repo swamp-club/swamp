@@ -139,6 +139,14 @@ export function repoShareRecords(
         chosen,
       );
       if (content === null) return null;
+      const written = chosen === latest.version
+        ? latest
+        : await repo.findByName(
+          SERVE_SHARE_MODEL_TYPE,
+          definition.id,
+          dataName,
+          chosen,
+        );
       const parsed = ServeShareRecordSchema.safeParse(
         JSON.parse(new TextDecoder().decode(content)),
       );
@@ -151,6 +159,9 @@ export function repoShareRecords(
         record: parsed.data,
         version: chosen,
         versions,
+        ...(written !== null
+          ? { updatedAt: written.createdAt.toISOString() }
+          : {}),
       };
       return read;
     },

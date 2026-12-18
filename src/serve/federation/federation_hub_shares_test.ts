@@ -220,3 +220,29 @@ Deno.test("FederationHub.listShares and readShare: read the stored records, and 
   assertEquals(await plain.hub.listShares(), []);
   assertEquals(await plain.hub.readShare("edge-1", stored.dataName), null);
 });
+
+Deno.test("FederationHub.verifyCredential: reads only the credential record, and refuses a wrong, unknown or removed credential", async () => {
+  const t = createTestShareHub();
+  const m = await member(t);
+  const reads: string[] = [];
+  const get = t.store.get.bind(t.store);
+  t.store.get = (key) => {
+    reads.push(key);
+    return get(key);
+  };
+  assertEquals(await t.hub.verifyCredential(m.credential), true);
+  assertEquals(reads, [`federation/credentials/${m.credential.memberId}`]);
+  const wrong = MemberCredential.parse(
+    `swfm1.${m.credential.memberId}.${"A".repeat(43)}`,
+  );
+  assertEquals(await t.hub.verifyCredential(wrong), false);
+  assertEquals(
+    await t.hub.verifyCredential(MemberCredential.issue(crypto.randomUUID())),
+    false,
+  );
+  t.members.deleteRaw("edge-1");
+  assertEquals(await t.hub.verifyCredential(m.credential), true);
+  const other = await member(t, "edge-2");
+  await t.hub.removeMember("edge-2");
+  assertEquals(await t.hub.verifyCredential(other.credential), false);
+});

@@ -115,6 +115,7 @@ function nodeLocalShares(
     declared: installedShareDeclarations({
       repoDir: repo.dir,
       lockfilePath: repo.lockfilePath,
+      localDirs: [],
       ttlMs: 0,
     }),
     collector: collectOnThisNode({
@@ -213,6 +214,7 @@ Deno.test("federation share: a collected share goes up once, again when it chang
       accepted: acceptedShareCaps(installedShareDeclarations({
         repoDir: hubRepo.dir,
         lockfilePath: hubRepo.lockfilePath,
+        localDirs: [],
         ttlMs: 0,
       })),
     },

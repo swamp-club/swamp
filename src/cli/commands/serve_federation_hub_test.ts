@@ -73,6 +73,7 @@ Deno.test("buildServeFederationHub: the hub takes shares only with SWAMP_EXPERIM
       repoDir: "/nonexistent",
       repoContext: {},
       lockfilePath: "/nonexistent/lock.json",
+      ownExtensionDirs: [],
       instanceId: crypto.randomUUID(),
       auditEmitter: () => undefined,
       env: (name: string) =>

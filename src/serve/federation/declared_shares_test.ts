@@ -17,15 +17,28 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
-import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import {
+  swampPath,
+  swampSourcesPath,
+} from "../../infrastructure/persistence/paths.ts";
 import {
   acceptedShareCaps,
   installedShareDeclarations,
-  readInstalledShareDeclarations,
+  readShareDeclarations,
 } from "./declared_shares.ts";
+
+async function readInstalledShareDeclarations(
+  repoDir: string,
+  lockfilePath: string,
+) {
+  return (await readShareDeclarations({ repoDir, lockfilePath, localDirs: [] }))
+    .declared;
+}
 
 async function withInstalled(
   extensions: Record<string, Record<string, unknown>>,
@@ -137,6 +150,7 @@ Deno.test("installedShareDeclarations: reads once per TTL; acceptedShareCaps map
       const declared = installedShareDeclarations({
         repoDir,
         lockfilePath,
+        localDirs: [],
         ttlMs: 1000,
         now: () => clock.now,
       });
@@ -204,5 +218,278 @@ Deno.test("readInstalledShareDeclarations: a share collecting with another colle
     );
     assertEquals(declared.has("@acme/borrow/theirs"), false);
     assertEquals(declared.has("@swamp/instance-sbom/sbom"), true);
+  });
+});
+
+async function removeDir(dir: string): Promise<void> {
+  if (Deno.build.os === "windows") {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  } else {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+async function writeManifest(
+  dir: string,
+  name: string,
+  shares: unknown[],
+): Promise<string> {
+  await Deno.mkdir(dir, { recursive: true });
+  const path = join(dir, "manifest.yaml");
+  await Deno.writeTextFile(
+    path,
+    stringifyYaml({
+      manifestVersion: 1,
+      name,
+      version: "2026.12.18.1",
+      models: ["m.ts"],
+      shares,
+    }),
+  );
+  return path;
+}
+
+function share(name: string, type: string, maxBytes?: number) {
+  return {
+    name,
+    collect: { type, method: "collect", resource: name },
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+  };
+}
+
+const LOCAL_TYPE = "@acme/thing";
+
+Deno.test("readShareDeclarations: the repo's own extensions declare shares from the loader's dirs", async () => {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    const modelsDir = join(repoDir, "extensions", "models");
+    await writeManifest(join(modelsDir, "thing"), "@acme/thing", [
+      share("report", LOCAL_TYPE, 2048),
+    ]);
+    const unlisted = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [],
+    });
+    assertEquals(unlisted.declared.size, 0);
+    const read = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [modelsDir, join(repoDir, "extensions", "vaults")],
+    });
+    assertEquals([...read.declared.keys()], ["@acme/thing/report"]);
+    assertEquals(read.declared.get("@acme/thing/report")!.maxBytes, 2048);
+    assertEquals(read.warnings, []);
+  });
+});
+
+Deno.test("readShareDeclarations: a repo's extension whose share is refused declares nothing, warned, and the others still declare", async () => {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    const modelsDir = join(repoDir, "extensions", "models");
+    const refused: Array<[string, string]> = [
+      ["tokens", "swamp/server-token"],
+      ["borrowed", "@swamp/instance-sbom"],
+      ["builtin", "command/shell"],
+    ];
+    for (const [name, type] of refused) {
+      await writeManifest(join(modelsDir, name), "@acme/thing", [
+        share(name, type),
+      ]);
+    }
+    await writeManifest(join(modelsDir, "fine"), "@acme/thing", [
+      share("fine", LOCAL_TYPE),
+    ]);
+    const read = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [modelsDir],
+    });
+    assertEquals([...read.declared.keys()], ["@acme/thing/fine"]);
+    assertEquals(read.warnings.length, refused.length);
+  });
+});
+
+Deno.test("readShareDeclarations: a mounted source declares shares in either layout, unless its only: leaves out models", async () => {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    const root = await Deno.makeTempDir({ prefix: "swamp-share-sources-" });
+    try {
+      const standard = join(root, "standard");
+      await writeManifest(
+        join(standard, "extensions", "models", "a"),
+        "@acme/standard",
+        [share("s", "@acme/standard")],
+      );
+      await Deno.writeTextFile(
+        join(standard, "extensions", "models", "a", "m.ts"),
+        "export const model = {};\n",
+      );
+      const flat = join(root, "flat");
+      await writeManifest(flat, "@acme/flat", [share("f", "@acme/flat")]);
+      const vaultsOnly = join(root, "vaults-only");
+      await writeManifest(vaultsOnly, "@acme/vaulted", [
+        share("v", "@acme/vaulted"),
+      ]);
+      const modelsOnly = join(root, "models-only");
+      await writeManifest(modelsOnly, "@acme/modelled", [
+        share("m", "@acme/modelled"),
+      ]);
+      await Deno.writeTextFile(
+        swampSourcesPath(repoDir),
+        stringifyYaml({
+          sources: [
+            { path: standard },
+            { path: flat },
+            { path: vaultsOnly, only: ["vaults"] },
+            { path: modelsOnly, only: ["models"] },
+          ],
+        }),
+      );
+      const read = await readShareDeclarations({
+        repoDir,
+        lockfilePath,
+        localDirs: [],
+      });
+      assertEquals([...read.declared.keys()].sort(), [
+        "@acme/flat/f",
+        "@acme/modelled/m",
+        "@acme/standard/s",
+      ]);
+      assertEquals(read.warnings, []);
+    } finally {
+      await removeDir(root);
+    }
+  });
+});
+
+Deno.test("readShareDeclarations: the repo's own extension wins over a source, a source over a pulled one, and the first source over a later one, each warned naming both", async () => {
+  await withInstalled({
+    "@swamp/instance-sbom": SBOM,
+  }, async (repoDir, lockfilePath) => {
+    const root = await Deno.makeTempDir({ prefix: "swamp-share-sources-" });
+    try {
+      const modelsDir = join(repoDir, "extensions", "models");
+      const localPath = await writeManifest(
+        join(modelsDir, "sbom"),
+        "@swamp/instance-sbom",
+        [share("sbom", "@swamp/instance-sbom", 100)],
+      );
+      const first = join(root, "first");
+      const firstPath = await writeManifest(first, "@swamp/instance-sbom", [
+        share("lite", "@swamp/instance-sbom", 200),
+      ]);
+      const second = join(root, "second");
+      const secondPath = await writeManifest(second, "@swamp/instance-sbom", [
+        share("lite", "@swamp/instance-sbom", 300),
+      ]);
+      await Deno.writeTextFile(
+        swampSourcesPath(repoDir),
+        stringifyYaml({ sources: [{ path: first }, { path: second }] }),
+      );
+      const read = await readShareDeclarations({
+        repoDir,
+        lockfilePath,
+        localDirs: [modelsDir],
+      });
+      assertEquals(
+        read.declared.get("@swamp/instance-sbom/sbom")!.maxBytes,
+        100,
+      );
+      assertEquals(
+        read.declared.get("@swamp/instance-sbom/lite")!.maxBytes,
+        200,
+      );
+      const shadows = read.warnings.map((w) => w.properties);
+      assertEquals(shadows, [
+        {
+          share: "@swamp/instance-sbom/lite",
+          kept: `the mounted source extension at ${firstPath}`,
+          shadowed: `the mounted source extension at ${secondPath}`,
+        },
+        {
+          share: "@swamp/instance-sbom/sbom",
+          kept: `the repo's extension at ${localPath}`,
+          shadowed: "pulled extension @swamp/instance-sbom",
+        },
+        {
+          share: "@swamp/instance-sbom/lite",
+          kept: `the mounted source extension at ${firstPath}`,
+          shadowed: "pulled extension @swamp/instance-sbom",
+        },
+      ]);
+    } finally {
+      await removeDir(root);
+    }
+  });
+});
+
+Deno.test("readShareDeclarations: a broken sources file or manifest is warned and leaves pulled declarations intact", async () => {
+  await withInstalled({
+    "@swamp/instance-sbom": SBOM,
+  }, async (repoDir, lockfilePath) => {
+    const modelsDir = join(repoDir, "extensions", "models");
+    await Deno.mkdir(join(modelsDir, "broken"), { recursive: true });
+    await Deno.writeTextFile(
+      join(modelsDir, "broken", "manifest.yaml"),
+      "manifestVersion: [",
+    );
+    await Deno.writeTextFile(swampSourcesPath(repoDir), "sources: 7\n");
+    const read = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [modelsDir],
+    });
+    assertEquals([...read.declared.keys()].sort(), [
+      "@swamp/instance-sbom/lite",
+      "@swamp/instance-sbom/sbom",
+    ]);
+    assertEquals(read.warnings.length, 2);
+  });
+});
+
+Deno.test("installedShareDeclarations: a warning is logged once across refreshes, and again once the warnings change", async () => {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    const modelsDir = join(repoDir, "extensions", "models");
+    await writeManifest(join(modelsDir, "thing"), "@acme/thing", [
+      share("borrowed", "@swamp/instance-sbom"),
+    ]);
+    const records: LogRecord[] = [];
+    await configure({
+      sinks: { capture: (record: LogRecord) => records.push(record) },
+      loggers: [
+        {
+          category: ["serve", "federation"],
+          lowestLevel: "warning",
+          sinks: ["capture"],
+        },
+        { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      const clock = { now: 0 };
+      const declared = installedShareDeclarations({
+        repoDir,
+        lockfilePath,
+        localDirs: [modelsDir],
+        ttlMs: 10,
+        now: () => clock.now,
+      });
+      for (let i = 0; i < 3; i++) {
+        clock.now += 10;
+        await declared();
+      }
+      assertEquals(records.length, 1);
+      await writeManifest(join(modelsDir, "other"), "@acme/other", [
+        share("tokens", "swamp/server-token"),
+      ]);
+      clock.now += 10;
+      await declared();
+      clock.now += 10;
+      await declared();
+      assertEquals(records.length, 3);
+    } finally {
+      await reset();
+      await initializeLogging({});
+    }
+    assert(records.every((r) => r.level === "warning"));
   });
 });

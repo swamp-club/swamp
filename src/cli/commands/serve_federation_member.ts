@@ -60,6 +60,8 @@ export interface ServeFederationMemberDeps extends ServeFingerprintSources {
   readonly store: ControlPlaneStore;
   /** the _token-secrets control-plane vault */
   readonly tokenSecrets: MemberSecretVault;
+  /** the repo's own extension dirs, whose manifests declare shares too */
+  readonly ownExtensionDirs: readonly string[];
   readonly instanceId: string;
   readonly startedAt: string;
   /** serve's --ca-cert roots, for a hub on a private CA */
@@ -131,6 +133,7 @@ export function buildServeFederationMember(
             declared: installedShareDeclarations({
               repoDir: deps.repoDir,
               lockfilePath: deps.lockfilePath,
+              localDirs: deps.ownExtensionDirs,
             }),
             collector: collectOnThisNode({
               repoDir: deps.repoDir,

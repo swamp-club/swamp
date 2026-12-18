@@ -2212,6 +2212,32 @@ Deno.test("reply schemas: an app list keeps both platform notes, which the schem
   assertEquals(parsed.data.apps[0].declaredPlatformProblem, "d");
 });
 
+Deno.test("reply schemas: a share get keeps its data name and update time, and parses an older serve's reply without them", () => {
+  const record = {
+    memberName: "m",
+    instanceId: "i",
+    share: "s",
+    digest: "d",
+    receivedAt: "r",
+    withdrawn: true,
+  };
+  const parsed = schemas.ShareGetReplySchema.parse({
+    record,
+    version: 1,
+    versions: [1],
+    dataName: "share-x",
+    updatedAt: "2026-12-18T13:00:00.000Z",
+  });
+  assertEquals(parsed.dataName, "share-x");
+  assertEquals(parsed.updatedAt, "2026-12-18T13:00:00.000Z");
+  const older = schemas.ShareGetReplySchema.parse({
+    record,
+    version: 1,
+    versions: [1],
+  });
+  assertEquals("updatedAt" in older, false);
+});
+
 Deno.test("serveSectionOf: a reply that cannot be read leaves the serve section out, not reported as an unreachable serve", async () => {
   const error = new MalformedServerReplyError(
     "http://localhost:1",

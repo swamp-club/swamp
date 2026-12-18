@@ -40,6 +40,7 @@ import {
 } from "../../domain/serve/share_name.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
+import { processRuntimeSlot } from "../../infrastructure/runtime/process_runtime.ts";
 import {
   checkIpBurst,
   failedAttemptKey,
@@ -148,6 +149,13 @@ function rateLimited(retryAfterSeconds: number): Response {
     error: "rate_limited",
     message: "Too many requests; retry later",
   }, { "retry-after": String(retryAfterSeconds) });
+}
+
+function methodNotAllowed(): Response {
+  return json(405, {
+    error: "method_not_allowed",
+    message: "Only POST is accepted",
+  }, { allow: "POST" });
 }
 
 function failed(error: unknown): Response {
@@ -290,13 +298,8 @@ export async function handleFederationRequest(
   if (shareUpload ? !deps.hub.sharesEnabled : !isFederationHubPath(pathname)) {
     return null;
   }
-  if (req.method !== "POST") {
-    return json(405, {
-      error: "method_not_allowed",
-      message: "Only POST is accepted",
-    }, { allow: "POST" });
-  }
   if (shareUpload) return await handleShareUpload(req, deps, pathname);
+  if (req.method !== "POST") return methodNotAllowed();
   return pathname === FEDERATION_JOIN_PATH
     ? await handleJoin(req, deps)
     : await handleCheckIn(req, deps);
@@ -504,25 +507,90 @@ async function handleCheckIn(
   }
 }
 
-type ShareAttempt =
-  | { readonly ok: false; readonly reason: ShareRefusalCode }
-  | {
-    readonly ok: false;
-    readonly reason: "too_large";
-    readonly maxBytes: number;
-  }
-  | {
-    readonly ok: true;
-    readonly memberName: string;
-    readonly changed: boolean;
-  };
+/** how many bodies one member can have buffering at once on one node */
+export const MAX_SHARE_UPLOADS_PER_MEMBER = 4;
+const SHARE_SLOT_RETRY_SECONDS = 1;
 
-async function handleShareUpload(
+const shareUploadSlots = processRuntimeSlot(() => new Map<string, number>());
+
+interface ShareUpload {
+  readonly credential: MemberCredential;
+  readonly instanceId: InstanceId;
+  readonly share: ShareName;
+  readonly digest: ShareDigest;
+}
+
+/** a neutral reply neither counts against the member nor clears its failures */
+interface ShareReply {
+  readonly ok: boolean;
+  readonly neutral?: boolean;
+  readonly response: Response;
+}
+
+interface ShareCaller {
+  readonly address: string;
+  readonly audit?: FederationAudit;
+}
+
+function shareRefusal(
+  caller: ShareCaller,
+  share: ShareName,
+  reason: ShareRefusalCode,
+): ShareReply {
+  caller.audit?.shareRefused(caller.address, reason, share.value);
+  const [status, body] = SHARE_REFUSALS[reason];
+  return { ok: false, response: json(status, body) };
+}
+
+function shareTooLarge(
+  caller: ShareCaller,
+  share: ShareName,
+  maxBytes: number,
+): ShareReply {
+  caller.audit?.shareRefused(caller.address, "too_large", share.value);
+  return { ok: false, response: tooLarge(maxBytes) };
+}
+
+// taken before any read and released however the read ends, so memory is bounded per member
+async function withShareUploadSlot(
+  caller: ShareCaller,
+  upload: ShareUpload,
+  read: () => Promise<ShareReply>,
+): Promise<ShareReply> {
+  const slots = shareUploadSlots();
+  const memberId = upload.credential.memberId;
+  const held = slots.get(memberId) ?? 0;
+  if (held >= MAX_SHARE_UPLOADS_PER_MEMBER) {
+    caller.audit?.shareRefused(
+      caller.address,
+      "rate_limited",
+      upload.share.value,
+    );
+    return {
+      ok: false,
+      neutral: true,
+      response: rateLimited(SHARE_SLOT_RETRY_SECONDS),
+    };
+  }
+  slots.set(memberId, held + 1);
+  try {
+    return await read();
+  } finally {
+    const left = (slots.get(memberId) ?? 1) - 1;
+    if (left > 0) slots.set(memberId, left);
+    else slots.delete(memberId);
+  }
+}
+
+// shared by leader and follower, so each refusal before the body is the same on every node
+async function shareUploadPrelude(
   req: Request,
-  deps: FederationRouteDeps,
+  caller: ShareCaller,
   pathname: string,
+  proceed: (upload: ShareUpload) => Promise<ShareReply>,
 ): Promise<Response> {
-  const address = deps.clientAddress;
+  if (req.method !== "POST") return methodNotAllowed();
+  const address = caller.address;
   const share = shareNameFromPath(pathname);
   if (share === undefined) {
     return badRequest("The path does not name a share, <extension>/<share>");
@@ -550,10 +618,10 @@ async function handleShareUpload(
       () => Promise.resolve({ ok: false }),
     );
     if (guarded.limited) {
-      deps.audit?.shareRefused(address, "rate_limited", share.value);
+      caller.audit?.shareRefused(address, "rate_limited", share.value);
       return rateLimited(guarded.retryAfterSeconds);
     }
-    deps.audit?.shareRefused(address, "unauthorized", share.value);
+    caller.audit?.shareRefused(address, "unauthorized", share.value);
     return json(401, INVALID_CREDENTIAL);
   }
 
@@ -565,75 +633,76 @@ async function handleShareUpload(
         address,
         `federation-share:${credential.memberId}`,
       ),
-      async (): Promise<ShareAttempt> => {
-        const authorized = await deps.hub.authorizeShare(
-          credential,
-          instanceId,
-          share,
-        );
-        if (authorized.kind !== "authorized") {
-          return { ok: false, reason: REFUSAL_OF[authorized.kind] };
-        }
-        const bytes = await readBodyWithLimit(req, authorized.maxBytes);
-        if (bytes === null) {
-          return {
-            ok: false,
-            reason: "too_large",
-            maxBytes: authorized.maxBytes,
-          };
-        }
-        if (!(await ShareDigest.of(bytes)).equals(digest)) {
-          return { ok: false, reason: "digest_mismatch" };
-        }
-        let document: unknown;
-        try {
-          document = JSON.parse(
-            new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-          );
-        } catch {
-          return { ok: false, reason: "invalid_document" };
-        }
-        const outcome = await deps.hub.storeShare(
-          credential,
-          instanceId,
-          share,
-          digest,
-          document,
-        );
-        if (outcome.kind !== "stored") {
-          return { ok: false, reason: REFUSAL_OF[outcome.kind] };
-        }
-        return {
-          ok: true,
-          memberName: outcome.memberName,
-          changed: outcome.changed,
-        };
-      },
+      () => proceed({ credential, instanceId, share, digest }),
     );
   } catch (error) {
     return failed(error);
   }
   if (guarded.limited) {
-    deps.audit?.shareRefused(address, "rate_limited", share.value);
+    caller.audit?.shareRefused(address, "rate_limited", share.value);
     return rateLimited(guarded.retryAfterSeconds);
   }
-  const result = guarded.result;
-  if (result.ok) {
-    deps.audit?.shareStored(
-      address,
-      result.memberName,
-      share.value,
-      instanceId.value,
-      result.changed,
+  return guarded.result.response;
+}
+
+async function handleShareUpload(
+  req: Request,
+  deps: FederationRouteDeps,
+  pathname: string,
+): Promise<Response> {
+  const caller: ShareCaller = {
+    address: deps.clientAddress,
+    ...(deps.audit !== undefined ? { audit: deps.audit } : {}),
+  };
+  return await shareUploadPrelude(req, caller, pathname, async (upload) => {
+    const { credential, instanceId, share, digest } = upload;
+    const authorized = await deps.hub.authorizeShare(
+      credential,
+      instanceId,
+      share,
     );
-    return json(200, { stored: true, changed: result.changed });
-  }
-  deps.audit?.shareRefused(address, result.reason, share.value);
-  if (result.reason === "too_large") {
-    return tooLarge(result.maxBytes);
-  }
-  const [status, body] = SHARE_REFUSALS[result.reason];
-  return json(status, body);
+    if (authorized.kind !== "authorized") {
+      return shareRefusal(caller, share, REFUSAL_OF[authorized.kind]);
+    }
+    return await withShareUploadSlot(caller, upload, async () => {
+      const bytes = await readBodyWithLimit(req, authorized.maxBytes);
+      if (bytes === null) {
+        return shareTooLarge(caller, share, authorized.maxBytes);
+      }
+      if (!(await ShareDigest.of(bytes)).equals(digest)) {
+        return shareRefusal(caller, share, "digest_mismatch");
+      }
+      let document: unknown;
+      try {
+        document = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        );
+      } catch {
+        return shareRefusal(caller, share, "invalid_document");
+      }
+      const outcome = await deps.hub.storeShare(
+        credential,
+        instanceId,
+        share,
+        digest,
+        document,
+      );
+      if (outcome.kind !== "stored") {
+        return shareRefusal(caller, share, REFUSAL_OF[outcome.kind]);
+      }
+      caller.audit?.shareStored(
+        caller.address,
+        outcome.memberName,
+        share.value,
+        instanceId.value,
+        outcome.changed,
+      );
+      return {
+        ok: true,
+        response: json(200, { stored: true, changed: outcome.changed }),
+      };
+    });
+  });
 }
 
 export interface FederationLeaderForward {
@@ -641,14 +710,43 @@ export interface FederationLeaderForward {
   forward(req: Request, options: ForwardOptions): Promise<Response>;
 }
 
-// the leader enforces the cap again; a share this node does not know keeps the check-in cap
-async function followerShareCap(
+// the leader's refusals that say the caller is wrong; any other reply leaves the member in good standing
+const COUNTED_LEADER_REFUSALS: ReadonlySet<number> = new Set([
+  400,
+  401,
+  403,
+  413,
+]);
+
+// the leader re-checks everything; a share this node does not accept keeps the check-in cap
+async function forwardShareUpload(
+  req: Request,
   hub: FederationHub,
+  leader: FederationLeaderForward,
+  caller: ShareCaller,
   pathname: string,
-): Promise<number> {
-  const share = shareNameFromPath(pathname);
-  if (share === undefined) return MAX_FEDERATION_BODY_BYTES;
-  return await hub.acceptedShareCap(share) ?? MAX_FEDERATION_BODY_BYTES;
+): Promise<Response> {
+  return await shareUploadPrelude(req, caller, pathname, async (upload) => {
+    if (!await hub.verifyCredential(upload.credential)) {
+      return shareRefusal(caller, upload.share, "unauthorized");
+    }
+    return await withShareUploadSlot(caller, upload, async () => {
+      const cap = await hub.acceptedShareCap(upload.share) ??
+        MAX_FEDERATION_BODY_BYTES;
+      const body = await readBodyWithLimit(req, cap);
+      if (body === null) return shareTooLarge(caller, upload.share, cap);
+      const response = await leader.forward(req, {
+        body,
+        clientIp: caller.address,
+        nameLeader: true,
+      });
+      return {
+        ok: !COUNTED_LEADER_REFUSALS.has(response.status),
+        neutral: response.status === 429 || response.status >= 500,
+        response,
+      };
+    });
+  });
 }
 
 export interface FederationServeDeps {
@@ -676,12 +774,15 @@ export async function routeFederationRequest(
     return null;
   }
   if (deps.leader !== undefined && deps.leader.isFollowing()) {
-    const cap = shareUpload
-      ? await followerShareCap(hub, pathname)
-      : MAX_FEDERATION_BODY_BYTES;
-    const body = await readBodyWithLimit(req, cap);
+    if (shareUpload) {
+      return await forwardShareUpload(req, hub, deps.leader, {
+        address: deps.clientAddress(),
+        ...(deps.audit !== undefined ? { audit: deps.audit } : {}),
+      }, pathname);
+    }
+    const body = await readBodyWithLimit(req, MAX_FEDERATION_BODY_BYTES);
     if (body === null) {
-      return tooLarge(cap);
+      return tooLarge();
     }
     // the caller is not authenticated here, so a refusal names no leader
     return await deps.leader.forward(req, {

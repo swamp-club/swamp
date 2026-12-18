@@ -42,6 +42,8 @@ export interface FederationShareRead {
   readonly record: ServeShareRecord;
   readonly version: number;
   readonly versions: readonly number[];
+  /** when the hub wrote this version */
+  readonly updatedAt?: string;
 }
 
 /** the hub's stored shares; serve's FederationHub is one */
