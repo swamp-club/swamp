@@ -12,6 +12,7 @@ members). It needs `serve.yaml` version 2 on the hub and on every member (see
 - [Join a serve to a hub](#join-a-serve-to-a-hub)
 - [Watch and manage members](#watch-and-manage-members)
 - [The serve-hub app](#the-serve-hub-app)
+- [Shares (experimental)](#shares-experimental)
 - [Rules](#rules)
 
 ## Set up a hub
@@ -82,6 +83,39 @@ member's history. Install it on the hub
 app that reads members asks for `federation:read` (`app.yaml` `platform: "1.6"`
 or newer); the viewer still needs `read` on `access:swamp/federation`, and
 `data:read` on `swamp/serve-member` for history.
+
+## Shares (experimental)
+
+Off unless every serve involved runs with
+`SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1`; without it a `federation.share` key is
+a startup warning and is ignored. A share is a JSON document a member sends its
+hub, named `<extension>/<share>` (e.g. `@swamp/instance-sbom/sbom`). The
+extension declares it in its manifest, and it must be installed on the member
+and on the hub (the hub refuses names no installed extension declares):
+
+```yaml
+# extension manifest.yaml
+shares:
+  - name: sbom
+    data: { type: "@swamp/instance-sbom", dataName: "sbom-{instanceId}" }
+    maxBytes: 8388608 # optional; default 8 MiB, at most 32 MiB
+```
+
+```yaml
+# .swamp/serve.yaml on the member (members only, at most 32)
+version: 2
+federation:
+  hub: https://hub.example.com
+  join-token-file: join-token.txt
+  share:
+    - "@swamp/instance-sbom/sbom"
+```
+
+Each instance sends its own data item (`{instanceId}` is filled with the serve's
+instance id) and uploads only when the digest changed. On the hub each document
+is data of type `swamp/serve-share`, one behavior per member, readable with
+`data:read` on that type. A share dropped from `serve.yaml` is kept, marked
+`withdrawn`; removing the member, or its instance ageing out, deletes it.
 
 ## Rules
 

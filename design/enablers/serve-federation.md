@@ -455,6 +455,61 @@ Plain HTTPS JSON on serve's existing listener. It is mounted only on a hub.
   `federation.member.join.replayed` event. They never carry a token, credential
   or `joinId`, and refused check-ins are coalesced per reason.
 
+## Shares (experimental, phase 2)
+
+Built behind `SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1`. Without the gate a hub
+serves no share route and never replies `wantShares`, a member never sends
+`shares`, and a `federation.share` key is a startup warning that it is ignored.
+
+A **share** is a named JSON document a member instance sends its hub. Core never
+reads its contents. Its name is `<extension>/<share>`: a scoped extension name
+and a lower-case slug of at most 32 characters (`ShareName`,
+`src/domain/serve/share_name.ts`). Its digest is the SHA-256 hex of the exact
+bytes uploaded (`ShareDigest`).
+
+- **Declaration.** An extension manifest's optional `shares` lists
+  `{ name, data: { type, dataName }, maxBytes? }`. `dataName` may hold
+  `{instanceId}`, which each member instance fills with its own id, so every
+  team-mode instance reads its own data item. `maxBytes` defaults to 8 MiB and
+  may not exceed 32 MiB. A share over a control-plane type is ignored. Rules:
+  `src/domain/extensions/manifest_share.ts`; installed declarations are read
+  from the lockfile and pulled manifests at most every 30 s
+  (`src/serve/federation/declared_shares.ts`).
+- **Member config.** `federation.share` lists share names, members only, closed
+  like every version 2 mapping, at most 32. A name no installed extension
+  declares is warned about once and not sent.
+- **Check-in.** With the gate on, the body gains `shares: { name: digest }` for
+  each configured share this instance has data for: the latest version of the
+  declared data, newest definition first, skipped with a warning when over its
+  cap or not JSON. A failed read sends no `shares` key, which changes nothing on
+  the hub. The reply gains `wantShares` for each share the hub accepts whose
+  stored digest for this instance differs or is missing; shares it does not
+  accept are ignored. A stored share of that instance the map leaves out is
+  marked `withdrawn`, keeping its last document.
+- **Upload.** `POST /federation/v1/shares/<share name>` (percent-encoded or raw)
+  with the member credential, `x-swamp-instance-id` and
+  `x-swamp-share-digest`; the body is the document. Refusals: 401
+  `unauthorized`; 403 `unknown_instance` when the instance is not in that
+  member's record (a credential reaches only its own member's instances); 404
+  `share_not_accepted` when no extension installed on the hub declares it; 413
+  over the declared cap; 400 `digest_mismatch` and `invalid_document`. Each is
+  audited as `federation.member.share` (coalesced per reason) and counts toward
+  the member's failed attempts; a stored document is audited too. The checks
+  run before the body is read and again under the hub's write tail. A team
+  follower forwards an upload under the share's declared cap, or the 64 KiB
+  check-in cap for a share it does not know; the leader checks again.
+- **Storage.** Built-in type `swamp/serve-share`, user data like
+  `swamp/serve-member`: one definition per member, one data item per share and
+  instance (`share-<hash of the name>-<instanceId>`), tagged `share`,
+  `instanceId`, `memberId`, `digest` and `withdrawn` so the hub lists shares
+  without reading documents. Content is
+  `{ memberName, memberId, instanceId, share, digest, receivedAt, withdrawn,
+  document }`. Methods `store` (no version for an unchanged digest) and
+  `withdraw`.
+- **Cleanup.** Removing a member deletes its shares. Each sweep deletes the
+  shares of any instance no longer in its member's record, which also catches a
+  member removed while the hub ran without the gate.
+
 ## Access
 
 A new resource, `access:swamp/federation`. `read` lists and gets members.
