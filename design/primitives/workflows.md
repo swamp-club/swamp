@@ -313,8 +313,8 @@ nested wait no longer blocks once its child is read here and has finished
 (`childrenFinished`). A child that is unfinished, unreadable or missing, or a
 broken link, still blocks: a record not yet copied to this instance reads as
 missing, and resuming over it would fail the step for good.
-`continueSettledRun` passes it for a signal, never for the sweep.
-`continueSettledRun` (`src/serve/resume_launcher.ts`) then applies the same
+`continueSettledRun` (`src/serve/resume_launcher.ts`) passes it for a signal,
+never for the sweep, and then applies the same
 `Workflow.shouldAutoResume` policy and launches the resume through
 `startDetachedResume`. It is called from two places:
 

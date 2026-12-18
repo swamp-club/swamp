@@ -864,9 +864,9 @@ export function auditTakenSignals(ctx: ConnectionContext): void {
 }
 
 /**
- * never throws: the signal is stored and the continuation sweep retries
- * whatever is not launched here. The HTTP route calls it before building its
- * reply and waits only for the launch.
+ * never throws: the signal is stored and the sweep retries a launch lost here,
+ * except one moving a parent past a finished nested run. The HTTP route calls
+ * it before building its reply and waits only for the launch.
  */
 export async function continueAfterSignal(
   ctx: ConnectionContext,

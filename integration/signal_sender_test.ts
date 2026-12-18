@@ -908,7 +908,6 @@ Deno.test({
     }),
 });
 
-/** the child waits on `approved`; beside it the parent waits on `own` */
 function parentWaitingOnChildAndSignal(childName: string): Workflow {
   return Workflow.create({
     name: `parent-${crypto.randomUUID().slice(0, 8)}`,
