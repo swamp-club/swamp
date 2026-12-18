@@ -4976,7 +4976,6 @@ function twoWaitRun(): WorkflowRun {
   }));
 }
 
-/** settles a wait with a receipt that may carry a chain */
 function wake(
   run: WorkflowRun,
   stepName: string,
@@ -4997,7 +4996,6 @@ function wake(
   );
 }
 
-/** the run as stored, with each named step's completion set explicitly */
 function completedAt(
   run: WorkflowRun,
   times: Record<string, string>,

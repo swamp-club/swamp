@@ -174,7 +174,9 @@ Two rules keep the chain honest:
   that woke it, for the steps after that wake. A person's signal carries no
   chain, so it clears the chain: the steps after it start a new one, as a
   person's run does today. A wait that times out or is cancelled is not a wake
-  and changes nothing.
+  and changes nothing. The latest wake is the run's, across all its jobs, so a
+  wake in one job decides the chain for steps in another; a nested model
+  invocation from a woken step carries the same chain.
 
 An older swamp reads a receipt or pending signal with a chain and drops the
 field, and writes the run back without it. In a fleet that is mid-upgrade a

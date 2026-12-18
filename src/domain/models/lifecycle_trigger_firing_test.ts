@@ -105,7 +105,6 @@ Deno.test("trustedRunChain: a woken run's latest wake decides, whoever started i
     trustedRunChain("service:lifecycle-trigger", tags, { chain }),
     chain,
   );
-  // a person's signal cleared it, even on a run the trigger service started
   assertEquals(
     trustedRunChain("service:lifecycle-trigger", tags, {}),
     undefined,

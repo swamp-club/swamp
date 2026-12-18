@@ -65,7 +65,6 @@ const payloadArb = fc.dictionary(
   fc.oneof(fc.string(), fc.integer(), fc.boolean()),
   { maxKeys: 4 },
 );
-const ADDRESS_KEYS = ["workflowId", "key", "slot", "number"] as const;
 const pendingArb: fc.Arbitrary<PendingSignal> = fc.record({
   kind: fc.constant("pending" as const),
   ...addressArb,
@@ -81,7 +80,7 @@ const pendingArb: fc.Arbitrary<PendingSignal> = fc.record({
 }, {
   requiredKeys: [
     "kind",
-    ...ADDRESS_KEYS,
+    ...Object.keys(addressArb) as (keyof typeof addressArb)[],
     "receiptId",
     "receivedAt",
     "submittedBy",

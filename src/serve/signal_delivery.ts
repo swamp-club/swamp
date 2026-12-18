@@ -18,10 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * the WebSocket and HTTP signal routes and serve's own sender all call this so
- * a signal is authorized, delivered, answered and audited the same way; it
- * decides who the caller is and what they learn, workflowSignal decides
- * acceptance
+ * every signal transport calls this so a signal is authorized, delivered,
+ * answered and audited alike; it decides who the caller is and what they
+ * learn, workflowSignal decides acceptance
  */
 
 import { consumeStream } from "../libswamp/stream.ts";

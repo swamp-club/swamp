@@ -41,6 +41,7 @@ export type SignalSendOutcome =
 
 /** how swamp's own services send a workflow signal, through the same delivery a person's signal takes */
 export interface SignalSender {
+  /** cancels only before delivery starts; a stored signal is never withdrawn */
   send(
     request: SignalSendRequest,
     signal: AbortSignal,

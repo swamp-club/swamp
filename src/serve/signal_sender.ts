@@ -41,7 +41,10 @@ function refused(code: string, message: string): SignalSendOutcome {
   return { outcome: "refused", code, message };
 }
 
-/** S1's table: the server-only run field tells a woken run from a held signal */
+/**
+ * a woken run is accepted and a signal kept for an unopened wait held, told
+ * apart by the server-only run field
+ */
 export function signalSendOutcome(
   result: SignalDeliveryResult,
 ): SignalSendOutcome {
