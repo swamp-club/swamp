@@ -682,7 +682,11 @@ driving:
    that carries them onto its own method run, so a transition recorded inside
    the workflow continues the chain (see
    [carrying the chain](./signals.md#s1-swamp-sends-a-signal-itself)). This is
-   a requirement of the `SignalSender` contract.
+   a requirement of the `SignalSender` contract. Only a binary that carries the
+   chain keeps it: an older one drops it, and the next transition starts a new
+   chain at depth 1, so neither the depth limit nor the repeat limit bounds a
+   loop that passes through it (see
+   [the mixed-fleet note](./signals.md#s1-swamp-sends-a-signal-itself)).
 
 Points 1 to 4 fix the existing triggers too, and can land in their own pull
 request before L4 (see [Delivery](#delivery)). Point 5 is L4's.
@@ -866,7 +870,7 @@ verification workflows. The order respects the dependencies:
 | 7 | L5b: history | — | small–medium | timelines in apps |
 | 8 | Chain: `chain` on the record and the repeat limit, depth still 10 | L1 | small–medium | long automatic processes; loops bounded across a change of leader |
 | 9 | L4a: the sending side, inert. The firing, its idempotency key, the stale skip, `authorize` and `fire` by action, the audit, the chain passed to the sender. No lifecycle can declare a `signal` trigger yet | L1, chain | small–medium | L4b |
-| 10 | L4b: the definition. `signal` accepted on a trigger, its load checks, `type describe`, the real `SignalSender` (`createSignalSender`) built in `src/cli/commands/serve.ts` and wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
+| 10 | L4b: the definition. `signal` accepted on a trigger, its load checks (including refusing to load a `signal` trigger while an instance older than S1 is in the fleet, since it would drop the chain), `type describe`, the real `SignalSender` (`createSignalSender`) built in `src/cli/commands/serve.ts` and wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
 | 11 | L4c: the `doctor extensions` warnings for a `signal` trigger | L4b | small | operators finding a missing grant |
 | later | 0b: `unknown_field` refused | 0a, a release, a clean registry check, sign-off | small | full protection |
 | later | Depth backstop 10 → 100 | chain, a release, sign-off | small | processes longer than 10 steps |
@@ -952,7 +956,7 @@ These were open and are now settled. Each is reflected in the slices above.
 | L4b | `signal` with a cross-type `on` | Refused as `trigger_signal_cross_type` |
 | L4b | `in` for a scheduled signal | Defaults to every non-final state |
 | L4a | Idempotency key | Derived as `lt:<behaviorId>:<triggerId>:<event>`, or `lt:` and a sha256 when it doesn't fit |
-| L4a, L4b | Loops through a workflow | Accepted; bounded by L2 limits and the chain's repeat limit, which needs the `SignalSender` to carry the chain |
+| L4a, L4b | Loops through a workflow | Accepted; bounded by L2 limits and the chain's repeat limit, which needs the `SignalSender` and every instance in the fleet to carry the chain |
 | Chain | What bounds a chain | A (behavior, trigger) fires at no more than 10 distinct depths per chain, so fan-in is never refused; total depth stays 10 until a later, signed-off raise to 100 |
 | L3 | Where the new refusal codes appear | The run's `errorCode` only; never `ModelSearchItem.lifecycle.reason`, a closed enum older clients enforce |
 | Chain | Where depth lives | On the lifecycle record (`chain`), not in serve's memory |

@@ -186,14 +186,19 @@ Two rules keep the chain honest:
   signal. The resume is decided for `service:lifecycle-trigger` from its own
   grants: a service principal holds no token, and only serve can name one.
 
-An older swamp reads a receipt or pending signal with a chain and drops the
-field, and writes the run back without it. In a fleet that is mid-upgrade a
-lifecycle loop can then start a new chain, held only by `MAX_TRIGGER_DEPTH`.
-Nothing sends a chain until L4b, which lands releases later. A stored chain
-outside this release's limits (on a receipt, a pending signal or a run's
-`inheritedChain`) reads as no chain rather than failing the record, as
-`LifecycleRecordSchema` does, so a later release that widens the limits can
-still be rolled back; the sender checks a chain strictly before it is stored.
+An older swamp drops the chain from a receipt, a held signal or a run's
+`inheritedChain`, and writes the record back without it; a stored chain outside
+this release's limits reads as none. Either way, the next transition starts a
+new chain at depth 1 (`src/serve/lifecycle_trigger_service.ts`), so neither
+`MAX_TRIGGER_DEPTH` nor the repeat limit, which is counted per chain, bounds a
+loop that passes through such a binary. Only a transition's own `limit`, which
+is counted on the behavior's record, still does. Upgrade every instance before
+any lifecycle declares a `signal` trigger (L4b).
+
+Reading an out-of-limits chain as none, as `LifecycleRecordSchema` does, keeps
+the run, receipt or held signal readable, so a later release that widens the
+limits can still be rolled back. It does not keep a loop bounded: the rule above
+applies. The sender checks a chain strictly before it is stored.
 
 **Where.** `deliverSignalForCaller` and `continueAfterSignal`
 (`src/serve/signal_delivery.ts`, about lines 385 and 864) and the new shared
