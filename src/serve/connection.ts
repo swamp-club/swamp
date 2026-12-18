@@ -227,6 +227,7 @@ import {
   handleClusterInstances,
   handleDatastoreClaim,
   handleDatastoreHistoryCompact,
+  handleDatastoreLog,
   handleDatastoreNamespaceList,
   handleDatastoreRelease,
   handleDatastoreSetupExtension,
@@ -278,6 +279,7 @@ import {
   handleWorkspaceSignIn,
   type WorkspaceLogFollowRun,
 } from "./handlers/workspace_handlers.ts";
+import { DATASTORE_LOG_MAX_LIMIT } from "../libswamp/datastores/log.ts";
 import { MAX_LOG_LINES } from "../libswamp/hosted_workspace/log.ts";
 import { handleHostGet } from "./handlers/host_handlers.ts";
 import {
@@ -1361,6 +1363,15 @@ const DatastoreHistoryCompactRequestSchema = z.object({
   id: z.string().min(1).max(256),
 });
 
+const DatastoreLogRequestSchema = z.object({
+  type: z.literal("datastore.log"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    since: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    limit: z.number().int().min(1).max(DATASTORE_LOG_MAX_LIMIT).optional(),
+  }).optional(),
+});
+
 const VaultMigrateRequestSchema = z.object({
   type: z.literal("vault.migrate"),
   id: z.string().min(1).max(256),
@@ -2002,6 +2013,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   DatastoreClaimRequestSchema,
   DatastoreReleaseRequestSchema,
   DatastoreHistoryCompactRequestSchema,
+  DatastoreLogRequestSchema,
   VaultMigrateRequestSchema,
   ExtensionListRequestSchema,
   ExtensionSearchRequestSchema,
@@ -4363,6 +4375,19 @@ export function handleMessage(
       break;
     // not confirmed nor sync-gated: a fold changes no record, and its batches
     // commit under the writer fence; only the maintenance timer orders it
+    // a read of serve's own commit log, answered from its store as it stands
+    case "datastore.log":
+      task = audited(
+        handleDatastoreLog(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts("admin", "datastore", "log"),
+      );
+      break;
     case "datastore.history.compact":
       task = audited(
         handleDatastoreHistoryCompact(

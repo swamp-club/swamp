@@ -108,8 +108,13 @@ Deno.test("datastore log renderer: an empty page says nothing was committed afte
   assertStringIncludes(messages[1], "No commits after cursor 10");
 });
 
-Deno.test("datastore log renderer: the newest page says how to reach older stored commits, and says nothing when it starts at the oldest", async () => {
-  const newest = { ...DATA, since: undefined, nextCursor: undefined };
+Deno.test("datastore log renderer: the newest page says how to reach older stored commits, and says nothing when there are none", async () => {
+  const newest = {
+    ...DATA,
+    since: undefined,
+    nextCursor: undefined,
+    olderCursor: 4,
+  };
   const messages = await logged((h) =>
     h.completed({ kind: "completed", data: newest })
   );
@@ -120,7 +125,7 @@ Deno.test("datastore log renderer: the newest page says how to reach older store
   const all = await logged((h) =>
     h.completed({
       kind: "completed",
-      data: { ...newest, entries: [{ ...ENTRY, cursor: 5 }] },
+      data: { ...newest, olderCursor: undefined },
     })
   );
   assertEquals(all.some((m) => m.includes("Older commits")), false);

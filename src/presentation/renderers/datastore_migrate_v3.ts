@@ -127,24 +127,31 @@ function logLeftInV3(
         .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.subject} by a process on ${entry.host}`;
     }
   }
-  if (left.commits > left.firstCommits.length) {
-    logger.warn`… and ${left.commits - left.firstCommits.length} more commits`;
+  const moreCommits = left.commits - left.firstCommits.length;
+  if (moreCommits === 1) {
+    logger.warn`… and 1 more commit`;
+  } else if (moreCommits > 1) {
+    logger.warn`… and ${moreCommits} more commits`;
   }
-  if (left.folded > 0) {
+  if (left.folded === 1) {
+    logger
+      .warn`1 commit after the switch was already compacted in v3 and cannot be listed`;
+  } else if (left.folded > 1) {
     logger
       .warn`${left.folded} commits after the switch were already compacted in v3 and cannot be listed one by one`;
   }
   for (const key of left.firstControlPlaneKeys) {
     logger.warn`Left in v3: control plane key ${key}, changed after the switch`;
   }
-  if (left.controlPlaneKeys > left.firstControlPlaneKeys.length) {
-    logger.warn`… and ${
-      left.controlPlaneKeys - left.firstControlPlaneKeys.length
-    } more control plane keys`;
+  const moreKeys = left.controlPlaneKeys - left.firstControlPlaneKeys.length;
+  if (moreKeys === 1) {
+    logger.warn`… and 1 more control plane key`;
+  } else if (moreKeys > 1) {
+    logger.warn`… and ${moreKeys} more control plane keys`;
   }
   if (left.controlPlaneUnchecked === true) {
     logger
-      .warn`Control plane keys v3 changed were not checked: the cut-over stopped before recording its time`;
+      .warn`Control plane keys v3 changed were not checked: nothing was left to compare them with`;
   }
   if (left.commits + left.folded + left.controlPlaneKeys > 0) {
     logger.info`The full list is in ${left.file}`;

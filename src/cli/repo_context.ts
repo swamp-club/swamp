@@ -839,6 +839,8 @@ export interface RepoValidationContext {
   lockfilePath: string;
   managedConfig?: boolean;
   vaultsDir: string;
+  /** the v3 location the read-only context bound, so a command need not bind it again */
+  v3Location?: V3DatastoreConfig;
 }
 
 export interface DatastoreResolutionResult {
@@ -1352,6 +1354,7 @@ export async function requireInitializedRepoReadOnly(
     lockfilePath,
     managedConfig: managedActive,
     vaultsDir,
+    ...(v3 !== undefined ? { v3Location: v3 } : {}),
   };
 }
 

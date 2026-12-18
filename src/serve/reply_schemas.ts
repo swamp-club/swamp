@@ -99,6 +99,11 @@ import type { ModelOutputDataData } from "../libswamp/models/output_data.ts";
 import type { DatastoreClaimData } from "../libswamp/datastores/claim.ts";
 import type { DatastoreReleaseData } from "../libswamp/datastores/release.ts";
 import type { DatastoreHistoryCompactData } from "../libswamp/datastores/compact_history.ts";
+import {
+  DATASTORE_LOG_MAX_LIMIT,
+  type DatastoreLogData,
+} from "../libswamp/datastores/log.ts";
+import { COMMIT_LOG_ENTRY_KEY_LIMIT } from "../domain/datastore_v3/commit_log_entry.ts";
 import type { NamespaceListData } from "../libswamp/datastores/namespace_list.ts";
 
 import type {
@@ -1374,6 +1379,40 @@ export const DatastoreHistoryCompactReplySchema = dataOf(
       retainCommits: num,
     }),
   ])),
+);
+
+const cursor = z.number().int().min(0);
+
+export const DatastoreLogReplySchema = dataOf(
+  accepting<DatastoreLogData>()(z.object({
+    source: z.string().max(4096),
+    since: cursor.optional(),
+    headCursor: cursor,
+    compactedThrough: cursor,
+    entries: z.array(z.object({
+      cursor,
+      at: z.string().max(64),
+      principal: z.string().max(1024).optional(),
+      host: z.string().max(1024),
+      namespace: z.string().max(1024),
+      kind: z.enum(["model", "run", "config", "lockfile", "definition"]),
+      effect: z.enum([
+        "config",
+        "lockfile",
+        "access",
+        "integrations",
+        "delegations",
+        "policyRelease",
+        "runtime",
+      ]),
+      subject: z.string().max(4096),
+      ops: z.number().int().min(0),
+      keys: z.array(z.string().max(4096)).max(COMMIT_LOG_ENTRY_KEY_LIMIT),
+      keysTruncated: z.literal(true).optional(),
+    })).max(DATASTORE_LOG_MAX_LIMIT),
+    nextCursor: cursor.optional(),
+    olderCursor: cursor.optional(),
+  })),
 );
 
 export const DatastoreNamespaceListReplySchema = dataOf(

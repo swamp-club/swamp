@@ -160,7 +160,11 @@ Deno.test({
   sanitizeResources: false,
   fn: async () => {
     await withRepo(undefined, async ({ dir }) => {
-      await assertRejects(() => log(dir, []), UserError, "datastore is v2");
+      await assertRejects(
+        () => log(dir, []),
+        UserError,
+        "swamp datastore migrate-v3",
+      );
     });
   },
 });
@@ -184,16 +188,25 @@ Deno.test({
 });
 
 Deno.test({
-  name: "datastore log: --server is refused before anything is read",
+  name:
+    "datastore log: --token, --token-file and --ca-cert without --server are refused before anything is read",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
     await withRepo({ commits: 1 }, async ({ dir }) => {
-      await assertRejects(
-        () => log(dir, ["--server", "http://127.0.0.1:1"]),
-        UserError,
-        "not through serve",
-      );
+      for (
+        const flags of [
+          ["--token", "secret"],
+          ["--token-file", "/nonexistent/token"],
+          ["--ca-cert", "/nonexistent/ca.pem"],
+        ]
+      ) {
+        await assertRejects(
+          () => log(dir, flags),
+          UserError,
+          "apply only with --server",
+        );
+      }
     });
   },
 });

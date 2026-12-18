@@ -3553,6 +3553,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }));
   }
 
+  /** the oldest and newest commits stored above the compaction point */
+  storedCursorRange(): Promise<{ oldest?: number; newest?: number }> {
+    if (this.#closed) return Promise.reject(closedError());
+    return Promise.resolve(this.#readTransaction(() => {
+      const row = this.#db.prepare(
+        "SELECT MIN(cursor) AS oldest, MAX(cursor) AS newest FROM commits WHERE cursor > ?",
+      ).get(this.#point()) as { oldest: number | null; newest: number | null };
+      return {
+        ...(row.oldest !== null ? { oldest: row.oldest } : {}),
+        ...(row.newest !== null ? { newest: row.newest } : {}),
+      };
+    }));
+  }
+
   /** the newest stored commits, oldest first; never reaches below the point */
   async newestChanges(limit: number): Promise<readonly CommitChange[]> {
     this.#assertOpen();

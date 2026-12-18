@@ -262,7 +262,7 @@ Deno.test("datastoreMigrateV3Renderer log: a filesystem revert warns with each c
     ),
     true,
   );
-  assertEquals(texts.includes("… and 1 more commits"), true);
+  assertEquals(texts.includes("… and 1 more commit"), true);
   assertEquals(
     texts.includes(
       "2 commits after the switch were already compacted in v3 and cannot be listed one by one",
@@ -320,10 +320,55 @@ Deno.test("datastoreMigrateV3Renderer log: a revert whose list failed, or whose 
   );
   assertEquals(
     texts.includes(
-      "Control plane keys v3 changed were not checked: the cut-over stopped before recording its time",
+      "Control plane keys v3 changed were not checked: nothing was left to compare them with",
     ),
     true,
   );
+});
+
+Deno.test("datastoreMigrateV3Renderer log: one more commit, one compacted commit and one more key read in the singular", async () => {
+  const commit = (cursor: number) => ({
+    cursor,
+    at: "2026-12-17T10:00:00.000Z",
+    host: "mac-1",
+    namespace: "",
+    kind: "model" as const,
+    effect: "runtime" as const,
+    subject: "aws/ec2 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+    ops: 1,
+    keys: [],
+  });
+  const { messages } = await logged((handlers) =>
+    handlers.completed({
+      kind: "completed",
+      data: {
+        action: "revert",
+        runId: "run-1",
+        restored: 1,
+        leftInV3: {
+          file: "/repo/.swamp/migrate-v3/run-1/left-in-v3.json",
+          commits: 21,
+          folded: 1,
+          controlPlaneKeys: 21,
+          firstCommits: Array.from({ length: 20 }, (_, i) => commit(i + 1)),
+          firstControlPlaneKeys: Array.from(
+            { length: 20 },
+            (_, i) => `_control/fire-records/${i}`,
+          ),
+        },
+      },
+    })
+  );
+  const texts = messages.map((m) => m.message);
+  for (
+    const line of [
+      "… and 1 more commit",
+      "1 commit after the switch was already compacted in v3 and cannot be listed",
+      "… and 1 more control plane key",
+    ]
+  ) {
+    assertEquals(texts.includes(line), true, line);
+  }
 });
 
 Deno.test("datastoreMigrateV3Renderer log: a revert that leaves nothing in v3 names no file", async () => {

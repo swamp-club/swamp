@@ -40,8 +40,6 @@ import {
 import {
   cutOverMigration,
   CutoverStoppedForTesting,
-  LEFT_IN_V3_FILE,
-  type LeftInV3,
   MigrationRefusedError,
   MISMATCHES_FILE,
   rehearseMigration,
@@ -59,6 +57,7 @@ import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
+import { LEFT_IN_V3_FILE, type LeftInV3 } from "./left_in_v3.ts";
 import {
   modelCommit,
   savePut,

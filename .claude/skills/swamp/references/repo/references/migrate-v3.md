@@ -102,14 +102,17 @@ and keep v2 until they've checked v3.
 - When revert stops being clean, by backend:
   - **Filesystem:** never refused for v3's own commits (there is no `finish`).
     They stay in the v3 directory; revert lists them, with the control plane
-    keys v3 changed, in its output and in
-    `.swamp/migrate-v3/<run>/left-in-v3.json` before anything moves. Commits
-    already compacted in v3 are only counted (`folded`). A list that cannot be
-    made (a damaged v3) never blocks the revert: it goes ahead and says why
-    (`leftInV3Unlisted`).
+    keys v3 wrote after the cut-over (by modification time, so a removal is not
+    seen), in its output and in `.swamp/migrate-v3/<run>/left-in-v3.json` before
+    anything moves. Commits already compacted in v3 are only counted (`folded`).
+    A list that cannot be made (a damaged v3) never blocks the revert: it goes
+    ahead and says why (`leftInV3Unlisted`).
   - **Bucket or extension:** `revert` before `finish` restores v2; with commits
-    already in v3 it needs `--discard-v3-commits`, and those commits stay in v3
-    (counted, not listed). After `finish` revert is refused.
+    already in v3 it needs `--discard-v3-commits`, and those commits stay in v3.
+    Either way it lists them, and the control plane keys v3 added, changed or
+    removed (compared with what the cut-over carried), in the same
+    `left-in-v3.json`; the refusal names the file. After `finish` revert is
+    refused.
 - To check before reverting: `cutover` prints the switch cursor (filesystem
   `switchCursor`, bucket `bucket.cursor`);
   `swamp datastore log --since

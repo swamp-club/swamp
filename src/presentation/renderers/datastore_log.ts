@@ -44,27 +44,24 @@ class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
           const { cursor, at, subject, effect, ops, namespace } = entry;
           if (entry.principal !== undefined && namespace === "") {
             logger
-              .info`${cursor} at ${at}: ${subject} (${effect}) by ${entry.principal}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} (${effect}) by ${entry.principal}; ops: ${ops}`;
           } else if (entry.principal !== undefined) {
             logger
-              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by ${entry.principal}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by ${entry.principal}; ops: ${ops}`;
           } else if (namespace === "") {
             logger
-              .info`${cursor} at ${at}: ${subject} (${effect}) by a process on ${entry.host}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} (${effect}) by a process on ${entry.host}; ops: ${ops}`;
           } else {
             logger
-              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by a process on ${entry.host}, ${ops} ops`;
+              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by a process on ${entry.host}; ops: ${ops}`;
           }
         }
         if (data.nextCursor !== undefined) {
           logger
             .info`More commits follow: swamp datastore log --since ${data.nextCursor}`;
-        } else if (
-          data.since === undefined &&
-          data.entries[0].cursor > data.compactedThrough + 1
-        ) {
+        } else if (data.olderCursor !== undefined) {
           logger
-            .info`Older commits are stored: swamp datastore log --since ${data.compactedThrough}`;
+            .info`Older commits are stored: swamp datastore log --since ${data.olderCursor}`;
         }
       },
       error: (e) => {

@@ -6759,7 +6759,10 @@ most 20 keys) from the storage `.swamp.yaml` names, never a serve-bound copy
 (its serve-upstream entry does not apply; the repository context makes a bucket copy current first);
 `--since` pages the change feed, the head is read after the page, and
 a cursor below the compaction point is refused naming the point.
-Control plane files are not commits and are not listed. `doctor datastores`
+Control plane files are not commits and are not listed. Serve answers the
+same query as `datastore.log` (admin on `access:*`; a follower forwards it to
+the leader, whose log is whole), which `datastore log --server` sends; only the
+flag routes it there. `doctor datastores`
 checks a v3 checkout; its `--repair` is refused on v3 for now, since its
 repairs are v2's and take no writer lock. The one v3 repair is restoring a
 lost format marker, reached only after the format guard refused the
@@ -7270,7 +7273,12 @@ switches back.
   cut-over died before recording it: the switching time predates the copy).
   The list is streamed, and best effort: a failure is reported as
   `leftInV3Unlisted` and the revert goes ahead. Cut-over prints the switch
-  cursor.
+  cursor. A bucket or extension revert writes the same file from the
+  published lineage it restores to count commits, on the refusal as with
+  `--discard-v3-commits`; its control plane keys are compared byte for byte with
+  the run's staged `_control` (what the seed carried), so additions, rewrites
+  and removals all show, and without that copy they are reported unchecked.
+  The writer is `left_in_v3.ts`, shared by both paths.
 
 What moves: every live data version with its metadata and latest marker,
 outputs, workflow runs with their starts and snapshots, evaluated definitions

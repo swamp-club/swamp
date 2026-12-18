@@ -40,6 +40,8 @@ export interface DatastoreLogData {
   readonly entries: readonly CommitLogEntry[];
   /** pass as --since for the next page; absent on the last page and without --since */
   readonly nextCursor?: number;
+  /** on a newest page with older commits stored: pass as --since to list them */
+  readonly olderCursor?: number;
 }
 
 export type DatastoreLogEvent =
@@ -54,6 +56,9 @@ export interface DatastoreLogDeps {
     limit: number,
   ) => Promise<readonly CommitChange[]>;
   readonly newestChanges: (limit: number) => Promise<readonly CommitChange[]>;
+  readonly storedCursorRange: () => Promise<
+    { readonly oldest?: number; readonly newest?: number }
+  >;
 }
 
 export interface DatastoreLogInput {
@@ -116,7 +121,10 @@ export async function* datastoreLog(
       }
       // read after the page, so a commit landing meanwhile never hides the next
       const history = await deps.history();
+      // the stored rows, not the head: a truncation leaves the head past them
+      const stored = await deps.storedCursorRange();
       const entries = changes.map(commitLogEntryOf);
+      const first = entries.at(0)?.cursor;
       const last = entries.at(-1)?.cursor;
       ctx.logger.debug`Listed ${entries.length} commits of ${deps.source}`;
       yield {
@@ -128,8 +136,12 @@ export async function* datastoreLog(
           compactedThrough: history.compactedThrough,
           entries,
           ...(since !== undefined && last !== undefined &&
-              entries.length === limit && last < history.headCursor
+              stored.newest !== undefined && last < stored.newest
             ? { nextCursor: last }
+            : {}),
+          ...(since === undefined && first !== undefined &&
+              stored.oldest !== undefined && stored.oldest < first
+            ? { olderCursor: history.compactedThrough }
             : {}),
         },
       };

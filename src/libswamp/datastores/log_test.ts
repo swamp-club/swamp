@@ -70,6 +70,10 @@ function deps(head: number, point = 0): DatastoreLogDeps & { calls: string[] } {
       calls.push(`newest ${limit}`);
       return Promise.resolve(stored().slice(-limit));
     },
+    storedCursorRange: () =>
+      Promise.resolve(
+        head > point ? { oldest: point + 1, newest: head } : {},
+      ),
   };
 }
 
@@ -96,6 +100,7 @@ Deno.test("datastoreLog: without --since lists the newest commits up to the defa
   assertEquals(event.data.compactedThrough, 10);
   assertEquals(event.data.source, "/repo/.swamp");
   assertEquals("nextCursor" in event.data, false);
+  assertEquals(event.data.olderCursor, 10);
 });
 
 Deno.test("datastoreLog: --since pages oldest first, gives the next cursor while more remain, and none on the last page", async () => {
@@ -127,12 +132,35 @@ Deno.test("datastoreLog: commits landing while the page is read still leave a ne
         compactedThrough: 0,
         headCursor: head,
       }),
+    storedCursorRange: () => Promise.resolve({ oldest: 1, newest: head }),
   };
   const event = await run(d, { since: 3, limit: 2 });
   if (event.kind !== "completed") throw new Error("expected completed");
   assertEquals(event.data.entries.map((e) => e.cursor), [4, 5]);
   assertEquals(event.data.headCursor, 9);
   assertEquals(event.data.nextCursor, 5);
+});
+
+Deno.test("datastoreLog: a newest page that starts at the oldest stored commit names no older cursor", async () => {
+  const event = await run(deps(5), {});
+  if (event.kind !== "completed") throw new Error("expected completed");
+  assertEquals(event.data.entries.map((e) => e.cursor), [1, 2, 3, 4, 5]);
+  assertEquals("olderCursor" in event.data, false);
+});
+
+Deno.test("datastoreLog: after a truncation leaves the head past the stored rows, a page reaching the last stored commit has no next cursor", async () => {
+  const base = deps(5);
+  const d: DatastoreLogDeps = {
+    ...base,
+    // cursors 6 to 8 were issued and truncated away: the head stays at 8
+    history: () =>
+      Promise.resolve({ storedCommits: 5, compactedThrough: 0, headCursor: 8 }),
+  };
+  const event = await run(d, { since: 3, limit: 2 });
+  if (event.kind !== "completed") throw new Error("expected completed");
+  assertEquals(event.data.entries.map((e) => e.cursor), [4, 5]);
+  assertEquals(event.data.headCursor, 8);
+  assertEquals("nextCursor" in event.data, false);
 });
 
 Deno.test("datastoreLog: --since at the head lists nothing", async () => {

@@ -185,6 +185,7 @@ const CATEGORIES: Record<string, Category> = {
   "datastore.claim": "access",
   "datastore.release": "access",
   "datastore.history.compact": "access",
+  "datastore.log": "access",
   "datastore.status": "access",
   "doctor.datastores": "access",
   "doctor.extensions": "access",

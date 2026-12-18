@@ -420,9 +420,12 @@ swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --json
   can bring it back to the published head.
 - `swamp datastore log [--since <cursor>] [--limit <n>] --json` lists commits
   (cursor, time, principal, kind, subject, keys) from the storage `.swamp.yaml`
-  names: run it where that storage is, as on serve's machine. Without `--since`,
-  the newest; `nextCursor` pages on. Control plane changes are not commits and
-  do not appear.
+  names: run it where that storage is, as on serve's machine. With `--since`,
+  oldest first and paged by `nextCursor`; without it, the newest, with
+  `olderCursor` when older commits are stored. Control plane changes are not
+  commits and do not appear. `--server <url>` (with `--token`) lists a served
+  datastore's commits through serve instead, as an admin; only the flag does
+  that, never `SWAMP_SERVE_URL` or `serverAddress`.
 - A refusal with `datastore_claimed` means `swamp datastore claim` made serve
   the datastore's owner: write through serve by setting `serverAddress` (or
   `SWAMP_SERVE_URL`) to the address the error names and running

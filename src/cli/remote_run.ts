@@ -311,6 +311,7 @@ export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "data.subscribe",
   "data.versions",
   "datastore.namespace.list",
+  "datastore.log",
   "datastore.status",
   "extension.info",
   "extension.list",
