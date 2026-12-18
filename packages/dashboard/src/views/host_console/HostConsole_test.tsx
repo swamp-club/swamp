@@ -21,7 +21,11 @@
 /** @jsxImportSource react */
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import {
+  type ConsoleHeldBy,
+  type ConsoleWorkspace,
+  heldByLabel,
+} from "../../client/host_console_workspaces.ts";
 import { IDLE } from "../../client/workspace_actions.ts";
 import { LOG_LOADING } from "../../client/host_console_log.ts";
 import { WorkspacesView } from "./WorkspacesView.tsx";
@@ -150,26 +154,38 @@ Deno.test("WorkspacesView: the empty state names the address, the terminal and N
   assert(!said.includes("runs until suspended"), said);
 });
 
-Deno.test("WorkspacesView: a legend under the table explains Terminal, Background and Keep running", () => {
+// keyed by the type, so a new Held by value fails the type check until it is listed
+const EVERY_HELD_BY: Record<ConsoleHeldBy, true> = {
+  background: true,
+  not_running: true,
+  stopped_by_terminal: true,
+  terminal_closed: true,
+  terminal: true,
+};
+
+Deno.test("WorkspacesView: a legend under the table explains every Held by label and Keep running", () => {
+  const labels = [
+    ...(Object.keys(EVERY_HELD_BY) as ConsoleHeldBy[]).map(heldByLabel),
+    heldByLabel(null),
+  ];
   for (const props of [{}, { list: [], selected: "edge-dns" }]) {
     const said = text(render(props));
-    assertStringIncludes(
-      said,
-      "Terminal: started by swamp serve ; it stops when that terminal exits.",
-    );
-    assertStringIncludes(
-      said,
-      "Terminal closed: its terminal exited, so the host stopped it.",
-    );
-    assertStringIncludes(said, "Background: runs until suspended.");
-    assertStringIncludes(
-      said,
-      "Unknown: the host could not read who holds it.",
-    );
-    assertStringIncludes(
-      said,
-      "Keep running turns a terminal workspace into a background one.",
-    );
+    for (const label of labels) {
+      assertStringIncludes(said, `${label}:`);
+    }
+    for (
+      const expected of [
+        "Terminal: started by swamp serve ; it stops when that terminal exits.",
+        "Stopped by its terminal: its swamp serve was stopped with Ctrl-C.",
+        "Terminal closed: its terminal exited, so the host stopped it.",
+        "Background: runs until suspended.",
+        "Not running: suspended, being removed, or not yet started by the host.",
+        "Unknown: the host could not read its wanted or status file.",
+        "Keep running turns a terminal workspace into a background one.",
+      ]
+    ) {
+      assertStringIncludes(said, expected);
+    }
   }
 });
 

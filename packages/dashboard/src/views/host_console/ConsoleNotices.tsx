@@ -62,9 +62,13 @@ export function HeldByLegend() {
     <p className="host-console-note">
       Terminal: started by{" "}
       <span className="mono">swamp serve</span>; it stops when that terminal
-      exits. Terminal closed: its terminal exited, so the host stopped it.
-      Background: runs until suspended. Unknown: the host could not read who
-      holds it. Keep running turns a terminal workspace into a background one.
+      exits. Stopped by its terminal: its{" "}
+      <span className="mono">swamp serve</span>{" "}
+      was stopped with Ctrl-C. Terminal closed: its terminal exited, so the host
+      stopped it. Background: runs until suspended. Not running: suspended,
+      being removed, or not yet started by the host. Unknown: the host could not
+      read its wanted or status file. Keep running turns a terminal workspace
+      into a background one.
     </p>
   );
 }

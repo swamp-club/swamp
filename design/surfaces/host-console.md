@@ -173,10 +173,10 @@ A closed terminal still shows as Terminal until the host's next rescan, at most
 5 s later, when the host writes the reason `no owner`
 ([Ownership](./serve-via-host.md#ownership)).
 
-A legend under the table says what Terminal, Terminal closed, Background and
-Unknown mean and that Keep running turns a terminal workspace into a background
-one (`HeldByLegend`). Unknown is a workspace whose wanted or status file could
-not be read.
+A legend under the table gives each Held by value's meaning from the table
+above, says Unknown is a workspace whose wanted or status file the host could
+not read, and says Keep running turns a terminal workspace into a background
+one (`HeldByLegend`).
 
 **Whose** comes from the summary's existing `owner` field. "Your repo" is one
 the operator registered (`operator`). "Created here" is one a request created
