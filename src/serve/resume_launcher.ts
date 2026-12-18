@@ -1120,11 +1120,12 @@ function ownServer(ctx: ConnectionContext): string {
   const options = ctx.serveOptions;
   if (options?.address) return options.address;
   if (!options?.host || !options.port) return "<server>";
-  const host = options.host === "0.0.0.0"
+  const bound = options.host.replace(/^\[|\]$/g, "");
+  const host = bound === "0.0.0.0"
     ? "127.0.0.1"
-    : options.host === "::"
+    : bound === "::"
     ? "::1"
-    : options.host;
+    : bound;
   const scheme = options.certFile && options.keyFile ? "https" : "http";
   return `${scheme}://${urlHost(host)}:${options.port}`;
 }

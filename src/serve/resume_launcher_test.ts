@@ -2663,6 +2663,8 @@ Deno.test("continueSettledRun: the command logged for a timed out parent names t
       [bound, "http://127.0.0.1:9090"],
       [{ ...bound, host: "0.0.0.0" }, "http://127.0.0.1:9090"],
       [{ ...bound, host: "::" }, "http://[::1]:9090"],
+      [{ ...bound, host: "[::]" }, "http://[::1]:9090"],
+      [{ ...bound, host: "[::1]" }, "http://[::1]:9090"],
       [
         { ...bound, certFile: "c.pem", keyFile: "k.pem" },
         "https://127.0.0.1:9090",
