@@ -36,13 +36,16 @@ import {
   libSwampContextForRepo,
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
-import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import {
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
+import {
+  findOwnerToLock,
+  refuseIgnoredBehaviorType,
+} from "../behavior_type_option.ts";
 import type { DataRenameResponse } from "../../serve/protocol.ts";
 import { UserError } from "../../domain/errors.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -75,6 +78,10 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
     .option(
       "--behavior, --model <behavior:string>",
       "Behavior name or ID (alternative to positional argument; --model is the kept legacy spelling)",
+    )
+    .option(
+      "--behavior-type <type:string>",
+      "Act on the behavior of this type, when behaviors of several types share the name",
     )
     .option(
       "--name <name:string>",
@@ -122,9 +129,15 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
             modelIdOrName: modelIdOrName!,
             oldName: oldName!,
             newName: newName!,
+            modelType: options.behaviorType as string | undefined,
           },
         },
         DataRenameReplySchema,
+      );
+      refuseIgnoredBehaviorType(
+        options.behaviorType as string | undefined,
+        response.data as { modelType?: string; modelName?: string },
+        { wrote: true },
       );
       const renderer = createDataRenameRenderer(cliCtx.outputMode);
       await consumeStream(
@@ -150,13 +163,11 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
       outputMode: cliCtx.outputMode,
     });
 
-    const preResult = await findDefinitionByIdOrName(
+    const preResult = await findOwnerToLock(
       repoContext.definitionRepo,
       modelIdOrName,
+      options.behaviorType as string | undefined,
     );
-    if (!preResult) {
-      throw new UserError(`Behavior not found: ${modelIdOrName}`);
-    }
 
     const lockResult = await acquireModelLocks(
       datastoreConfig,
@@ -197,10 +208,16 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
           datastoreResolver,
           repoContext.unifiedDataRepo,
           repoContext.definitionRepo,
+          { sameNameCatalog: repoContext.catalogStore },
         );
         const renderer = createDataRenameRenderer(cliCtx.outputMode);
         await consumeStream(
-          dataRename(ctx, deps, { modelIdOrName, oldName, newName }),
+          dataRename(ctx, deps, {
+            modelIdOrName,
+            oldName,
+            newName,
+            modelType: options.behaviorType as string | undefined,
+          }),
           renderer.handlers(),
         );
 

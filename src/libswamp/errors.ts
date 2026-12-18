@@ -138,6 +138,21 @@ export function ambiguousBehavior(
   );
 }
 
+export function ambiguousBehaviorType(
+  name: string,
+  owners: readonly { modelType: string; modelId: string }[],
+): SwampError {
+  const types = owners.map((o) => o.modelType).join(", ");
+  return wordedSwampError(
+    "validation_failed",
+    wordedText((w) =>
+      `${w.Noun}s of several types are named ${name} (${types}). Pass ` +
+      "--behavior-type (modelType on serve's data requests) to choose one."
+    ),
+    { name, owners: owners.map((o) => ({ ...o })) },
+  );
+}
+
 export function behaviorOrphaned(
   idOrName: string,
   owners: readonly { modelType: string; modelId: string; modelName: string }[],

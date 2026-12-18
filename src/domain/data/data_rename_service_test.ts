@@ -327,3 +327,32 @@ Deno.test("rename: refuses the policy release, which only serve writes", async (
   await assertRejects(rename, Error, "only a leading serve writes it");
   assertEquals(calls, []);
 });
+
+Deno.test("rename: a type looks the behavior up within that type only", async () => {
+  const definition = makeDefinition();
+  const type = ModelType.create("aws/s3-bucket");
+  const typedLookups: string[] = [];
+  const definitionRepo = {
+    findById: () => Promise.resolve(null),
+    findByName: (asked: ModelType, name: string) => {
+      typedLookups.push(`${asked.normalized}:${name}`);
+      return Promise.resolve(asked.equals(type) ? definition : null);
+    },
+    findByNameGlobal: () =>
+      Promise.reject(new Error("a typed rename never looks across types")),
+  } as unknown as DefinitionRepository;
+  const { repo: dataRepo, calls } = makeDataRepo(() =>
+    Promise.resolve({
+      oldName: "old-data",
+      newName: "new-data",
+      copiedVersion: 1,
+      newVersion: 2,
+    })
+  );
+
+  const service = new DataRenameService(dataRepo, definitionRepo);
+  await service.rename("my-model", "old-data", "new-data", { modelType: type });
+
+  assertEquals(typedLookups, ["aws/s3-bucket:my-model"]);
+  assertEquals(calls.map((c) => c.modelId), [definition.id]);
+});

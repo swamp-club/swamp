@@ -2953,6 +2953,14 @@ gone. After a crash, the reconciliation loop handles the dead instance once
     recorded. The page shows "no longer available" rather than a later run's
     content.
 
+  A data or report link may name the behavior's type in a section after the
+  behavior, `/dashboard/behaviors/<behavior>/type/<type>/data/...` or
+  `.../type/<type>/reports/...`, and its page sends that type on every read.
+  Links built from a search row, a behavior's page or its diagram take that
+  row's own type, since rows found by name can belong to behaviors of several
+  types; links from a run's artifacts record no type. An untyped link to a
+  name several types share shows the refusal naming them.
+
   Each path segment is percent-encoded with `@` left readable, so `/` in
   scoped names is `%2F` (`/reports/@swamp%2Fworkflow-summary`). Names
   containing `..` cannot be deep-linked because the static handler rejects

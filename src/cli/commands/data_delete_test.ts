@@ -108,3 +108,12 @@ Deno.test("dataDeleteCommand has --dry-run option", async () => {
   const dryRunOpt = options.find((o) => o.name === "dry-run");
   assertEquals(dryRunOpt !== undefined, true);
 });
+
+Deno.test("dataDeleteCommand has --behavior-type option", async () => {
+  const mod = await import("./data_delete.ts");
+  const command = Object.values(mod).find((v) =>
+    typeof (v as { getOptions?: unknown }).getOptions === "function"
+  ) as { getOptions: () => Array<{ name: string; flags: string[] }> };
+  const option = command.getOptions().find((o) => o.name === "behavior-type");
+  assertEquals(option?.flags, ["--behavior-type"]);
+});

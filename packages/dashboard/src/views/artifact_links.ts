@@ -145,6 +145,12 @@ export function behaviorFilterOptions(
   ];
 }
 
+// each link takes its own row's type: rows searched by name can belong to
+// behaviors of several types
+function ownType(row: SearchItem): { modelType?: string } {
+  return row.modelType === undefined ? {} : { modelType: row.modelType };
+}
+
 /**
  * The data page for a search row, or null when the row has no model page:
  * workflow-owned data, or a row whose owner name was never recorded.
@@ -153,7 +159,12 @@ export function dataRowLink(row: SearchItem): RouteState | null {
   if (!row.modelName || isWorkflowOwned(row)) return null;
   return {
     view: "models",
-    detail: { kind: "data", modelName: row.modelName, dataName: row.name },
+    detail: {
+      kind: "data",
+      modelName: row.modelName,
+      ...ownType(row),
+      dataName: row.name,
+    },
   };
 }
 
@@ -178,6 +189,7 @@ export function partitionModelData(
           detail: {
             kind: "report",
             modelName,
+            ...ownType(row),
             reportName: tags.reportName,
             ...(tags.varySuffix && { variant: tags.varySuffix }),
           },
@@ -189,7 +201,12 @@ export function partitionModelData(
       label: displayDataName(row.name),
       to: {
         view: "models",
-        detail: { kind: "data", modelName, dataName: row.name },
+        detail: {
+          kind: "data",
+          modelName,
+          ...ownType(row),
+          dataName: row.name,
+        },
       },
     });
   }

@@ -189,7 +189,12 @@ Deno.test("dataRowLink: only model-owned rows with a name get a link", () => {
     dataRowLink({ name: "state", modelName: "incidents", modelType: "x/y" }),
     {
       view: "models",
-      detail: { kind: "data", modelName: "incidents", dataName: "state" },
+      detail: {
+        kind: "data",
+        modelName: "incidents",
+        modelType: "x/y",
+        dataName: "state",
+      },
     },
   );
   assertEquals(dataRowLink({ name: "state", modelName: "" }), null);
@@ -297,4 +302,28 @@ Deno.test("stepArtifactLink: an escaped name reads decoded but links by its raw 
       version: 3,
     },
   });
+});
+
+Deno.test("partitionModelData: each link takes its own row's type when the name's rows belong to several types", () => {
+  const { data } = partitionModelData("edge-1", [
+    { name: "member", modelName: "edge-1", modelType: "swamp/serve-member" },
+    { name: "share-1", modelName: "edge-1", modelType: "swamp/serve-share" },
+  ]);
+  assertEquals(
+    data.map((link) => link.to?.detail),
+    [
+      {
+        kind: "data",
+        modelName: "edge-1",
+        modelType: "swamp/serve-member",
+        dataName: "member",
+      },
+      {
+        kind: "data",
+        modelName: "edge-1",
+        modelType: "swamp/serve-share",
+        dataName: "share-1",
+      },
+    ],
+  );
 });

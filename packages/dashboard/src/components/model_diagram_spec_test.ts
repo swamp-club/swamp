@@ -295,3 +295,38 @@ Deno.test("buildDiagramSpec: global arguments open their details", () => {
     name: "region",
   });
 });
+
+Deno.test("buildDiagramSpec: an output links with its own row's type when the name's rows belong to several types", () => {
+  const spec = buildDiagramSpec(base, [
+    {
+      name: "log",
+      type: "file",
+      modelName: "echo-shell",
+      modelType: "command/shell",
+    },
+    {
+      name: "share-1",
+      type: "resource",
+      modelName: "echo-shell",
+      modelType: "swamp/serve-share",
+    },
+  ]);
+  const outputs = group(spec, "outputs")!;
+  assertEquals(
+    outputs.nodes.map((n) => n.to?.detail),
+    [
+      {
+        kind: "data",
+        modelName: "echo-shell",
+        modelType: "command/shell",
+        dataName: "log",
+      },
+      {
+        kind: "data",
+        modelName: "echo-shell",
+        modelType: "swamp/serve-share",
+        dataName: "share-1",
+      },
+    ],
+  );
+});

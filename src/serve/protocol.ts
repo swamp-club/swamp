@@ -372,6 +372,8 @@ export interface DataQueryInPartsPayload extends DataQueryPayload {
 
 export interface DataListPayload {
   modelIdOrName?: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   workflowName?: string;
   runId?: string;
   typeFilter?: string;
@@ -619,11 +621,15 @@ export interface ModelLifecycleHistoryPayload {
 
 export interface DataVersionsPayload {
   modelIdOrName: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   dataName: string;
 }
 
 export interface DataDeletePayload {
   modelIdOrName: string;
+  /** act on the behavior of this type only, for a name several types share */
+  modelType?: string;
   dataName: string;
   version?: number;
   /** delete a result a surviving log still shows */
@@ -632,6 +638,8 @@ export interface DataDeletePayload {
 
 export interface DataRenamePayload {
   modelIdOrName: string;
+  /** act on the behavior of this type only, for a name several types share */
+  modelType?: string;
   oldName: string;
   newName: string;
 }

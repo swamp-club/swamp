@@ -548,8 +548,8 @@ bytes uploaded (`ShareDigest`).
   document }`. Methods `store` (no version for an unchanged digest) and
   `withdraw`. Apps read shares with `data.query` on the type and its tags, or
   with `data.get` and `modelType: "swamp/serve-share"`: a share's behavior is
-  named after its member, as the member record's is, so `data.get` by name
-  alone resolves to whichever the lookup reaches first and warns of the other.
+  named after its member, as the member record's is, so a data request that
+  names the member without a type is refused as ambiguous.
 - **Cleanup.** Removing a member deletes its shares. Each sweep deletes the
   shares of any instance no longer in its member's record, which also catches a
   member removed while the hub ran without the gate.

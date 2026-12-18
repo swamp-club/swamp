@@ -196,10 +196,21 @@ function isReportRow(row: ModelDataRow): boolean {
   return row.tags?.type === "report" || row.type === "report";
 }
 
-function dataRoute(modelName: string, dataName: string): RouteState {
+// each link takes its own row's type: rows searched by name can belong to
+// behaviors of several types
+function dataRoute(
+  modelName: string,
+  dataName: string,
+  modelType?: string,
+): RouteState {
   return {
     view: "models",
-    detail: { kind: "data", modelName, dataName },
+    detail: {
+      kind: "data",
+      modelName,
+      ...(modelType !== undefined && { modelType }),
+      dataName,
+    },
   };
 }
 
@@ -215,8 +226,7 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
         .filter((row) =>
           row.tags?.specName === spec.specName || row.name === spec.specName
         )
-        .map((row) => row.name)
-        .sort();
+        .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
       const parts: string[] = [spec.kind];
       if (spec.kind === "file" && spec.contentType) {
         parts.push(spec.contentType);
@@ -233,7 +243,9 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
         label: spec.specName,
         detail: parts.join(" · "),
         kind: spec.kind,
-        to: written.length > 0 ? dataRoute(model.name, written[0]) : null,
+        to: written.length > 0
+          ? dataRoute(model.name, written[0].name, written[0].modelType)
+          : null,
         description: spec.description,
       };
     });
@@ -255,7 +267,7 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
       label: displayDataName(row.name),
       detail: parts.join(" · "),
       kind,
-      to: dataRoute(model.name, row.name),
+      to: dataRoute(model.name, row.name, row.modelType),
     });
   }
   return nodes.sort(byLabel);
@@ -265,12 +277,14 @@ function reportRoute(
   modelName: string,
   reportName: string,
   variant?: string,
+  modelType?: string,
 ): RouteState {
   return {
     view: "models",
     detail: {
       kind: "report",
       modelName,
+      ...(modelType !== undefined && { modelType }),
       reportName,
       ...(variant && { variant }),
     },
@@ -297,7 +311,7 @@ function reportNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
       label: variant ? `${tags.reportName} · ${variant}` : tags.reportName,
       detail: decl ? `${scope} · generated` : scope,
       kind: "report",
-      to: reportRoute(model.name, tags.reportName, variant),
+      to: reportRoute(model.name, tags.reportName, variant, row.modelType),
       description: decl?.description,
     });
   }
@@ -310,7 +324,7 @@ function reportNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
       label: r.name,
       detail: "not generated yet",
       kind: "report",
-      to: reportRoute(model.name, r.name),
+      to: reportRoute(model.name, r.name, undefined, model.type),
       description: r.description,
     });
   }

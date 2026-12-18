@@ -31,6 +31,7 @@ import {
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
+import { refuseIgnoredBehaviorType } from "../behavior_type_option.ts";
 import type { DataVersionsResponse } from "../../serve/protocol.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -62,6 +63,10 @@ export const dataVersionsCommand = withRemoteOptions(
     .option(
       "--behavior, --model <behavior:string>",
       "Behavior name or ID (alternative to positional argument; --model is the kept legacy spelling)",
+    )
+    .option(
+      "--behavior-type <type:string>",
+      "Read the behavior of this type, when behaviors of several types share the name",
     )
     .option(
       "--name <name:string>",
@@ -99,9 +104,17 @@ export const dataVersionsCommand = withRemoteOptions(
         { server, token },
         {
           type: "data.versions",
-          payload: { modelIdOrName, dataName },
+          payload: {
+            modelIdOrName,
+            dataName,
+            modelType: options.behaviorType as string | undefined,
+          },
         },
         DataVersionsReplySchema,
+      );
+      refuseIgnoredBehaviorType(
+        options.behaviorType as string | undefined,
+        response.data as { modelType?: string },
       );
       const renderer = createDataVersionsRenderer(cliCtx.outputMode);
       await consumeStream(
@@ -136,7 +149,11 @@ export const dataVersionsCommand = withRemoteOptions(
 
     const renderer = createDataVersionsRenderer(cliCtx.outputMode);
     await consumeStream(
-      dataVersions(ctx, deps, { modelIdOrName, dataName }),
+      dataVersions(ctx, deps, {
+        modelIdOrName,
+        dataName,
+        modelType: options.behaviorType as string | undefined,
+      }),
       renderer.handlers(),
     );
 

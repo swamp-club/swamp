@@ -532,6 +532,7 @@ const DataListRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string().optional(),
+    modelType: z.string().min(1).max(256).optional(),
     workflowName: z.string().optional(),
     runId: z.string().optional(),
     typeFilter: z.string().optional(),
@@ -574,6 +575,7 @@ const DataVersionsRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string(),
   }),
 });
@@ -583,6 +585,7 @@ const DataDeleteRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string(),
     version: z.number().optional(),
     force: z.boolean().optional(),
@@ -594,6 +597,7 @@ const DataRenameRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     oldName: z.string(),
     newName: z.string(),
   }),

@@ -39,6 +39,7 @@ import {
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
+import { refuseIgnoredBehaviorType } from "../behavior_type_option.ts";
 import type { DataListResponse } from "../../serve/protocol.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -64,6 +65,10 @@ export const dataListCommand = withRemoteOptions(
     .option(
       "--type <type:string>",
       "Filter by data type tag (log, file, resource, data, output)",
+    )
+    .option(
+      "--behavior-type <type:string>",
+      "The behavior's own type, when behaviors of several types share the name (not the data type tag --type filters by)",
     )
     .option(
       "--workflow <name:string>",
@@ -92,12 +97,17 @@ export const dataListCommand = withRemoteOptions(
           type: "data.list",
           payload: {
             modelIdOrName,
+            modelType: options.behaviorType as string | undefined,
             workflowName: options.workflow as string | undefined,
             runId: options.run as string | undefined,
             typeFilter: options.type as string | undefined,
           },
         },
         DataListReplySchema,
+      );
+      refuseIgnoredBehaviorType(
+        options.behaviorType as string | undefined,
+        response.data as { modelType?: string },
       );
       const renderer = createDataListRenderer(cliCtx.outputMode, false);
       renderer.handlers().completed({
@@ -131,6 +141,7 @@ export const dataListCommand = withRemoteOptions(
     await consumeStream(
       dataList(ctx, deps, {
         modelIdOrName,
+        modelType: options.behaviorType as string | undefined,
         workflowName: options.workflow as string | undefined,
         runId: options.run as string | undefined,
         typeFilter: options.type as string | undefined,

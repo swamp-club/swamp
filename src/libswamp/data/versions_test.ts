@@ -275,3 +275,78 @@ Deno.test("dataVersions: refuses a name recorded under several owners", async ()
     "validation_failed",
   );
 });
+
+const SHARE_TYPE = ModelType.create("test/share");
+const SHARE = Definition.create({
+  id: "00000000-0000-4000-8000-0000000000c2",
+  name: "my-model",
+  version: 1,
+});
+
+async function lastVersionsEvent(
+  deps: DataVersionsDeps,
+  input: Parameters<typeof dataVersions>[2],
+): Promise<DataVersionsEvent> {
+  const events = await collect<DataVersionsEvent>(
+    dataVersions(createLibSwampContext(), deps, input),
+  );
+  return events[events.length - 1];
+}
+
+Deno.test("dataVersions: a behavior type lists the versions of that type's data", async () => {
+  const listed: string[] = [];
+  const deps = makeDeps({
+    lookupDefinitionOfType: (type, idOrName) =>
+      Promise.resolve(
+        type.equals(SHARE_TYPE) && idOrName === "my-model"
+          ? { definition: SHARE, type }
+          : null,
+      ),
+    listVersions: (type, id) => {
+      listed.push(`${type.normalized}:${id}`);
+      return Promise.resolve([1]);
+    },
+  });
+
+  const last = await lastVersionsEvent(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    modelType: "test/share",
+  });
+
+  assertEquals(last.kind, "completed");
+  assertEquals(listed, [`test/share:${SHARE.id}`]);
+});
+
+Deno.test("dataVersions: an untyped name shared by a behavior of another type is refused", async () => {
+  const deps = makeDeps({
+    findSameNamedOwners: () =>
+      Promise.resolve([{
+        modelType: SHARE_TYPE.normalized,
+        modelId: SHARE.id,
+        modelName: "my-model",
+      }]),
+  });
+
+  const last = await lastVersionsEvent(deps, {
+    modelIdOrName: "my-model",
+    dataName: "output",
+  });
+
+  assertEquals(
+    last.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+});
+
+Deno.test("dataVersions: an invalid behavior type is refused", async () => {
+  const last = await lastVersionsEvent(makeDeps(), {
+    modelIdOrName: "my-model",
+    dataName: "output",
+    modelType: "//",
+  });
+  assertEquals(
+    last.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+});

@@ -415,6 +415,65 @@ Deno.test("DataDeleteService.delete: byId with a name rejects as model not found
   });
 });
 
+async function saveSameNamedPair(repo: YamlDefinitionRepository) {
+  const shell = Definition.create({ name: "edge-1" });
+  const other = Definition.create({ name: "edge-1" });
+  await repo.save(ModelType.create("command/shell"), shell);
+  await repo.save(ModelType.create("test/other-type"), other);
+  return { shell, other };
+}
+
+Deno.test("DataDeleteService: a type confines delete, preview and batch delete to the owner of that type", async () => {
+  await withTempDir(async (dir) => {
+    const { service, dataRepo, definitionRepo } = makeServiceWithRepo(dir);
+    const { other } = await saveSameNamedPair(definitionRepo);
+    const modelType = ModelType.create("test/other-type");
+
+    const preview = await service.previewDelete("edge-1", "my-data", {
+      modelType,
+    });
+    const deleted = await service.delete("edge-1", "my-data", undefined, {
+      modelType,
+    });
+    const batchPreview = await service.batchPreviewDelete(
+      "edge-1",
+      { kind: "all" },
+      { modelType },
+    );
+
+    assertEquals(preview.modelId, other.id);
+    assertEquals(deleted.modelId, other.id);
+    assertEquals(batchPreview.modelId, other.id);
+    assertEquals(dataRepo.deleteCalls.map((c) => c.modelId), [other.id]);
+  });
+});
+
+Deno.test("DataDeleteService: a typed delete by id with the expected name acts only on that type's owner", async () => {
+  await withTempDir(async (dir) => {
+    const { service, dataRepo, definitionRepo } = makeServiceWithRepo(dir);
+    const { shell, other } = await saveSameNamedPair(definitionRepo);
+
+    await assertRejects(
+      () =>
+        service.delete(shell.id, "my-data", undefined, {
+          byId: true,
+          expectedName: "edge-1",
+          modelType: ModelType.create("test/other-type"),
+        }),
+      Error,
+      "not found",
+    );
+    const result = await service.delete(other.id, "my-data", undefined, {
+      byId: true,
+      expectedName: "edge-1",
+      modelType: ModelType.create("test/other-type"),
+    });
+
+    assertEquals(result.modelId, other.id);
+    assertEquals(dataRepo.deleteCalls.map((c) => c.modelId), [other.id]);
+  });
+});
+
 function makeIntegrationService() {
   const dataRepo = new FakeDataRepository();
   dataRepo.versionsByName.set("integration-main", [1, 2]);

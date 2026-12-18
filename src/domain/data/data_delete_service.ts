@@ -34,6 +34,8 @@ import {
 import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
+  findTypedDefinitionById,
+  findTypedDefinitionByIdOrName,
 } from "../models/model_lookup.ts";
 import { wordedError, wordedText } from "../behavior_wording.ts";
 import { ContentRefPins, PinnedResultError } from "./content_ref_pins.ts";
@@ -102,13 +104,29 @@ export interface ModelRefOptions extends DeleteOptions {
    * the id matches
    */
   expectedName?: string;
+  /** confines the lookup to this type, judged on the type the file declares */
+  modelType?: ModelType;
 }
 
-function lookupModel(
+export function lookupModel(
   definitionRepo: DefinitionRepository,
   modelRef: string,
   options: ModelRefOptions,
 ) {
+  if (options.modelType) {
+    return options.byId
+      ? findTypedDefinitionById(
+        definitionRepo,
+        options.modelType,
+        modelRef,
+        options.expectedName,
+      )
+      : findTypedDefinitionByIdOrName(
+        definitionRepo,
+        options.modelType,
+        modelRef,
+      );
+  }
   return options.byId
     ? findDefinitionByIdGlobal(definitionRepo, modelRef, options.expectedName)
     : findDefinitionByIdOrName(definitionRepo, modelRef);
@@ -263,12 +281,9 @@ export class DataDeleteService {
   async batchDelete(
     modelRef: string,
     filter: BatchDeleteFilter,
-    options: DeleteOptions = {},
+    options: ModelRefOptions = {},
   ): Promise<BatchDeleteResult> {
-    const lookup = await findDefinitionByIdOrName(
-      this.definitionRepo,
-      modelRef,
-    );
+    const lookup = await lookupModel(this.definitionRepo, modelRef, options);
     if (!lookup) {
       throw wordedError(
         wordedText((w) => `${w.Noun} not found: ${modelRef}`),
@@ -362,11 +377,9 @@ export class DataDeleteService {
   async batchPreviewDelete(
     modelRef: string,
     filter: BatchDeleteFilter,
+    options: ModelRefOptions = {},
   ): Promise<BatchDeletePreview> {
-    const lookup = await findDefinitionByIdOrName(
-      this.definitionRepo,
-      modelRef,
-    );
+    const lookup = await lookupModel(this.definitionRepo, modelRef, options);
     if (!lookup) {
       throw wordedError(
         wordedText((w) => `${w.Noun} not found: ${modelRef}`),

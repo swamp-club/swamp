@@ -231,51 +231,185 @@ Deno.test("serve data.get: an invalid behavior type is refused as a validation f
   });
 });
 
-Deno.test("serve data.get: an untyped read warns of a same-named owner only to a caller who may read it", async () => {
+Deno.test("serve data.get: an untyped name several types share is refused for a caller who may read both, and read for one who may read only the first", async () => {
   await withServeRepo(async (repo) => {
     const { name, first, second } = await sameNamedPair(repo);
 
-    const everything = reply(
-      await get(createServeCtx(repo, allReader), name),
-    );
+    const everything = await get(createServeCtx(repo, allReader), name);
     const firstOnly = reply(
       await get(createServeCtx(repo, roleReader(roleOf(first))), name),
     );
 
-    assertEquals(everything.modelId, first.id);
-    const warnings = everything.warnings as string[];
-    assert(
-      warnings.some((w) => w.includes(second.type.normalized)),
-      JSON.stringify(warnings),
-    );
+    refusedWithout(everything, first.secret, second.secret);
+    const refusal = JSON.stringify(errorFrame(everything));
+    assertStringIncludes(refusal, first.type.normalized);
+    assertStringIncludes(refusal, second.type.normalized);
+    assertStringIncludes(refusal, "--behavior-type");
     assertEquals(firstOnly.modelId, first.id);
-    const withheld = JSON.stringify(firstOnly.warnings);
-    assert(!withheld.includes(second.type.normalized), withheld);
+    assert(
+      !JSON.stringify(firstOnly).includes(second.type.normalized),
+      JSON.stringify(firstOnly),
+    );
   });
 });
 
-Deno.test("serve data.get: an untyped miss names a same-named owner only to a caller who may read it", async () => {
+const writer: Grant[] = [
+  grant({
+    actions: ["read", "write"],
+    resource: { kind: "data", pattern: "*" },
+  }),
+];
+
+async function send(
+  ctx: ConnectionContext,
+  type: "data.list" | "data.versions" | "data.delete" | "data.rename",
+  payload: Record<string, unknown>,
+): Promise<Frame[]> {
+  return await sendRequest(
+    ctx,
+    {
+      type,
+      id: crypto.randomUUID(),
+      payload,
+    } as Parameters<typeof sendRequest>[1],
+  );
+}
+
+function replyOf(frames: Frame[], type: string): Record<string, unknown> {
+  assertEquals(errorFrame(frames), undefined, JSON.stringify(frames));
+  const found = frames.find((frame) => frame.type === type);
+  assert(found, JSON.stringify(frames));
+  return (found.payload as { data: Record<string, unknown> }).data;
+}
+
+Deno.test("serve data.list and data.versions: a type reads that owner; an untyped name several types share is refused", async () => {
   await withServeRepo(async (repo) => {
     const { name, first, second } = await sameNamedPair(repo);
-    const request = (ctx: ConnectionContext) =>
-      sendRequest(ctx, {
-        type: "data.get",
-        id: crypto.randomUUID(),
-        payload: { modelIdOrName: name, dataName: "no-such-item" },
+    const ctx = createServeCtx(repo, allReader);
+    const firstOnly = createServeCtx(repo, roleReader(roleOf(first)));
+
+    const listed = replyOf(
+      await send(ctx, "data.list", {
+        modelIdOrName: name,
+        modelType: second.type.normalized,
+      }),
+      "data.list",
+    );
+    const versions = replyOf(
+      await send(ctx, "data.versions", {
+        modelIdOrName: name,
+        dataName: "result",
+        modelType: second.type.normalized,
+      }),
+      "data.versions",
+    );
+    assertEquals([listed.modelId, versions.modelId], [second.id, second.id]);
+
+    for (
+      const [type, payload] of [
+        ["data.list", { modelIdOrName: name }],
+        ["data.versions", { modelIdOrName: name, dataName: "result" }],
+      ] as const
+    ) {
+      const refused = JSON.stringify(
+        errorFrame(await send(ctx, type, payload)),
+      );
+      assertStringIncludes(refused, second.type.normalized);
+      const allowed = replyOf(await send(firstOnly, type, payload), type);
+      assertEquals(allowed.modelId, first.id);
+    }
+  });
+});
+
+Deno.test("serve data.rename and data.delete: a type acts on that owner; an untyped name several types share is refused before any write", async () => {
+  await withServeRepo(async (repo) => {
+    const { name, first, second } = await sameNamedPair(repo);
+    const ctx = createServeCtx(repo, writer);
+    const typedRead = async (owner: Owner, dataName: string) =>
+      await send(ctx, "data.versions", {
+        modelIdOrName: name,
+        dataName,
+        modelType: owner.type.normalized,
       });
 
-    const everything = JSON.stringify(
-      errorFrame(await request(createServeCtx(repo, allReader))),
-    );
-    const firstOnly = JSON.stringify(
-      errorFrame(
-        await request(createServeCtx(repo, roleReader(roleOf(first)))),
-      ),
-    );
+    for (
+      const [type, payload] of [
+        [
+          "data.rename",
+          { modelIdOrName: name, oldName: "result", newName: "renamed" },
+        ],
+        ["data.delete", { modelIdOrName: name, dataName: "result" }],
+      ] as const
+    ) {
+      const refused = JSON.stringify(
+        errorFrame(await send(ctx, type, payload)),
+      );
+      assertStringIncludes(refused, "several types");
+    }
+    replyOf(await typedRead(first, "result"), "data.versions");
+    replyOf(await typedRead(second, "result"), "data.versions");
 
-    assertStringIncludes(everything, second.type.normalized);
-    assertStringIncludes(firstOnly, "not found");
-    assert(!firstOnly.includes(second.type.normalized), firstOnly);
+    const renamed = replyOf(
+      await send(ctx, "data.rename", {
+        modelIdOrName: name,
+        oldName: "result",
+        newName: "renamed",
+        modelType: second.type.normalized,
+      }),
+      "data.rename",
+    );
+    assertEquals(renamed.modelId, second.id);
+    replyOf(await typedRead(second, "renamed"), "data.versions");
+    replyOf(await typedRead(first, "result"), "data.versions");
+
+    const deleted = replyOf(
+      await send(ctx, "data.delete", {
+        modelIdOrName: name,
+        dataName: "renamed",
+        modelType: second.type.normalized,
+      }),
+      "data.delete",
+    );
+    assertEquals(deleted.modelId, second.id);
+    assert(errorFrame(await typedRead(second, "renamed")));
+    replyOf(await typedRead(first, "result"), "data.versions");
+  });
+});
+
+Deno.test("serve data.delete and data.rename: a restricted type asked for by type still needs admin", async () => {
+  await withServeRepo(async (repo) => {
+    const { name, second } = await sameNamedPair(repo);
+    const ctx = createServeCtx(repo, writer, {
+      restrictedModelTypes: [second.type.normalized],
+    });
+
+    for (
+      const [type, payload] of [
+        ["data.delete", { modelIdOrName: name, dataName: "result" }],
+        [
+          "data.rename",
+          { modelIdOrName: name, oldName: "result", newName: "renamed" },
+        ],
+      ] as const
+    ) {
+      assert(
+        errorFrame(
+          await send(ctx, type, {
+            ...payload,
+            modelType: second.type.normalized,
+          }),
+        ),
+      );
+    }
+    const still = replyOf(
+      await send(createServeCtx(repo, allReader), "data.versions", {
+        modelIdOrName: name,
+        dataName: "result",
+        modelType: second.type.normalized,
+      }),
+      "data.versions",
+    );
+    assertEquals(still.modelId, second.id);
   });
 });
 
@@ -283,7 +417,7 @@ async function readLocally(
   repo: ServeRepo,
   name: string,
   modelType?: string,
-): Promise<DataGetData> {
+): Promise<DataGetEvent> {
   const deps = createDataGetDeps(
     repo.repoDir,
     repo.datastoreResolver,
@@ -301,25 +435,23 @@ async function readLocally(
       repoDir: repo.repoDir,
     }),
   );
-  const last = events[events.length - 1];
-  if (last.kind !== "completed") throw new Error(JSON.stringify(last));
-  return last.data;
+  return events[events.length - 1];
 }
 
-Deno.test("dataGet: a local read by type reads each owner; without a type it reads the first and names the other", async () => {
+Deno.test("dataGet: a local read by type reads each owner; an untyped name several types share is refused", async () => {
   await withServeRepo(async (repo) => {
     const { name, first, second } = await sameNamedPair(repo);
 
     for (const owner of [first, second]) {
       const got = await readLocally(repo, name, owner.type.normalized);
-      assertEquals(got.modelId, owner.id);
-      assertStringIncludes(got.content ?? "", owner.secret);
+      const data = got.kind === "completed" ? got.data as DataGetData : null;
+      assertEquals(data?.modelId, owner.id);
+      assertStringIncludes(data?.content ?? "", owner.secret);
     }
     const untyped = await readLocally(repo, name);
-    assertEquals(untyped.modelId, first.id);
-    assert(
-      untyped.warnings?.some((w) => w.includes(second.type.normalized)),
-      JSON.stringify(untyped.warnings),
+    assertEquals(
+      untyped.kind === "error" ? untyped.error.code : null,
+      "validation_failed",
     );
   });
 });

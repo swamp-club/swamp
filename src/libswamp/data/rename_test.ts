@@ -18,6 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import type { DataOwnerTarget } from "./delete.ts";
+import { Definition } from "../../domain/definitions/definition.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
@@ -98,8 +101,20 @@ Deno.test(
   },
 );
 
+const OWNER_ID = "00000000-0000-4000-8000-000000000001";
+
 function makeDeps(overrides: Partial<DataRenameDeps> = {}): DataRenameDeps {
+  const found = () =>
+    Promise.resolve({
+      definition: Definition.create({ id: OWNER_ID, name: "my-model" }),
+      type: ModelType.create("aws/s3-bucket"),
+    });
   return {
+    owners: {
+      lookupDefinition: found,
+      lookupDefinitionById: found,
+      lookupDefinitionOfType: found,
+    },
     rename: () =>
       Promise.resolve({
         oldName: "old-data",
@@ -181,43 +196,17 @@ Deno.test("dataRename: yields error when rename service fails", async () => {
   assertEquals(last.error.code, "validation_failed");
 });
 
-Deno.test("dataRename: forwards byId to the rename service", async () => {
-  const calls: Array<{ modelIdOrName: string; byId: boolean | undefined }> = [];
+Deno.test("dataRename: renames on the owner it resolved, by id, name and type", async () => {
+  const targets: DataOwnerTarget[] = [];
   const base = makeDeps();
   const deps = makeDeps({
-    rename: (modelIdOrName, oldName, newName, byId) => {
-      calls.push({ modelIdOrName, byId });
-      return base.rename(modelIdOrName, oldName, newName);
+    rename: (target, oldName, newName) => {
+      targets.push(target);
+      return base.rename(target, oldName, newName);
     },
   });
 
   const events = await collect<DataRenameEvent>(
-    dataRename(createLibSwampContext(), deps, {
-      modelIdOrName: "00000000-0000-4000-8000-000000000001",
-      oldName: "old-data",
-      newName: "new-data",
-      byId: true,
-    }),
-  );
-
-  assertEquals(events[1].kind, "completed");
-  assertEquals(calls, [{
-    modelIdOrName: "00000000-0000-4000-8000-000000000001",
-    byId: true,
-  }]);
-});
-
-Deno.test("dataRename: leaves byId unset when the caller does not pass it", async () => {
-  const calls: Array<boolean | undefined> = [];
-  const base = makeDeps();
-  const deps = makeDeps({
-    rename: (modelIdOrName, oldName, newName, byId) => {
-      calls.push(byId);
-      return base.rename(modelIdOrName, oldName, newName);
-    },
-  });
-
-  await collect<DataRenameEvent>(
     dataRename(createLibSwampContext(), deps, {
       modelIdOrName: "my-model",
       oldName: "old-data",
@@ -225,5 +214,49 @@ Deno.test("dataRename: leaves byId unset when the caller does not pass it", asyn
     }),
   );
 
-  assertEquals(calls, [undefined]);
+  assertEquals(events[1].kind, "completed");
+  assertEquals(
+    targets.map((t) => ({ ...t, modelType: t.modelType?.normalized })),
+    [{
+      ref: OWNER_ID,
+      byId: true,
+      expectedName: "my-model",
+      modelType: "aws/s3-bucket",
+    }],
+  );
+});
+
+Deno.test("dataRename: an untyped name several types share is refused before any rename", async () => {
+  let renamed = false;
+  const base = makeDeps();
+  const deps = makeDeps({
+    owners: {
+      ...base.owners,
+      findSameNamedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/other",
+          modelId: "00000000-0000-4000-8000-000000000002",
+          modelName: "my-model",
+        }]),
+    },
+    rename: () => {
+      renamed = true;
+      return Promise.reject(new Error("never renamed"));
+    },
+  });
+
+  const events = await collect<DataRenameEvent>(
+    dataRename(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      oldName: "old-data",
+      newName: "new-data",
+    }),
+  );
+
+  const last = events.at(-1);
+  assertEquals(
+    last?.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
+  assertEquals(renamed, false);
 });

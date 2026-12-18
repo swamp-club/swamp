@@ -80,3 +80,12 @@ Deno.test("dataRenameCommand has --new-name option", async () => {
   const newNameOpt = options.find((o) => o.name === "new-name");
   assertEquals(newNameOpt !== undefined, true);
 });
+
+Deno.test("dataRenameCommand has --behavior-type option", async () => {
+  const mod = await import("./data_rename.ts");
+  const command = Object.values(mod).find((v) =>
+    typeof (v as { getOptions?: unknown }).getOptions === "function"
+  ) as { getOptions: () => Array<{ name: string; flags: string[] }> };
+  const option = command.getOptions().find((o) => o.name === "behavior-type");
+  assertEquals(option?.flags, ["--behavior-type"]);
+});

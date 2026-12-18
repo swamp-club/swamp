@@ -34,6 +34,20 @@ import {
   namespaceFromResolver,
 } from "../../infrastructure/persistence/repository_factory.ts";
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
+import type { ModelType } from "../../domain/models/model_type.ts";
+import {
+  findDefinitionByIdGlobal,
+  findDefinitionByIdOrName,
+} from "../../domain/models/model_lookup.ts";
+import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
+import {
+  type DataOwnerLookupDeps,
+  parseRequestedType,
+  type RecordedDataOwner,
+  resolveDataOwner,
+  sameNamedOwnerFinder,
+  typedDefinitionLookup,
+} from "./recorded_owner.ts";
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
@@ -80,32 +94,105 @@ export interface DataDeleteInput {
   expectedName?: string;
   /** delete a result a surviving log still shows; that log then reads as gone */
   force?: boolean;
+  /** confines the behavior lookup to this type */
+  modelType?: string;
+  /** owners the caller may not read never make a name ambiguous */
+  canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
+}
+
+/** the owner a delete or rename acts on, as resolved once before it acts */
+export interface DataOwnerTarget {
+  ref: string;
+  byId: boolean;
+  expectedName?: string;
+  modelType?: ModelType;
 }
 
 export interface DataDeleteDeps {
+  /** no recorded-owner fallback: deleting and renaming need a definition */
+  owners: DataOwnerLookupDeps;
   delete: (
-    modelIdOrName: string,
+    target: DataOwnerTarget,
     dataName: string,
     version?: number,
-    byId?: boolean,
-    expectedName?: string,
     force?: boolean,
   ) => Promise<DeleteResult>;
   preview: (
-    modelIdOrName: string,
+    target: DataOwnerTarget,
     dataName: string,
-    byId?: boolean,
-    expectedName?: string,
   ) => Promise<DeletePreview>;
   batchDelete: (
-    modelIdOrName: string,
+    target: DataOwnerTarget,
     filter: BatchDeleteFilter,
     force?: boolean,
   ) => Promise<BatchDeleteResult>;
   batchPreview: (
-    modelIdOrName: string,
+    target: DataOwnerTarget,
     filter: BatchDeleteFilter,
   ) => Promise<BatchDeletePreview>;
+}
+
+export interface DataOwnerTargetInput {
+  modelIdOrName: string;
+  byId?: boolean;
+  expectedName?: string;
+  modelType?: string;
+  canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
+}
+
+/**
+ * resolves the owner once, refusing a name several types share, and names it
+ * by id, name and type so the service acts on exactly that owner
+ */
+export async function resolveDataOwnerTarget(
+  operation: string,
+  owners: DataOwnerLookupDeps,
+  input: DataOwnerTargetInput,
+): Promise<
+  { ok: true; target: DataOwnerTarget } | {
+    ok: false;
+    error: SwampError;
+  }
+> {
+  const requested = parseRequestedType(input.modelType);
+  if (!requested.ok) return requested;
+  const owner = await resolveDataOwner(operation, owners, {
+    modelIdOrName: input.modelIdOrName,
+    byId: input.byId,
+    expectedName: input.expectedName,
+    modelType: requested.modelType,
+    canReadOwner: input.canReadOwner,
+  });
+  if (owner.kind === "error") return { ok: false, error: owner.error };
+  return {
+    ok: true,
+    target: {
+      ref: owner.modelId,
+      byId: true,
+      expectedName: owner.modelName,
+      modelType: owner.modelType,
+    },
+  };
+}
+
+/** the owner lookups delete and rename resolve through, never an orphan */
+export function dataOwnerTargetDeps(
+  definitionRepo: YamlDefinitionRepository,
+  dataRepo: FileSystemUnifiedDataRepository,
+  sameNameCatalog: CatalogStore | undefined,
+): DataOwnerLookupDeps {
+  return {
+    lookupDefinition: (idOrName) =>
+      findDefinitionByIdOrName(definitionRepo, idOrName),
+    lookupDefinitionById: (id, expectedName) =>
+      findDefinitionByIdGlobal(definitionRepo, id, expectedName),
+    lookupDefinitionOfType: typedDefinitionLookup(definitionRepo),
+    findSameNamedOwners: sameNamedOwnerFinder(
+      sameNameCatalog,
+      dataRepo,
+      definitionRepo,
+    ),
+  };
 }
 
 export function createDataDeleteDeps(
@@ -113,16 +200,23 @@ export function createDataDeleteDeps(
   datastoreResolver?: DatastorePathResolver,
   injectedDataRepo?: FileSystemUnifiedDataRepository,
   injectedDefinitionRepo?: YamlDefinitionRepository,
+  options?: {
+    /** names same-named owners only in a refusal the caller's canReadOwner filters */
+    sameNameCatalog?: CatalogStore;
+  },
 ): DataDeleteDeps {
   const dsPath = (subdir: string): string | undefined =>
     datastoreResolver?.resolvePath(subdir);
   // Reuse an injected shared data repo (e.g. serve's process-scoped
   // RepositoryContext) so we don't open a new file-based catalog store — and
   // leak its 3 FDs — on every request.
+  const ownCatalog = injectedDataRepo
+    ? undefined
+    : createCatalogStore(repoDir, datastoreResolver);
   const dataRepo = injectedDataRepo ?? new FileSystemUnifiedDataRepository(
     repoDir,
     dsPath(SWAMP_SUBDIRS.data),
-    createCatalogStore(repoDir, datastoreResolver),
+    ownCatalog!,
     undefined,
     undefined,
     namespaceFromResolver(datastoreResolver),
@@ -142,39 +236,36 @@ export function createDataDeleteDeps(
     );
   const service = new DataDeleteService(dataRepo, definitionRepo);
   return {
-    delete: (modelIdOrName, dataName, version, byId, expectedName, force) =>
-      service.delete(modelIdOrName, dataName, version, {
-        byId,
-        expectedName,
-        force,
-      }),
-    preview: (modelIdOrName, dataName, byId, expectedName) =>
-      service.previewDelete(modelIdOrName, dataName, { byId, expectedName }),
-    batchDelete: (modelIdOrName, filter, force) =>
-      service.batchDelete(modelIdOrName, filter, { force }),
-    batchPreview: (modelIdOrName, filter) =>
-      service.batchPreviewDelete(modelIdOrName, filter),
+    owners: dataOwnerTargetDeps(
+      definitionRepo,
+      dataRepo,
+      options?.sameNameCatalog ?? ownCatalog,
+    ),
+    delete: ({ ref, ...owner }, dataName, version, force) =>
+      service.delete(ref, dataName, version, { ...owner, force }),
+    preview: ({ ref, ...owner }, dataName) =>
+      service.previewDelete(ref, dataName, owner),
+    batchDelete: ({ ref, ...owner }, filter, force) =>
+      service.batchDelete(ref, filter, { ...owner, force }),
+    batchPreview: ({ ref, ...owner }, filter) =>
+      service.batchPreviewDelete(ref, filter, owner),
   };
 }
 
 export async function dataDeletePreview(
   ctx: LibSwampContext,
   deps: DataDeleteDeps,
-  input: {
-    modelIdOrName: string;
-    dataName: string;
-    byId?: boolean;
-    expectedName?: string;
-  },
+  input: DataOwnerTargetInput & { dataName: string },
 ): Promise<DataDeletePreview> {
   ctx.logger
     .debug`Previewing data delete: model=${input.modelIdOrName}, dataName=${input.dataName}`;
-  const preview = await deps.preview(
-    input.modelIdOrName,
-    input.dataName,
-    input.byId,
-    input.expectedName,
+  const resolved = await resolveDataOwnerTarget(
+    "data delete",
+    deps.owners,
+    input,
   );
+  if (!resolved.ok) throw new Error(resolved.error.message);
+  const preview = await deps.preview(resolved.target, input.dataName);
   return {
     modelId: preview.modelId,
     modelName: preview.modelName,
@@ -202,14 +293,21 @@ export async function* dataDelete(
         ctx.logger
           .debug`Deleting data: model=${input.modelIdOrName}, dataName=${input.dataName}, version=${input.version}`;
 
+        const resolved = await resolveDataOwnerTarget(
+          "data delete",
+          deps.owners,
+          input,
+        );
+        if (!resolved.ok) {
+          yield { kind: "error", error: resolved.error };
+          return;
+        }
         let result: DeleteResult;
         try {
           result = await deps.delete(
-            input.modelIdOrName,
+            resolved.target,
             input.dataName,
             input.version,
-            input.byId,
-            input.expectedName,
             input.force,
           );
         } catch (error) {
@@ -259,8 +357,7 @@ export type DataBatchDeleteEvent =
   | { kind: "completed"; data: DataBatchDeleteData }
   | { kind: "error"; error: SwampError };
 
-export interface DataBatchDeleteInput {
-  modelIdOrName: string;
+export interface DataBatchDeleteInput extends DataOwnerTargetInput {
   filter: BatchDeleteFilter;
   dryRun: boolean;
   force?: boolean;
@@ -271,11 +368,17 @@ export { type BatchDeleteFilter } from "../../domain/data/data_delete_service.ts
 export async function dataBatchDeletePreview(
   ctx: LibSwampContext,
   deps: DataDeleteDeps,
-  input: { modelIdOrName: string; filter: BatchDeleteFilter },
+  input: DataOwnerTargetInput & { filter: BatchDeleteFilter },
 ): Promise<DataBatchDeletePreview> {
   ctx.logger
     .debug`Previewing batch delete: model=${input.modelIdOrName}, filter=${input.filter.kind}`;
-  const preview = await deps.batchPreview(input.modelIdOrName, input.filter);
+  const resolved = await resolveDataOwnerTarget(
+    "data delete",
+    deps.owners,
+    input,
+  );
+  if (!resolved.ok) throw new Error(resolved.error.message);
+  const preview = await deps.batchPreview(resolved.target, input.filter);
   return {
     modelId: preview.modelId,
     modelName: preview.modelName,
@@ -304,13 +407,20 @@ export async function* dataBatchDelete(
         ctx.logger
           .debug`Batch deleting data: model=${input.modelIdOrName}, filter=${input.filter.kind}, dryRun=${input.dryRun}`;
 
+        const resolved = await resolveDataOwnerTarget(
+          "data delete",
+          deps.owners,
+          input,
+        );
+        if (!resolved.ok) {
+          yield { kind: "error" as const, error: resolved.error };
+          return;
+        }
+
         if (input.dryRun) {
           let preview: BatchDeletePreview;
           try {
-            preview = await deps.batchPreview(
-              input.modelIdOrName,
-              input.filter,
-            );
+            preview = await deps.batchPreview(resolved.target, input.filter);
           } catch (error) {
             yield {
               kind: "error" as const,
@@ -342,7 +452,7 @@ export async function* dataBatchDelete(
         let result: BatchDeleteResult;
         try {
           result = await deps.batchDelete(
-            input.modelIdOrName,
+            resolved.target,
             input.filter,
             input.force,
           );
