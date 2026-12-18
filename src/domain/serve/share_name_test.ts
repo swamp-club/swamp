@@ -20,16 +20,14 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import {
   MAX_SHARE_NAME_LENGTH,
-  shareDataNameFor,
   ShareDigest,
   ShareName,
   ShareNameError,
 } from "./share_name.ts";
 import {
-  shareDataNameProblem,
+  shareCollectNameProblem,
   shareSlugProblem,
 } from "../extensions/manifest_share.ts";
-import { InstanceId } from "./instance_id.ts";
 
 Deno.test("ShareName.parse: splits the extension from the share at the last slash", () => {
   const name = ShareName.parse("@swamp/instance-sbom/sbom");
@@ -96,20 +94,12 @@ Deno.test("ShareDigest.parse: accepts 64 lower-case hex characters only", () => 
   }
 });
 
-Deno.test("shareDataNameFor: fills every {instanceId} with the instance's id", () => {
-  const id = InstanceId.create("6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11");
-  assertEquals(
-    shareDataNameFor({ dataName: "sbom-{instanceId}" }, id),
-    "sbom-6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11",
-  );
-  assertEquals(shareDataNameFor({ dataName: "sbom" }, id), "sbom");
-});
-
-Deno.test("shareDataNameProblem: checks the name with {instanceId} filled in", () => {
-  for (const ok of ["sbom", "sbom-{instanceId}", "{instanceId}", "a.b_c"]) {
-    assertEquals(shareDataNameProblem(ok), undefined);
+Deno.test("shareCollectNameProblem: accepts method and spec names, refuses paths and blanks", () => {
+  for (const ok of ["collect", "get_sbom", "sbom-v2", "a.b", "_x", "A1"]) {
+    assertEquals(shareCollectNameProblem(ok), undefined);
   }
-  for (const bad of ["", "a/b", "{other}", "../x", ".hidden", "a b", 3]) {
-    assertEquals(shareDataNameProblem(bad) !== undefined, true);
+  for (const bad of ["", "a/b", "../x", ".hidden", "a b", "{x}", 3]) {
+    assertEquals(shareCollectNameProblem(bad) !== undefined, true);
   }
+  assertEquals(shareCollectNameProblem("a".repeat(201)) !== undefined, true);
 });

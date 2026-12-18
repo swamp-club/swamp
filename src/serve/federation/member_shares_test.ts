@@ -18,188 +18,200 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { Data } from "../../domain/data/data.ts";
-import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
+import { z } from "zod";
+import type { ModelDefinition } from "../../domain/models/model.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
-import { InstanceId } from "../../domain/serve/instance_id.ts";
 import {
   type ShareDeclaration,
   ShareDigest,
   ShareName,
 } from "../../domain/serve/share_name.ts";
-import { RepoMemberShares } from "./member_shares.ts";
+import { collectOnThisNode, NodeLocalShares } from "./member_shares.ts";
 
 const TYPE = "@swamp/instance-sbom";
 const SHARE = "@swamp/instance-sbom/sbom";
-const INSTANCE = InstanceId.create("6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11");
+const OTHER = "@swamp/instance-sbom/lite";
+const INSTANCE = "6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11";
 const encoder = new TextEncoder();
 
 function declaration(
+  name = SHARE,
   overrides: Partial<ShareDeclaration> = {},
 ): ShareDeclaration {
   return {
-    name: ShareName.parse(SHARE),
-    dataType: TYPE,
-    dataName: "sbom-{instanceId}",
+    name: ShareName.parse(name),
+    collect: { type: TYPE, method: "collect", resource: "sbom" },
     maxBytes: 1024,
     ...overrides,
   };
 }
 
-interface Item {
-  modelId: string;
-  name: string;
-  version: number;
-  createdAt: number;
-  content: string;
-  deleted?: boolean;
+function declared(...declarations: ShareDeclaration[]) {
+  return () =>
+    Promise.resolve(new Map(declarations.map((d) => [d.name.value, d])));
 }
 
-function repo(items: Item[]) {
-  const reads: string[] = [];
-  const dataRepo = {
-    findAllForType: (type: unknown) => {
-      assertEquals(String(type), TYPE);
-      return Promise.resolve(items.map((item) => {
-        const data = Data.create({
-          name: item.name,
-          version: item.version,
-          contentType: "application/json",
-          lifetime: "infinite",
-          garbageCollection: 10,
-          tags: { type: "resource" },
-          ownerDefinition: { ownerType: "manual", ownerRef: "test" },
-          createdAt: new Date(item.createdAt),
+Deno.test("NodeLocalShares: sends nothing until the first collection, then each share's latest document", async () => {
+  let text = '{"v":1}';
+  const shares = new NodeLocalShares({
+    names: [SHARE],
+    declared: declared(declaration()),
+    collector: () => Promise.resolve(encoder.encode(text)),
+  });
+  assertEquals(await shares.collect(), undefined);
+  await shares.collectNow();
+  const first = (await shares.collect())!.get(SHARE)!;
+  assertEquals(first.digest, await ShareDigest.of(encoder.encode('{"v":1}')));
+  text = '{"v":2}';
+  await shares.collectNow();
+  const second = (await shares.collect())!.get(SHARE)!;
+  assertEquals(new TextDecoder().decode(second.bytes), '{"v":2}');
+});
+
+Deno.test("NodeLocalShares: a failing collector keeps the last document; a missing, oversized or undeclared one is dropped", async () => {
+  let mode: "ok" | "throw" | "missing" | "big" = "ok";
+  const shares = new NodeLocalShares({
+    names: [SHARE, OTHER, "@acme/undeclared/x"],
+    declared: declared(declaration(), declaration(OTHER)),
+    collector: (d) => {
+      if (d.name.value === OTHER) return Promise.resolve(encoder.encode("{}"));
+      switch (mode) {
+        case "throw":
+          return Promise.reject(new Error("collector broke"));
+        case "missing":
+          return Promise.resolve(undefined);
+        case "big":
+          return Promise.resolve(new Uint8Array(1025));
+        default:
+          return Promise.resolve(encoder.encode('{"ok":true}'));
+      }
+    },
+  });
+  await shares.collectNow();
+  assertEquals([...(await shares.collect())!.keys()].sort(), [OTHER, SHARE]);
+  mode = "throw";
+  await shares.collectNow();
+  assertEquals(
+    new TextDecoder().decode((await shares.collect())!.get(SHARE)!.bytes),
+    '{"ok":true}',
+  );
+  mode = "missing";
+  await shares.collectNow();
+  assertEquals([...(await shares.collect())!.keys()], [OTHER]);
+  mode = "ok";
+  await shares.collectNow();
+  mode = "big";
+  await shares.collectNow();
+  assertEquals([...(await shares.collect())!.keys()], [OTHER]);
+});
+
+Deno.test("NodeLocalShares: an unreadable declaration list leaves the shares as they were", async () => {
+  let fail = false;
+  const shares = new NodeLocalShares({
+    names: [SHARE],
+    declared: () =>
+      fail
+        ? Promise.reject(new Error("lockfile unreadable"))
+        : declared(declaration())(),
+    collector: () => Promise.resolve(encoder.encode("{}")),
+  });
+  fail = true;
+  await shares.collectNow();
+  assertEquals(await shares.collect(), undefined);
+  fail = false;
+  await shares.collectNow();
+  fail = true;
+  await shares.collectNow();
+  assertEquals([...(await shares.collect())!.keys()], [SHARE]);
+});
+
+Deno.test("NodeLocalShares: start collects at once and again each interval; stop aborts a run in progress", async () => {
+  let calls = 0;
+  let aborted = false;
+  const shares = new NodeLocalShares({
+    names: [SHARE],
+    declared: declared(declaration()),
+    intervalMs: 5,
+    collector: (_d, signal) => {
+      calls++;
+      if (calls < 3) return Promise.resolve(encoder.encode(`{"n":${calls}}`));
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("stopped"));
         });
-        return {
-          data: item.deleted
-            ? data.withDeletionMarker({ version: item.version + 1 })
-            : data,
-          modelId: item.modelId,
-          modelType: ModelType.create(TYPE),
-        };
-      }));
+      });
     },
-    getContent: (
-      _type: unknown,
-      modelId: string,
-      name: string,
-      version?: number,
-    ) => {
-      reads.push(`${modelId}/${name}@${version}`);
-      const item = items.find((i) =>
-        i.modelId === modelId && i.name === name && i.version === version
-      );
-      return Promise.resolve(
-        item === undefined ? null : encoder.encode(item.content),
-      );
-    },
-  } as unknown as Pick<UnifiedDataRepository, "findAllForType" | "getContent">;
-  return { dataRepo, reads };
-}
+  });
+  shares.start();
+  await waitFor(() => calls >= 3, "a third collection");
+  await shares.stop();
+  assertEquals(aborted, true);
+  assertEquals(
+    new TextDecoder().decode((await shares.collect())!.get(SHARE)!.bytes),
+    '{"n":2}',
+  );
+});
 
-function shares(
-  items: Item[],
-  declared: Map<string, ShareDeclaration> = new Map([[SHARE, declaration()]]),
-  names: string[] = [SHARE],
-) {
-  const { dataRepo, reads } = repo(items);
+function sbomModel(): ModelDefinition {
   return {
-    source: new RepoMemberShares({
-      names,
-      declared: () => Promise.resolve(declared),
-      dataRepo,
-      instanceId: INSTANCE,
-    }),
-    reads,
+    type: ModelType.create(TYPE),
+    version: "2026.12.18.1",
+    globalArguments: z.object({}),
+    resources: {
+      sbom: {
+        schema: z.object({}).passthrough(),
+        lifetime: "infinite",
+        garbageCollection: 1,
+      },
+    },
+    methods: {
+      collect: {
+        description: "collect",
+        arguments: z.object({}),
+        execute: async (_args, context) => {
+          await context.writeResource!("sbom", "first", { draft: true });
+          await context.writeResource!("sbom", "sbom", {
+            instanceId: context.serve?.instanceId,
+          });
+          return {};
+        },
+      },
+    },
   };
 }
 
-const OWN = `sbom-${INSTANCE.value}`;
-
-Deno.test("RepoMemberShares: reads this instance's data item, newest definition first, with the exact bytes' digest", async () => {
-  const { source } = shares([
-    { modelId: "old", name: OWN, version: 3, createdAt: 1, content: '{"v":1}' },
-    {
-      modelId: "new",
-      name: OWN,
-      version: 1,
-      createdAt: 2,
-      content: '{"v": 2}',
-    },
-    {
-      modelId: "other",
-      name: "sbom-11111111-2222-4333-8444-555555555555",
-      version: 1,
-      createdAt: 3,
-      content: '{"v":3}',
-    },
-  ]);
-  const collected = await source.collect();
-  const doc = collected?.get(SHARE);
-  assertEquals(new TextDecoder().decode(doc?.bytes), '{"v": 2}');
-  assertEquals(
-    doc?.digest.value,
-    (await ShareDigest.of(encoder.encode('{"v": 2}'))).value,
-  );
-});
-
-Deno.test("RepoMemberShares: an undeclared name, missing or deleted data, data over the cap or not JSON is not sent", async () => {
-  const cases: Array<[Item[], Map<string, ShareDeclaration>]> = [
-    [
-      [{ modelId: "m", name: OWN, version: 1, createdAt: 1, content: "{}" }],
-      new Map(),
-    ],
-    [[], new Map([[SHARE, declaration()]])],
-    [
-      [{
-        modelId: "m",
-        name: OWN,
-        version: 1,
-        createdAt: 1,
-        content: "{}",
-        deleted: true,
-      }],
-      new Map([[SHARE, declaration()]]),
-    ],
-    [
-      [{ modelId: "m", name: OWN, version: 1, createdAt: 1, content: "{}" }],
-      new Map([[SHARE, declaration({ maxBytes: 1 })]]),
-    ],
-    [
-      [{ modelId: "m", name: OWN, version: 1, createdAt: 1, content: "{nope" }],
-      new Map([[SHARE, declaration()]]),
-    ],
-  ];
-  for (const [items, declared] of cases) {
-    const { source } = shares(items, declared);
-    assertEquals((await source.collect())?.size, 0);
+Deno.test("collectOnThisNode: the document is the method's last write of the declared resource, as JSON", async () => {
+  const repoDir = await Deno.makeTempDir({ prefix: "collect-on-node-" });
+  try {
+    const model = sbomModel();
+    const collector = collectOnThisNode({
+      repoDir,
+      instanceId: INSTANCE,
+      lookupModel: () => Promise.resolve(model),
+    });
+    const signal = new AbortController().signal;
+    const bytes = await collector(declaration(), signal);
+    assertEquals(
+      new TextDecoder().decode(bytes),
+      JSON.stringify({ instanceId: INSTANCE }),
+    );
+    assertEquals(
+      await collector(
+        declaration(SHARE, {
+          collect: { type: TYPE, method: "collect", resource: "other" },
+        }),
+        signal,
+      ),
+      undefined,
+    );
+    assertEquals([...Deno.readDirSync(repoDir)], []);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(repoDir, { recursive: true });
+    }
   }
-});
-
-Deno.test("RepoMemberShares: an unchanged version is not read again", async () => {
-  const items: Item[] = [
-    { modelId: "m", name: OWN, version: 1, createdAt: 1, content: "{}" },
-  ];
-  const { source, reads } = shares(items);
-  await source.collect();
-  await source.collect();
-  assertEquals(reads.length, 1);
-  items[0] = { ...items[0], version: 2, content: '{"a":1}' };
-  const collected = await source.collect();
-  assertEquals(reads.length, 2);
-  assertEquals(
-    new TextDecoder().decode(collected?.get(SHARE)?.bytes),
-    '{"a":1}',
-  );
-});
-
-Deno.test("RepoMemberShares: a read that fails sends no list, so nothing is withdrawn", async () => {
-  const source = new RepoMemberShares({
-    names: [SHARE],
-    declared: () => Promise.reject(new Error("disk gone")),
-    dataRepo: repo([]).dataRepo,
-    instanceId: INSTANCE,
-  });
-  assertEquals(await source.collect(), undefined);
 });

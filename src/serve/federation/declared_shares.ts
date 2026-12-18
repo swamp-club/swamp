@@ -65,8 +65,8 @@ export async function readInstalledShareDeclarations(
     }
     if (manifest === null || manifest.name !== name) continue;
     for (const share of manifest.shares ?? []) {
-      // a member would send whatever that type holds; control-plane records hold secrets
-      if (isControlPlaneModelType(share.data.type)) {
+      // a control-plane type's methods handle secrets and serve's own records
+      if (isControlPlaneModelType(share.collect.type)) {
         logger.warn(
           "Extension {name} declares share {share} over a control-plane type; it is ignored",
           { name, share: share.name },
@@ -76,8 +76,7 @@ export async function readInstalledShareDeclarations(
       const shareName = ShareName.parse(`${name}/${share.name}`);
       declared.set(shareName.value, {
         name: shareName,
-        dataType: share.data.type,
-        dataName: share.data.dataName,
+        collect: share.collect,
         maxBytes: share.maxBytes ?? DEFAULT_SHARE_MAX_BYTES,
       });
     }

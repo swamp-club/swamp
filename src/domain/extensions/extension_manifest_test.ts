@@ -833,7 +833,7 @@ Deno.test("parseExtensionManifest: minSwampVersion is optional (missing, null, e
   }
 });
 
-Deno.test("parseExtensionManifest: shares are optional and parsed with their data and cap", () => {
+Deno.test("parseExtensionManifest: shares are optional and parsed with their collect method and cap", () => {
   const base = {
     manifestVersion: 1,
     name: "@swamp/instance-sbom",
@@ -841,49 +841,55 @@ Deno.test("parseExtensionManifest: shares are optional and parsed with their dat
     models: ["sbom.ts"],
   };
   assertEquals(parseExtensionManifest(JSON.stringify(base)).shares, undefined);
+  const collect = {
+    type: "@swamp/instance-sbom",
+    method: "collect",
+    resource: "sbom",
+  };
   const parsed = parseExtensionManifest(JSON.stringify({
     ...base,
     shares: [
-      {
-        name: "sbom",
-        data: { type: "@swamp/instance-sbom", dataName: "sbom-{instanceId}" },
-      },
+      { name: "sbom", collect },
       {
         name: "lite",
-        data: { type: "@swamp/instance-sbom", dataName: "lite" },
+        collect: { ...collect, resource: "lite" },
         maxBytes: 1024,
       },
     ],
   }));
   assertEquals(parsed.shares, [
-    {
-      name: "sbom",
-      data: { type: "@swamp/instance-sbom", dataName: "sbom-{instanceId}" },
-    },
-    {
-      name: "lite",
-      data: { type: "@swamp/instance-sbom", dataName: "lite" },
-      maxBytes: 1024,
-    },
+    { name: "sbom", collect },
+    { name: "lite", collect: { ...collect, resource: "lite" }, maxBytes: 1024 },
   ]);
 });
 
-Deno.test("parseExtensionManifest: refuses a share with a bad name, data name, cap or a duplicate", () => {
+Deno.test("parseExtensionManifest: refuses a share with a bad name, collect field, cap or a duplicate", () => {
   const base = {
     manifestVersion: 1,
     name: "@swamp/instance-sbom",
     version: "2026.12.18.1",
     models: ["sbom.ts"],
   };
-  const data = { type: "@swamp/instance-sbom", dataName: "sbom" };
+  const collect = {
+    type: "@swamp/instance-sbom",
+    method: "collect",
+    resource: "sbom",
+  };
   const refused = [
-    [{ name: "SBOM", data }],
-    [{ name: "sbom", data: { ...data, dataName: "../sbom" } }],
-    [{ name: "sbom", data: { ...data, type: " " } }],
-    [{ name: "sbom", data, maxBytes: 0 }],
-    [{ name: "sbom", data, maxBytes: 32 * 1024 * 1024 + 1 }],
-    [{ name: "sbom", data }, { name: "sbom", data }],
+    [{ name: "SBOM", collect }],
+    [{ name: "sbom", collect: { ...collect, type: " " } }],
+    [{ name: "sbom", collect: { ...collect, method: "../x" } }],
+    [{ name: "sbom", collect: { ...collect, method: "" } }],
+    [{ name: "sbom", collect: { ...collect, resource: "a/b" } }],
+    [{ name: "sbom", collect: { type: collect.type, method: "collect" } }],
+    [{ name: "sbom", collect, maxBytes: 0 }],
+    [{ name: "sbom", collect, maxBytes: 32 * 1024 * 1024 + 1 }],
+    [{ name: "sbom", collect }, { name: "sbom", collect }],
     [{ name: "sbom" }],
+    [{
+      name: "sbom",
+      data: { type: "@swamp/instance-sbom", dataName: "sbom" },
+    }],
   ];
   for (const shares of refused) {
     assertThrows(

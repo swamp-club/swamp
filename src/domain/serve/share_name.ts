@@ -18,11 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { isScopedExtensionName } from "../extensions/extension_name.ts";
-import {
-  INSTANCE_ID_PLACEHOLDER,
-  shareSlugProblem,
-} from "../extensions/manifest_share.ts";
-import type { InstanceId } from "./instance_id.ts";
+import { shareSlugProblem } from "../extensions/manifest_share.ts";
 
 export const MAX_SHARE_NAME_LENGTH = 200;
 /** bounds a check-in body well under the hub's 64 KiB cap */
@@ -118,21 +114,14 @@ export class ShareDigest {
   }
 }
 
-/** what an extension declares it can share, and the swamp data each instance reads it from */
+/** what an extension declares it can share, and the method each instance runs on itself to produce it */
 export interface ShareDeclaration {
   readonly name: ShareName;
-  readonly dataType: string;
-  /** may hold {instanceId}, filled with the reading instance's own id */
-  readonly dataName: string;
+  readonly collect: {
+    readonly type: string;
+    readonly method: string;
+    /** the resource spec whose written content is the document */
+    readonly resource: string;
+  };
   readonly maxBytes: number;
-}
-
-export function shareDataNameFor(
-  declaration: Pick<ShareDeclaration, "dataName">,
-  instanceId: InstanceId,
-): string {
-  return declaration.dataName.replaceAll(
-    INSTANCE_ID_PLACEHOLDER,
-    instanceId.value,
-  );
 }

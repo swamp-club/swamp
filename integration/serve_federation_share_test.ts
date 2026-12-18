@@ -31,10 +31,11 @@ import {
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { Data } from "../src/domain/data/data.ts";
+import { walk } from "@std/fs";
+import { z } from "zod";
+import type { ModelDefinition } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { SERVE_SHARE_MODEL_TYPE } from "../src/domain/models/serve/serve_share_names.ts";
-import { InstanceId } from "../src/domain/serve/instance_id.ts";
 import { ControlPlaneVaultProvider } from "../src/domain/vaults/control_plane_vault_provider.ts";
 import { FederationHub } from "../src/serve/federation/federation_hub.ts";
 import {
@@ -54,7 +55,10 @@ import { HubClient } from "../src/serve/federation/hub_client.ts";
 import { HubLinkStore } from "../src/serve/federation/hub_link_store.ts";
 import { MemberCheckInService } from "../src/serve/federation/member_check_in_service.ts";
 import { MemberCredentialVault } from "../src/serve/federation/member_credential_vault.ts";
-import { RepoMemberShares } from "../src/serve/federation/member_shares.ts";
+import {
+  collectOnThisNode,
+  NodeLocalShares,
+} from "../src/serve/federation/member_shares.ts";
 import {
   AtomicMemoryStore,
   TEST_FINGERPRINT,
@@ -67,8 +71,63 @@ await initializeLogging({});
 const VERSION = "20261218.120000.0";
 const EXTENSION = "@test/instance-sbom";
 const SHARE = `${EXTENSION}/sbom`;
-const DATA_TYPE = ModelType.create(EXTENSION);
+const MODEL_TYPE = ModelType.create(EXTENSION);
 const FAST = 0.02;
+
+// stands in for the pulled extension's bundle, which serve loads through its model registry
+function sbomModel(components: () => string[]): ModelDefinition {
+  return {
+    type: MODEL_TYPE,
+    version: "2026.12.18.1",
+    globalArguments: z.object({}),
+    resources: {
+      sbom: {
+        schema: z.object({}).passthrough(),
+        lifetime: "infinite",
+        garbageCollection: 1,
+      },
+    },
+    methods: {
+      collect: {
+        description: "this instance's components",
+        arguments: z.object({}),
+        execute: async (_args, context) => {
+          await context.writeResource!("sbom", "sbom", {
+            instanceId: context.serve?.instanceId,
+            components: components(),
+          });
+          return {};
+        },
+      },
+    },
+  };
+}
+
+function nodeLocalShares(
+  repo: Repo,
+  instanceId: string,
+  names: string[],
+  components: () => string[],
+): NodeLocalShares {
+  const model = sbomModel(components);
+  return new NodeLocalShares({
+    names,
+    declared: installedShareDeclarations({
+      repoDir: repo.dir,
+      lockfilePath: repo.lockfilePath,
+      ttlMs: 0,
+    }),
+    collector: collectOnThisNode({
+      repoDir: repo.dir,
+      instanceId,
+      lookupModel: (type) =>
+        Promise.resolve(
+          type.normalized === MODEL_TYPE.normalized ? model : undefined,
+        ),
+    }),
+    intervalMs: 10,
+  });
+}
 
 async function removeDir(dir: string): Promise<void> {
   if (Deno.build.os === "windows") {
@@ -121,7 +180,7 @@ async function repoWithExtension(prefix: string): Promise<Repo> {
       models: ["sbom.ts"],
       shares: [{
         name: "sbom",
-        data: { type: EXTENSION, dataName: "sbom-{instanceId}" },
+        collect: { type: EXTENSION, method: "collect", resource: "sbom" },
       }],
     }),
   );
@@ -137,7 +196,7 @@ async function repoWithExtension(prefix: string): Promise<Repo> {
   };
 }
 
-Deno.test("federation share: a configured share goes up once, is withdrawn when dropped, and is deleted with its member", async () => {
+Deno.test("federation share: a collected share goes up once, again when it changes, is withdrawn when dropped, and is deleted with its member", async () => {
   resetRateLimitState();
   await using hubRepo = await repoWithExtension("swamp-share-hub-");
   await using memberRepo = await repoWithExtension("swamp-share-member-");
@@ -169,21 +228,7 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
   const url = `http://127.0.0.1:${server.addr.port}`;
 
   const instanceId = crypto.randomUUID();
-  const document = '{"components":[{"name":"zod","version":"4.1.0"}]}';
-  await memberRepo.context.unifiedDataRepo.save(
-    DATA_TYPE,
-    crypto.randomUUID(),
-    Data.create({
-      name: `sbom-${instanceId}`,
-      contentType: "application/json",
-      lifetime: "infinite",
-      garbageCollection: 10,
-      tags: { type: "resource" },
-      ownerDefinition: { ownerType: "manual", ownerRef: "test" },
-    }),
-    new TextEncoder().encode(document),
-  );
-
+  let components = ["zod@4.1.0"];
   const store = new AtomicMemoryStore();
   const provider = new ControlPlaneVaultProvider(store, { migrate: false });
   await provider.initialize();
@@ -217,15 +262,7 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
       },
       fingerprint: () => Promise.resolve(TEST_FINGERPRINT),
       readJoinToken: () => Promise.resolve(plaintext),
-      shares: new RepoMemberShares({
-        names,
-        declared: installedShareDeclarations({
-          repoDir: memberRepo.dir,
-          lockfilePath: memberRepo.lockfilePath,
-        }),
-        dataRepo: memberRepo.context.unifiedDataRepo,
-        instanceId: InstanceId.create(instanceId),
-      }),
+      shares: nodeLocalShares(memberRepo, instanceId, names, () => components),
       schedule: {
         intervalBounds: { minSeconds: 0.005, maxSeconds: FAST },
         maxBackoffMs: 100,
@@ -256,7 +293,10 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
         stored.dataName,
       );
       const record = JSON.parse(new TextDecoder().decode(content!));
-      assertEquals(record.document, JSON.parse(document));
+      assertEquals(record.document, {
+        instanceId,
+        components: ["zod@4.1.0"],
+      });
       assertEquals(record.memberName, "edge-1");
 
       const after = checkIns;
@@ -270,6 +310,27 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
         ),
         [1],
       );
+
+      components = ["zod@4.1.0", "yaml@2.6.0"];
+      await waitFor(
+        async () =>
+          (await hubRepo.context.unifiedDataRepo.listVersions(
+            SERVE_SHARE_MODEL_TYPE,
+            stored.modelId,
+            stored.dataName,
+          )).length === 2,
+        "the changed document stored",
+      );
+      const changed = await hubRepo.context.unifiedDataRepo.getContent(
+        SERVE_SHARE_MODEL_TYPE,
+        stored.modelId,
+        stored.dataName,
+      );
+      assertEquals(
+        JSON.parse(new TextDecoder().decode(changed!)).document.components,
+        ["zod@4.1.0", "yaml@2.6.0"],
+      );
+      assertEquals(uploads(), 2);
     } finally {
       await sharing.stop();
     }
@@ -284,7 +345,7 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
     } finally {
       await dropped.stop();
     }
-    assertEquals(uploads(), 1);
+    assertEquals(uploads(), 2);
 
     await hub.removeMember("edge-1");
     assertEquals(await shares.list("edge-1"), []);
@@ -292,4 +353,42 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
     await server.shutdown();
     await hub.settled();
   }
+});
+
+async function treeOf(dir: string): Promise<string[]> {
+  const entries: string[] = [];
+  for await (const entry of walk(dir)) {
+    const info = await Deno.lstat(entry.path);
+    entries.push(
+      `${entry.path} ${info.size} ${info.mtime?.getTime() ?? "-"}`,
+    );
+  }
+  return entries.sort();
+}
+
+Deno.test("federation share: collecting on a member commits nothing to its repository", async () => {
+  await using memberRepo = await repoWithExtension("swamp-share-local-");
+  const instanceId = crypto.randomUUID();
+  const before = await treeOf(memberRepo.dir);
+  const catalogBefore = await memberRepo.context.unifiedDataRepo
+    .findAllGlobal();
+
+  const shares = nodeLocalShares(
+    memberRepo,
+    instanceId,
+    [SHARE],
+    () => ["zod@4.1.0"],
+  );
+  for (let i = 0; i < 3; i++) await shares.collectNow();
+  const document = (await shares.collect())?.get(SHARE);
+  assertEquals(
+    JSON.parse(new TextDecoder().decode(document!.bytes)),
+    { instanceId, components: ["zod@4.1.0"] },
+  );
+
+  assertEquals(
+    await memberRepo.context.unifiedDataRepo.findAllGlobal(),
+    catalogBefore,
+  );
+  assertEquals(await treeOf(memberRepo.dir), before);
 });

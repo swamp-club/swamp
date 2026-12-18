@@ -30,7 +30,7 @@ import { isScopedExtensionName } from "./extension_name.ts";
 import {
   MAX_SHARE_SLUG_LENGTH,
   SHARE_MAX_BYTES_CEILING,
-  shareDataNameProblem,
+  shareCollectNameProblem,
   shareSlugProblem,
 } from "./manifest_share.ts";
 
@@ -105,13 +105,22 @@ const ManifestShareSchema = z.object({
     message:
       `Share name must be a lower-case slug of at most ${MAX_SHARE_SLUG_LENGTH} characters (letters, digits, '-')`,
   }),
-  data: z.object({
-    type: z.string().trim().min(1, { message: "Share data type is required" }),
-    dataName: z.string().refine(
-      (name) => shareDataNameProblem(name) === undefined,
+  collect: z.object({
+    type: z.string().trim().min(1, {
+      message: "Share collect type is required",
+    }),
+    method: z.string().refine(
+      (name) => shareCollectNameProblem(name) === undefined,
       {
         message:
-          "Share dataName may contain only letters, digits, '.', '-', '_' and {instanceId}",
+          "Share collect method may contain only letters, digits, '.', '-' and '_'",
+      },
+    ),
+    resource: z.string().refine(
+      (name) => shareCollectNameProblem(name) === undefined,
+      {
+        message:
+          "Share collect resource may contain only letters, digits, '.', '-' and '_'",
       },
     ),
   }),

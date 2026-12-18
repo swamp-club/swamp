@@ -17,18 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
-import type { InstanceId } from "../../domain/serve/instance_id.ts";
+import type { ModelDefinition } from "../../domain/models/model.ts";
+import type { ModelType } from "../../domain/models/model_type.ts";
 import {
   MAX_SHARES_PER_CHECK_IN,
-  shareDataNameFor,
   type ShareDeclaration,
   ShareDigest,
 } from "../../domain/serve/share_name.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+import { runMethodOnThisNode } from "../node_local_method_run.ts";
 import type { DeclaredShares } from "./declared_shares.ts";
 
 const logger = getSwampLogger(["serve", "federation", "member"]);
+const collectorLogger = getSwampLogger(["serve", "federation", "share"]);
+
+export const DEFAULT_SHARE_COLLECT_INTERVAL_MS = 60 * 60_000;
 
 export interface ShareDocument {
   readonly digest: ShareDigest;
@@ -37,125 +40,187 @@ export interface ShareDocument {
 
 export interface MemberShares {
   /**
-   * every configured share this instance has data for; undefined when the
-   * data could not be read, so the check-in sends no list and withdraws nothing
+   * every configured share this instance has a document for; undefined until
+   * the first collection, so the check-in sends no list and withdraws nothing
    */
   collect(): Promise<ReadonlyMap<string, ShareDocument> | undefined>;
+  start?(): void;
+  stop?(): Promise<void>;
 }
 
-export interface RepoMemberSharesOptions {
+/** the document's bytes, or undefined when the method wrote no such resource */
+export type ShareCollector = (
+  declaration: ShareDeclaration,
+  signal: AbortSignal,
+) => Promise<Uint8Array | undefined>;
+
+export interface NodeLocalSharesOptions {
   /** serve.yaml's federation.share, already validated */
   readonly names: readonly string[];
   readonly declared: DeclaredShares;
-  readonly dataRepo: Pick<
-    UnifiedDataRepository,
-    "findAllForType" | "getContent"
-  >;
-  readonly instanceId: InstanceId;
+  readonly collector: ShareCollector;
+  readonly intervalMs?: number;
 }
 
-interface Cached {
-  readonly key: string;
-  readonly document: ShareDocument | undefined;
+export interface CollectOnThisNodeOptions {
+  readonly repoDir: string;
+  readonly instanceId: string;
+  readonly lookupModel: (
+    type: ModelType,
+  ) => Promise<ModelDefinition | undefined>;
+  readonly timeoutMs?: number;
 }
 
-/** reads each configured share's declared data for this instance; newest definition wins */
-export class RepoMemberShares implements MemberShares {
-  readonly #options: RepoMemberSharesOptions;
-  readonly #cache = new Map<string, Cached>();
+/** runs the share's collect method in this process; the last write of its resource is the document */
+export function collectOnThisNode(
+  options: CollectOnThisNodeOptions,
+): ShareCollector {
+  return async (declaration, signal) => {
+    const { resources } = await runMethodOnThisNode({
+      modelType: declaration.collect.type,
+      method: declaration.collect.method,
+      definitionName: declaration.name.value,
+      repoDir: options.repoDir,
+      instanceId: options.instanceId,
+      lookupModel: options.lookupModel,
+      logger: collectorLogger,
+      signal,
+      ...(options.timeoutMs !== undefined
+        ? { timeoutMs: options.timeoutMs }
+        : {}),
+    });
+    const written = resources.findLast((r) =>
+      r.specName === declaration.collect.resource
+    );
+    if (written === undefined) return undefined;
+    return new TextEncoder().encode(JSON.stringify(written.content));
+  };
+}
+
+/**
+ * collects each configured share on this node at start and then every
+ * interval, keeping only the latest documents, in memory; a failing collector
+ * keeps its last document and never reaches the check-in
+ */
+export class NodeLocalShares implements MemberShares {
+  readonly #options: NodeLocalSharesOptions;
+  readonly #stopped = new AbortController();
+  readonly #documents = new Map<string, ShareDocument>();
   readonly #warned = new Set<string>();
+  #collected = false;
+  #loop: Promise<void> | undefined;
 
-  constructor(options: RepoMemberSharesOptions) {
+  constructor(options: NodeLocalSharesOptions) {
     this.#options = options;
   }
 
-  async collect(): Promise<ReadonlyMap<string, ShareDocument> | undefined> {
+  collect(): Promise<ReadonlyMap<string, ShareDocument> | undefined> {
+    return Promise.resolve(
+      this.#collected ? new Map(this.#documents) : undefined,
+    );
+  }
+
+  start(): void {
+    if (this.#loop !== undefined) return;
+    this.#loop = this.#run().catch((error) => {
+      logger.warn("Share collection stopped: {error}", {
+        error: messageOf(error),
+      });
+    });
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped.abort();
+    await this.#loop;
+  }
+
+  async collectNow(): Promise<void> {
     const names = this.#options.names.slice(0, MAX_SHARES_PER_CHECK_IN);
+    let declared: ReadonlyMap<string, ShareDeclaration>;
     try {
-      const declared = await this.#options.declared();
-      const documents = new Map<string, ShareDocument>();
-      for (const name of names) {
-        const declaration = declared.get(name);
-        if (declaration === undefined) {
-          this.#warnOnce(
-            `undeclared:${name}`,
-            "serve.yaml shares {share}, which no installed extension declares; it is not sent",
-            { share: name },
-          );
-          continue;
-        }
-        const document = await this.#read(declaration);
-        if (document !== undefined) documents.set(name, document);
-      }
-      return documents;
+      declared = await this.#options.declared();
     } catch (error) {
-      this.#warnOnce(
-        "unreadable",
-        "Shares not read this check-in, so none is sent or withdrawn: {error}",
-        { error: error instanceof Error ? error.message : String(error) },
-      );
-      return undefined;
+      logger.warn("Shares not collected: {error}", { error: messageOf(error) });
+      return;
     }
-  }
-
-  async #read(
-    declaration: ShareDeclaration,
-  ): Promise<ShareDocument | undefined> {
-    const name = declaration.name.value;
-    const dataName = shareDataNameFor(declaration, this.#options.instanceId);
-    const items = await this.#options.dataRepo.findAllForType(
-      declaration.dataType,
-    );
-    let newest: (typeof items)[number] | undefined;
-    for (const item of items) {
-      if (item.data.name !== dataName || item.data.isDeleted) continue;
-      if (
-        newest === undefined ||
-        item.data.createdAt.getTime() > newest.data.createdAt.getTime()
-      ) {
-        newest = item;
+    for (const name of names) {
+      if (this.#stopped.signal.aborted) return;
+      const declaration = declared.get(name);
+      if (declaration === undefined) {
+        this.#documents.delete(name);
+        this.#warnOnce(
+          `undeclared:${name}`,
+          "serve.yaml shares {share}, which no installed extension declares; it is not sent",
+          { share: name },
+        );
+        continue;
       }
+      await this.#collectOne(declaration);
     }
-    if (newest === undefined) return undefined;
-    const key = `${newest.modelId}|${newest.data.version}`;
-    const cached = this.#cache.get(name);
-    if (cached?.key === key) return cached.document;
-    const document = await this.#document(declaration, newest);
-    this.#cache.set(name, { key, document });
-    return document;
+    for (const name of [...this.#documents.keys()]) {
+      if (!names.includes(name)) this.#documents.delete(name);
+    }
+    this.#collected = true;
   }
 
-  async #document(
-    declaration: ShareDeclaration,
-    item: { modelId: string; data: { name: string; version: number } },
-  ): Promise<ShareDocument | undefined> {
+  async #run(): Promise<void> {
+    const intervalMs = this.#options.intervalMs ??
+      DEFAULT_SHARE_COLLECT_INTERVAL_MS;
+    while (!this.#stopped.signal.aborted) {
+      await this.collectNow();
+      await this.#sleep(intervalMs);
+    }
+  }
+
+  async #collectOne(declaration: ShareDeclaration): Promise<void> {
     const name = declaration.name.value;
-    const bytes = await this.#options.dataRepo.getContent(
-      declaration.dataType,
-      item.modelId,
-      item.data.name,
-      item.data.version,
-    );
-    if (bytes === null) return undefined;
+    let bytes: Uint8Array | undefined;
+    try {
+      bytes = await this.#options.collector(
+        declaration,
+        this.#stopped.signal,
+      );
+    } catch (error) {
+      if (this.#stopped.signal.aborted) return;
+      logger.warn(
+        "Share {share} was not collected, so its last document stands: {error}",
+        { share: name, error: messageOf(error) },
+      );
+      return;
+    }
+    if (bytes === undefined) {
+      this.#documents.delete(name);
+      this.#warnOnce(
+        `unwritten:${name}`,
+        "Share {share}'s collect method wrote no {resource} resource; it is not sent",
+        { share: name, resource: declaration.collect.resource },
+      );
+      return;
+    }
     if (bytes.byteLength > declaration.maxBytes) {
+      this.#documents.delete(name);
       this.#warnOnce(
         `too-large:${name}`,
         "Share {share} is {size} bytes, over its {max}-byte cap; it is not sent",
         { share: name, size: bytes.byteLength, max: declaration.maxBytes },
       );
-      return undefined;
+      return;
     }
-    try {
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    } catch {
-      this.#warnOnce(
-        `not-json:${name}`,
-        "Share {share}'s data is not JSON; it is not sent",
-        { share: name },
-      );
-      return undefined;
-    }
-    return { digest: await ShareDigest.of(bytes), bytes };
+    this.#documents.set(name, { digest: await ShareDigest.of(bytes), bytes });
+  }
+
+  #sleep(ms: number): Promise<void> {
+    const signal = this.#stopped.signal;
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(done, ms);
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+      signal.addEventListener("abort", done, { once: true });
+    });
   }
 
   #warnOnce(
@@ -167,4 +232,8 @@ export class RepoMemberShares implements MemberShares {
     this.#warned.add(key);
     logger.warn(message, properties);
   }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

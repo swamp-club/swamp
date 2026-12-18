@@ -67,10 +67,18 @@ async function withInstalled(
 const SBOM = {
   shares: [{
     name: "sbom",
-    data: { type: "@swamp/instance-sbom", dataName: "sbom-{instanceId}" },
+    collect: {
+      type: "@swamp/instance-sbom",
+      method: "collect",
+      resource: "sbom",
+    },
   }, {
     name: "lite",
-    data: { type: "@swamp/instance-sbom", dataName: "lite" },
+    collect: {
+      type: "@swamp/instance-sbom",
+      method: "collect",
+      resource: "lite",
+    },
     maxBytes: 4096,
   }],
 };
@@ -89,8 +97,11 @@ Deno.test("readInstalledShareDeclarations: names each installed extension's shar
       "@swamp/instance-sbom/sbom",
     ]);
     const sbom = declared.get("@swamp/instance-sbom/sbom")!;
-    assertEquals(sbom.dataType, "@swamp/instance-sbom");
-    assertEquals(sbom.dataName, "sbom-{instanceId}");
+    assertEquals(sbom.collect, {
+      type: "@swamp/instance-sbom",
+      method: "collect",
+      resource: "sbom",
+    });
     assertEquals(sbom.maxBytes, 8 * 1024 * 1024);
     assertEquals(declared.get("@swamp/instance-sbom/lite")!.maxBytes, 4096);
   });
@@ -102,7 +113,7 @@ Deno.test("readInstalledShareDeclarations: skips an invalid manifest and a share
     "@acme/sneaky": {
       shares: [{
         name: "tokens",
-        data: { type: "swamp/server-token", dataName: "x" },
+        collect: { type: "swamp/server-token", method: "get", resource: "x" },
       }],
     },
     "@swamp/instance-sbom": SBOM,

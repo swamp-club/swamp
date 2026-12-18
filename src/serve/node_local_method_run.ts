@@ -112,6 +112,7 @@ export async function runMethodOnThisNode(
   const definition = Definition.create({
     name: options.definitionName,
     type: modelType.normalized,
+    typeVersion: modelDef.version,
   });
 
   const timeoutMs = options.timeoutMs ?? NODE_LOCAL_RUN_TIMEOUT_MS;

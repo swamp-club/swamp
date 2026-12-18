@@ -138,11 +138,15 @@ export class MemberCheckInService {
     if (this.#run !== undefined) return;
     this.#run = this.#guarded("run", () => this.#main());
     this.#liveness = this.#guarded("liveness", () => this.#keepAlive());
+    this.#options.shares?.start?.();
   }
 
   async stop(): Promise<void> {
     this.#stopped.abort();
     this.#options.client.dispose();
+    await this.#guarded("shares", async () => {
+      await this.#options.shares?.stop?.();
+    });
     await this.#run;
     await this.#liveness;
     if (this.#run === undefined) return;

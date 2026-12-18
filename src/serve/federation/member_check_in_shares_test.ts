@@ -137,3 +137,28 @@ Deno.test("MemberCheckInService: a failed upload or a throwing share source neve
   const instance = await node.links.readInstance(node.instanceId);
   assertEquals(instance?.result, "ok");
 });
+
+Deno.test("MemberCheckInService: starts its share collection with itself and stops it on stop", async () => {
+  const hub = fastHub();
+  const calls: string[] = [];
+  const node = await memberNode(new AtomicMemoryStore(), hub, {
+    token: hub.mintToken(),
+    shares: {
+      collect: () => Promise.resolve(undefined),
+      start: () => void calls.push("start"),
+      stop: () => {
+        calls.push("stop");
+        return Promise.reject(new Error("a collector failed to stop"));
+      },
+    },
+  });
+  node.service.start();
+  try {
+    await waitFor(() => hub.checkIns.length >= 1, "a check-in");
+  } finally {
+    await node.service.stop();
+  }
+  assertEquals(calls, ["start", "stop"]);
+  const instance = await node.links.readInstance(node.instanceId);
+  assertEquals(instance?.stoppedAt !== null, true);
+});

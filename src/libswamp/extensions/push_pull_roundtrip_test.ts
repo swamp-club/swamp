@@ -899,7 +899,11 @@ Deno.test(
       );
       const shares = [{
         name: "sbom",
-        data: { type: "@testuser/roundtrip", dataName: "sbom-{instanceId}" },
+        collect: {
+          type: "@testuser/roundtrip",
+          method: "collect",
+          resource: "sbom",
+        },
         maxBytes: 4096,
       }];
       const base: Omit<ExtensionPushPrepareInput, "sourcePlan"> = {

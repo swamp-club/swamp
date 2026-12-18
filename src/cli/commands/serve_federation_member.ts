@@ -32,8 +32,11 @@ import type { MergedServeOptions } from "../../serve/serve_config.ts";
 import { federationMemberEnabled } from "../../serve/federation/federation_hub.ts";
 import { HubClient } from "../../serve/federation/hub_client.ts";
 import { installedShareDeclarations } from "../../serve/federation/declared_shares.ts";
-import { RepoMemberShares } from "../../serve/federation/member_shares.ts";
-import { InstanceId } from "../../domain/serve/instance_id.ts";
+import {
+  collectOnThisNode,
+  NodeLocalShares,
+} from "../../serve/federation/member_shares.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
 import { HubLinkStore } from "../../serve/federation/hub_link_store.ts";
 import {
   MemberCheckInService,
@@ -123,14 +126,17 @@ export function buildServeFederationMember(
       ...(deps.schedule !== undefined ? { schedule: deps.schedule } : {}),
       ...(sharing
         ? {
-          shares: new RepoMemberShares({
+          shares: new NodeLocalShares({
             names: federation!.share ?? [],
             declared: installedShareDeclarations({
               repoDir: deps.repoDir,
               lockfilePath: deps.lockfilePath,
             }),
-            dataRepo: deps.repoContext.unifiedDataRepo,
-            instanceId: InstanceId.create(deps.instanceId),
+            collector: collectOnThisNode({
+              repoDir: deps.repoDir,
+              instanceId: deps.instanceId,
+              lookupModel: (type) => modelRegistry.getOrLoad(type),
+            }),
           }),
         }
         : {}),
