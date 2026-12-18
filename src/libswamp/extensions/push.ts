@@ -548,7 +548,7 @@ export interface ExtensionPushExecuteDeps {
   >;
   initiatePush: (
     serverUrl: string,
-    metadata: ExtensionPushMetadata,
+    metadata: ExtensionPushMetadata & { archiveSize: number },
     apiKey: string,
   ) => Promise<{ uploadUrl: string }>;
   uploadArchive: (
@@ -2786,7 +2786,7 @@ export async function* extensionPush(
       try {
         initResult = await deps.initiatePush(
           credentials.serverUrl,
-          pushMetadata,
+          { ...pushMetadata, archiveSize: input.archiveBytes.length },
           credentials.apiKey,
         );
       } catch (error) {

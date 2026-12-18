@@ -32,6 +32,7 @@ import {
   RegistryUnavailableError,
 } from "../../domain/extensions/registry_unavailable_error.ts";
 import { MAX_EXTENSION_ARCHIVE_BYTES } from "../../domain/extensions/extension_archive_limits.ts";
+import { REDIRECT_REFUSED_CODE } from "./refused_redirect.ts";
 
 const noSleep = () => Promise.resolve();
 
@@ -2447,5 +2448,144 @@ Deno.test("ExtensionApiClient.getLatestVersionDetail: keeps a well-formed minSwa
       false,
       JSON.stringify(extra),
     );
+  }
+});
+
+const PUSH_METADATA = {
+  name: "@test/ext",
+  version: "2026.12.18.1",
+  description: "test",
+  dependencies: [],
+  platforms: [],
+  labels: [],
+};
+
+interface RedirectPair extends AsyncDisposable {
+  registryUrl: string;
+  elsewhere: Array<{ apiKey: string | null; authorization: string | null }>;
+}
+
+/** a registry that answers every request with a redirect to a second server */
+function redirectingRegistry(status = 302): RedirectPair {
+  const elsewhere: RedirectPair["elsewhere"] = [];
+  const target = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    elsewhere.push({
+      apiKey: req.headers.get("x-api-key"),
+      authorization: req.headers.get("authorization"),
+    });
+    await req.body?.cancel();
+    return new Response(null, { status: 404 });
+  });
+  const registry = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    await req.body?.cancel();
+    const url = new URL(req.url);
+    return new Response(null, {
+      status,
+      headers: {
+        location:
+          `http://localhost:${target.addr.port}${url.pathname}${url.search}`,
+      },
+    });
+  });
+  return {
+    registryUrl: `http://localhost:${registry.addr.port}`,
+    elsewhere,
+    async [Symbol.asyncDispose]() {
+      await registry.shutdown();
+      await target.shutdown();
+    },
+  };
+}
+
+Deno.test("ExtensionApiClient: a credentialed call refuses a redirect and the key never reaches its target", async () => {
+  const cases: Array<{
+    label: string;
+    status: number;
+    call: (pair: RedirectPair) => Promise<unknown>;
+  }> = [
+    {
+      label: "getExtension with an api key",
+      status: 302,
+      call: (pair) =>
+        new ExtensionApiClient(pair.registryUrl, {}, { sleep: noSleep })
+          .getExtension("@test/ext", "swamp_key-canary"),
+    },
+    {
+      label: "getExtension with the bearer identity",
+      status: 301,
+      call: (pair) =>
+        new ExtensionApiClient(
+          pair.registryUrl,
+          { bearerToken: "swamp_bearer-canary" },
+          { sleep: noSleep },
+        ).getExtension("@test/ext"),
+    },
+    {
+      label: "initiatePush",
+      status: 307,
+      call: (pair) =>
+        new ExtensionApiClient(pair.registryUrl, {}, { sleep: noSleep })
+          .initiatePush(
+            { ...PUSH_METADATA, archiveSize: 4 },
+            "swamp_key-canary",
+          ),
+    },
+  ];
+  for (const { label, status, call } of cases) {
+    await using pair = redirectingRegistry(status);
+    const err = await assertRejects(() => call(pair), UserError, undefined);
+    assertEquals(err.code, REDIRECT_REFUSED_CODE, label);
+    assertStringIncludes(err.message, `(HTTP ${status})`, label);
+    assertEquals(pair.elsewhere, [], label);
+  }
+});
+
+Deno.test("ExtensionApiClient: an uncredentialed call still follows a redirect", async () => {
+  await using pair = redirectingRegistry();
+  const client = new ExtensionApiClient(pair.registryUrl, {}, {
+    sleep: noSleep,
+  });
+  assertEquals(await client.getExtension("@test/ext"), null);
+  assertEquals(pair.elsewhere, [{ apiKey: null, authorization: null }]);
+});
+
+Deno.test("ExtensionApiClient.getDownloadUrl: a credentialed call still reads its own redirect", async () => {
+  await using pair = redirectingRegistry();
+  const client = new ExtensionApiClient(pair.registryUrl, {}, {
+    sleep: noSleep,
+  });
+  const location = await client.getDownloadUrl(
+    "@test/ext",
+    "2026.12.18.1",
+    "swamp_key-canary",
+  );
+  assertStringIncludes(location ?? "", "/download");
+  assertEquals(pair.elsewhere, []);
+});
+
+Deno.test("ExtensionApiClient.initiatePush: sends archiveSize in the push request", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const server = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    bodies.push(await req.json());
+    return Response.json({
+      uploadUrl: "https://storage.test/upload",
+      s3Key: "k",
+      extensionId: "e",
+    });
+  });
+  try {
+    const client = new ExtensionApiClient(
+      `http://localhost:${server.addr.port}`,
+      {},
+      { sleep: noSleep },
+    );
+    await client.initiatePush(
+      { ...PUSH_METADATA, archiveSize: 1234 },
+      "swamp_key-canary",
+    );
+    assertEquals(bodies.length, 1);
+    assertEquals(bodies[0].archiveSize, 1234);
+  } finally {
+    await server.shutdown();
   }
 });

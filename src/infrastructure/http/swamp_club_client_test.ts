@@ -25,6 +25,7 @@ import {
   type WhoamiOrganization,
 } from "./swamp_club_client.ts";
 import { UserError } from "../../domain/errors.ts";
+import { REDIRECT_REFUSED_CODE } from "./refused_redirect.ts";
 import {
   configure,
   type LogRecord,
@@ -2353,4 +2354,81 @@ Deno.test("SwampClubClient - a write is not retried on a 503", async () => {
     UserError,
   );
   assertEquals(calls, 1);
+});
+
+/** swamp-club answering every request with a redirect to a second server */
+function redirectingClub(status = 302) {
+  const elsewhere: Array<{ apiKey: string | null; body: string }> = [];
+  const target = startMockServer(async (req) => {
+    elsewhere.push({
+      apiKey: req.headers.get("x-api-key"),
+      body: await req.text(),
+    });
+    return Response.json({ authenticated: true });
+  });
+  const club = startMockServer(async (req) => {
+    await req.body?.cancel();
+    const url = new URL(req.url);
+    return new Response(null, {
+      status,
+      headers: { location: `http://localhost:${target.port}${url.pathname}` },
+    });
+  });
+  return {
+    client: new SwampClubClient(`http://localhost:${club.port}`, {}, {
+      sleep: () => Promise.resolve(),
+    }),
+    elsewhere,
+    async [Symbol.asyncDispose]() {
+      await club.shutdown();
+      await target.shutdown();
+    },
+  };
+}
+
+Deno.test("SwampClubClient: signIn refuses a redirect and the password never reaches its target", async () => {
+  await using club = redirectingClub(307);
+  const err = await assertRejects(
+    () => club.client.signIn("testuser", "password-canary"),
+    UserError,
+  );
+  assertEquals(err.code, REDIRECT_REFUSED_CODE);
+  assertStringIncludes(
+    err.message,
+    "answered POST /api/auth/sign-in/username with a redirect (HTTP 307)",
+  );
+  assertEquals(club.elsewhere, []);
+});
+
+Deno.test("SwampClubClient: a retried read refuses a redirect, with or without a key", async () => {
+  for (const apiKey of ["swamp_key-canary", undefined]) {
+    await using club = redirectingClub();
+    const err = await assertRejects(
+      () => club.client.fetchIssue(apiKey, 42),
+      UserError,
+    );
+    assertEquals(err.code, REDIRECT_REFUSED_CODE, String(apiKey));
+    assertEquals(club.elsewhere, [], String(apiKey));
+  }
+});
+
+Deno.test("SwampClubClient.verifyIdentity: a redirect is refused, never rejected, and not followed", async () => {
+  await using club = redirectingClub();
+  const result = await club.client.verifyIdentity(
+    "swamp_key-canary",
+    AbortSignal.timeout(5_000),
+  );
+  assertEquals(result.outcome, { kind: "refused", status: 302 });
+  assertEquals(club.elsewhere, []);
+});
+
+Deno.test("SwampClubClient.inboxSummary: a redirect fails the summary and is not followed", async () => {
+  await using club = redirectingClub();
+  const result = await club.client.inboxSummary(
+    "swamp_key-canary",
+    null,
+    AbortSignal.timeout(5_000),
+  );
+  assertEquals(result.kind, "failed");
+  assertEquals(club.elsewhere, []);
 });

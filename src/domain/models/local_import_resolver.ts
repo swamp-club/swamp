@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, extname, normalize, resolve } from "@std/path";
+import { isSameOrUnder } from "../extensions/dependency_resolution/ancestor_config.ts";
 import {
   type ImportedSpecifierAt,
   importedSpecifiersAt,
@@ -106,7 +107,7 @@ export async function resolveLocalImports(
     if (visited.has(normalized)) return;
     visited.add(normalized);
 
-    if (!normalized.startsWith(normalizedBoundaryDir)) return;
+    if (!isSameOrUnder(normalized, normalizedBoundaryDir)) return;
 
     let content: string;
     try {
@@ -118,7 +119,7 @@ export async function resolveLocalImports(
     for (const importPath of relativeImportsIn(content, normalized)) {
       const resolved = resolveImportPath(normalized, importPath);
 
-      if (!resolved.startsWith(normalizedBoundaryDir)) {
+      if (!isSameOrUnder(resolved, normalizedBoundaryDir)) {
         skippedImports.add(importPath);
         continue;
       }
