@@ -2305,6 +2305,8 @@ export interface HostedWorkspaceSummaryData {
   changedAt?: string | null;
   /** when the host last wrote its status file */
   observedAt?: string | null;
+  /** sent by a gated host's root only: when the host next starts it, set only in backoff */
+  retryAt?: string | null;
   /** sent by a gated host's root on list only: what this caller may change */
   allowed?: { suspend: boolean; resume: boolean; delete: boolean };
 }

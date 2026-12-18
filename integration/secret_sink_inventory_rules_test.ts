@@ -579,6 +579,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "reason: a wanted-file or admission message, or the last lines of the " +
       "child serve's own stderr, which the host already logs; no expression " +
       "is evaluated into it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceRetry":
+      "Writes when the host next starts a workspace in backoff and the time " +
+      "of the status write it pairs with: two times the host computes; no " +
+      "expression or secret reaches it.",
     "src/infrastructure/persistence/server_credential_repository.ts: FileServerCredentialRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/shared_datastore_write_tracker.ts: SharedDatastoreWriteTracker":

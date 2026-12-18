@@ -47,6 +47,7 @@ function ws(fields: Partial<ConsoleWorkspace> = {}): ConsoleWorkspace {
     heldBy: "background",
     changedAt: null,
     observedAt: null,
+    retryAt: null,
     allowed: ALL,
     ...fields,
   };

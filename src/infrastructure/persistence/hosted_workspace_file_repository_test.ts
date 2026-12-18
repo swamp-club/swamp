@@ -280,6 +280,7 @@ Deno.test("hostedWorkspaceFileOf: names the workspace of a wanted or status file
   assertEquals(hostedWorkspaceFileOf("Edge.wanted.yaml"), null);
   assertEquals(hostedWorkspaceFileOf(".wanted.yaml"), null);
   assertEquals(hostedWorkspaceFileOf("edge-dns.wanted.yml"), null);
+  assertEquals(hostedWorkspaceFileOf("edge-dns.retry.yaml"), null);
 });
 
 Deno.test("HostedWorkspaceFileRepository: an owner's attach and detach read back as records it still holds", async () => {

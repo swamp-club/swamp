@@ -19,6 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
+import type { ReactNode } from "react";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import {
   type ConsoleWorkspace,
@@ -51,7 +52,12 @@ export function statePill(state: HostWorkspaceState): string {
   }
 }
 
-export function WorkspaceState({ workspace }: { workspace: ConsoleWorkspace }) {
+export function WorkspaceState(
+  { workspace, children }: {
+    workspace: ConsoleWorkspace;
+    children?: ReactNode;
+  },
+) {
   return (
     <span className="host-console-state">
       <StatusPill
@@ -61,6 +67,7 @@ export function WorkspaceState({ workspace }: { workspace: ConsoleWorkspace }) {
       {workspace.reason !== null && (
         <span className="host-console-reason">{workspace.reason}</span>
       )}
+      {children}
     </span>
   );
 }

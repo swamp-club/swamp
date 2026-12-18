@@ -50,6 +50,8 @@ export interface ConsoleWorkspace {
   readonly changedAt: string | null;
   /** when the host last wrote its status file */
   readonly observedAt: string | null;
+  /** when the host next starts it; null outside backoff or from an older root */
+  readonly retryAt: string | null;
   /** null when the root sent none, so no action is enabled */
   readonly allowed: ConsoleAllowed | null;
 }
@@ -89,6 +91,11 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
 }
 
+function time(value: unknown): string | null {
+  const read = text(value);
+  return read !== null && !Number.isNaN(Date.parse(read)) ? read : null;
+}
+
 function count(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) &&
       value >= 0
@@ -121,6 +128,7 @@ function workspaceOf(entry: unknown): ConsoleWorkspace | null {
     heldBy: oneOf<ConsoleHeldBy>(HELD_BY, fields.heldBy),
     changedAt: text(fields.changedAt),
     observedAt: text(fields.observedAt),
+    retryAt: time(fields.retryAt),
     allowed: allowedOf(fields.allowed),
   };
 }
@@ -189,6 +197,19 @@ export function parseConsoleWorkspaceDetail(
     creator: text((data as Record<string, unknown>).creator),
     creatorName: text((data as Record<string, unknown>).creatorName),
   };
+}
+
+export function retryText(
+  state: HostWorkspaceState,
+  retryAt: string | null,
+  nowMs: number,
+): string | null {
+  if (state !== "backoff" || retryAt === null) return null;
+  const at = Date.parse(retryAt);
+  if (Number.isNaN(at)) return null;
+  // shown until a list read changes the state, which the host does at this time
+  if (at <= nowMs) return "The host is trying again now.";
+  return `The host tries again in ${Math.ceil((at - nowMs) / 1000)}s.`;
 }
 
 export function stateLabel(state: HostWorkspaceState): string {

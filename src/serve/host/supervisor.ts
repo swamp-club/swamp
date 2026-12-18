@@ -91,6 +91,8 @@ export interface ServeStatus {
   /** spawns after an exit the host did not ask for, over the host's lifetime */
   readonly restarts: number;
   readonly lastExit: ServeChildExit | null;
+  /** epoch ms of the next spawn; set only in backoff */
+  readonly retryAt: number | null;
 }
 
 export interface ServeSupervisor {
@@ -194,6 +196,7 @@ export function createServeSupervisor(
       crashCount: serve.crashCount,
       restarts: entry.restarts,
       lastExit: entry.lastExit,
+      retryAt: serve.observed === "backoff" ? serve.retryAt ?? null : null,
     };
   };
 
@@ -210,6 +213,7 @@ export function createServeSupervisor(
       status.observed,
       status.refusal,
       status.restarts,
+      status.retryAt,
     ]);
     if (key === entry.notified) return;
     entry.notified = key;

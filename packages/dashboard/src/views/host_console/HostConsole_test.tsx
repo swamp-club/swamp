@@ -41,6 +41,7 @@ const EDGE: ConsoleWorkspace = {
   heldBy: "terminal",
   changedAt: "2026-11-17T10:00:00.000Z",
   observedAt: "2026-11-17T10:00:05.000Z",
+  retryAt: null,
   allowed: { suspend: true, resume: true, delete: true },
 };
 
@@ -55,6 +56,7 @@ const COST: ConsoleWorkspace = {
   heldBy: "terminal_closed",
   changedAt: null,
   observedAt: "2026-11-17T12:00:00.000Z",
+  retryAt: null,
   allowed: { suspend: false, resume: false, delete: false },
 };
 
@@ -350,4 +352,41 @@ Deno.test("WorkspacesView: restarts are amber above none, red for a failed works
     "host-console-restarts",
     "—",
   ]);
+});
+
+Deno.test("WorkspacesView: the details of a workspace in backoff count down to the host's next try", () => {
+  const backoff = (retryAt: string): ConsoleWorkspace => ({
+    ...EDGE,
+    state: "backoff",
+    reason: "Its serve exited, and the host starts it again shortly.",
+    retryAt,
+  });
+  const ahead = text(render({
+    list: [COST, backoff("2999-01-01T00:00:00.000Z")],
+    selected: "edge-dns",
+  }));
+  assert(/The host tries again in \d+s\./.test(ahead), ahead);
+
+  const passed = text(render({
+    list: [COST, backoff("2026-01-01T00:00:00.000Z")],
+    selected: "edge-dns",
+  }));
+  assertStringIncludes(passed, "The host is trying again now.");
+
+  const table = text(render({
+    list: [COST, backoff("2999-01-01T00:00:00.000Z")],
+  }));
+  assert(
+    !table.includes("The host tries again"),
+    "the table shows no countdown",
+  );
+});
+
+Deno.test("WorkspacesView: no countdown for a workspace out of backoff, whatever retry time it carries", () => {
+  const html = text(render({
+    list: [COST, { ...EDGE, retryAt: "2999-01-01T00:00:00.000Z" }],
+    selected: "edge-dns",
+  }));
+  assert(!html.includes("The host tries again"), html);
+  assert(!html.includes("trying again now"), html);
 });
