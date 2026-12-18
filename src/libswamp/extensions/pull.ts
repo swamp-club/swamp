@@ -882,6 +882,7 @@ export async function detectSkillConflicts(
 }
 
 async function validateSourceCompleteness(
+  extensionRoot: string,
   ...dirs: string[]
 ): Promise<string[]> {
   const entryPoints: string[] = [];
@@ -902,15 +903,15 @@ async function validateSourceCompleteness(
 
   if (entryPoints.length === 0) return [];
 
-  const boundaryDir = dirs[0];
-  const result = await resolveLocalImports(entryPoints, boundaryDir);
+  // the root, not each kind's dir, so imports of _shared/ modules are checked
+  const result = await resolveLocalImports(entryPoints, extensionRoot);
 
   const missing: string[] = [];
   for (const resolved of result.resolvedFiles) {
     try {
       await Deno.stat(resolved);
     } catch {
-      missing.push(lockfileRelative(boundaryDir, resolved));
+      missing.push(lockfileRelative(extensionRoot, resolved));
     }
   }
   return missing;
@@ -2634,6 +2635,7 @@ export async function applyInstall(
     }
 
     const missingSourceFiles = await validateSourceCompleteness(
+      absoluteExtRoot,
       absoluteModelsDir,
       absoluteVaultsDir,
       absoluteDatastoresDir,
