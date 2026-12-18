@@ -31,6 +31,7 @@ import {
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
   restartsTone,
+  retryText,
   stateCounts,
   stateLabel,
   stoppedAt,
@@ -73,6 +74,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       heldBy: null,
       changedAt: null,
       observedAt: null,
+      retryAt: null,
       allowed: null,
     },
     {
@@ -86,6 +88,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       heldBy: "terminal",
       changedAt: "2026-11-17T10:00:00.000Z",
       observedAt: "2026-11-17T11:00:00.000Z",
+      retryAt: null,
       allowed: { suspend: true, resume: false, delete: false },
     },
   ]);
@@ -121,6 +124,7 @@ Deno.test("parseConsoleWorkspaceList: drops an entry without a name and reads an
     heldBy: null,
     changedAt: null,
     observedAt: null,
+    retryAt: null,
     allowed: null,
   }]);
   assertEquals(Object.keys(listed?.[0] ?? {}).includes("secret"), false);
@@ -338,4 +342,53 @@ Deno.test("restartsTone: failed for a failed workspace, a warning above none, el
     restartsTone({ ...STOPPED, state: "failed", restarts: 0 }),
     "failed",
   );
+});
+Deno.test("parseConsoleWorkspaceList: reads a retry time, and anything that is not one as null", () => {
+  const retryAtOf = (retryAt: unknown) =>
+    parseConsoleWorkspaceList({
+      data: { workspaces: [{ ...EDGE, state: "backoff", retryAt }] },
+    })?.[0]?.retryAt;
+  assertEquals(
+    retryAtOf("2026-11-17T10:00:08.000Z"),
+    "2026-11-17T10:00:08.000Z",
+  );
+  for (const unreadable of [undefined, null, "", "soon", 8_000, {}]) {
+    assertEquals(retryAtOf(unreadable), null, String(unreadable));
+  }
+});
+
+Deno.test("retryText: counts down to the next try in whole seconds, then says it is trying now", () => {
+  const retryAt = "2026-11-17T10:00:08.000Z";
+  const at = Date.parse(retryAt);
+  assertEquals(
+    retryText("backoff", retryAt, at - 8_000),
+    "The host tries again in 8s.",
+  );
+  assertEquals(
+    retryText("backoff", retryAt, at - 7_001),
+    "The host tries again in 8s.",
+  );
+  assertEquals(
+    retryText("backoff", retryAt, at - 1),
+    "The host tries again in 1s.",
+  );
+  assertEquals(
+    retryText("backoff", retryAt, at),
+    "The host is trying again now.",
+  );
+  assertEquals(
+    retryText("backoff", retryAt, at + 60_000),
+    "The host is trying again now.",
+  );
+});
+
+Deno.test("retryText: nothing outside backoff or without a time", () => {
+  const retryAt = "2026-11-17T10:00:08.000Z";
+  const before = Date.parse(retryAt) - 5_000;
+  for (
+    const state of ["ready", "starting", "failed", "stopped", null] as const
+  ) {
+    assertEquals(retryText(state, retryAt, before), null, String(state));
+  }
+  assertEquals(retryText("backoff", null, before), null);
 });

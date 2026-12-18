@@ -43,6 +43,7 @@ import { scanWorkspaces } from "../../infrastructure/persistence/hosted_workspac
 import {
   type HostedWorkspaceStatus,
   type HostedWorkspaceStatusRead,
+  readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -320,6 +321,8 @@ export interface HostedWorkspaceSummary {
   readonly changedAt?: string | null;
   /** sent by a gated host's root only: when the host last wrote its status file; null when there is none or it cannot be read */
   readonly observedAt?: string | null;
+  /** sent by a gated host's root only: when the host next starts it, set only in backoff */
+  readonly retryAt?: string | null;
   /** sent by a gated host's root on list only: what this caller may change */
   readonly allowed?: HostedWorkspaceAllowed;
 }
@@ -380,7 +383,14 @@ async function readHostedWorkspace(
     restarts: found?.restarts ?? null,
     reason,
     ...(owner === undefined ? {} : { owner }),
-    ...(deps.attachedStart ? holderOf(wanted, wantedShown, status) : {}),
+    ...(deps.attachedStart
+      ? {
+        ...holderOf(wanted, wantedShown, status),
+        retryAt: found === null
+          ? null
+          : await readHostedWorkspaceRetryAt(deps.workspacesDir, name, found),
+      }
+      : {}),
   };
   return { summary, wanted };
 }

@@ -19,7 +19,10 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
-import { writeHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import {
+  writeHostedWorkspaceRetry,
+  writeHostedWorkspaceStatus,
+} from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { assertCompletes, collect } from "../testing.ts";
 import { hostedWorkspaceCreate } from "./create.ts";
 import {
@@ -195,13 +198,14 @@ Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and 
   });
   assertEquals(
     (await listed(gated)).map((
-      { name, start, heldBy, changedAt, observedAt },
+      { name, start, heldBy, changedAt, observedAt, retryAt },
     ) => ({
       name,
       start,
       heldBy,
       changedAt,
       observedAt,
+      retryAt,
     })),
     [{
       name: "edge-dns",
@@ -209,10 +213,29 @@ Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and 
       heldBy: "not_running",
       changedAt: "2026-11-17T10:00:01.000Z",
       observedAt: "2026-11-17T11:00:00.000Z",
+      retryAt: null,
     }],
   );
+  const updatedAt = "2026-11-17T10:00:02.000Z";
+  await writeHostedWorkspaceRetry(host.dir, "edge-dns", {
+    retryAt: "2026-11-17T10:00:10.000Z",
+    updatedAt,
+  });
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+    state: "backoff",
+    wanted: "active",
+    restarts: 1,
+    reason: "exited with code 1",
+    updatedAt,
+  });
+  assertEquals(
+    (await listed(gated)).map(({ retryAt }) => retryAt),
+    ["2026-11-17T10:00:10.000Z"],
+  );
   for (const summary of await listed(host.deps())) {
-    for (const key of ["start", "heldBy", "changedAt", "observedAt"]) {
+    for (
+      const key of ["start", "heldBy", "changedAt", "observedAt", "retryAt"]
+    ) {
       assert(!(key in summary), `${key} is sent`);
     }
   }

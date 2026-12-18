@@ -254,6 +254,14 @@ The panel shows the observed state, what the host should keep it at ("Should
 be"), restarts, the last change, Held by, Whose, the creator of a workspace
 created here, the address and a log tail.
 
+For a workspace in backoff, the State row also counts down to the host's next
+try, "The host tries again in 8s.", from `retryAt` on the list, ticking each
+second, and says "The host is trying again now." once that time has passed,
+until a list read shows the new state (`retryText` in
+`packages/dashboard/src/client/host_console_workspaces.ts`). The count uses the
+browser's clock against the host's, so a console on another machine is off by
+the difference between them. The table shows no countdown.
+
 The creator comes from `workspace.get`, which a console root answers with
 `creator` for a workspace created here. `workspace.list` never sends it: any
 authenticated principal may list, while `get` needs `read` on
@@ -335,6 +343,16 @@ All are small and additive. None of them touch an ungated host.
    is a hint the request decides again.
 5. **`workspace.log`** returns the last lines of a workspace's log
    ([Reading a workspace's log](#reading-a-workspaces-log)).
+6. **`retryAt` on each workspace in a console root's `workspace.list` and
+   `workspace.get`**: the ISO time the host next starts a workspace in
+   backoff, else null. The host's supervisor already knows it
+   (`retryAt` in `src/domain/serve/managed_serve.ts`); a gated host writes it
+   to `<name>.retry.yaml` beside the status file while in backoff, with the
+   `updatedAt` of the status write it belongs to. The root reads it only for a
+   status in backoff with the same `updatedAt`, so a file left from an earlier
+   backoff reads as null, and any file it cannot read, a link or one over
+   1 KiB included, also reads as null (`readHostedWorkspaceRetryAt` in
+   `src/infrastructure/persistence/hosted_workspace_status_file.ts`).
 
 ## Reading a workspace's log
 
@@ -436,6 +454,10 @@ and pausing would lose lines, since a new follow starts from a fresh tail.
   ([Upgrades](./serve-via-host.md#upgrades)). A new field there would make older
   readers treat every status file as unreadable. The reason `no owner` already
   says what the field would say.
+- **The retry time in a file of its own.** For the same reason as Held by, the
+  status file gains no field. The retry file is a name every older reader
+  passes over, and pairing it to a status write by `updatedAt` means the host
+  writes it only in backoff and never has to clear it.
 - **The root never tries the owner lock.** Holding it, even briefly, would look
   like a live owner to a second `swamp serve`
   ([A second swamp serve](./serve-via-host.md#a-second-swamp-serve)).

@@ -17,13 +17,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
   ROOT_SERVE,
   workspaceServe,
 } from "../../domain/serve/managed_serve.ts";
-import type { HostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import {
+  type HostedWorkspaceStatus,
+  readHostedWorkspaceRetryAt,
+  readHostedWorkspaceStatus,
+} from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { createStatusWriter } from "./status_writer.ts";
 import type { ServeStatus } from "./supervisor.ts";
 
@@ -40,6 +45,7 @@ function status(extra: Partial<ServeStatus> = {}): ServeStatus {
     crashCount: 0,
     restarts: 0,
     lastExit: null,
+    retryAt: null,
     ...extra,
   };
 }
@@ -428,4 +434,110 @@ Deno.test("createStatusWriter: markShutDown rewrites every file as stopped with 
   await writer.drain();
   assertEquals([...written.keys()], names);
   assertEquals(new Set(written.values()), new Set(["stopped"]));
+});
+
+const RETRY_AT_MS = NOW.getTime() + 8_000;
+
+async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
+  const tempDir = await Deno.makeTempDir();
+  try {
+    await fn(tempDir);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(tempDir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(tempDir, { recursive: true });
+    }
+  }
+}
+
+async function retryAtRead(dir: string): Promise<string | null> {
+  const read = await readHostedWorkspaceStatus(dir, "edge-dns");
+  assert(read.kind === "found");
+  return await readHostedWorkspaceRetryAt(dir, "edge-dns", read.status);
+}
+
+Deno.test("createStatusWriter: hands the write a retry time only in backoff and never after shutdown", async () => {
+  const retries: (string | null)[] = [];
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    write: (_name, _status, retryAt) => {
+      retries.push(retryAt);
+      return Promise.resolve();
+    },
+  });
+  const settle = async (next: ServeStatus) => {
+    writer.report(next);
+    await writer.drain();
+  };
+  await settle(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
+  await settle(status({ observed: "starting", restarts: 1 }));
+  await settle(status({
+    observed: "backoff",
+    restarts: 1,
+    retryAt: RETRY_AT_MS,
+  }));
+  writer.markShutDown();
+  await writer.drain();
+  assertEquals(retries, [
+    new Date(RETRY_AT_MS).toISOString(),
+    null,
+    new Date(RETRY_AT_MS).toISOString(),
+    null,
+  ]);
+});
+
+Deno.test("createStatusWriter: with retryFile, a backoff's time reads back until a later status replaces it", async () => {
+  await withTempDir(async (dir) => {
+    let tick = 0;
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      retryFile: true,
+      now: () => new Date(NOW.getTime() + tick++),
+    });
+    writer.report(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
+    await writer.drain();
+    assertEquals(await retryAtRead(dir), new Date(RETRY_AT_MS).toISOString());
+
+    writer.report(status({ observed: "starting", restarts: 1 }));
+    await writer.drain();
+    assertEquals(await retryAtRead(dir), null);
+    assert(
+      (await Deno.lstat(join(dir, "edge-dns.retry.yaml"))).isFile,
+      "the earlier retry file is left, and reads as null",
+    );
+  });
+});
+
+Deno.test("createStatusWriter: a status write that fails after its retry file is written pairs again on the next try", async () => {
+  await withTempDir(async (dir) => {
+    let tick = 0;
+    const statusPath = join(dir, "edge-dns.status.yaml");
+    // a folder in its place makes the status file's rename fail
+    await Deno.mkdir(statusPath);
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      retryFile: true,
+      retryMs: 1,
+      now: () => new Date(NOW.getTime() + tick++),
+    });
+    writer.report(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
+    await waitFor(() => tick >= 2, "a write to fail and be tried again");
+    await Deno.remove(statusPath);
+    await writer.drain();
+    assertEquals(await retryAtRead(dir), new Date(RETRY_AT_MS).toISOString());
+  });
+});
+
+Deno.test("createStatusWriter: without retryFile no retry file is written", async () => {
+  await withTempDir(async (dir) => {
+    const writer = createStatusWriter({ workspacesDir: dir, now: () => NOW });
+    writer.report(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
+    await writer.drain();
+    assertEquals(
+      [...Deno.readDirSync(dir)].map((entry) => entry.name),
+      ["edge-dns.status.yaml"],
+    );
+    assertEquals(await retryAtRead(dir), null);
+  });
 });

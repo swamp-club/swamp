@@ -285,6 +285,44 @@ Deno.test("createServeSupervisor: an exit 75 restarts after the restart delay wi
   await supervisor.shutdown();
 });
 
+Deno.test("createServeSupervisor: a backoff reports when the next spawn is due, and each new window again", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(
+    undefined,
+    (status) => seen.push(status),
+  );
+  supervisor.add(spec(EDGE));
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, null);
+
+  port.last(EDGE).exit(1);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "backoff",
+    "the first backoff",
+  );
+  const first = clock.armed(POLICY.initialBackoffMs);
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, first.at);
+  assertEquals(seen.at(-1)?.retryAt, first.at);
+
+  clock.fire(first);
+  assertEquals(supervisor.lookup(EDGE)?.observed, "starting");
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, null);
+
+  port.last(EDGE).exit(1);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "backoff",
+    "the second backoff",
+  );
+  const second = clock.armed(POLICY.initialBackoffMs * 2);
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, second.at);
+  assertEquals(seen.at(-1)?.retryAt, second.at);
+
+  supervisor.setWanted(EDGE, "suspended");
+  assertEquals(supervisor.lookup(EDGE)?.observed, "stopped");
+  assertEquals(supervisor.lookup(EDGE)?.retryAt, null);
+  assertEquals(seen.at(-1)?.retryAt, null);
+  await supervisor.shutdown();
+});
+
 Deno.test("createServeSupervisor: an exit 75 before ready backs off and keeps retrying without a crash", async () => {
   const { port, clock, supervisor } = harness();
   supervisor.add(spec(EDGE));
