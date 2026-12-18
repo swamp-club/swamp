@@ -477,7 +477,7 @@ Deno.test("FederationHub.sweep: keeps the hub's own seen record until the TTL, a
   assertEquals(t.store.entries.has(key), false);
 });
 
-Deno.test("FederationHub.sweep: deletes a credential whose member is missing, removed or of another id, and keeps a live one", async () => {
+Deno.test("FederationHub.sweep: deletes a credential whose member is removed or of another id, and keeps a live one and one with no record", async () => {
   const t = createTestHub();
   const live = await joined(t);
   const credentialKey = (id: string) => `federation/credentials/${id}`;
@@ -515,11 +515,32 @@ Deno.test("FederationHub.sweep: deletes a credential whose member is missing, re
     [
       credentialKey(live.memberId),
       credentialKey(rejoined.memberId),
+      credentialKey(ghost.memberId),
     ].sort(),
   );
   assertEquals(
     await t.hub.verifyCredential(MemberCredential.parse(live.credential)),
     true,
+  );
+});
+
+Deno.test("FederationHub.sweep: a live member whose record cannot be read keeps its credential", async () => {
+  const t = createTestHub();
+  const live = await joined(t);
+  t.members.unreadable.add("edge-1");
+  await t.hub.sweep();
+  t.members.unreadable.delete("edge-1");
+  assertEquals(
+    await t.hub.verifyCredential(MemberCredential.parse(live.credential)),
+    true,
+  );
+  assertEquals(
+    (await t.hub.checkIn(
+      MemberCredential.parse(live.credential),
+      InstanceId.create(crypto.randomUUID()),
+      sampleFingerprint(),
+    )).kind,
+    "checked-in",
   );
 });
 

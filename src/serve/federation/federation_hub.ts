@@ -915,7 +915,7 @@ export class FederationHub {
       const live = new Set<string>();
       const liveInstances = new Map<string, Set<string>>();
       const members = await this.#members.list();
-      await this.#deleteOrphanedCredentials(members);
+      await this.#deleteOrphanedCredentials();
       for (const member of members) {
         // the hub's own keys stay until the TTL; its status is not derived
         if (!member.isRemoved && member.role === "hub") {
@@ -962,19 +962,17 @@ export class FederationHub {
     });
   }
 
-  // a removal interrupted before its credential delete leaves one that still verifies; ids are never reused
-  async #deleteOrphanedCredentials(members: ServeMember[]): Promise<void> {
-    const byName = new Map(members.map((m) => [m.name, m]));
+  // a removal interrupted before its credential delete leaves one that still verifies; ids are never reused.
+  // Only a record read and found removed or replaced deletes: a record that cannot be read keeps its credential.
+  async #deleteOrphanedCredentials(): Promise<void> {
     for (const key of await this.#store.list(CREDENTIALS_PREFIX)) {
       const memberId = key.slice(CREDENTIALS_PREFIX.length);
       if (normalizedUuid(memberId) !== memberId) continue;
       const stored = await this.#readCredential(memberId);
       if (stored === null) continue;
-      const member = byName.get(stored.memberName);
-      if (
-        member === undefined || member.isRemoved ||
-        member.memberId !== memberId
-      ) {
+      const member = await this.#members.get(stored.memberName);
+      if (member === null) continue;
+      if (member.isRemoved || member.memberId !== memberId) {
         await this.#store.delete(key);
       }
     }

@@ -271,9 +271,11 @@ admitted, the record was deleted and the replay gets 401. Members are removed
 with `swamp serve member remove`, never by deleting their data. A token spent
 before `admittedAt` existed still re-admits.
 Remove marks the record removed, then deletes the credential. Each sweep also
-deletes any credential whose member record is missing, removed or of another
+deletes any credential whose member record it reads as removed or of another
 member id, so a removal interrupted between the two never leaves a credential
-that verifies, even after the name rejoins; member ids are never reused.
+that verifies, even after the name rejoins; member ids are never reused. A
+record that cannot be read keeps its credential, so one failed read never
+revokes a live member.
 `src/domain/serve/`, `src/serve/federation/`.
 
 ### The member
