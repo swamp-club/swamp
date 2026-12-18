@@ -1824,7 +1824,7 @@ export const ShareListReplySchema = accepting<FederationShareListResponse>()(
       instanceId: text,
       share: text,
       digest: text,
-      receivedAt: text,
+      updatedAt: text,
       withdrawn: z.boolean(),
     })),
   }),

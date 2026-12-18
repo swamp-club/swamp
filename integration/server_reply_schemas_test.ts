@@ -1339,7 +1339,7 @@ const CASES: Record<string, Case> = {
         instanceId: "i",
         share: "s",
         digest: "d",
-        receivedAt: "r",
+        updatedAt: "r",
         withdrawn: false,
       }],
     },

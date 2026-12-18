@@ -492,7 +492,7 @@ const SHARE_SUMMARY = {
   instanceId: SHARE_INSTANCE,
   share: "@swamp/instance-sbom/sbom",
   digest: "ab".repeat(32),
-  receivedAt: "2026-12-18T12:00:00.000Z",
+  updatedAt: "2026-12-18T12:00:00.000Z",
   withdrawn: false,
   dataName: `share-x-${SHARE_INSTANCE}`,
 };
@@ -503,7 +503,7 @@ const SHARE_GET = {
     instanceId: SHARE_INSTANCE,
     share: SHARE_SUMMARY.share,
     digest: SHARE_SUMMARY.digest,
-    receivedAt: SHARE_SUMMARY.receivedAt,
+    receivedAt: SHARE_SUMMARY.updatedAt,
     withdrawn: true,
     document: { packages: ["a", "b"] },
   },

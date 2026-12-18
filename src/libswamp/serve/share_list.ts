@@ -64,7 +64,8 @@ export interface ShareSummary {
   readonly instanceId: string;
   readonly share: string;
   readonly digest: string;
-  readonly receivedAt: string;
+  /** when the hub last wrote this share: its arrival, or a withdrawal */
+  readonly updatedAt: string;
   readonly withdrawn: boolean;
   readonly dataName: string;
 }
@@ -101,7 +102,7 @@ function shareSummary(
     instanceId: share.instanceId,
     share: share.share,
     digest: share.digest,
-    receivedAt: share.receivedAt,
+    updatedAt: share.receivedAt,
     withdrawn: share.withdrawn,
     dataName: share.dataName,
   };

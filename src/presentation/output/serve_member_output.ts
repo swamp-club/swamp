@@ -346,13 +346,13 @@ export function renderShareList(data: ShareListData, mode: OutputMode): void {
   }
   writeOutput(
     table(
-      ["MEMBER", "INSTANCE", "SHARE", "DIGEST", "RECEIVED", "STATE"],
+      ["MEMBER", "INSTANCE", "SHARE", "DIGEST", "UPDATED", "STATE"],
       data.shares.map((share) => [
         shown(share.member),
         shown(share.instanceId.slice(0, SHORT_ID)),
         shown(share.share),
         shown(share.digest.slice(0, SHORT_DIGEST)),
-        shown(share.receivedAt),
+        shown(share.updatedAt),
         shareState(share.withdrawn),
       ]),
       (column, value) => column === 5 ? colorShareState(value) : value,
