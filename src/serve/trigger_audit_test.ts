@@ -638,7 +638,7 @@ Deno.test("auditLifecycleTriggerEvent: a signal is a behavior.lifecycle.trigger.
     assertEquals(events[0].outcome, "success");
     assertEquals(
       events[0].detail,
-      `trigger=t event=v3 workflow=deploy key=ready outcome=${outcome} depth=2`,
+      `trigger=t event=v3 workflow="deploy" key="ready" outcome=${outcome} depth=2`,
     );
   }
   const { events, emitter } = recorder();
@@ -650,7 +650,7 @@ Deno.test("auditLifecycleTriggerEvent: a signal is a behavior.lifecycle.trigger.
   assertEquals(events[0].outcome, "failure");
   assertEquals(
     events[0].detail,
-    'trigger=t event=v3 workflow=deploy key=ready scope="a outcome=accepted" outcome=refused depth=2 code=forbidden message="no grant"',
+    'trigger=t event=v3 workflow="deploy" key="ready" scope="a outcome=accepted" outcome=refused depth=2 code=forbidden message="no grant"',
   );
 });
 

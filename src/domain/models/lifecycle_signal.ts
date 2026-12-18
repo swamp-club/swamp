@@ -28,7 +28,7 @@ import type {
 } from "./lifecycle_requires.ts";
 
 /** the roots a signal's scope and payload may read; self has no data here */
-export const SIGNAL_ROOTS: ReadonlySet<string> = new Set(["self", "lifecycle"]);
+const SIGNAL_ROOTS: ReadonlySet<string> = new Set(["self", "lifecycle"]);
 
 export interface SignalInputs {
   /** the behavior's current definition */
@@ -123,8 +123,13 @@ export async function evaluateSignal(
   let payload: Record<string, unknown>;
   try {
     payload = await resolve(signal.payload ?? {}) as Record<string, unknown>;
-    // an integer past the safe range stays a bigint, which JSON cannot hold
-    JSON.stringify(payload);
+    // a bigint throws here; an infinity or NaN would be delivered as null
+    JSON.stringify(payload, (_key, value) => {
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        throw new Error("a number is not finite");
+      }
+      return value;
+    });
   } catch (error) {
     return failed("payload_failed", "payload", error);
   }

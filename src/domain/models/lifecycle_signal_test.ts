@@ -118,11 +118,15 @@ Deno.test("evaluateSignal: expression text is never sent: mixed, malformed, in a
   }
 });
 
-Deno.test("evaluateSignal: an integer JSON cannot hold fails the payload", async () => {
-  const outcome = await evaluate({
-    payload: { v: "${{ 1152921504606846976 }}" },
-  });
-  assertEquals(outcome.kind === "failed" && outcome.code, "payload_failed");
+Deno.test("evaluateSignal: a number JSON cannot hold fails the payload", async () => {
+  for (const cel of ["1152921504606846976", "1.0 / 0.0", "[0.0 / 0.0]"]) {
+    const outcome = await evaluate({ payload: { v: `\${{ ${cel} }}` } });
+    assertEquals(
+      outcome.kind === "failed" && outcome.code,
+      "payload_failed",
+      cel,
+    );
+  }
 });
 
 Deno.test("evaluateSignal: a scope that is not a non-empty string, or fails, is refused", async () => {

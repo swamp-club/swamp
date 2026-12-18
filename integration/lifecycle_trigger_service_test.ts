@@ -236,7 +236,7 @@ function triggers(
               type,
               createDefinitionId(firing.behavior.id),
             ),
-          globalArgumentsSchema: () => undefined,
+          behaviorType: () => modelRegistry.getOrLoad(type.normalized),
           sender: options.sender,
         });
       }
@@ -623,7 +623,6 @@ Deno.test("lifecycle trigger service: a signal trigger sends one signal per tran
     const payload = { item: "triggered", from: "draft" };
     assertEquals(sent.map((s) => s.payload), [payload, payload, payload]);
     const keys = sent.map((s) => s.idempotencyKey);
-    // v1 failed, v3 was sent, then v1 was retried
     assertEquals(keys.map((k) => k.split(":").at(-1)), ["v1", "v3", "v1"]);
     assertEquals(keys[0], keys[2]);
     assertEquals(

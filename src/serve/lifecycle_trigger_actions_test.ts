@@ -61,6 +61,7 @@ function deps(options: {
   definition?: Definition | null;
   noSender?: boolean;
   schema?: z.ZodTypeAny;
+  unloaded?: boolean;
 } = {}) {
   const sent: SignalSendRequest[] = [];
   const runs: string[] = [];
@@ -85,7 +86,10 @@ function deps(options: {
           })
           : options.definition,
       ),
-    globalArgumentsSchema: () => options.schema,
+    behaviorType: () =>
+      Promise.resolve(
+        options.unloaded ? undefined : { globalArguments: options.schema },
+      ),
     ...(options.noSender ? {} : { sender }),
   };
   return { deps: built, sent, runs };
@@ -173,13 +177,14 @@ Deno.test("fireTrigger: a refusal is final, but a cancelled or thrown send is tr
   assertEquals(sent, []);
 });
 
-Deno.test("fireTrigger: no sender, a deleted behavior and a failed expression are refusals that send nothing", async () => {
+Deno.test("fireTrigger: no sender, a deleted behavior, an unloaded type and a failed expression are refusals that send nothing", async () => {
   // a sensitive argument is withheld, in every shape a schema can give it
   const sensitive = z.object({ owner: z.string().meta({ sensitive: true }) });
   for (
     const [options, code] of [
       [{ noSender: true }, "unsupported"],
       [{ definition: null }, "behavior_missing"],
+      [{ unloaded: true }, "type_missing"],
       [{ schema: sensitive }, "payload_failed"],
       [{ schema: sensitive.transform((v) => [v.owner]) }, "payload_failed"],
       [{ schema: sensitive.transform((v) => v.owner) }, "payload_failed"],

@@ -6501,8 +6501,7 @@ export const serveCommand = new Command()
                 ModelType.create(behavior.type),
                 createDefinitionId(behavior.id),
               ),
-            globalArgumentsSchema: (type) =>
-              modelRegistry.get(type)?.globalArguments,
+            behaviorType: (type) => modelRegistry.getOrLoad(type),
             run: (firing, method, signal) =>
               fireAsRegisteredRun(
                 activeRunRegistry,

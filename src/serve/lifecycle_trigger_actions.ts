@@ -59,7 +59,10 @@ export interface TriggerActionDeps {
   ): Promise<TimerFireOutcome>;
   /** read as it fires, since the watched definition is only as new as the last rebuild */
   currentDefinition(behavior: TimerBehavior): Promise<Definition | null>;
-  globalArgumentsSchema(type: string): z.ZodTypeAny | undefined;
+  /** undefined when the type is not loaded, so its sensitive arguments are unknown */
+  behaviorType(
+    type: string,
+  ): Promise<{ globalArguments?: z.ZodTypeAny } | undefined>;
   /** absent, every signal is refused */
   sender?: SignalSender;
 }
@@ -111,6 +114,10 @@ async function sendSignal(
   if (definition === null) {
     return refused("behavior_missing", "The behavior no longer exists.");
   }
+  const type = await deps.behaviorType(behavior.type);
+  if (type === undefined) {
+    return refused("type_missing", "The behavior's type is not loaded.");
+  }
   const evaluated = await evaluateSignal(action, {
     self: {
       id: definition.id,
@@ -118,7 +125,7 @@ async function sendSignal(
       version: definition.version,
       tags: { ...definition.tags },
       globalArguments: withoutSensitiveArguments(
-        deps.globalArgumentsSchema(behavior.type),
+        type.globalArguments,
         definition.globalArguments,
       ),
     },

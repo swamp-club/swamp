@@ -652,7 +652,8 @@ rule. Only the action changes:
   the signal. The idempotency key would make a retry of it safe, so L4b decides
   whether to add one, with a limit. A send that throws, or that serve's stop
   cancels before delivery, releases its claim and is sent again under the same
-  key.
+  key. Nothing bounds or audits a send that throws every time, so L4b's limit
+  covers it too.
 
 ### Bounding a chain
 

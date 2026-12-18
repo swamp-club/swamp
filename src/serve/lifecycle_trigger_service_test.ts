@@ -960,7 +960,7 @@ function fakeSender(outcomes: Array<SignalSendOutcome | Error> = []) {
       run: () => Promise.resolve({ kind: "ran", runId: "r" }),
       currentDefinition: () =>
         Promise.resolve(Definition.create({ name: "change-1", type: B1.type })),
-      globalArgumentsSchema: () => undefined,
+      behaviorType: () => Promise.resolve({}),
       sender,
     });
   return { sent, fire };

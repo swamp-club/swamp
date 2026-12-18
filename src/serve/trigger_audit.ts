@@ -466,9 +466,9 @@ export function auditLifecycleTriggerEvent(
       detail: {
         trigger: event.trigger,
         event: event.event,
-        workflow: event.workflow,
-        key: event.key,
         // quoted: free text, and detail is space-separated
+        workflow: JSON.stringify(event.workflow),
+        key: JSON.stringify(event.key),
         scope: event.scope === undefined
           ? undefined
           : JSON.stringify(event.scope),
