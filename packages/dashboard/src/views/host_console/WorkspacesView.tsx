@@ -26,6 +26,7 @@ import {
   stateCounts,
 } from "../../client/host_console_workspaces.ts";
 import type { LogTail } from "../../client/host_console_log.ts";
+import type { HostRead } from "../../client/host_strip_read.ts";
 import type {
   ActionEvent,
   ActionStep,
@@ -38,6 +39,7 @@ import {
   ListStale,
   ListUnreadable,
 } from "./ConsoleNotices.tsx";
+import { HostStrip } from "./HostStrip.tsx";
 import { WorkspaceDetails } from "./WorkspaceDetails.tsx";
 import { WorkspaceTable } from "./WorkspaceTable.tsx";
 
@@ -48,6 +50,7 @@ export function WorkspacesView(
     selected,
     selectedCreator,
     authMode,
+    host,
     onSelect,
     copy,
     actionStep,
@@ -64,6 +67,8 @@ export function WorkspacesView(
     selected: string | null;
     selectedCreator: string | null;
     authMode: string | null;
+    /** the strip's last read of host.get */
+    host: HostRead;
     onSelect: (name: string | null) => void;
     copy: CopyFn;
     actionStep: ActionStep;
@@ -85,6 +90,7 @@ export function WorkspacesView(
   const counts = showsTable && list ? stateCounts(list) : [];
   return (
     <>
+      <HostStrip read={host} authMode={authMode} />
       <div className="page-header">
         <div className="host-console-heading">
           <h1>Workspaces</h1>

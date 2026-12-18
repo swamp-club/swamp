@@ -374,3 +374,63 @@
   gap: 8px;
   margin-top: 8px;
 }
+
+.host-console-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.host-console-strip-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.host-console-strip.tone-ok .host-console-strip-dot {
+  background: var(--success);
+}
+
+.host-console-strip.tone-busy .host-console-strip-dot {
+  background: var(--warning);
+}
+
+.host-console-strip.tone-bad .host-console-strip-dot {
+  background: var(--danger);
+}
+
+.host-console-strip-state {
+  font-weight: 600;
+}
+
+.host-console-strip-address {
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: calc(4px * var(--radius-scale));
+  background: var(--surface-inset);
+}
+
+.host-console-strip-detail {
+  color: var(--text-3);
+}
+
+.host-console-strip-auth {
+  margin-left: auto;
+  color: var(--text-3);
+}
+
+.host-console-strip-auth strong {
+  color: var(--text-1);
+}
