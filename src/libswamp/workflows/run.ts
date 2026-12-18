@@ -196,6 +196,7 @@ export type WorkflowRunEvent =
     waitId: string;
     deadline: string;
     key?: string;
+    scope?: string;
   }
   | {
     kind: "step_failed";
@@ -322,7 +323,7 @@ export type WorkflowRunEvent =
      * set when the run suspended on a step waiting for a signal; jobId and
      * stepId are then that step
      */
-    wait?: { id: string; deadline: string; key?: string };
+    wait?: { id: string; deadline: string; key?: string; scope?: string };
     /**
      * open signal waits held by nested runs, each at the innermost run that has
      * to act; a run on a server learns of them only here, as
@@ -341,12 +342,14 @@ export interface NestedSignalWaitData {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 export interface WaitKeyHolder {
   workflowId: string;
   workflowName: string;
   key: string;
+  scope?: string;
   runId: string;
   stepName: string;
   waitId: string;
@@ -909,6 +912,9 @@ export function toRunData(
               deadline: step.signalWait.deadline.toISOString(),
               ...(step.signalWait.key !== undefined
                 ? { key: step.signalWait.key }
+                : {}),
+              ...(step.signalWait.scope !== undefined
+                ? { scope: step.signalWait.scope }
                 : {}),
               ...(step.signalWait.receipt
                 ? { receipt: receiptForRunView(step.signalWait.receipt) }

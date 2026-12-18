@@ -28,6 +28,7 @@ import {
   encodePendingRecord,
   isReceivedForWait,
   pendingAddressFromKey,
+  pendingAddressOf,
   pendingOutcome,
   type PendingRecord,
   pendingRecordKey,
@@ -101,18 +102,25 @@ Deno.test("pending record: any record survives its stored form and is found only
   fc.assert(
     fc.property(recordArb, (record) => {
       const bytes = encodePendingRecord(record);
-      assertEquals(decodePendingRecord(bytes, record), {
+      assertEquals(decodePendingRecord(bytes, pendingAddressOf(record)), {
         kind: "found",
         record,
       });
-      assertEquals(pendingAddressFromKey(pendingRecordKey(record)), {
-        workflowId: record.workflowId,
-        key: record.key,
-        slot: record.slot,
-        number: record.number,
-      });
       assertEquals(
-        decodePendingRecord(bytes, { ...record, number: record.number + 1 }),
+        pendingAddressFromKey(pendingRecordKey(pendingAddressOf(record))),
+        {
+          scopeHash: undefined,
+          workflowId: record.workflowId,
+          key: record.key,
+          slot: record.slot,
+          number: record.number,
+        },
+      );
+      assertEquals(
+        decodePendingRecord(
+          bytes,
+          pendingAddressOf({ ...record, number: record.number + 1 }),
+        ),
         { kind: "unreadable" },
       );
     }),
@@ -335,7 +343,7 @@ async function storeOf(
   const own = signal(2, OWN_RECEIPT, s.payloadAllowed ? "known" : 7);
   if (s.head === "unreadable") {
     store.pendingRecords.set(
-      pendingRecordKey(own),
+      pendingRecordKey(pendingAddressOf(own)),
       new TextEncoder().encode("{"),
     );
   } else if (s.head !== "none") {

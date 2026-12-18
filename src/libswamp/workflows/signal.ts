@@ -48,6 +48,12 @@ import {
   type SignalWaitStore,
   type SignalWaitSupport,
 } from "../../domain/workflows/signal_wait_store.ts";
+import {
+  isWaitScope,
+  type ScopedWaitKey,
+  scopedWaitKey,
+  WAIT_SCOPE_FORM,
+} from "../../domain/workflows/wait_scope.ts";
 import { findWorkflowByIdOrName } from "../../domain/workflows/workflow_lookup.ts";
 import {
   declaredWaitKeyStep,
@@ -65,6 +71,7 @@ import {
   declaredEarlyWait,
   findSignalByIdempotencyKey,
   holdEarlySignal,
+  MAX_UNCLAIMED_PENDING_SCOPES,
   validateEarlyPayload,
 } from "../../domain/workflows/early_signal.ts";
 import {
@@ -86,6 +93,7 @@ import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 export interface WorkflowSignalData {
   waitId: string;
   key?: string;
+  scope?: string;
   workflowId: string;
   workflowName: string;
   runId: string;
@@ -137,6 +145,7 @@ export interface PendingSignalReceipt {
 export interface WorkflowSignalPendingData {
   pending: true;
   key: string;
+  scope?: string;
   workflowId: string;
   workflowName: string;
   signal: PendingSignalReceipt;
@@ -157,15 +166,17 @@ export type WorkflowSignalEvent =
   | { kind: "error"; error: SwampError };
 
 /**
- * how a signal names its wait: by the wait's id, or by a workflow and a key one
- * of its wait_for_signal steps declares; a key is resolved to the id of the
- * wait that holds it before anything is decided
+ * how a signal names its wait: by its id, or by a workflow, a key one of its
+ * steps declares and the scope that step sets, if any; a key is resolved to the
+ * id of the wait that holds it before anything is decided
  */
 export type WorkflowSignalAddress =
   | { waitId: string }
   | {
     workflow: string;
     key: string;
+    /** untrusted, and compared as the exact string a run's input holds */
+    scope?: string;
   };
 
 export type WorkflowSignalInput = WorkflowSignalAddress & {
@@ -250,6 +261,8 @@ export type SignalRefusalKind =
   | "invalid_payload"
   | "already_settled"
   | "already_pending"
+  | "scope_mismatch"
+  | "too_many_pending"
   | "closed"
   | "unreadable"
   | "unsupported";
@@ -261,6 +274,8 @@ const SIGNAL_REFUSAL_KINDS: ReadonlySet<string> = new Set<SignalRefusalKind>([
   "invalid_payload",
   "already_settled",
   "already_pending",
+  "scope_mismatch",
+  "too_many_pending",
   "closed",
   "unreadable",
   "unsupported",
@@ -639,6 +654,7 @@ async function resolveRegistration(
     !heldBy({
       workflowId: run.workflowId,
       key: step.signalWait ? step.signalWait.key : null,
+      scope: step.signalWait?.scope,
     }, heldUnder)
   ) return { error: unreadableRecord(typedId) };
   const place: WaitPlace = {
@@ -698,11 +714,11 @@ interface SignalTarget {
   waitId: string;
   typedId: string;
   /**
-   * the workflow and key a key address named; any record placing the wait must
+   * the workflow, key and scope a key address named; any record placing the wait must
    * name them: key records are plaintext in a store other writers can reach,
    * and an altered claim must neither carry a signal nor be answered from
    */
-  heldUnder?: { workflowId: string; key: string };
+  heldUnder?: { workflowId: string; key: string; scope?: string };
   /**
    * the receipt id of the pending signal this caller stored for the key; a wait
    * settled by that signal took this caller's signal, whoever created the
@@ -712,12 +728,13 @@ interface SignalTarget {
 }
 
 function heldBy(
-  placed: { workflowId: string; key?: string | null },
+  placed: { workflowId: string; key?: string | null; scope?: string },
   heldUnder: SignalTarget["heldUnder"],
 ): boolean {
   if (!heldUnder) return true;
   return placed.workflowId === heldUnder.workflowId &&
-    (placed.key === null || placed.key === heldUnder.key);
+    (placed.key === null ||
+      (placed.key === heldUnder.key && placed.scope === heldUnder.scope));
 }
 
 async function deliver(
@@ -875,6 +892,9 @@ async function deliver(
     data: {
       waitId: registration.waitId,
       ...(registration.key !== undefined ? { key: registration.key } : {}),
+      ...(registration.scope !== undefined
+        ? { scope: registration.scope }
+        : {}),
       workflowId: registration.workflowId,
       workflowName: registration.workflowName,
       runId: registration.runId,
@@ -889,10 +909,14 @@ async function deliver(
   };
 }
 
-function namedByKey(address: { workflow: string; key: string }): string {
-  return `key "${printable(address.key)}" of workflow "${
-    printable(address.workflow)
-  }"`;
+// telemetry strips what a user typed from a message unless it is under three
+// characters, so no message repeats the scope
+function namedByKey(
+  address: { workflow: string; key: string; scope?: string },
+): string {
+  return `${address.scope !== undefined ? "that scope of " : ""}key "${
+    printable(address.key)
+  }" of workflow "${printable(address.workflow)}"`;
 }
 
 /**
@@ -904,11 +928,12 @@ async function lastWaitUnder(
   deps: WorkflowSignalDeps,
   store: SignalWaitStore,
   input: WorkflowSignalInput,
-  workflowId: string,
-  key: string,
+  at: ScopedWaitKey,
 ): Promise<SignalLastWait | undefined> {
-  const settled = await findSettledKeyHolder(store, workflowId, key);
-  if (!settled || settled.outcome.workflowId !== workflowId) return undefined;
+  const settled = await findSettledKeyHolder(store, at);
+  if (!settled || settled.outcome.workflowId !== at.workflowId) {
+    return undefined;
+  }
   const { outcome } = settled;
   if (input.authorize) {
     const run = await runOf(deps, outcome);
@@ -951,6 +976,12 @@ function lastWaitSentence(last: SignalLastWait): string {
   }
 }
 
+type KeyedSignalInput = WorkflowSignalInput & {
+  workflow: string;
+  key: string;
+  scope?: string;
+};
+
 const LEAVES_WAIT_OPEN: ReadonlySet<SignalRefusalKind> = new Set<
   SignalRefusalKind
 >(["invalid_payload", "unreadable"]);
@@ -963,7 +994,7 @@ const LEAVES_WAIT_OPEN: ReadonlySet<SignalRefusalKind> = new Set<
 async function deliverByKey(
   deps: WorkflowSignalDeps,
   store: SignalWaitStore,
-  input: WorkflowSignalInput & { workflow: string; key: string },
+  input: KeyedSignalInput,
 ): Promise<
   | { error: SwampError }
   | { data: WorkflowSignalData }
@@ -973,16 +1004,25 @@ async function deliverByKey(
   const named = namedByKey(input);
   const typedId = `holding ${named}`;
   const workflow = await deps.findWorkflow(input.workflow);
-  if (!workflow || !declaredWaitKeyStep(workflow, input.key)) {
-    return { error: unknownWait(named) };
+  const declared = workflow && declaredWaitKeyStep(workflow, input.key);
+  if (!workflow || !declared) {
+    return { error: unknownWait(namedByKey({ ...input, scope: undefined })) };
   }
+  if ((declared.scope === undefined) !== (input.scope === undefined)) {
+    return { error: scopeMismatch(input, declared.scope) };
+  }
+  const at = scopedWaitKey({
+    workflowId: workflow.id,
+    key: input.key,
+    ...(input.scope !== undefined ? { scope: input.scope } : {}),
+  });
   // A retry of a signal that was received is answered with that signal,
   // before the key's holder is asked: the key may be free again, or held by
   // the next run's wait, and neither is to take the signal a second time.
   if (input.idempotencyKey !== undefined) {
     const earlier = await findSignalByIdempotencyKey(
       store,
-      { workflowId: workflow.id, key: input.key },
+      at,
       {
         idempotencyKey: input.idempotencyKey,
         submittedBy: senderOf(input),
@@ -1006,7 +1046,7 @@ async function deliverByKey(
       );
     }
   }
-  const holder = await findKeyHolder(store, workflow.id, input.key);
+  const holder = await findKeyHolder(store, at);
   if (holder.kind === "unreadable") {
     return { error: unreadableRecord(typedId) };
   }
@@ -1025,8 +1065,7 @@ async function deliverByKey(
       deps,
       store,
       input,
-      workflow.id,
-      input.key,
+      at,
     );
     return {
       error: refused(
@@ -1057,10 +1096,27 @@ async function deliverByKey(
     : outcome;
 }
 
+/**
+ * decided from the definition alone, before anything stored is read, so it says
+ * nothing about a run
+ */
+function scopeMismatch(
+  input: KeyedSignalInput,
+  declared: string | undefined,
+): SwampError {
+  const named = namedByKey({ ...input, scope: undefined });
+  return refused(
+    "scope_mismatch",
+    declared !== undefined
+      ? `The ${named} is waited for once per scope, so a signal for it must name the scope. Nothing was stored.`
+      : `The ${named} has no scope, so a signal for it must not name one. Nothing was stored.`,
+  );
+}
+
 async function deliverToHolder(
   deps: WorkflowSignalDeps,
   store: SignalWaitStore,
-  input: WorkflowSignalInput & { workflow: string; key: string },
+  input: KeyedSignalInput,
   workflow: Workflow,
   waitId: string,
   pendingReceiptId?: string,
@@ -1070,7 +1126,11 @@ async function deliverToHolder(
   const outcome = await deliver(deps, store, input, {
     waitId,
     typedId,
-    heldUnder: { workflowId: workflow.id, key: input.key },
+    heldUnder: {
+      workflowId: workflow.id,
+      key: input.key,
+      ...(input.scope !== undefined ? { scope: input.scope } : {}),
+    },
     ...(pendingReceiptId !== undefined ? { pendingReceiptId } : {}),
   });
   if (!("error" in outcome)) return outcome;
@@ -1103,7 +1163,7 @@ function receiptOfPending(pending: PendingSignal): PendingSignalReceipt {
 }
 
 function pendingAnswer(
-  input: { key: string },
+  input: { key: string; scope?: string },
   workflow: Workflow,
   record: PendingSignal,
 ): { pending: WorkflowSignalPendingData } {
@@ -1111,6 +1171,7 @@ function pendingAnswer(
     pending: {
       pending: true,
       key: input.key,
+      ...(input.scope !== undefined ? { scope: input.scope } : {}),
       workflowId: workflow.id,
       workflowName: workflow.name,
       signal: receiptOfPending(record),
@@ -1126,7 +1187,7 @@ function pendingAnswer(
  */
 async function landedAnswer(
   deps: WorkflowSignalDeps,
-  input: WorkflowSignalInput & { workflow: string; key: string },
+  input: KeyedSignalInput,
   workflow: Workflow,
   claim: WaitKeyClaim,
   receipt: SignalReceipt,
@@ -1160,6 +1221,7 @@ async function landedAnswer(
     data: {
       waitId: claim.waitId,
       key: input.key,
+      ...(input.scope !== undefined ? { scope: input.scope } : {}),
       ...place,
       signal: receiptForCaller(receipt),
       // a step that took the signal on opening its wait succeeded inside its
@@ -1181,7 +1243,7 @@ async function landedAnswer(
 async function arriveEarly(
   deps: WorkflowSignalDeps,
   store: SignalWaitStore,
-  input: WorkflowSignalInput & { workflow: string; key: string },
+  input: KeyedSignalInput,
   workflow: Workflow,
   early: DeclaredEarlyWait,
 ): Promise<
@@ -1207,6 +1269,7 @@ async function arriveEarly(
   const arrival = await holdEarlySignal(store, {
     workflowId: workflow.id,
     key: input.key,
+    ...(input.scope !== undefined ? { scope: input.scope } : {}),
     payload: validation.payload,
     submittedBy,
     acceptEarly: early.acceptEarly,
@@ -1237,8 +1300,7 @@ async function arriveEarly(
         deps,
         store,
         input,
-        workflow.id,
-        input.key,
+        scopedWaitKey(arrival.record),
       );
       return last ? { pending: { ...answer.pending, lastWait: last } } : answer;
     }
@@ -1263,6 +1325,13 @@ async function arriveEarly(
             receipt: receiptOfPending(arrival.record),
             heldUntil: heldUntil(arrival.record).toISOString(),
           },
+        ),
+      };
+    case "too_many_pending":
+      return {
+        error: refused(
+          "too_many_pending",
+          `The signal for ${named} was not held: the key already keeps early signals for ${MAX_UNCLAIMED_PENDING_SCOPES} scopes no run has waited for. Nothing was stored. Send it again once its wait is open.`,
         ),
       };
     case "unreadable":
@@ -1363,7 +1432,16 @@ export async function* workflowSignal(
         };
       } else if (!isWaitKey(input.key)) {
         // A string that is not in the form of a key is one no step declares.
-        yield { kind: "error", error: unknownWait(namedByKey(input)) };
+        yield {
+          kind: "error",
+          error: unknownWait(namedByKey({ ...input, scope: undefined })),
+        };
+        return;
+      } else if (input.scope !== undefined && !isWaitScope(input.scope)) {
+        yield {
+          kind: "error",
+          error: validationFailed(`A signal's scope is ${WAIT_SCOPE_FORM}.`),
+        };
         return;
       }
       if (
@@ -1394,7 +1472,14 @@ export async function* workflowSignal(
         ? await deliver(deps, store, input, target)
         : await deliverByKey(deps, store, byKey!);
       if ("error" in outcome) {
-        yield { kind: "error", error: outcome.error };
+        const { error } = outcome;
+        yield {
+          kind: "error",
+          error: byKey?.scope === undefined ? error : {
+            ...error,
+            details: { ...(error.details as object), scope: byKey.scope },
+          },
+        };
         return;
       }
       if ("pending" in outcome) {

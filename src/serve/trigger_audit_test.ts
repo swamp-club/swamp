@@ -613,6 +613,47 @@ Deno.test("auditLifecycleTriggerEvent: a firing is a behavior.lifecycle.trigger.
   });
 });
 
+Deno.test("auditLifecycleTriggerEvent: a signal is a behavior.lifecycle.trigger.signalled naming where it went and how it ended; only a refusal fails", () => {
+  const base = {
+    kind: "trigger_signalled",
+    behaviorName: "change-1",
+    trigger: "t",
+    event: "v3",
+    depth: 2,
+    workflow: "deploy",
+    key: "ready",
+  } as const;
+  for (const outcome of ["accepted", "held", "started", "duplicate"] as const) {
+    const { events, emitter } = recorder();
+    auditLifecycleTriggerEvent({ auditEmitter: emitter }, {
+      ...base,
+      result: { outcome },
+    });
+    assertEquals(events[0].action, "behavior.lifecycle.trigger.signalled");
+    assertEquals(events[0].initiatedBy, "service:lifecycle-trigger");
+    assertEquals([events[0].resourceKind, events[0].resourceName], [
+      "model",
+      "change-1",
+    ]);
+    assertEquals(events[0].outcome, "success");
+    assertEquals(
+      events[0].detail,
+      `trigger="t" event=v3 workflow="deploy" key="ready" outcome=${outcome} depth=2`,
+    );
+  }
+  const { events, emitter } = recorder();
+  auditLifecycleTriggerEvent({ auditEmitter: emitter }, {
+    ...base,
+    scope: "a outcome=accepted",
+    result: { outcome: "refused", code: "forbidden", message: "no grant" },
+  });
+  assertEquals(events[0].outcome, "failure");
+  assertEquals(
+    events[0].detail,
+    'trigger="t" event=v3 workflow="deploy" key="ready" scope="a outcome=accepted" outcome=refused depth=2 errorCode=forbidden message="no grant"',
+  );
+});
+
 Deno.test("auditLifecycleTriggerEvent: versions a look dropped past its cap are a failed behavior.lifecycle.trigger.versions_skipped naming the range", () => {
   const { events, emitter } = recorder();
   auditLifecycleTriggerEvent({ auditEmitter: emitter }, {

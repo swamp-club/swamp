@@ -4669,3 +4669,81 @@ Deno.test("validate: Input schema warns on a keyword that is not enforced", asyn
   ]);
   assertStringIncludes(results[1].error ?? "", "inputs.email.format");
 });
+
+function scopedWorkflow(
+  scope: string,
+  inputs?: InputsSchema,
+): Workflow {
+  return Workflow.create({
+    name: "change",
+    ...(inputs ? { inputs } : {}),
+    jobs: [Job.create({
+      name: "main",
+      steps: [Step.create({
+        name: "approval",
+        task: StepTask.waitForSignal(
+          60,
+          { type: "object" },
+          "approved",
+          undefined,
+          scope,
+        ),
+      })],
+    })],
+  });
+}
+
+const scopeResults = async (workflow: Workflow) =>
+  (await service.validate(workflow)).filter((r) =>
+    r.name.startsWith("Wait scope in")
+  );
+
+Deno.test("accepts a wait scope that names a string input every run has", async () => {
+  assertEquals(
+    await scopeResults(scopedWorkflow("change", {
+      required: ["change"],
+      properties: { change: { type: "string" } },
+    })),
+    [],
+  );
+  assertEquals(
+    await scopeResults(scopedWorkflow("change", {
+      properties: { change: { type: "string", default: "main" } },
+    })),
+    [],
+  );
+});
+
+Deno.test("fails a wait scope that names no declared input, or one that is not a string", async () => {
+  for (
+    const [workflow, reason] of [
+      [scopedWorkflow("change"), "not an input"],
+      [
+        scopedWorkflow("toString", {
+          properties: { change: { type: "string" } },
+        }),
+        "not an input",
+      ],
+      [
+        scopedWorkflow("change", {
+          required: ["change"],
+          properties: { change: { type: "integer" } },
+        }),
+        "type: string",
+      ],
+    ] as const
+  ) {
+    const results = await scopeResults(workflow);
+    assertEquals(results.length, 1);
+    assertEquals(results[0].passed, false);
+    assertEquals(results[0].error?.includes(reason), true, results[0].error);
+  }
+});
+
+Deno.test("warns about a wait scope whose input a run may leave out", async () => {
+  const results = await scopeResults(scopedWorkflow("change", {
+    properties: { change: { type: "string" } },
+  }));
+  assertEquals(results.length, 1);
+  assertEquals(results[0].warning, true);
+});

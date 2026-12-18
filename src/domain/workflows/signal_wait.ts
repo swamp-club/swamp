@@ -26,6 +26,7 @@ import {
 import { InputValidationService } from "../inputs/input_validation_service.ts";
 import { extractExpressions } from "../expressions/expression_parser.ts";
 import { quoteShellWord } from "../shell_word.ts";
+import { isWaitScope, WAIT_SCOPE_FORM } from "./wait_scope.ts";
 
 /**
  * a deadline further out than a date or its stored form can hold would leave
@@ -100,6 +101,8 @@ export const WAIT_UNREADABLE_STEP_ERROR = "wait_unreadable";
 
 export const WAIT_KEY_HELD_STEP_ERROR = "wait_key_held";
 
+export const WAIT_SCOPE_INVALID_STEP_ERROR = "wait_scope_invalid";
+
 export function openSignalWaitMessage(
   open: { jobName: string; stepName: string; wait: { id: string } },
 ): string {
@@ -107,10 +110,18 @@ export function openSignalWaitMessage(
     `Run "swamp workflow signal ${open.wait.id} --payload '<json>'" first.`;
 }
 
-export function signalByKeyCommand(workflowName: string, key: string): string {
+export function signalByKeyCommand(
+  workflowName: string,
+  key: string,
+  scope?: string,
+): string {
+  // one word with its flag, so a scope that starts with a dash still parses
+  const scoped = scope === undefined
+    ? ""
+    : ` ${quoteShellWord(`--scope=${scope}`)}`;
   return `swamp workflow signal --workflow ${
     quoteShellWord(workflowName)
-  } --key ${quoteShellWord(key)} --payload '<json>'`;
+  } --key ${quoteShellWord(key)}${scoped} --payload '<json>'`;
 }
 
 export const SIGNAL_CHAIN_ID_MAX_LENGTH = 256;
@@ -186,6 +197,7 @@ export const SignalWaitSchema = z.object({
   deadline: z.string().datetime(),
   receipt: SignalReceiptSchema.optional(),
   key: z.string().refine(isWaitKey).optional(),
+  scope: z.string().refine(isWaitScope).optional(),
   early: WaitEarlySchema.optional(),
 });
 
@@ -393,6 +405,7 @@ export class SignalWait {
     readonly receipt: SignalReceipt | undefined,
     readonly key: string | undefined,
     readonly early: WaitEarly | undefined = undefined,
+    readonly scope: string | undefined = undefined,
   ) {}
 
   static open(
@@ -401,9 +414,16 @@ export class SignalWait {
     now: Date,
     maxTimeoutSeconds: number = SIGNAL_WAIT_MAX_TIMEOUT_SECONDS,
     key?: string,
+    scope?: string,
   ): SignalWait {
     if (key !== undefined && !isWaitKey(key)) {
       throw new Error(`A wait key must be ${WAIT_KEY_FORM}, got ${key}.`);
+    }
+    if (scope !== undefined && key === undefined) {
+      throw new Error("Only a wait that holds a key has a scope.");
+    }
+    if (scope !== undefined && !isWaitScope(scope)) {
+      throw new Error(`A wait scope must be ${WAIT_SCOPE_FORM}.`);
     }
     const max = Math.min(maxTimeoutSeconds, SIGNAL_WAIT_MAX_TIMEOUT_SECONDS);
     if (!(timeoutSeconds > 0) || !(timeoutSeconds <= max)) {
@@ -417,6 +437,8 @@ export class SignalWait {
       new Date(now.getTime() + timeoutSeconds * 1000),
       undefined,
       key,
+      undefined,
+      scope,
     );
   }
 
@@ -429,6 +451,7 @@ export class SignalWait {
       validated.receipt,
       validated.key,
       validated.early,
+      validated.scope,
     );
   }
 
@@ -443,6 +466,7 @@ export class SignalWait {
       this.receipt,
       this.key,
       { ...early },
+      this.scope,
     );
   }
 
@@ -516,6 +540,7 @@ export class SignalWait {
       { ...receipt },
       this.key,
       this.early,
+      this.scope,
     );
   }
 
@@ -528,6 +553,7 @@ export class SignalWait {
     };
     if (this.receipt) data.receipt = { ...this.receipt };
     if (this.key !== undefined) data.key = this.key;
+    if (this.scope !== undefined) data.scope = this.scope;
     if (this.early !== undefined) data.early = { ...this.early };
     return data;
   }

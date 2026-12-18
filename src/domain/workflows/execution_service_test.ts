@@ -55,6 +55,7 @@ import {
 import type { WaitRegistration } from "./signal_wait_records.ts";
 import { WAIT_KEY_HELD_STEP_ERROR } from "./signal_wait.ts";
 import { type WaitKeyRecord, waitKeyRecordKey } from "./wait_key_claim.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
 import { RunSensitiveValues } from "../secrets/mod.ts";
 import { stepOutputSourcesOf } from "../expressions/step_output_sources.ts";
 import type { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
@@ -22663,6 +22664,7 @@ Deno.test("wait_for_signal: a key whose highest record cannot be read fails the 
     service.signalWaits = waits;
     waits.store.keyRecords.set(
       waitKeyRecordKey({
+        scopeHash: undefined,
         workflowId: workflow.id,
         key: "verdict",
         generation: 1,
@@ -22740,7 +22742,9 @@ Deno.test("wait_for_signal: a registration that fails after the key was claimed 
     for await (const _event of service().run(workflow.name)) { /* drain */ }
     const registrations = await store.listRegistrations();
     assertEquals(registrations.map((r) => r.key), ["verdict"]);
-    const highest = await store.highestKeyRecord(workflow.id, "verdict");
+    const highest = await store.highestKeyRecord(
+      scopedWaitKey({ workflowId: workflow.id, key: "verdict" }),
+    );
     assert(highest.kind === "found" && highest.record.kind === "claim");
     assertEquals(highest.record.generation, 2);
     assertEquals(highest.record.waitId, registrations[0].waitId);
@@ -22805,7 +22809,9 @@ Deno.test("wait_for_signal: a claim that was created and could not be read back 
     for await (const _event of service().run(workflow.name)) { /* drain */ }
     const registrations = await store.listRegistrations();
     assertEquals(registrations.length, 1);
-    const highest = await store.highestKeyRecord(workflow.id, "verdict");
+    const highest = await store.highestKeyRecord(
+      scopedWaitKey({ workflowId: workflow.id, key: "verdict" }),
+    );
     assert(highest.kind === "found" && highest.record.kind === "claim");
     assertEquals(
       [highest.record.generation, highest.record.waitId],

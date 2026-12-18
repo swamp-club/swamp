@@ -30,6 +30,7 @@ import {
   isReceivedForWait,
   PENDING_SIGNAL_MAX_BYTES,
   pendingAddressFromKey,
+  pendingAddressOf,
   pendingOutcome,
   pendingRecordKey,
   type PendingSignal,
@@ -88,26 +89,45 @@ function ref(overrides: Partial<EarlyWaitRef> = {}): EarlyWaitRef {
 
 Deno.test("pendingRecordKey: a record lives under its workflow, key, slot and number", () => {
   assertEquals(
-    pendingRecordKey(pending({ slot: 3, number: 2 })),
+    pendingRecordKey(pendingAddressOf(pending({ slot: 3, number: 2 }))),
     "wait-pending/wf-kitchen/kitchen-verdict/3/2",
   );
   assertEquals(
-    pendingSlotPrefix({ workflowId: WORKFLOW, key: KEY, slot: 3 }),
+    pendingSlotPrefix({
+      scopeHash: undefined,
+      workflowId: WORKFLOW,
+      key: KEY,
+      slot: 3,
+    }),
     "wait-pending/wf-kitchen/kitchen-verdict/3/",
   );
   assertEquals(pendingWorkflowPrefix(WORKFLOW), "wait-pending/wf-kitchen/");
   assertEquals(
     pendingAddressFromKey("wait-pending/wf-kitchen/kitchen-verdict/3/2"),
-    { workflowId: WORKFLOW, key: KEY, slot: 3, number: 2 },
+    {
+      scopeHash: undefined,
+      workflowId: WORKFLOW,
+      key: KEY,
+      slot: 3,
+      number: 2,
+    },
   );
 });
 
 Deno.test("pendingRecordKey: an address that could name another path is refused", () => {
-  assertThrows(() => pendingRecordKey(pending({ workflowId: "a/b" })));
-  assertThrows(() => pendingRecordKey(pending({ workflowId: ".." })));
-  assertThrows(() => pendingRecordKey(pending({ key: "../x" })));
-  assertThrows(() => pendingRecordKey(pending({ slot: 0 })));
-  assertThrows(() => pendingRecordKey(pending({ number: 1.5 })));
+  assertThrows(() =>
+    pendingRecordKey(pendingAddressOf(pending({ workflowId: "a/b" })))
+  );
+  assertThrows(() =>
+    pendingRecordKey(pendingAddressOf(pending({ workflowId: ".." })))
+  );
+  assertThrows(() =>
+    pendingRecordKey(pendingAddressOf(pending({ key: "../x" })))
+  );
+  assertThrows(() => pendingRecordKey(pendingAddressOf(pending({ slot: 0 }))));
+  assertThrows(() =>
+    pendingRecordKey(pendingAddressOf(pending({ number: 1.5 })))
+  );
   for (
     const storeKey of [
       "wait-keys/wf/k/1/1",
@@ -126,8 +146,13 @@ Deno.test("pendingRecordKey: an address that could name another path is refused"
 Deno.test("decodePendingRecord: a record is read back only under its own address", () => {
   const record = pending();
   const bytes = encodePendingRecord(record);
-  assertEquals(decodePendingRecord(bytes, record), { kind: "found", record });
-  assertEquals(decodePendingRecord(null, record), { kind: "absent" });
+  assertEquals(decodePendingRecord(bytes, pendingAddressOf(record)), {
+    kind: "found",
+    record,
+  });
+  assertEquals(decodePendingRecord(null, pendingAddressOf(record)), {
+    kind: "absent",
+  });
   for (
     const elsewhere of [
       { workflowId: "wf-other" },
@@ -137,7 +162,7 @@ Deno.test("decodePendingRecord: a record is read back only under its own address
     ]
   ) {
     assertEquals(
-      decodePendingRecord(bytes, { ...record, ...elsewhere }),
+      decodePendingRecord(bytes, pendingAddressOf({ ...record, ...elsewhere })),
       { kind: "unreadable" },
     );
   }
@@ -146,23 +171,28 @@ Deno.test("decodePendingRecord: a record is read back only under its own address
 Deno.test("decodePendingRecord: a damaged or oversized record is unreadable, never absent", () => {
   const record = pending();
   const text = (value: string) => new TextEncoder().encode(value);
-  assertEquals(decodePendingRecord(text("{"), record), { kind: "unreadable" });
+  assertEquals(decodePendingRecord(text("{"), pendingAddressOf(record)), {
+    kind: "unreadable",
+  });
   assertEquals(
     decodePendingRecord(
       text(JSON.stringify({ ...record, payload: 7 })),
-      record,
+      pendingAddressOf(record),
     ),
     { kind: "unreadable" },
   );
   assertEquals(
     decodePendingRecord(
       text(JSON.stringify({ ...record, acceptEarly: 3601 })),
-      record,
+      pendingAddressOf(record),
     ),
     { kind: "unreadable" },
   );
   assertEquals(
-    decodePendingRecord(new Uint8Array(PENDING_SIGNAL_MAX_BYTES + 1), record),
+    decodePendingRecord(
+      new Uint8Array(PENDING_SIGNAL_MAX_BYTES + 1),
+      pendingAddressOf(record),
+    ),
     { kind: "unreadable" },
   );
   // Parsing drops `__proto__`; a payload that does not survive is not taken.
@@ -170,7 +200,7 @@ Deno.test("decodePendingRecord: a damaged or oversized record is unreadable, nev
     '"payload":{',
     '"payload":{"__proto__":{"x":1},',
   );
-  assertEquals(decodePendingRecord(text(poisoned), record), {
+  assertEquals(decodePendingRecord(text(poisoned), pendingAddressOf(record)), {
     kind: "unreadable",
   });
 });
@@ -184,10 +214,13 @@ Deno.test("decodePendingRecord: a lapse holds no payload", () => {
     number: 2,
     recordedAt: "2026-01-02T00:00:00.000Z",
   };
-  assertEquals(decodePendingRecord(encodePendingRecord(lapse), lapse), {
-    kind: "found",
-    record: lapse,
-  });
+  assertEquals(
+    decodePendingRecord(encodePendingRecord(lapse), pendingAddressOf(lapse)),
+    {
+      kind: "found",
+      record: lapse,
+    },
+  );
 });
 
 Deno.test("heldUntil: a pending signal is held for its own age limit", () => {
@@ -329,7 +362,7 @@ Deno.test("applicablePendingOutcome: a signal that does not apply, a lapse or an
 
   const damaged = new InMemorySignalWaitStore();
   damaged.pendingRecords.set(
-    pendingRecordKey(pending()),
+    pendingRecordKey(pendingAddressOf(pending())),
     new TextEncoder().encode("{"),
   );
   assertEquals(await applicablePendingOutcome(damaged, ref()), undefined);
@@ -415,7 +448,7 @@ Deno.test("takePendingSignal: a lapse or an unreadable record at the head of the
 
   const damaged = new InMemorySignalWaitStore();
   damaged.pendingRecords.set(
-    pendingRecordKey(pending()),
+    pendingRecordKey(pendingAddressOf(pending())),
     new TextEncoder().encode("{"),
   );
   assertEquals(await takePendingSignal(damaged, ref()), { kind: "absent" });
@@ -462,7 +495,7 @@ Deno.test("takePendingSignal: a wait already settled keeps its outcome", async (
 Deno.test("pendingOutcome: the receipt keeps the idempotency key the signal was held under", () => {
   const record = pending({ idempotencyKey: "order-1" });
   assertEquals(
-    decodePendingRecord(encodePendingRecord(record), record),
+    decodePendingRecord(encodePendingRecord(record), pendingAddressOf(record)),
     { kind: "found", record },
   );
   assertEquals(
@@ -478,7 +511,7 @@ Deno.test("pendingOutcome: the receipt keeps the idempotency key the signal was 
       new TextEncoder().encode(
         JSON.stringify({ ...record, idempotencyKey: "has space" }),
       ),
-      record,
+      pendingAddressOf(record),
     ),
     { kind: "unreadable" },
   );
@@ -487,7 +520,7 @@ Deno.test("pendingOutcome: the receipt keeps the idempotency key the signal was 
 Deno.test("pendingOutcome: a signal held for an authorized caller is taken only by a wait whose run recorded that workflow name", () => {
   const record = pending({ authorizedFor: "kitchen" });
   assertEquals(
-    decodePendingRecord(encodePendingRecord(record), record),
+    decodePendingRecord(encodePendingRecord(record), pendingAddressOf(record)),
     { kind: "found", record },
   );
   assertEquals(
@@ -520,7 +553,7 @@ Deno.test("pendingOutcome: the chain a held signal carries goes onto the receipt
 Deno.test("pending records: a chain round-trips through the stored form", () => {
   const record = pending({ chain: { id: "behavior-1:v3", depth: 2 } });
   assertEquals(
-    decodePendingRecord(encodePendingRecord(record), record),
+    decodePendingRecord(encodePendingRecord(record), pendingAddressOf(record)),
     { kind: "found", record },
   );
 });
@@ -535,7 +568,7 @@ Deno.test("pending records: a stored chain out of these limits reads as none, so
     stored.chain = bad;
     const decoded = decodePendingRecord(
       new TextEncoder().encode(JSON.stringify(stored)),
-      pending(),
+      pendingAddressOf(pending()),
     );
     assert(decoded.kind === "found" && decoded.record.kind === "pending");
     const { chain, ...rest } = decoded.record;

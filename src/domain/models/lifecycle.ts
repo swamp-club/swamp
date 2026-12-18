@@ -31,6 +31,7 @@ import { parseDataDuration } from "../data/duration.ts";
 import { isValidCronExpression } from "../cron_expression.ts";
 import { matchSingleExpression } from "../expressions/expression_scanner.ts";
 import { parsesAsCel } from "../expressions/cel_grammar.ts";
+import { canonicalJson } from "../expressions/expression_references.ts";
 import { armedTimers } from "./lifecycle_timer_due.ts";
 import {
   type LifecycleRequires,
@@ -80,19 +81,36 @@ export interface LifecycleTimer {
   maxLate?: string;
 }
 
-/**
- * run `run` when `on` happens: a schedule slot, this behavior reaching `to`,
- * or a behavior of another type reaching `to`, whose `target` names the
- * definitions of this type it applies to
- */
-export interface LifecycleTrigger {
+/** TriggerSchema does not accept one yet */
+export interface LifecycleSignal {
+  /** a name or id in the same workspace */
+  workflow: string;
+  key: string;
+  /** one ${{ }} expression naming which item the signal is for */
+  scope?: string;
+  /** literals and ${{ }} expressions */
+  payload?: Readonly<Record<string, unknown>>;
+}
+
+interface LifecycleTriggerEvent {
   on:
     | { schedule: string }
     | { transition: { to: string; type?: string; target?: string } };
   /** limits the states it fires from; absent, the states `run` may run from */
   in?: readonly string[];
-  run: string;
 }
+
+/**
+ * run `run`, or send `signal`, when `on` happens: a schedule slot, this
+ * behavior reaching `to`, or a behavior of another type reaching `to`, whose
+ * `target` names the definitions of this type it applies to
+ */
+export type LifecycleTrigger =
+  & LifecycleTriggerEvent
+  & (
+    | { run: string; signal?: undefined }
+    | { signal: LifecycleSignal; run?: undefined }
+  );
 
 export interface LifecycleDefinition {
   states: readonly string[];
@@ -467,7 +485,8 @@ function timerIssues(
 
 /**
  * the states a trigger fires from: a same-type transition fires in its `to`;
- * otherwise the declared `in`, or every state `run` may run from
+ * otherwise the declared `in`, or every state `run` may run from, which for a
+ * signal is every state that is not final
  */
 export function triggerStates(
   lifecycle: LifecycleDefinition,
@@ -477,22 +496,28 @@ export function triggerStates(
     return [trigger.on.transition.to];
   }
   if (trigger.in !== undefined) return [...trigger.in];
+  const finals = new Set(lifecycle.final);
+  if (trigger.signal !== undefined) {
+    return lifecycle.states.filter((state) => !finals.has(state));
+  }
   const transition = transitionFor(lifecycle, trigger.run);
   if (transition === undefined) return [];
-  const finals = new Set(lifecycle.final);
   return lifecycle.states.filter((state) =>
     fromHolds(transition, state, finals)
   );
 }
 
 function describeTrigger(trigger: LifecycleTrigger): string {
+  const action = trigger.signal === undefined
+    ? `running "${trigger.run}"`
+    : `signalling "${trigger.signal.workflow}"`;
   if ("schedule" in trigger.on) {
-    return `Trigger on schedule "${trigger.on.schedule}" running "${trigger.run}"`;
+    return `Trigger on schedule "${trigger.on.schedule}" ${action}`;
   }
   const { type, to } = trigger.on.transition;
   return type === undefined
-    ? `Trigger on reaching "${to}" running "${trigger.run}"`
-    : `Trigger on ${type} reaching "${to}" running "${trigger.run}"`;
+    ? `Trigger on reaching "${to}" ${action}`
+    : `Trigger on ${type} reaching "${to}" ${action}`;
 }
 
 /** a target is one ${{ }} expression whose CEL parses; it is never evaluated */
@@ -523,7 +548,8 @@ function isOwnTypeTrigger(
     ownTypes.has(normalizedTypeName(trigger.on.transition.type));
 }
 
-// fields in a fixed order and in sorted, so two triggers that fire alike match
+// fields in a fixed order and in sorted, so two triggers that fire alike match;
+// claims are keyed by a hash of this, so a run trigger's key must never change
 export function triggerKey(trigger: LifecycleTrigger): string {
   const on = "schedule" in trigger.on
     ? [trigger.on.schedule, null, null, null]
@@ -536,7 +562,16 @@ export function triggerKey(trigger: LifecycleTrigger): string {
   const states = trigger.in === undefined
     ? null
     : [...new Set(trigger.in)].sort();
-  return JSON.stringify([...on, states, trigger.run]);
+  if (trigger.signal === undefined) {
+    return JSON.stringify([...on, states, trigger.run]);
+  }
+  const { workflow, key, scope, payload } = trigger.signal;
+  return canonicalJson([
+    ...on,
+    states,
+    null,
+    [workflow, key, scope ?? null, payload ?? null],
+  ]);
 }
 
 function triggerIssues(
@@ -549,6 +584,13 @@ function triggerIssues(
   const seen = new Set<string>();
   for (const trigger of lifecycle.triggers ?? []) {
     const label = describeTrigger(trigger);
+    if (trigger.signal !== undefined) {
+      issues.push({
+        code: "trigger_method_unknown",
+        message: `${label}: a trigger must name a method to run.`,
+      });
+      continue;
+    }
     const transition = transitionFor(lifecycle, trigger.run);
     if (transition === undefined) {
       issues.push({
@@ -682,7 +724,7 @@ function sameTypeTriggerCycle(
 ): string[] | undefined {
   const edges = new Map<string, Set<string>>();
   for (const trigger of lifecycle.triggers ?? []) {
-    if (!("transition" in trigger.on)) continue;
+    if (!("transition" in trigger.on) || trigger.run === undefined) continue;
     const { to, type } = trigger.on.transition;
     if (type !== undefined && !isOwnTypeTrigger(trigger, ownTypes)) continue;
     const reaches = transitionFor(lifecycle, trigger.run)?.to;
@@ -1609,11 +1651,13 @@ export function resolvedLifecycleGraph(
     ...(lifecycle.triggers === undefined || lifecycle.triggers.length === 0
       ? {}
       : {
-        triggers: lifecycle.triggers.map((trigger) => ({
-          on: trigger.on,
-          in: triggerStates(lifecycle, trigger),
-          run: trigger.run,
-        })),
+        triggers: lifecycle.triggers.flatMap((trigger) =>
+          trigger.run === undefined ? [] : [{
+            on: trigger.on,
+            in: triggerStates(lifecycle, trigger),
+            run: trigger.run,
+          }]
+        ),
       }),
   };
 }

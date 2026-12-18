@@ -327,6 +327,7 @@ Deno.test("sweepHeldSignals: lapses a pending signal no wait took, once its grac
   );
   assertEquals(await sweepHeldSignals(waitsCtx(store), later), 1);
   const head = await store.highestPendingRecord({
+    scopeHash: undefined,
     workflowId: "wf-kitchen",
     key: "kitchen-verdict",
     slot: 1,

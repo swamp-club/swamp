@@ -40,6 +40,7 @@ import {
   WAIT_KEY_RECORD_PREFIX,
   type WaitKeyAddress,
   waitKeyAddressFromKey,
+  waitKeyAddressOf,
   waitKeyPrefix,
   type WaitKeyRecord,
   waitKeyRecordKey,
@@ -52,6 +53,8 @@ import {
   PENDING_SIGNAL_PREFIX,
   type PendingAddress,
   pendingAddressFromKey,
+  pendingAddressOf,
+  pendingKeyPrefix,
   type PendingRecord,
   pendingRecordKey,
   type PendingSignalTakenListener,
@@ -59,6 +62,10 @@ import {
   pendingSlotPrefix,
   pendingWorkflowPrefix,
 } from "../../domain/workflows/pending_signal.ts";
+import {
+  type ScopedWaitKey,
+  scopedWaitKey,
+} from "../../domain/workflows/wait_scope.ts";
 
 export type AtomicControlPlaneStore =
   & ControlPlaneStore
@@ -150,29 +157,27 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
     await this.#store.delete(waitOutcomeKey(waitId));
   }
 
-  async highestKeyRecord(
-    workflowId: string,
-    key: string,
-  ): Promise<HighestKeyRecord> {
+  async highestKeyRecord(at: ScopedWaitKey): Promise<HighestKeyRecord> {
     // The highest generation is read from the key names, so one record is
     // fetched however many runs have claimed the key.
     let generation = 0;
     for (let attempt = 0; attempt < HIGHEST_KEY_RECORD_READS; attempt++) {
       generation = 0;
-      for (
-        const storeKey of await this.#store.list(
-          waitKeyPrefix(workflowId, key),
-        )
-      ) {
-        const at = waitKeyAddressFromKey(storeKey);
-        if (at !== undefined && at.generation > generation) {
-          generation = at.generation;
+      for (const storeKey of await this.#store.list(waitKeyPrefix(at))) {
+        const found = waitKeyAddressFromKey(storeKey);
+        // the prefix of an unscoped key also lists the key's scoped records
+        if (
+          found !== undefined && found.scopeHash === at.scopeHash &&
+          found.generation > generation
+        ) {
+          generation = found.generation;
         }
       }
       if (generation === 0) return { kind: "none" };
       const stored = await this.#findKeyRecord({
-        workflowId,
-        key,
+        workflowId: at.workflowId,
+        key: at.key,
+        scopeHash: at.scopeHash,
         generation,
       });
       if (stored.kind === "found") return stored;
@@ -190,12 +195,13 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
   async createKeyRecord(
     record: WaitKeyRecord,
   ): Promise<StoredWaitRecord<WaitKeyRecord>> {
+    const at = waitKeyAddressOf(record);
     await this.#store.putIfAbsent(
-      waitKeyRecordKey(record),
+      waitKeyRecordKey(at),
       encodeWaitKeyRecord(record),
     );
     // Read back, as `settle` does: the create's own answer is not trusted.
-    return await this.#findKeyRecord(record);
+    return await this.#findKeyRecord(at);
   }
 
   async findKeyRecord(
@@ -213,6 +219,16 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
       if (stored.kind === "found") found.push(stored.record);
     }
     return found;
+  }
+
+  async listKeyScopes(workflowId: string, key: string): Promise<Set<string>> {
+    const scopes = new Set<string>();
+    const prefix = waitKeyPrefix(scopedWaitKey({ workflowId, key }));
+    for (const storeKey of await this.#store.list(prefix)) {
+      const hash = waitKeyAddressFromKey(storeKey)?.scopeHash;
+      if (hash !== undefined) scopes.add(hash);
+    }
+    return scopes;
   }
 
   async removeKeyRecord(at: WaitKeyAddress): Promise<void> {
@@ -234,7 +250,10 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
       number = 0;
       for (const storeKey of await this.#store.list(pendingSlotPrefix(at))) {
         const found = pendingAddressFromKey(storeKey);
-        if (found !== undefined && found.number > number) {
+        if (
+          found !== undefined && found.scopeHash === at.scopeHash &&
+          found.number > number
+        ) {
           number = found.number;
         }
       }
@@ -250,12 +269,13 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
   async createPendingRecord(
     record: PendingRecord,
   ): Promise<StoredWaitRecord<PendingRecord>> {
+    const at = pendingAddressOf(record);
     await this.#store.putIfAbsent(
-      pendingRecordKey(record),
+      pendingRecordKey(at),
       encodePendingRecord(record),
     );
     // Read back, as `settle` does: the create's own answer is not trusted.
-    return await this.findPendingRecord(record);
+    return await this.findPendingRecord(at);
   }
 
   async findPendingRecord(
@@ -274,6 +294,19 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
       if (at !== undefined) found.push(at);
     }
     return found;
+  }
+
+  async listPendingScopes(
+    workflowId: string,
+    key: string,
+  ): Promise<Set<string>> {
+    const scopes = new Set<string>();
+    const prefix = pendingKeyPrefix(scopedWaitKey({ workflowId, key }));
+    for (const storeKey of await this.#store.list(prefix)) {
+      const hash = pendingAddressFromKey(storeKey)?.scopeHash;
+      if (hash !== undefined) scopes.add(hash);
+    }
+    return scopes;
   }
 
   async removePendingRecord(at: PendingAddress): Promise<void> {

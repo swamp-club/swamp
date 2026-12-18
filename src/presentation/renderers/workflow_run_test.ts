@@ -4608,3 +4608,66 @@ Deno.test("ConsoleWorkflowRunRenderer: only a local shell step's output keeps it
     assertEquals(out.includes("10%"), false);
   }
 });
+
+Deno.test("ConsoleWorkflowRunRenderer: a scoped wait's by-key command names the scope, and a refused key says which scope is held", async () => {
+  const lines = await renderLog([
+    RELEASE_STARTED,
+    { kind: "job_started", jobId: "release" },
+    {
+      kind: "suspended",
+      run: releaseRunView("succeeded"),
+      jobId: "release",
+      stepId: "review",
+      prompt: "",
+      wait: {
+        id: WAIT_ID,
+        deadline: WAIT_DEADLINE,
+        key: "approved",
+        scope: "CHG 1",
+      },
+    },
+  ], KEY_TARGET);
+  assertStringIncludes(
+    lines.find((line) => line.includes("--key")) ?? "",
+    `Or by key:  swamp workflow signal --workflow release --key approved '--scope=CHG 1' --payload '<json>'${KEY_TARGET}`,
+  );
+  const held = await renderLog([
+    RELEASE_STARTED,
+    { kind: "job_started", jobId: "release" },
+    keyHeldFailure({ ...HOLDER, scope: "CHG 1" } as typeof HOLDER),
+  ]);
+  assert(
+    held.some((line) =>
+      line.includes("key kitchen-verdict for scope CHG 1 is held by step")
+    ),
+    held.join("\n"),
+  );
+});
+
+Deno.test("JsonWorkflowRunRenderer: a scoped wait carries its scope in signalRequired", async () => {
+  const renderer = createWorkflowRunRenderer("json", {
+    workflowName: "release",
+  });
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(
+      toStream([RELEASE_STARTED, {
+        kind: "suspended",
+        run: releaseRunView("succeeded"),
+        jobId: "release",
+        stepId: "review",
+        prompt: "",
+        wait: {
+          id: WAIT_ID,
+          deadline: WAIT_DEADLINE,
+          key: "approved",
+          scope: "CHG-1",
+        },
+      }]),
+      renderer.handlers(),
+    );
+  });
+  assertEquals(
+    JSON.parse(lines.join("\n")).signalRequired.scope,
+    "CHG-1",
+  );
+});

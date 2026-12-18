@@ -903,3 +903,46 @@ Deno.test("StepTaskSchema: every refusal is one schema issue on one line (swamp-
     assertEquals(message.includes("\n"), false, message);
   }
 });
+
+Deno.test("StepTaskSchema: scope is the literal name of an input, on a keyed wait_for_signal only", () => {
+  const task = (extra: Record<string, unknown>) => ({
+    type: "wait_for_signal",
+    timeout: 60,
+    schema: { type: "object" },
+    ...extra,
+  });
+  assertEquals(
+    StepTaskSchema.safeParse(task({ key: "approved", scope: "change" }))
+      .success,
+    true,
+  );
+  for (const scope of ["", 7, "${{ inputs.change }}"]) {
+    assertEquals(
+      StepTaskSchema.safeParse(task({ key: "approved", scope })).success,
+      false,
+      String(scope),
+    );
+  }
+  assertThrows(
+    () => StepTaskSchema.parse(task({ scope: "change" })),
+    Error,
+    "must declare a key",
+  );
+});
+
+Deno.test("StepTask.waitForSignal: carries scope, and leaves the field off when none is given", () => {
+  const schema = { type: "object" as const };
+  const scoped = StepTask.waitForSignal(60, schema, "approved", 10, "change");
+  assertEquals(scoped.data, {
+    type: "wait_for_signal",
+    timeout: 60,
+    schema,
+    key: "approved",
+    scope: "change",
+    acceptEarly: 10,
+  });
+  assertEquals(StepTask.fromData(scoped.toData()).equals(scoped), true);
+  const bare = StepTask.waitForSignal(60, schema, "approved", 10);
+  assertEquals("scope" in bare.data, false);
+  assertEquals(scoped.equals(bare), false);
+});

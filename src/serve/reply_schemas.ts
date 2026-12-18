@@ -604,6 +604,7 @@ const step = z.object({
     id: text,
     deadline: text,
     key: text.optional(),
+    scope: text.optional(),
     receipt: z.object({ id: text, submittedBy: text, receivedAt: text })
       .nullish(),
   }).nullish(),
@@ -2610,6 +2611,7 @@ export const WorkflowSignalReplySchema = accepting<WorkflowSignalResponse>()(
       signal: workflowSignalReceipt,
       duplicate: flag,
       key: text.optional(),
+      scope: text.optional(),
       workflowId: text.optional(),
       workflowName: text.optional(),
       runId: text.optional(),
@@ -2626,6 +2628,7 @@ export const WorkflowSignalReplySchema = accepting<WorkflowSignalResponse>()(
       heldUntil: text,
       duplicate: flag,
       key: text.optional(),
+      scope: text.optional(),
       workflowName: text.optional(),
       lastWait: z.object({
         settledAs: text,
@@ -2718,6 +2721,7 @@ export const WorkflowWaitsReplySchema = dataOf(
       runId: text,
       stepName: text,
       key: text.optional(),
+      scope: text.optional(),
       deadline: text,
       expired: flag,
       nextCommand: text,
@@ -2732,6 +2736,7 @@ export const WorkflowWaitsReplySchema = dataOf(
     pending: z.array(z.object({
       workflowName: text,
       key: text,
+      scope: text.optional(),
       receiptId: text,
       receivedAt: text,
       heldUntil: text,

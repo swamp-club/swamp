@@ -81,6 +81,11 @@ export function SignalWaitsPanel(
                   {" "}· key <span className="mono">{row.key}</span>
                 </>
               )}
+              {row.scope && (
+                <>
+                  {" "}· scope <span className="mono">{row.scope}</span>
+                </>
+              )}
             </div>
             {row.deadline && (
               <div className="signal-row-detail">

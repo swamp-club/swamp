@@ -117,7 +117,7 @@ Deno.test("LifecycleDefinitionSchema: a valid graph survives a JSON round trip",
       const parsed = LifecycleDefinitionSchema.parse(
         JSON.parse(JSON.stringify(l)),
       );
-      assertEquals(parsed, l);
+      assertEquals<LifecycleDefinition>(parsed, l);
       assertEquals(validateLifecycle(parsed), []);
     }),
   );

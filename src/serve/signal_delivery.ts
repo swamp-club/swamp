@@ -101,6 +101,8 @@ export type SignalDeliveryAddress =
   | {
     readonly workflow: string;
     readonly key: string;
+    /** already in the form of one; each transport refuses any other */
+    readonly scope?: string;
   };
 
 export type SignalDeliveryRequest = SignalDeliveryAddress & {
@@ -140,6 +142,8 @@ export type SignalRefusalStatus =
   | "expired"
   | "already_settled"
   | "already_pending"
+  | "scope_mismatch"
+  | "too_many_pending"
   | "closed"
   | "unreadable"
   | "unsupported";
@@ -220,6 +224,10 @@ const GENERIC_REFUSAL: Record<SignalRefusalStatus, string> = {
   already_settled: "The wait is already settled.",
   already_pending:
     "A signal is already pending for that key, so this one was not stored.",
+  scope_mismatch:
+    "The signal does not match that key: either the key is waited for once per scope and the signal names none, or the key has no scope and the signal names one. Nothing was stored.",
+  too_many_pending:
+    "That key already holds signals for too many scopes, so this one was not stored.",
   closed: "The wait was closed before a signal arrived.",
   unreadable:
     "The wait's stored record cannot be read, so no signal can be delivered to it.",
@@ -552,9 +560,11 @@ async function deliverSignal(
     // workflow named with that id nor a copy that shares it is reached.
     ...(keyTarget ? { findWorkflow: () => Promise.resolve(keyWorkflow) } : {}),
   };
-  const address = "waitId" in request
-    ? { waitId: waitId! }
-    : { workflow: request.workflow, key: request.key };
+  const address = "waitId" in request ? { waitId: waitId! } : {
+    workflow: request.workflow,
+    key: request.key,
+    ...(request.scope !== undefined ? { scope: request.scope } : {}),
+  };
 
   let result: SignalDeliveryResult | undefined;
   let delivered: WorkflowSignalData | undefined;
@@ -706,6 +716,7 @@ async function deliverSignal(
         ...(readable
           ? {
             key: held.key,
+            ...(held.scope !== undefined ? { scope: held.scope } : {}),
             workflowId: held.workflowId,
             workflowName: held.workflowName,
           }
@@ -756,6 +767,7 @@ async function deliverSignal(
       ...(readable
         ? {
           ...(delivered.key !== undefined ? { key: delivered.key } : {}),
+          ...(delivered.scope !== undefined ? { scope: delivered.scope } : {}),
           workflowId: delivered.workflowId,
           workflowName: delivered.workflowName,
           runId: delivered.runId,
@@ -772,6 +784,14 @@ async function deliverSignal(
         : {}),
     },
   };
+}
+
+/**
+ * last and quoted: a scope is the sender's text and may hold spaces and equals
+ * signs, which must not read as another field
+ */
+function scopeDetail(scope: string | undefined): string {
+  return scope === undefined ? "" : ` scope=${JSON.stringify(scope)}`;
 }
 
 /**
@@ -810,7 +830,8 @@ function emitDelivered(
       `wait=${delivered.waitId} receipt=${delivered.signal.id} run=${delivered.runId}` +
       (delivered.key !== undefined ? ` key=${delivered.key}` : "") +
       (delivered.taken ? " taken=true" : "") +
-      (delivered.duplicate ? " duplicate=true" : ""),
+      (delivered.duplicate ? " duplicate=true" : "") +
+      scopeDetail(delivered.scope),
   }));
 }
 
@@ -847,7 +868,8 @@ function emitHeld(
     requestId,
     detail:
       `receipt=${held.signal.id} key=${held.key} heldUntil=${held.heldUntil}` +
-      (held.duplicate ? " duplicate=true" : ""),
+      (held.duplicate ? " duplicate=true" : "") +
+      scopeDetail(held.scope),
   }));
 }
 
@@ -863,7 +885,8 @@ export function auditTakenSignals(ctx: ConnectionContext): void {
     emitSystemAuditEvent(
       ctx,
       "workflow.signal.taken",
-      `receipt=${taken.receiptId} key=${taken.key} wait=${taken.waitId} run=${taken.runId} workflow=${taken.workflowId}`,
+      `receipt=${taken.receiptId} key=${taken.key} wait=${taken.waitId} run=${taken.runId} workflow=${taken.workflowId}` +
+        scopeDetail(taken.scope),
     );
 }
 

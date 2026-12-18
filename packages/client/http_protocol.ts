@@ -75,6 +75,11 @@ export type SignalActionPayload =
   | {
     workflow: string;
     key: string;
+    /**
+     * required for a key whose step sets one, refused for any other: a
+     * mismatch is a 400, so `signal()` throws it as a `SwampHttpError`
+     */
+    scope?: string;
     payload: unknown;
     idempotencyKey?: string;
   };
@@ -189,6 +194,7 @@ export interface SignalPendingData {
   heldUntil: string;
   duplicate?: true;
   key?: string;
+  scope?: string;
   workflowId?: string;
   workflowName?: string;
 }

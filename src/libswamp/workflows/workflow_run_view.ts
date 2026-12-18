@@ -120,6 +120,7 @@ export interface SignalWaitView {
   id: string;
   deadline: string;
   key?: string;
+  scope?: string;
   receipt?: {
     id: string;
     waitId: string;

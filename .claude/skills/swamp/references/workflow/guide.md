@@ -76,6 +76,7 @@ skill.
 | List signal waits  | `swamp workflow waits`                                                       |
 | Signal a wait      | `swamp workflow signal <wait_id> --payload '<json>'`                         |
 | Signal by key      | `swamp workflow signal --workflow <name> --key <key> --payload '<json>'`     |
+| Signal one item    | the same with `--scope <value>`, for a step that sets `scope`                |
 | Cancel a run       | `swamp workflow cancel <workflow> [--run <id>]`                              |
 | Cancel by run id   | `swamp workflow cancel --run <id>`                                           |
 | Cancel serve run   | `swamp workflow cancel --run <id> --server <url>`                            |

@@ -57,10 +57,12 @@ import {
 import { cancelAndSettle } from "../../domain/workflows/abort_settlement.ts";
 import {
   claimWaitKey,
+  waitKeyAddressOf,
   type WaitKeyClaim,
   waitKeyRecordKey,
   waitRefOfClaim,
 } from "../../domain/workflows/wait_key_claim.ts";
+import type { ScopedWaitKey } from "../../domain/workflows/wait_scope.ts";
 import {
   createWorkflowId,
   type WorkflowId,
@@ -1510,7 +1512,7 @@ Deno.test("workflowSignal: a claim whose wait is registered to another workflow 
     generation: 1,
   };
   waits.keyRecords.set(
-    waitKeyRecordKey(forged),
+    waitKeyRecordKey(waitKeyAddressOf(forged)),
     new TextEncoder().encode(JSON.stringify(forged)),
   );
 
@@ -1536,7 +1538,7 @@ Deno.test("workflowSignal: a claim altered to name another workflow's wait is an
       generation: 1,
     };
     waits.keyRecords.set(
-      waitKeyRecordKey(forged),
+      waitKeyRecordKey(waitKeyAddressOf(forged)),
       new TextEncoder().encode(JSON.stringify(forged)),
     );
   };
@@ -1601,7 +1603,7 @@ Deno.test("workflowSignal: a claim altered to name another workflow's wait is an
 Deno.test("workflowSignal: a key whose highest record cannot be read is refused as unreadable", async () => {
   const fixture = await keyedFixture();
   fixture.waits.keyRecords.set(
-    waitKeyRecordKey(fixture.claim),
+    waitKeyRecordKey(waitKeyAddressOf(fixture.claim)),
     new TextEncoder().encode("{not json"),
   );
   const refusal = refusalOf(
@@ -2096,6 +2098,7 @@ Deno.test("workflowSignal: a slot keeps one record however many early signals ag
   const addresses = await waits.listPendingAddresses();
   assertEquals(addresses.map((at) => at.number), [20]);
   const head = await waits.highestPendingRecord({
+    scopeHash: undefined,
     workflowId: workflow.id,
     key: KEY,
     slot: 1,
@@ -2337,7 +2340,7 @@ Deno.test("workflowSignal: a copy that reads the key as free because its other c
         const value = Reflect.get(target, property, receiver);
         return typeof value === "function" ? value.bind(target) : value;
       }
-      return async (workflowId: string, key: string) => {
+      return async (at: ScopedWaitKey) => {
         if (++reads === 2) {
           delivered = await sendByKey(
             fixture,
@@ -2347,7 +2350,7 @@ Deno.test("workflowSignal: a copy that reads the key as free because its other c
             "order-1",
           );
         }
-        return await target.highestKeyRecord(workflowId, key);
+        return await target.highestKeyRecord(at);
       };
     },
   });

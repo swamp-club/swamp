@@ -399,6 +399,12 @@ Deno.test("workflow_signal: takes a wait id, or a workflow and key, never both o
       { waitId: "w", workflow: "deploy", key: "k", payload: 1 },
       { workflow: "deploy", payload: 1 },
       { waitId: "0b6a0f4e-7f53-4c4b-9a43-0c7a4f6d2b11", key: "k", payload: 1 },
+      {
+        waitId: "0b6a0f4e-7f53-4c4b-9a43-0c7a4f6d2b11",
+        scope: "s",
+        payload: 1,
+      },
+      { scope: "s", payload: 1 },
     ]
   ) {
     const result = await tool("workflow_signal").run(args, CALLER, deps);
@@ -415,6 +421,29 @@ Deno.test("workflow_signal: takes a wait id, or a workflow and key, never both o
     key: "k",
     payload: { ok: true },
   });
+  await tool("workflow_signal").run(
+    { workflow: "deploy", key: "k", scope: "CHG-1", payload: 1 },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent[1].payload, {
+    workflow: "deploy",
+    key: "k",
+    scope: "CHG-1",
+    payload: 1,
+  });
+});
+
+Deno.test("workflow_signal: a scope out of form is refused by the tool's schema", () => {
+  const { inputSchema } = tool("workflow_signal");
+  const args = { workflow: "deploy", key: "k", payload: 1 };
+  assertEquals(
+    inputSchema.safeParse({ ...args, scope: "CHG-1" }).success,
+    true,
+  );
+  for (const scope of ["", "a\nb", "x".repeat(257), 7]) {
+    assertEquals(inputSchema.safeParse({ ...args, scope }).success, false);
+  }
 });
 
 Deno.test("workflow_cancel: a missing or refused run reads as hidden, any other refusal as not cancellable", async () => {

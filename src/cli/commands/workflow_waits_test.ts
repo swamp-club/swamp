@@ -481,3 +481,24 @@ Deno.test("listLocalWaits: --pending lists a signal sent through the local CLI u
   const unasked = await listLocalWaits(createLibSwampContext(), deps);
   assertEquals("pending" in unasked, false);
 });
+
+Deno.test("renderWaits: a scope is shown beside the key of a wait and of a pending signal, in log and JSON modes", () => {
+  const data = {
+    ...listed([wait({ key: "approved", scope: "CHG-1" }), wait()]),
+    pending: [{ ...PENDING, scope: "CHG-2" }, PENDING],
+  };
+  const { info, logger } = recordingLogger();
+  captureStdout(() =>
+    renderWaits(hintTestContext({ logger }), data, "", { pendingAsked: true })
+  );
+  assertEquals(info.filter((line) => line.includes("Scope:")), [
+    "  Scope:    CHG-1",
+    "  Scope:      CHG-2",
+  ]);
+  const json = captureStdout(() =>
+    renderWaits(hintTestContext({ outputMode: "json" }), data)
+  );
+  const printed = JSON.parse(json[0]) as WorkflowWaitsData;
+  assertEquals(printed.waits.map((w) => w.scope), ["CHG-1", undefined]);
+  assertEquals(printed.pending?.map((p) => p.scope), ["CHG-2", undefined]);
+});

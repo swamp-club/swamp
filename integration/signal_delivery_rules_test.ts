@@ -94,3 +94,13 @@ Deno.test("every signal transport goes through deliverAnswerAndContinue", async 
       "the same answer hook contract as the HTTP route and the WebSocket.",
   );
 });
+
+Deno.test("no production code builds a signal sender, so a lifecycle trigger sends nothing", async () => {
+  assertPinnedSet(
+    await filesMentioning(/\bcreateSignalSender\s*\(/),
+    ["src/serve/signal_sender.ts"],
+    "signal senders",
+    "Wire the sender in src/cli/commands/serve.ts only together with the " +
+      "load checks for a signal trigger, and list serve.ts here then.",
+  );
+});

@@ -420,3 +420,90 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "serve key redaction: the scope of a nested wait, of a held key and of a pending signal goes only to a reader of the child's workflow",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const scope = `CHG ${crypto.randomUUID()}`;
+      const child = Workflow.create({
+        name: unique("child"),
+        inputs: {
+          type: "object",
+          properties: { change: { type: "string", default: scope } },
+        },
+        jobs: [
+          Job.create({
+            name: "release",
+            steps: [
+              Step.create({
+                name: "review",
+                task: StepTask.waitForSignal(3600, SCHEMA, KEY, 600, "change"),
+              }),
+            ],
+          }),
+        ],
+      });
+      const parent = calling(child);
+      await repo.repoContext.workflowRepo.save(child);
+      await repo.repoContext.workflowRepo.save(parent);
+      const reader = readerOf(repo, parent, child);
+      const parentOnly = readerOf(repo, parent);
+
+      const suspended = suspendedOf(await runAs(reader, parent));
+      const [wait] = suspended.nestedSignalWaits as Array<
+        Record<string, unknown>
+      >;
+      assertEquals(wait.scope, scope);
+      assertEquals(
+        JSON.stringify(await asSeenBy(parentOnly, suspended)).includes(scope),
+        false,
+      );
+
+      const refused = keyRefusalOf(await runAs(reader, parent));
+      assertEquals(
+        (refused.waitKeyHolder as Record<string, unknown>).scope,
+        scope,
+      );
+      const frames = await runAs(parentOnly, parent);
+      assertEquals(keyRefusalOf(frames).error, "wait_key_held");
+      assertEquals(JSON.stringify(frames).includes(scope), false);
+
+      const other = `CHG ${crypto.randomUUID()}`;
+      const held = await sendRequest(
+        ctxWith(repo, [workflowGrant(["signal"], child.name)]),
+        {
+          type: "workflow.signal",
+          id: `signal-${crypto.randomUUID()}`,
+          payload: {
+            workflow: child.name,
+            key: KEY,
+            scope: other,
+            payload: { verdict: "ship" },
+            acceptsPending: true,
+            acceptsReceipt: true,
+          },
+        },
+      );
+      assertEquals(errorFrame(held), undefined, JSON.stringify(held));
+      const listing = (ctx: ConnectionContext) =>
+        sendRequest(ctx, {
+          type: "workflow.waits",
+          id: `waits-${crypto.randomUUID()}`,
+          payload: { includePending: true },
+        }).then((f) => JSON.stringify(f));
+      const shown = await listing(reader);
+      assertEquals([shown.includes(scope), shown.includes(other)], [
+        true,
+        true,
+      ]);
+      const hidden = await listing(parentOnly);
+      assertEquals([hidden.includes(scope), hidden.includes(other)], [
+        false,
+        false,
+      ]);
+    });
+  },
+});

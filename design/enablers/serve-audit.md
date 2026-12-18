@@ -490,6 +490,12 @@ workflow as the resource:
   `trigger_chain_too_deep`, `trigger_chain_repeated` and the `target_*`
   reasons, where a firing was
   lost.
+- `behavior.lifecycle.trigger.signalled`: a trigger sent a workflow signal
+  instead of running a method, with the behavior as the resource. Detail carries
+  `trigger`, `event`, `workflow`, `key`, `scope`, `outcome` (`accepted`, `held`,
+  `started`, `duplicate` or `refused`) and `depth`, and for a refusal its
+  `errorCode` and `message`. The payload is never recorded. Outcome `failure`
+  only for `refused`. No lifecycle can declare such a trigger yet.
 - `behavior.lifecycle.trigger.versions_skipped`: a look found more new
   versions of a behavior's lifecycle record than it offers (the newest 50), so
   the older ones were never offered to its triggers. Outcome `failure`; detail

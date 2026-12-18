@@ -1144,6 +1144,10 @@ export class DefaultWorkflowValidationService
             ),
           );
         }
+        if (taskData.scope !== undefined) {
+          const refusal = this.waitScopeIssue(workflow, taskData.scope, place);
+          if (refusal) results.push(refusal);
+        }
       }
     }
     for (const [key, places] of declaredBy) {
@@ -1158,6 +1162,42 @@ export class DefaultWorkflowValidationService
       );
     }
     return results;
+  }
+
+  private waitScopeIssue(
+    workflow: Workflow,
+    scope: string,
+    place: string,
+  ): WorkflowValidationResult | undefined {
+    const name = `Wait scope in ${place}`;
+    const properties = workflow.inputs?.properties ?? {};
+    const input = Object.hasOwn(properties, scope)
+      ? properties[scope]
+      : undefined;
+    if (input === undefined) {
+      return WorkflowValidationResult.fail(
+        name,
+        `scope names '${scope}', which is not an input the workflow declares`,
+      );
+    }
+    if (input.type !== "string") {
+      return WorkflowValidationResult.fail(
+        name,
+        `scope names input '${scope}', which must declare type: string: a ` +
+          `signal names its scope as text`,
+      );
+    }
+    if (
+      input.default === undefined &&
+      !workflow.inputs?.required?.includes(scope)
+    ) {
+      return WorkflowValidationResult.warning(
+        name,
+        `scope names input '${scope}', which is neither required nor given a ` +
+          `default: a run started without it fails at this step`,
+      );
+    }
+    return undefined;
   }
 
   private validateInputSchema(workflow: Workflow): WorkflowValidationResult[] {

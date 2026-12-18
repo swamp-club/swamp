@@ -1202,7 +1202,9 @@ transports to that. What it does, in order:
   normalized form. The CLI shows these as the local command does: without the
   server's code, and with the local code (`validation_failed`, `not_found`).
 - A delivery emits the audit event `workflow.signal.delivered` with the wait
-  ID, the receipt ID and the run ID. The payload is never logged or audited.
+  ID, the receipt ID and the run ID. The payload is never logged or audited. For a signal by key and scope each
+  of the events below ends its detail with `scope=` and the scope as a JSON
+  string, since a scope may hold spaces and equals signs.
 
 | Outcome | WebSocket error | HTTP status |
 | --- | --- | --- |
@@ -1214,6 +1216,8 @@ transports to that. What it does, in order:
 | unknown wait, unknown workflow or undeclared key, or not allowed | `not_found` | 404 |
 | by key: an earlier signal is pending for the key (the earlier receipt and `pending.heldUntil` for a caller who may read the workflow) | `workflow_signal_refused`, `refusal: already_pending` | 409 |
 | by key: the key is declared and no open wait holds it (`lastWait` says how its last wait was settled) | `workflow_signal_refused`, `refusal: no_open_wait` | 409 |
+| by key: the step sets `scope` and the request names none, or the reverse | `workflow_signal_refused`, `refusal: scope_mismatch` | 400 |
+| by key and scope: too many scopes no wait has claimed hold a signal for the key | `workflow_signal_refused`, `refusal: too_many_pending` | 409 |
 | payload refused (errors listed) | `workflow_signal_refused`, `refusal: invalid_payload` | 422 |
 | already settled | `workflow_signal_refused`, `refusal: already_settled` | 409 |
 | expired, or closed before a signal | `workflow_signal_refused`, `refusal: expired` / `closed` | 410 |
@@ -1240,6 +1244,15 @@ address, and a `waitId` that is not a UUID is malformed whatever is beside it.
 Over HTTP the path says which form a request is: `/api/v1/signal/{waitId}`
 ignores a `workflow` or `key` in the body, and `/api/v1/signal`, which has no
 earlier contract to keep, answers 400 to a body that carries a `waitId`.
+
+A key whose step sets `scope` is named together with one: `scope` beside `key`
+in both bodies, in the `workflow.signal` HTTP action and in the MCP tool
+`workflow_signal` ("Scopes" in [workflows](workflows.md)). A scope out of form
+is a malformed request, 400, refused before any lookup and without repeating it.
+A server that reads the field advertises the `signal-scope` capability; an older
+one ignores the field and could signal another item's run, so
+`workflow signal --scope --server` checks for it on the leader first. A grant of
+`signal` on a workflow covers every scope of its keys.
 
 What differs by key, in order:
 
@@ -1413,7 +1426,7 @@ it answers 503, and when `workflow.signal` is named in `--restricted-commands`
 it answers 403 to a caller who is not an admin. Both are decided before the
 wait is looked up, so they say nothing about a wait. The HTTP route also
 answers 401 (no token, or one that does not authenticate),
-429 (rate limited), 400 (the body is not a JSON object with a `payload` field, or, by key, does not name a workflow and a key within their bounds or also carries a `waitId`)
+429 (rate limited), 400 (the body is not a JSON object with a `payload` field, or, by key, does not name a workflow and a key within their bounds, carries a malformed `scope` or also carries a `waitId`)
 and 413 (the body is over `MAX_SIGNAL_BODY_BYTES`, six times the payload limit
 plus 1 KiB). That cap only bounds the read: a client may escape non-ASCII
 characters or indent its JSON, so a body is allowed to be several times its
@@ -1901,6 +1914,7 @@ as its instance id. The coordination records:
 | `wait-outcomes/<waitId>`                    | `putIfAbsent` by whichever of a signal, a timeout or a cancel settles the wait first | The resume that applies it; removed with the run record |
 | `wait-keys/<workflowId>/<key>/<generation>` | `putIfAbsent` by a `wait_for_signal` step that declares a `key`, before it registers its wait; a release by whoever removes the highest claim | The next step that claims the key; removed with the run record, or with the workflow |
 | `wait-pending/<workflowId>/<key>/<slot>/<number>` | `putIfAbsent` by a signal by key that finds no open wait on a step with `acceptEarly`; a lapse by the sweep over one no wait took | The step that claims the slot, and whoever settles its wait; removed with the claim, or with the workflow |
+| `wait-keys/<workflowId>/<key>/s-<hash>/<generation>`, `wait-pending/<workflowId>/<key>/s-<hash>/<slot>/<number>` | The two rows above, for a step that sets `scope`: one set of records per scope | As above; a lapse of a scope no wait claimed goes a day after it was written |
 | `token-secrets/*`                           | `ControlPlaneVaultProvider`; `encryption-key` is the co-located key, or a marker with `token-secrets` set | Token auth on every instance                                               |
 
 **Boot.** Before accepting traffic an instance
