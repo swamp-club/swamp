@@ -183,7 +183,12 @@ export type JoinOutcome =
   | { readonly kind: "name-taken"; readonly memberName: string };
 
 export type CheckInOutcome =
-  | { readonly kind: "checked-in"; readonly changed: boolean }
+  | {
+    readonly kind: "checked-in";
+    readonly changed: boolean;
+    /** the shares the hub accepts whose stored digest differs or is missing */
+    readonly wantShares: readonly string[];
+  }
   | { readonly kind: "unauthorized" }
   | { readonly kind: "instance-limit" };
 
@@ -546,10 +551,12 @@ export class FederationHub {
     return credential;
   }
 
+  /** shares, when given, is the instance's whole list: a stored share left out of it is withdrawn */
   async checkIn(
     credential: MemberCredential,
     instanceId: InstanceId,
     fingerprint: Fingerprint,
+    shares?: ReadonlyMap<string, ShareDigest>,
   ): Promise<CheckInOutcome> {
     const stored = await this.#readCredential(credential.memberId);
     if (stored === null || !credential.verify(stored.hash)) {
@@ -578,8 +585,51 @@ export class FederationHub {
           inputs: { record: result.member.toJSON() },
         });
       }
-      return { kind: "checked-in", changed: result.changed };
+      const wantShares = shares === undefined
+        ? []
+        : await this.#reconcileShares(result.member, instanceId, shares);
+      return { kind: "checked-in", changed: result.changed, wantShares };
     });
+  }
+
+  // a share failure never fails the check-in: the member asks again on its next one
+  async #reconcileShares(
+    member: ServeMember,
+    instanceId: InstanceId,
+    sent: ReadonlyMap<string, ShareDigest>,
+  ): Promise<string[]> {
+    const shares = this.#shares;
+    if (shares === undefined) return [];
+    try {
+      const accepted = await shares.accepted();
+      const stored = (await shares.records.list(member.name)).filter((s) =>
+        s.memberId === member.memberId && s.instanceId === instanceId.value
+      );
+      const want: string[] = [];
+      for (const [name, digest] of sent) {
+        if (!accepted.has(name)) continue;
+        const held = stored.find((s) => s.share === name);
+        if (
+          held === undefined || held.digest !== digest.value || held.withdrawn
+        ) {
+          want.push(name);
+        }
+      }
+      for (const held of stored) {
+        if (held.withdrawn || sent.has(held.share)) continue;
+        await shares.records.run(member.name, {
+          method: "withdraw",
+          inputs: { instanceId: instanceId.value, share: held.share },
+        });
+      }
+      return want.sort();
+    } catch (error) {
+      logger.warn("Shares of member {name} not reconciled: {error}", {
+        name: member.name,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
   }
 
   /** false unless the hub was built with SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1 */

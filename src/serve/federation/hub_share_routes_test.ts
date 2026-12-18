@@ -427,3 +427,83 @@ Deno.test("routeFederationRequest: a follower forwards an upload under the share
   await unknown?.body?.cancel();
   assertEquals(calls.length, 1);
 });
+
+function shareCheckIn(credential: string, instanceId: string, shares: unknown) {
+  return post(
+    FEDERATION_CHECK_IN_PATH,
+    JSON.stringify({
+      protocolVersion: 1,
+      fingerprint: sampleFingerprintProps(),
+      instanceId,
+      shares,
+    }),
+    { authorization: `Bearer ${credential}` },
+  );
+}
+
+Deno.test("check-in: the reply wants an accepted share the hub lacks, and only then", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const bytes = encoder.encode('{"components":[]}');
+  const digest = (await ShareDigest.of(bytes)).value;
+  const first = await call(
+    t,
+    shareCheckIn(credential, instanceId, { [TEST_SHARE]: digest }),
+    ip,
+  );
+  assertEquals((await first.json()).wantShares, [TEST_SHARE]);
+  const stored = await call(t, await upload({ credential, instanceId }), ip);
+  assertEquals(stored.status, 200);
+  await stored.body?.cancel();
+  const second = await call(
+    t,
+    shareCheckIn(credential, instanceId, { [TEST_SHARE]: digest }),
+    ip,
+  );
+  assertEquals("wantShares" in await second.json(), false);
+});
+
+Deno.test("check-in: a malformed shares map is an invalid request that echoes no entry", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const tooMany = Object.fromEntries(
+    Array.from({ length: 33 }, (_, i) => [`@swamp/x/s${i}`, "a".repeat(64)]),
+  );
+  for (
+    const shares of [
+      ["x"],
+      "x",
+      { "SECRET-name": "a".repeat(64) },
+      { [TEST_SHARE]: "SECRET-digest" },
+      tooMany,
+    ]
+  ) {
+    const response = await call(
+      t,
+      shareCheckIn(credential, instanceId, shares),
+      ip,
+    );
+    assertEquals(response.status, 400);
+    const body = await response.json();
+    assertEquals(body.error, "invalid_request");
+    assertEquals(JSON.stringify(body).includes("SECRET"), false);
+  }
+});
+
+Deno.test("check-in: a hub built without shares ignores the shares key and never wants one", async () => {
+  resetRateLimitState();
+  const t = createTestHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const response = await call(
+    t,
+    shareCheckIn(credential, instanceId, { "not a share": 1 }),
+    ip,
+  );
+  assertEquals(response.status, 200);
+  assertEquals("wantShares" in await response.json(), false);
+});

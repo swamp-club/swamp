@@ -33,7 +33,11 @@ import {
   MemberCredentialError,
 } from "../../domain/serve/member_credential.ts";
 import { CHECK_IN_INTERVAL_SECONDS } from "../../domain/serve/serve_member.ts";
-import { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
+import {
+  MAX_SHARES_PER_CHECK_IN,
+  ShareDigest,
+  ShareName,
+} from "../../domain/serve/share_name.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
@@ -371,6 +375,42 @@ async function handleJoin(
   }
 }
 
+// a share name is caller text, so a refusal names the rule and never the entry
+function sharesOf(
+  value: unknown,
+):
+  | { ok: true; shares: ReadonlyMap<string, ShareDigest> }
+  | { ok: false; response: Response } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return {
+      ok: false,
+      response: badRequest(
+        "shares: expected an object of share names to digests",
+      ),
+    };
+  }
+  const entries = Object.entries(value);
+  if (entries.length > MAX_SHARES_PER_CHECK_IN) {
+    return {
+      ok: false,
+      response: badRequest(`shares: at most ${MAX_SHARES_PER_CHECK_IN} shares`),
+    };
+  }
+  const shares = new Map<string, ShareDigest>();
+  for (const [name, digest] of entries) {
+    if (ShareName.problem(name) !== undefined || !ShareDigest.isValid(digest)) {
+      return {
+        ok: false,
+        response: badRequest(
+          "shares: each key must be a share name, <extension>/<share>, and each value a 64-character lower-case hex digest",
+        ),
+      };
+    }
+    shares.set(name, ShareDigest.parse(digest));
+  }
+  return { ok: true, shares };
+}
+
 function bearerOf(req: Request): string | undefined {
   const header = req.headers.get("authorization");
   if (header === null) return undefined;
@@ -391,6 +431,12 @@ async function handleCheckIn(
     return badRequest("instanceId: expected a UUID");
   }
   const instanceId = InstanceId.create(read.body.instanceId);
+  let shares: ReadonlyMap<string, ShareDigest> | undefined;
+  if (deps.hub.sharesEnabled && read.body.shares !== undefined) {
+    const parsed = sharesOf(read.body.shares);
+    if (!parsed.ok) return parsed.response;
+    shares = parsed.shares;
+  }
 
   let credential: MemberCredential;
   try {
@@ -423,6 +469,7 @@ async function handleCheckIn(
           credential,
           instanceId,
           fingerprint.fingerprint,
+          shares,
         );
         return { ok: outcome.kind !== "unauthorized", outcome };
       },
@@ -451,6 +498,9 @@ async function handleCheckIn(
         hub: hubIdentity(deps.hub),
         checkInIntervalSeconds: CHECK_IN_INTERVAL_SECONDS,
         jobs: [],
+        ...(outcome.wantShares.length > 0
+          ? { wantShares: outcome.wantShares }
+          : {}),
       });
   }
 }
