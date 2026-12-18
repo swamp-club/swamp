@@ -1012,6 +1012,50 @@ Deno.test("Workflow.fromData rejects trigger.timezone without trigger.schedule",
   );
 });
 
+Deno.test("Workflow.fromData parses trigger.jitter and exposes it as jitter", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    inputs: undefined,
+    trigger: { schedule: "0 7 * * *", jitter: 15 },
+  });
+  assertEquals(workflow.jitter, 15);
+  assertEquals(Workflow.fromData(workflow.toData()).jitter, 15);
+});
+
+Deno.test("Workflow.fromData rejects trigger.jitter without trigger.schedule", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        inputs: undefined,
+        trigger: { jitter: 15 },
+      }),
+    Error,
+  );
+  assertStringIncludes(
+    error.message,
+    "trigger.jitter requires trigger.schedule",
+  );
+});
+
+Deno.test("Workflow.fromData rejects a trigger.jitter that is not whole seconds from 1 to 3600", () => {
+  for (const jitter of [0, -1, 2.5, 3601, "15s"]) {
+    assertThrows(
+      () =>
+        Workflow.fromData(
+          {
+            ...createTestWorkflowData(),
+            inputs: undefined,
+            trigger: { schedule: "0 7 * * *", jitter },
+          } as Parameters<typeof Workflow.fromData>[0],
+        ),
+      Error,
+      undefined,
+      String(jitter),
+    );
+  }
+});
+
 Deno.test("Workflow.fromData rejects an unknown trigger.timezone", () => {
   const error = assertThrows(
     () =>

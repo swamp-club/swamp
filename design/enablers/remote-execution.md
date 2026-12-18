@@ -2027,6 +2027,11 @@ lane engine in `execution_service.ts` uses it at job start.
   lane starts, even inside a batch. Lanes already running finish, and the lanes
   that never started are held. Plan-time `failed`, `skipped` and `excluded`
   members are not lanes and never count toward the budget.
+- **`fanOut.jitter`** spreads each batch's first dispatches over a random
+  window, so a fan-out's lanes do not dispatch, and fetch their step bundles
+  from serve, in the same second. The lane engine applies it per lane, from the
+  batch's start; "Lane start jitter" in `design/primitives/workflows.md` holds
+  the rules.
 
 The value objects (`FanOutPolicy`, `RolloutPolicy`, `FanOutPlan`,
 `FanOutMember`) live in `src/domain/remote/fan_out.ts`, not with the workflow

@@ -3046,6 +3046,17 @@ jobs:
   At the default, scheduled runs go one at a time in fire order. Each
   schedule's queue state (`queued`, `oldestQueuedAt`, `lastQueueDelayMs`) is
   reported in the health snapshot (`/api/v1/health`) and the dashboard.
+- **Jitter:** `trigger.jitter` (whole seconds, 1 to 3600, needs `schedule`)
+  holds each fire for a uniform offset after its slot, so workflows on the same
+  cron minute do not all start in the same second. The scheduler draws the
+  offset once per slot and keeps it below the gap to the following slot, so a
+  held fire never overtakes or skips the next one. The fire still carries the
+  canonical slot (`canonicalFireTime` of the release time minus the offset), so
+  cross-instance dedup, the watermark and catch-up see the same slot as without
+  jitter, and `lastQueueDelayMs` counts from the release, not the slot. Only
+  scheduler fires wait: manual, API and webhook runs and catch-up fires start at
+  once. A serve.yaml override that replaces `schedule` keeps the workflow's
+  jitter; overrides cannot set one.
 - **Missed fires and catch-up:** see [Catch-up](#catch-up) below. By default
   serve does not fire a schedule it missed while it was down; it records the
   miss and waits for the next natural cron tick.
@@ -3451,9 +3462,11 @@ in events and in `workflow history get`.
 
 `fanOut` takes the short form `all` or an object parsed by `FanOutPolicySchema`
 (`src/domain/remote/fan_out.ts`): `offline` (`wait` | `skip` | `fail`, default
-`wait`), `minWorkers` (default 1, never 0) and an optional `rollout` (`batches`,
-`maxFailures`, `approve`, `approveTimeout`). `all` is stored as written and
-means the defaults.
+`wait`), `minWorkers` (default 1, never 0), an optional `jitter` and an
+optional `rollout` (`batches`, `maxFailures`, `approve`, `approveTimeout`).
+`all` is stored as written and means the defaults. `jitter` sits beside
+`rollout`, not inside it, so a fan-out with no rollout gets it too
+("Lane start jitter").
 
 ```yaml
 jobs:
@@ -3640,6 +3653,32 @@ plan with one batch and no budget runs every lane at once, as a job without
   runs a fan-out job's held lanes, as it does work an abort settled. Without a
   halt record (an older swamp dropped it on save, or the run was interrupted and
   recovered) the re-run lanes walk the frozen batches in plan order.
+
+#### Lane start jitter
+
+`fanOut.jitter` (whole seconds, 1 to 3600, `JitterSecondsSchema` in
+`src/domain/start_jitter.ts`) spreads the lanes' first dispatches, so a large
+fan-out does not hit serve, and the workers' bundle fetches, in the same second.
+Each lane draws its own uniform offset under the window and waits until its
+batch's start plus that offset before its first step (`delayedLane` in
+`execution_service.ts`). One wrapper covers every path: a plain fan-out (its
+batch starts with the job), each rollout batch (it starts when
+`job_fanout_batch_started` is sent) and the lanes a resume re-runs. Kept lanes
+never wait.
+
+- The wait is inside the lane's concurrency slot, but it counts from the batch's
+  start, not the lane's: a lane that only gets a slot after its offset has
+  passed starts at once. Waves under `concurrency` are not jittered again, and a
+  batch is spread over at most one window.
+- A rollout batch still waits for every lane of the batch before it, so the
+  rollout as a whole takes up to one window longer per batch. For `nextBatch` a
+  waiting lane is running, as it would be after its first dispatch.
+- Each delayed lane sends `job_fanout_lane_delayed` (`worker`, `delayMs`), so
+  the run says why a lane has not dispatched. A lane whose offset has already
+  passed sends nothing.
+- A cancel or a handover ends the wait at once and the lane yields nothing: its
+  steps stay pending, the cancel settles them as it does any unstarted lane, and
+  a parked run's next host re-runs them with a fresh offset.
 
 #### Approval gates
 

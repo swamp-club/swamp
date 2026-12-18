@@ -45,6 +45,7 @@ import type {
   SchedulePauseRepository,
 } from "../../domain/workflows/schedule_pause.ts";
 import type { WorkflowRunInput } from "./run.ts";
+import { FakeSchedulerClock } from "../../domain/workflows/schedule_dst_test_helpers.ts";
 
 // a monthly slot never fires during a test, so only the catch-up pass runs it
 const MONTHLY = "0 9 1 * *";
@@ -2049,4 +2050,53 @@ Deno.test("catchUpMissedFires: a slot whose claimer fired it on time and recorde
   assertEquals(missedEvents(events), []);
   assertEquals(states.saves, 0);
   assertEquals(states.states.get(wf.id), tickState);
+});
+
+Deno.test("ScheduledExecutionService: a jittered fire runs its canonical slot, records no missed gap, and times its queue delay from the release", async () => {
+  const workflow = Workflow.create({
+    name: "jitter-wf",
+    trigger: { schedule: "*/5 * * * *", timezone: "UTC", jitter: 60 },
+    jobs: [createWorkflow("shape", MONTHLY).jobs[0]],
+  });
+  const slot = new Date("2026-12-18T00:05:00Z");
+  const states = new MemoryStateRepo();
+  seed(states, workflow, new Date("2026-12-18T00:00:00Z"));
+  const clock = new FakeSchedulerClock(new Date("2026-12-18T00:01:00Z"));
+  const executor = recordingExecutor();
+  const events: ScheduledExecutionEvent[] = [];
+  const service = new ScheduledExecutionService({
+    workflowRepo: createRepo([workflow]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: executor.executeWorkflow,
+    scheduleState: states,
+    now: () => clock.now(),
+    schedulerOptions: { clock, random: () => 0.5 },
+  });
+
+  try {
+    await service.start((e) => events.push(e));
+    await service.catchUpMissedFires();
+    clock.advanceTo(new Date("2026-12-18T00:05:29Z"));
+    assertEquals(executor.inputs.length, 0);
+    clock.advanceTo(new Date("2026-12-18T00:05:30Z"));
+    await waitFor(() => executor.inputs.length === 1, "the jittered run");
+    await waitFor(
+      () => states.watermark(workflow.id) === slot.toISOString(),
+      "the slot settled",
+    );
+  } finally {
+    await service.stop();
+  }
+
+  assertEquals(missedEvents(events), []);
+  const fired = events.find((e) => e.kind === "schedule_fired");
+  assertEquals(
+    fired?.kind === "schedule_fired" && fired.fireTime,
+    slot.toISOString(),
+  );
+  const started = events.find((e) => e.kind === "schedule_started");
+  assertEquals(
+    started?.kind === "schedule_started" && started.queueDelayMs,
+    0,
+  );
 });

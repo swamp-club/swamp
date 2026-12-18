@@ -255,6 +255,12 @@ const ROLLOUT_EVENTS: WorkflowRunEvent[] = [
     lanes: ["w-a"],
   },
   {
+    kind: "job_fanout_lane_delayed",
+    jobId: "extract",
+    worker: "w-a",
+    delayMs: 4_200,
+  },
+  {
     kind: "job_fanout_halted",
     jobId: "extract",
     failed: ["w-a"],
@@ -275,7 +281,7 @@ const ROLLOUT_EVENTS: WorkflowRunEvent[] = [
   },
 ];
 
-Deno.test("ConsoleWorkflowRunRenderer: a rollout shows its batches and budget, each batch as it starts, the halt and the held lanes", async () => {
+Deno.test("ConsoleWorkflowRunRenderer: a rollout shows its batches and budget, each batch as it starts, a lane's jitter delay, the halt and the held lanes", async () => {
   const renderer = createWorkflowRunRenderer("log", {
     workflowName: "test-pipeline",
   });
@@ -286,12 +292,13 @@ Deno.test("ConsoleWorkflowRunRenderer: a rollout shows its batches and budget, e
     await consumeStream(toStream(events), renderer.handlers());
   });
   const rollout = lines.filter((line) =>
-    /rollout|batch |resume|fan-out - 3/.test(line)
+    /rollout|batch |resume|fan-out - 3|jitter/.test(line)
   ).map((line) => line.replace(/^.*?│ /, ""));
   assertEquals(rollout, [
     "rollout - batches: [w-a] [w-b, w-c] - halts on the first failed lane",
     "resume - re-run: w-a, w-b, w-c - kept: none - held before: w-b, w-c",
     "batch 1/2 - w-a",
+    "w-a - starts in 4.2s (jitter)",
     "rollout halted - 1 failed (w-a), past a budget of 0 - held: w-b, w-c",
     "fan-out - 3 matching - 0 succeeded, 1 failed - 0 excluded - 0 skipped - 2 held (w-b, w-c) - budget: 1 failed, 0 allowed",
   ]);

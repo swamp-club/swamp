@@ -117,6 +117,11 @@ modifying, or removing a schedule takes effect without restart.
   reason add to its `count`; the next fire that starts a run, or a cron change,
   clears it. It does not fire a missed schedule unless the trigger opts in to
   catch-up (below)
+- Jitter: `trigger.jitter: 15` (whole seconds, 1–3600, needs `schedule`) holds
+  each fire a random 0–15 s after its slot, so schedules on the same minute do
+  not start together. The offset stays below the gap to the next slot, the run
+  still records the slot (`swamp.trigger.scheduledFor`), and manual or catch-up
+  runs never wait. Overrides cannot set it and keep the workflow's
 - Use `--no-schedule` on `swamp serve` to disable scheduled execution
 - The serve dashboard and `/api/v1/health` (needs a token unless auth mode is
   `none`) report scheduled workflows, next fire times and queue state per
@@ -792,6 +797,7 @@ jobs:
     fanOut: # or: fanOut: all
       offline: wait # wait | skip | fail
       minWorkers: 1
+      jitter: 15 # optional: each lane starts a random 0-15s after its batch
       rollout: # optional staged rollout
         batches: [1, "100%"]
         maxFailures: 0

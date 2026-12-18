@@ -475,3 +475,119 @@ Deno.test("nextFireTime: reads the expression in the given zone", () => {
     "2026-10-21T14:00:00.000Z",
   );
 });
+
+function jitteredScheduler(start: string, random: () => number) {
+  const clock = new FakeSchedulerClock(new Date(start));
+  let draws = 0;
+  const scheduler = new WorkflowScheduler({
+    timezone: "UTC",
+    clock,
+    random: () => {
+      draws++;
+      return random();
+    },
+  });
+  const fires: { at: string; fireTime: string; jitterMs: number }[] = [];
+  const record = (_id: WorkflowId, fireTime: Date, jitterMs: number) => {
+    fires.push({
+      at: new Date(clock.now()).toISOString(),
+      fireTime: fireTime.toISOString(),
+      jitterMs,
+    });
+  };
+  return { clock, scheduler, fires, record, draws: () => draws };
+}
+
+Deno.test("WorkflowScheduler: a jittered schedule fires at its slot plus the offset and reports the canonical slot", () => {
+  const { clock, scheduler, fires, record } = jitteredScheduler(
+    "2026-12-18T00:00:10Z",
+    () => 0.5,
+  );
+  scheduler.register(TEST_ID_1, "*/5 * * * *", undefined, 60);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T00:05:29Z"));
+  assertEquals(fires, []);
+  clock.advanceTo(new Date("2026-12-18T00:05:30Z"));
+  scheduler.stop();
+
+  assertEquals(fires, [{
+    at: "2026-12-18T00:05:30.000Z",
+    fireTime: "2026-12-18T00:05:00.000Z",
+    jitterMs: 30_000,
+  }]);
+});
+
+Deno.test("WorkflowScheduler: a schedule without jitter fires at its slot and reports no jitter", () => {
+  const { clock, scheduler, fires, record, draws } = jitteredScheduler(
+    "2026-12-18T00:00:10Z",
+    () => 0.5,
+  );
+  scheduler.register(TEST_ID_1, "*/5 * * * *");
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T00:05:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires, [{
+    at: "2026-12-18T00:05:00.000Z",
+    fireTime: "2026-12-18T00:05:00.000Z",
+    jitterMs: 0,
+  }]);
+  assertEquals(draws(), 0);
+});
+
+Deno.test("WorkflowScheduler: the jitter offset is drawn once per slot, not on each 30s re-wait", () => {
+  const { clock, scheduler, fires, record, draws } = jitteredScheduler(
+    "2026-12-18T00:00:00Z",
+    () => 0.9,
+  );
+  scheduler.register(TEST_ID_1, "0 * * * *", undefined, 3600);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T01:53:59Z"));
+  assertEquals(fires, []);
+  assertEquals(draws(), 1);
+  clock.advanceTo(new Date("2026-12-18T01:54:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires.map((f) => [f.at, f.fireTime]), [[
+    "2026-12-18T01:54:00.000Z",
+    "2026-12-18T01:00:00.000Z",
+  ]]);
+  assertEquals(draws(), 2);
+});
+
+Deno.test("WorkflowScheduler: a jitter longer than the cron interval is capped below it, so every slot fires once and in order", () => {
+  const { clock, scheduler, fires, record } = jitteredScheduler(
+    "2026-12-18T00:00:30Z",
+    () => 0.99,
+  );
+  scheduler.register(TEST_ID_1, "* * * * *", undefined, 3600);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T00:04:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires.map((f) => [f.at, f.fireTime]), [
+    ["2026-12-18T00:01:59.400Z", "2026-12-18T00:01:00.000Z"],
+    ["2026-12-18T00:02:59.400Z", "2026-12-18T00:02:00.000Z"],
+    ["2026-12-18T00:03:59.400Z", "2026-12-18T00:03:00.000Z"],
+  ]);
+});
+
+Deno.test("WorkflowScheduler: unregistering a schedule while its fire is held by jitter fires nothing", () => {
+  const { clock, scheduler, fires, record } = jitteredScheduler(
+    "2026-12-18T00:00:10Z",
+    () => 0.5,
+  );
+  scheduler.register(TEST_ID_1, "*/5 * * * *", undefined, 60);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T00:05:10Z"));
+  scheduler.unregister(TEST_ID_1);
+  clock.advanceTo(new Date("2026-12-18T00:06:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires, []);
+});

@@ -425,6 +425,12 @@ import {
 } from "../expressions/unresolved_expression_guard.ts";
 import { errorPaths, UserError } from "../errors.ts";
 import {
+  jitterOffsetMs,
+  type JitterTimer,
+  sleepUntil,
+  systemJitterTimer,
+} from "../start_jitter.ts";
+import {
   emptyFanOutSelectorMessage,
   FAN_OUT_NEEDS_SERVE,
   refuseFanOutRun,
@@ -3769,6 +3775,12 @@ export class WorkflowExecutionService {
    */
   reportLock?: StepLockHook;
 
+  /** where a fan-out lane's start delay draws and waits; tests replace it */
+  laneJitter: { random: () => number; timer: JitterTimer } = {
+    random: Math.random,
+    timer: systemJitterTimer,
+  };
+
   constructor(
     private readonly workflowRepo: WorkflowRepository,
     private readonly runRepo: WorkflowRunRepository,
@@ -6485,6 +6497,10 @@ export class WorkflowExecutionService {
       string,
       () => AsyncIterable<WorkflowExecutionEvent>
     >();
+    const jitterMs = (policy.jitter ?? 0) * 1000;
+    // each lane's offset counts from its batch's start, so a lane that waited
+    // for a concurrency slot past its offset starts at once
+    const batchStart = { at: this.laneJitter.timer.now() };
     const failedBeforeStart: string[] = [];
     for (const worker of lanes) {
       const stepOf = (authored: string) => laneStepName(authored, worker);
@@ -6520,7 +6536,7 @@ export class WorkflowExecutionService {
         if (rerun.includes(worker)) failedBeforeStart.push(worker);
         continue;
       }
-      laneStreams.set(worker, () =>
+      const lane = () =>
         this.runFanOutLane(
           workflow,
           run,
@@ -6531,7 +6547,22 @@ export class WorkflowExecutionService {
           expressionContext,
           options,
           hostSlots,
-        ));
+        );
+      // a kept lane replays what it finished, so only a lane that runs waits
+      laneStreams.set(
+        worker,
+        jitterMs > 0 && (stored === undefined || rerun.includes(worker))
+          ? () =>
+            this.delayedLane(
+              job.name,
+              worker,
+              jitterMs,
+              batchStart,
+              lane,
+              options,
+            )
+          : lane,
+      );
     }
     const laneLimit = resolveEffectiveConcurrency(
       job.concurrency ?? workflow.concurrency,
@@ -6588,13 +6619,16 @@ export class WorkflowExecutionService {
         handover: options.handover?.signal,
         start: (worker) => laneStreams.get(worker)!(),
         failed: (worker) => laneFailed(stepsOfLane(worker)),
-        batchStarted: (batch, batchLanes) => ({
-          kind: "job_fanout_batch_started",
-          jobId: job.name,
-          batch,
-          batches: batches.length,
-          lanes: [...batchLanes],
-        }),
+        batchStarted: (batch, batchLanes) => {
+          batchStart.at = this.laneJitter.timer.now();
+          return {
+            kind: "job_fanout_batch_started",
+            jobId: job.name,
+            batch,
+            batches: batches.length,
+            lanes: [...batchLanes],
+          };
+        },
       });
       if (end.kind === "paused") {
         yield* this.openFanOutGate(
@@ -6731,6 +6765,38 @@ export class WorkflowExecutionService {
     jobSpan.setAttribute("job.status", jobRun.status);
     yield summary;
     yield { kind: "job_completed", jobId: job.name, status: jobRun.status };
+  }
+
+  /**
+   * a cancel or handover during the wait ends the lane unstarted, so its steps
+   * stay pending for the abort settlement or the next host
+   */
+  private async *delayedLane(
+    jobName: string,
+    worker: string,
+    jitterMs: number,
+    batchStart: { readonly at: number },
+    lane: () => AsyncIterable<WorkflowExecutionEvent>,
+    options: StepOptions,
+  ): AsyncGenerator<WorkflowExecutionEvent> {
+    const { random, timer } = this.laneJitter;
+    const deadline = batchStart.at + jitterOffsetMs(jitterMs, random);
+    const delayMs = deadline - timer.now();
+    if (delayMs > 0) {
+      yield {
+        kind: "job_fanout_lane_delayed",
+        jobId: jobName,
+        worker,
+        delayMs,
+      };
+      await sleepUntil(
+        deadline,
+        [options.signal, options.handover?.signal],
+        timer,
+      );
+      if (options.signal?.aborted || handedOver(options.handover)) return;
+    }
+    yield* lane();
   }
 
   /**

@@ -25,15 +25,18 @@
 import { Cron } from "croner";
 import { runDetached } from "../../infrastructure/tracing/mod.ts";
 import { nextSlotAfter } from "./cron_slots.ts";
+import { jitterOffsetMs } from "../start_jitter.ts";
 import type { WorkflowId } from "./workflow_id.ts";
 
 /**
  * receives the canonical cron-matched fire time, not wall-clock time, so
- * callers can derive a deterministic key for cross-instance dedup
+ * callers can derive a deterministic key for cross-instance dedup; jitterMs is
+ * how long after it the fire was held by trigger.jitter
  */
 export type ScheduleFireCallback = (
   workflowId: WorkflowId,
   fireTime: Date,
+  jitterMs: number,
 ) => void | Promise<void>;
 
 export interface ScheduleEntry {
@@ -54,6 +57,8 @@ export interface WorkflowSchedulerOptions {
   /** the zone an entry registered without one is matched in; else the host's */
   readonly timezone?: string;
   readonly clock?: SchedulerClock;
+  /** draws trigger.jitter offsets; Math.random unless a test injects one */
+  readonly random?: () => number;
 }
 
 const systemClock: SchedulerClock = {
@@ -70,6 +75,7 @@ const MAX_TIMER_MS = 30_000;
 
 interface Entry {
   readonly cron: Cron;
+  readonly jitterMs: number;
   cancel?: () => void;
 }
 
@@ -78,16 +84,19 @@ export class WorkflowScheduler {
   private onFire: ScheduleFireCallback | null = null;
   private readonly timezone: string | undefined;
   private readonly clock: SchedulerClock;
+  private readonly random: () => number;
 
   constructor(options: WorkflowSchedulerOptions = {}) {
     this.timezone = options.timezone;
     this.clock = options.clock ?? systemClock;
+    this.random = options.random ?? Math.random;
   }
 
   register(
     workflowId: WorkflowId,
     cronExpression: string,
     timezone?: string,
+    jitterSeconds?: number,
   ): void {
     this.unregister(workflowId);
     const zone = timezone ?? this.timezone;
@@ -99,6 +108,7 @@ export class WorkflowScheduler {
         cronExpression,
         zone ? { timezone: zone } : undefined,
       ),
+      jitterMs: (jitterSeconds ?? 0) * 1000,
     };
     this.entries.set(workflowId, entry);
     if (this.onFire) this.armDetached(workflowId, entry);
@@ -154,26 +164,47 @@ export class WorkflowScheduler {
   private arm(workflowId: WorkflowId, entry: Entry, from: Date): void {
     this.disarm(entry);
     const slot = nextSlotAfter(entry.cron, from);
-    if (slot) this.wait(workflowId, entry, slot);
+    if (slot) {
+      this.wait(workflowId, entry, slot, this.drawOffset(entry, slot));
+    }
   }
 
-  private wait(workflowId: WorkflowId, entry: Entry, slot: Date): void {
+  // drawn once per slot and kept below the gap to the next, so a held fire
+  // never overtakes or skips the slot after it
+  private drawOffset(entry: Entry, slot: Date): number {
+    if (entry.jitterMs === 0) return 0;
+    const following = nextSlotAfter(entry.cron, slot);
+    const gap = following ? following.getTime() - slot.getTime() : Infinity;
+    return jitterOffsetMs(Math.min(entry.jitterMs, gap), this.random);
+  }
+
+  private wait(
+    workflowId: WorkflowId,
+    entry: Entry,
+    slot: Date,
+    offset: number,
+  ): void {
     const delay = Math.min(
-      Math.max(slot.getTime() - this.clock.now(), 0),
+      Math.max(slot.getTime() + offset - this.clock.now(), 0),
       MAX_TIMER_MS,
     );
     entry.cancel = this.clock.setTimer(
-      () => this.wake(workflowId, entry, slot),
+      () => this.wake(workflowId, entry, slot, offset),
       delay,
     );
   }
 
-  private wake(workflowId: WorkflowId, entry: Entry, slot: Date): void {
+  private wake(
+    workflowId: WorkflowId,
+    entry: Entry,
+    slot: Date,
+    offset: number,
+  ): void {
     entry.cancel = undefined;
     if (this.entries.get(workflowId) !== entry || !this.onFire) return;
     const now = new Date(this.clock.now());
-    if (now.getTime() < slot.getTime()) {
-      this.wait(workflowId, entry, slot);
+    if (now.getTime() < slot.getTime() + offset) {
+      this.wait(workflowId, entry, slot, offset);
       return;
     }
     // armed before the callback, which may unregister or replace this entry
@@ -181,7 +212,8 @@ export class WorkflowScheduler {
     try {
       const result = this.onFire(
         workflowId,
-        canonicalFireTime(entry.cron, now),
+        canonicalFireTime(entry.cron, new Date(now.getTime() - offset)),
+        offset,
       );
       if (result instanceof Promise) {
         result.catch(() => {});

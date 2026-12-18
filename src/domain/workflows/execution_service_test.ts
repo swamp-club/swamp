@@ -30069,3 +30069,249 @@ Deno.test("guard: data.lifecycleState() skips or runs a step from the behavior's
     modelRegistry.invalidateType(type);
   }
 });
+
+class JitterClock {
+  now = 1_000;
+  readonly waits: number[] = [];
+  constructor(private readonly fires: boolean) {}
+
+  timer = {
+    now: () => this.now,
+    setTimer: (fn: () => void, ms: number) => {
+      this.waits.push(ms);
+      if (!this.fires) return () => {};
+      let live = true;
+      queueMicrotask(() => {
+        if (!live) return;
+        this.now += ms;
+        fn();
+      });
+      return () => {
+        live = false;
+      };
+    },
+  };
+}
+
+function drawing(...draws: number[]): () => number {
+  let next = 0;
+  return () => draws[next++ % draws.length];
+}
+
+function jitterWorkflow(
+  fanOut: Record<string, unknown>,
+  concurrency?: number,
+): Workflow {
+  return withFanOutJob(
+    Workflow.create({
+      name: "jitter-wf",
+      jobs: [
+        Job.create({
+          name: "deploy",
+          ...(concurrency !== undefined ? { concurrency } : {}),
+          steps: [modelStep("push")],
+        }),
+      ],
+    }),
+    "deploy",
+    fanOut,
+  );
+}
+
+async function delayedLanes(
+  stream: AsyncIterable<WorkflowExecutionEvent>,
+  onDelayed?: (count: number) => void,
+): Promise<{ run: WorkflowRun; delays: [string, number][]; kinds: string[] }> {
+  const delays: [string, number][] = [];
+  const kinds: string[] = [];
+  let run: WorkflowRun | undefined;
+  for await (const event of stream) {
+    kinds.push(event.kind);
+    if (event.kind === "job_fanout_lane_delayed") {
+      delays.push([event.worker, event.delayMs]);
+      onDelayed?.(delays.length);
+    }
+    if (
+      event.kind === "parked" || event.kind === "completed" ||
+      event.kind === "cancelled"
+    ) {
+      run = event.run;
+    }
+  }
+  assertExists(run, `no terminal event in ${kinds.join(",")}`);
+  return { run, delays, kinds };
+}
+
+Deno.test("fanOut jitter: each lane of a plain fan-out waits its own offset before its first step", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.1, 0.5), timer: clock.timer };
+
+    const { run, delays } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, [["w-a", 1_000], ["w-b", 5_000]]);
+    assertEquals(clock.waits, [1_000, 5_000]);
+    assertEquals(executor.count("deploy/push[w-a]"), 1);
+    assertEquals(executor.count("deploy/push[w-b]"), 1);
+  });
+});
+
+Deno.test("fanOut jitter: without jitter no lane waits or reports a delay", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({});
+    const { service } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+
+    const { run, delays } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, []);
+    assertEquals(clock.waits, []);
+  });
+});
+
+Deno.test("fanOut jitter: a lane that gets its concurrency slot after its offset starts at once", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 }, 1);
+    const { service } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+
+    const { run, delays } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b"), poolWorker("w-c")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, [["w-a", 5_000]]);
+  });
+});
+
+Deno.test("fanOut jitter: each rollout batch's lanes count their offset from that batch's start", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({
+      jitter: 10,
+      rollout: { batches: [1, "100%"] },
+    });
+    const { service } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5, 0.2), timer: clock.timer };
+
+    const { run, delays, kinds } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () => delayedLanes(service.run(workflow.name)),
+    );
+
+    assertEquals(run.status, "succeeded");
+    assertEquals(delays, [["w-a", 5_000], ["w-b", 2_000]]);
+    assertEquals(
+      kinds.filter((kind) =>
+        kind === "job_fanout_batch_started" ||
+        kind === "job_fanout_lane_delayed"
+      ),
+      [
+        "job_fanout_batch_started",
+        "job_fanout_lane_delayed",
+        "job_fanout_batch_started",
+        "job_fanout_lane_delayed",
+      ],
+    );
+  });
+});
+
+Deno.test("fanOut jitter: a cancel during the delay starts no step and cancels the run", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(false);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+    const cancel = new AbortController();
+
+    const { run } = await withPoolReader(
+      [poolWorker("w-a"), poolWorker("w-b")],
+      () =>
+        delayedLanes(
+          service.run(workflow.name, { signal: cancel.signal }),
+          (count) => {
+            if (count === 2) cancel.abort(new Error("cancelled"));
+          },
+        ),
+    );
+
+    assertEquals(run.status, "cancelled");
+    assertEquals(executor.calls.size, 0);
+  });
+});
+
+Deno.test("fanOut jitter: a handover during the delay parks the run with the lanes pending, and the continuation runs them", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(false);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+    const handover = new AbortController();
+    const pool = [poolWorker("w-a"), poolWorker("w-b")];
+
+    const { run, kinds } = await withPoolReader(pool, () =>
+      delayedLanes(
+        service.run(workflow.name, {
+          instanceId: "old",
+          handover: handoverFor(handover.signal),
+        }),
+        (count) => {
+          if (count === 2) handover.abort();
+        },
+      ));
+
+    assertEquals(kinds.at(-1), "parked");
+    assertEquals(executor.calls.size, 0);
+    const deploy = run.getJob("deploy")!;
+    assertEquals(deploy.getStep("push[w-a]")!.status, "pending");
+    assertEquals(deploy.getStep("push[w-b]")!.status, "pending");
+
+    service.laneJitter = { random: drawing(0), timer: clock.timer };
+    const continued = await withPoolReader(
+      pool,
+      () => continueParked(service, workflow, run.id),
+    );
+    assertEquals(continued.status, "succeeded");
+    assertEquals(executor.count("deploy/push[w-a]"), 1);
+    assertEquals(executor.count("deploy/push[w-b]"), 1);
+  });
+});
+
+Deno.test("fanOut jitter: a resume delays only the lanes it reruns, never the kept ones", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = jitterWorkflow({ jitter: 10 });
+    const { service, executor } = await setupRetry(tempDir, workflow);
+    const clock = new JitterClock(true);
+    service.laneJitter = { random: drawing(0.5), timer: clock.timer };
+    const pool = [poolWorker("w-a"), poolWorker("w-b")];
+    executor.failing.add("deploy/push[w-b]");
+    const failed = await withPoolReader(
+      pool,
+      () => delayedLanes(service.run(workflow.name)),
+    );
+    assertEquals(failed.run.status, "failed");
+    executor.failing.clear();
+
+    const resumed = await withPoolReader(
+      pool,
+      () => delayedLanes(service.resume(workflow.name, failed.run.id)),
+    );
+
+    assertEquals(resumed.run.status, "succeeded");
+    assertEquals(resumed.delays, [["w-b", 5_000]]);
+    assertEquals(executor.count("deploy/push[w-a]"), 1);
+  });
+});

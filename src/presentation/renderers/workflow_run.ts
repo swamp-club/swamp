@@ -537,6 +537,18 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           ),
         );
       },
+      job_fanout_lane_delayed: (e) => {
+        if (!this.pipe) return;
+        this.flushPendingJobStart(e.jobId);
+        writeOutput(
+          this.pipe.line(
+            this.getJobDisplayName(e.jobId),
+            `${escapeControlCharacters(e.worker)} ${dim("-")} starts in ${
+              formatJitterDelay(e.delayMs)
+            } ${dim("(jitter)")}`,
+          ),
+        );
+      },
       job_fanout_halted: (e) => {
         if (!this.pipe) return;
         this.flushPendingJobStart(e.jobId);
@@ -1578,6 +1590,9 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
       job_fanout_batch_started: (e) => {
         unguardedConsole.error(fanOutRecord(e));
       },
+      job_fanout_lane_delayed: (e) => {
+        unguardedConsole.error(fanOutRecord(e));
+      },
       job_fanout_halted: (e) => {
         unguardedConsole.error(fanOutRecord(e));
       },
@@ -1955,12 +1970,17 @@ function fanOutRecord(
         | "job_fanout_waiting"
         | "job_fanout_summary"
         | "job_fanout_batch_started"
+        | "job_fanout_lane_delayed"
         | "job_fanout_halted";
     }
   >,
 ): string {
   const { kind, ...fields } = e;
   return JSON.stringify({ event: kind, ...fields });
+}
+
+function formatJitterDelay(ms: number): string {
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function queueTimeoutText(seconds: number | null): string {
