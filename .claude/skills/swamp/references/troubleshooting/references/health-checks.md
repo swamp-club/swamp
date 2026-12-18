@@ -251,7 +251,8 @@ are advisory: the auto-resolver installs them when a command needs one of their
 behavior types. A workflow lookup does not install them, and a managed-config
 `swamp serve` restores the team-pinned ones at boot. A fresh clone without a
 managed config has every pinned extension absent, so run
-`swamp extension install` before `doctor extensions` in CI.
+`swamp extension install` before `doctor extensions` in CI. Install exits 1
+after its report when any pinned extension fails to install.
 `swamp extension list` marks the same entries `(absent on disk)`,
 `(truncated on disk)` or
 `(absent on disk, installed when one of its behavior types is next needed)`.
