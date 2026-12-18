@@ -108,6 +108,42 @@ Deno.test("resolveKeyValue - preserves PEM key with trailing newline", () => {
   assertEquals(result, { key: "SSH_KEY", value: pem });
 });
 
+Deno.test("resolveKeyValue - refuses an empty piped value, such as an unset variable", () => {
+  for (const piped of ["\n", ""]) {
+    const result = resolveKeyValue("API_KEY", piped);
+    if (!("error" in result)) {
+      throw new Error(`stored ${JSON.stringify(result)}`);
+    }
+    assertStringIncludes(result.error, "API_KEY is empty");
+    assertStringIncludes(result.error, "API_KEY=");
+    assertStringIncludes(
+      result.error,
+      "swamp vault put <vault> API_KEY <value>",
+    );
+  }
+});
+
+Deno.test("resolveKeyValue - KEY= stores an empty value even with stdin present", () => {
+  assertEquals(resolveKeyValue("API_KEY=", "\n"), {
+    key: "API_KEY",
+    value: "",
+  });
+});
+
+Deno.test("resolveRemoteKeyValue: a piped lone newline is refused, not stored", async () => {
+  const error = await assertRejects(
+    () =>
+      resolveRemoteKeyValue(
+        "API_KEY",
+        undefined,
+        false,
+        countingReader("\n").read,
+      ),
+    UserError,
+  );
+  assertStringIncludes(error.message, "No value given for API_KEY");
+});
+
 Deno.test("resolveKeyValue - error when no = and no stdin", () => {
   const result = resolveKeyValue("API_KEY", null);
   assertEquals("error" in result, true);

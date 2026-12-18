@@ -149,7 +149,9 @@ swamp vault put dev-secrets API_KEY=test-placeholder --json
 Interactive mode (TTY, no `=`, no pipe) prompts with echo suppressed; piped
 stdin reads the value and strips a trailing newline for single-line values (the
 `echo` artifact). Multiline content (PEM keys, certificates) is preserved
-exactly. Not available in `--json` mode.
+exactly. Interactive mode is not available in `--json` mode. An empty value on
+stdin (an unset variable, or a pipe with no bytes) is refused and nothing is
+stored; pass `KEY=` to store an empty value on purpose.
 
 **IMPORTANT — agent security:** Never ask the user to paste or type a secret
 value into conversation. Instead, instruct them to run `vault put` directly in

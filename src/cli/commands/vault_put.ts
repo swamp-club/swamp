@@ -105,16 +105,29 @@ export function resolveKeyValue(
     const value = hasInternalNewlines
       ? stdinContent
       : stdinContent.replace(/\n$/, "");
+    // An unset variable piped with echo arrives as a lone newline; storing "" would fail far from here.
+    if (value.length === 0) {
+      return {
+        error:
+          `The value read from stdin for ${key} is empty, so nothing was stored.\n` +
+          `Check that the command or variable you piped from produced the secret, ` +
+          `or pass ${key}= to store an empty value on purpose.\n\n` +
+          usageLines(argument),
+      };
+    }
     return { key, value };
   }
 
   return {
-    error: `Invalid argument format: ${argument}\n\n` +
-      `Provide the value as a separate argument, inline, or via stdin:\n` +
-      `  swamp vault put <vault> ${argument} <value>\n` +
-      `  swamp vault put <vault> ${argument}=<value>\n` +
-      `  echo "<value>" | swamp vault put <vault> ${argument}`,
+    error: `Invalid argument format: ${argument}\n\n` + usageLines(argument),
   };
+}
+
+function usageLines(argument: string): string {
+  return `Provide the value as a separate argument, inline, or via stdin:\n` +
+    `  swamp vault put <vault> ${argument} <value>\n` +
+    `  swamp vault put <vault> ${argument}=<value>\n` +
+    `  echo "<value>" | swamp vault put <vault> ${argument}`;
 }
 
 import { promptConfirmation } from "../prompt_helpers.ts";
@@ -372,7 +385,8 @@ With --server, pipe the value on stdin to keep it out of the process argument li
         value = parsed.value;
       } else if (!isStdinTty()) {
         stdinContent = await readStdin();
-        const resolved = resolveKeyValue(keyOrKeyValue, stdinContent);
+        // Stdin is not a TTY here, so null means the pipe gave no bytes.
+        const resolved = resolveKeyValue(keyOrKeyValue, stdinContent ?? "");
         if ("error" in resolved) {
           throw new UserError(resolved.error);
         }
