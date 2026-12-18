@@ -20,8 +20,19 @@ import { assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { z } from "zod";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
-import { Definition } from "../src/domain/definitions/definition.ts";
-import { LifecycleDefinitionSchema } from "../src/domain/models/lifecycle.ts";
+import {
+  createDefinitionId,
+  Definition,
+} from "../src/domain/definitions/definition.ts";
+import {
+  LifecycleDefinitionSchema,
+  type LifecycleTrigger,
+} from "../src/domain/models/lifecycle.ts";
+import type {
+  SignalSender,
+  SignalSendRequest,
+} from "../src/domain/models/signal_sender.ts";
+import { fireTrigger } from "../src/serve/lifecycle_trigger_actions.ts";
 import { onTransitionRecorded } from "../src/domain/models/lifecycle_runs.ts";
 import { readLifecycleRecordVersioned } from "../src/domain/models/lifecycle_store.ts";
 import {
@@ -166,6 +177,9 @@ function triggers(
     serveId?: string;
     runs?: boolean;
     countsChains?: boolean;
+    sender?: SignalSender;
+    /** put on every watch, since no definition can declare a signal */
+    signalTrigger?: LifecycleTrigger;
   } = {},
 ) {
   const claims = new Set<string>();
@@ -173,7 +187,17 @@ function triggers(
   return new LifecycleTriggerService({
     leads: () => true,
     now: () => new Date(),
-    watched: lifecycleTriggerWatches(modelRegistry, ctx.repoContext),
+    watched: async (includeSources) => {
+      const watches = await lifecycleTriggerWatches(
+        modelRegistry,
+        ctx.repoContext,
+      )(includeSources);
+      const trigger = options.signalTrigger;
+      return trigger === undefined ? watches : watches.map((watch) => ({
+        ...watch,
+        lifecycle: { ...watch.lifecycle, triggers: [trigger] },
+      }));
+    },
     readRecord: lifecycleTriggerRecordReader(ctx.repoContext),
     ...lifecycleTriggerVersionReader(ctx.repoContext),
     resolveTargets: lifecycleTriggerTargetResolver(
@@ -204,6 +228,18 @@ function triggers(
     fire: async (firing) => {
       fired.push(firing);
       await beforeFire();
+      if (options.sender) {
+        return fireTrigger(firing, new AbortController().signal, {
+          run: () => Promise.reject(new Error("a signal runs no method")),
+          currentDefinition: () =>
+            ctx.repoContext.definitionRepo.findById(
+              type,
+              createDefinitionId(firing.behavior.id),
+            ),
+          globalArgumentsSchema: () => undefined,
+          sender: options.sender,
+        });
+      }
       if (options.runs === false) {
         return { kind: "ran", runId: crypto.randomUUID() };
       }
@@ -213,7 +249,7 @@ function triggers(
           ? type
           : ModelType.create(firing.behavior.type),
         firing.behavior.id,
-        firing.trigger.run,
+        firing.trigger.run!,
         {
           ...(firing.anchor ? { anchor: firing.anchor } : {}),
           initiatedBy: TRIGGER_PRINCIPAL,
@@ -548,5 +584,51 @@ Deno.test("lifecycle trigger service: a person's run carrying forged chain tags 
     assertEquals(fired.map((f) => [f.chainId, f.depth]), [
       [`${definition.id}:v1`, 1],
     ]);
+  });
+});
+
+Deno.test("lifecycle trigger service: a signal trigger sends one signal per transition on a real repo, and a retried firing keeps its idempotency key", async () => {
+  await withTriggeredRepo(async (ctx, type, definition) => {
+    const sent: SignalSendRequest[] = [];
+    const sender: SignalSender = {
+      send(request) {
+        sent.push(request);
+        return sent.length === 1
+          ? Promise.reject(new Error("connection lost"))
+          : Promise.resolve({ outcome: "accepted" });
+      },
+    };
+    const audits: LifecycleTriggerAuditEvent[] = [];
+    const service = triggers(ctx, type, audits, [], undefined, {
+      store: new FileSystemControlPlaneStore(swampPath(ctx.repoDir)),
+      sender,
+      signalTrigger: {
+        on: { transition: { to: "active" } },
+        signal: {
+          workflow: "deploy",
+          key: "activated",
+          payload: {
+            item: "${{ self.name }}",
+            from: "${{ lifecycle.previousState }}",
+          },
+        },
+      },
+    });
+    await service.atLead();
+    await run(ctx, type, definition.id, "activate");
+    await run(ctx, type, definition.id, "deactivate");
+    await run(ctx, type, definition.id, "activate");
+    for (let i = 0; i < 20; i++) await service.tick();
+
+    const payload = { item: "triggered", from: "draft" };
+    assertEquals(sent.map((s) => s.payload), [payload, payload, payload]);
+    const keys = sent.map((s) => s.idempotencyKey);
+    // v1 failed, v3 was sent, then v1 was retried
+    assertEquals(keys.map((k) => k.split(":").at(-1)), ["v1", "v3", "v1"]);
+    assertEquals(keys[0], keys[2]);
+    assertEquals(
+      audits.map((a) => a.kind === "trigger_signalled" ? a.event : a.kind),
+      ["v3", "v1"],
+    );
   });
 });

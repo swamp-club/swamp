@@ -141,7 +141,7 @@ function triggerCycles(lifecycles: readonly LifecycleOfType[]): string[][] {
   const edges = new Map<string, Set<string>>();
   for (const { type, lifecycle } of lifecycles) {
     for (const trigger of lifecycle.triggers ?? []) {
-      if (!("transition" in trigger.on)) continue;
+      if (!("transition" in trigger.on) || trigger.run === undefined) continue;
       const to = transitionTo(lifecycle, trigger.run);
       if (to === undefined) continue;
       if (!triggerStates(lifecycle, trigger).includes(to)) continue;

@@ -59,7 +59,11 @@ import {
   modelRequiresVault,
   outputSpecTags,
 } from "./data_writer.ts";
-import { evaluateRequires, type RequiresInputs } from "./lifecycle_requires.ts";
+import {
+  evaluateRequires,
+  lifecycleExpressionRoot,
+  type RequiresInputs,
+} from "./lifecycle_requires.ts";
 import {
   reliesOnVaultFallback,
   sensitiveOutputTargets,
@@ -1370,12 +1374,7 @@ export function lifecycleRequiresInputs(subject: {
         definition.globalArguments,
       ),
     },
-    lifecycle: {
-      state: subject.state,
-      previousState: record?.previousState ?? null,
-      since: record?.transitionedAt ?? null,
-      counts: record?.counts ?? {},
-    },
+    lifecycle: lifecycleExpressionRoot(subject.state, record),
     readInstance: async (name) => {
       const found = await subject.dataRepository.findByName(
         subject.modelType,

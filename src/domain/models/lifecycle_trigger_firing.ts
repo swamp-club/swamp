@@ -67,11 +67,14 @@ export function triggerId(trigger: LifecycleTrigger): string {
 }
 
 export function triggerLabel(trigger: LifecycleTrigger): string {
+  const action = trigger.signal === undefined
+    ? trigger.run
+    : `signal ${trigger.signal.workflow}/${trigger.signal.key}`;
   if ("schedule" in trigger.on) {
-    return `schedule ${trigger.on.schedule} -> ${trigger.run}`;
+    return `schedule ${trigger.on.schedule} -> ${action}`;
   }
   const { type, to } = trigger.on.transition;
-  return `${type ?? "self"} reaching ${to} -> ${trigger.run}`;
+  return `${type ?? "self"} reaching ${to} -> ${action}`;
 }
 
 export function triggerRunTags(

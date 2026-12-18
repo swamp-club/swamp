@@ -19,7 +19,11 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { Cron } from "croner";
 import { Definition } from "../domain/definitions/definition.ts";
-import { LifecycleDefinitionSchema } from "../domain/models/lifecycle.ts";
+import {
+  type LifecycleDefinition,
+  LifecycleDefinitionSchema,
+  type LifecycleTrigger,
+} from "../domain/models/lifecycle.ts";
 import { triggerId } from "../domain/models/lifecycle_trigger_firing.ts";
 import { nextSlotAfter } from "../domain/workflows/cron_slots.ts";
 import { FIRE_CLAIM_TTL_MS } from "./fire_claim_ttl.ts";
@@ -32,10 +36,19 @@ import type {
   TimerBehavior,
   VersionedLifecycleRead,
 } from "./lifecycle_timer_index.ts";
-import type { TimerFireOutcome } from "./lifecycle_timer_service.ts";
+import type {
+  SignalSender,
+  SignalSendOutcome,
+  SignalSendRequest,
+} from "../domain/models/signal_sender.ts";
+import {
+  authorizeTriggerFiring,
+  fireTrigger,
+} from "./lifecycle_trigger_actions.ts";
 import {
   LifecycleTriggerService,
   type LifecycleTriggerServiceDeps,
+  type TriggerFireOutcome,
   type TriggerFiring,
   type TriggerWatch,
 } from "./lifecycle_trigger_service.ts";
@@ -96,7 +109,7 @@ const AT_0900 = new Date(SLOT.getTime() + 10_000);
 
 function watch(
   behavior: TimerBehavior,
-  lifecycle = LIFECYCLE,
+  lifecycle: LifecycleDefinition = LIFECYCLE,
 ): TriggerWatch {
   return {
     behavior,
@@ -154,11 +167,12 @@ const ALLOWED: BehaviorRunAuthorization = {
 
 function harness(options: {
   watches?: TriggerWatch[];
+  authorize?: LifecycleTriggerServiceDeps["authorize"];
   records?: Map<string, VersionedLifecycleRead>;
   now?: Date;
   leads?: boolean;
   claim?: LifecycleTriggerServiceDeps["claim"];
-  fire?: (firing: TriggerFiring) => Promise<TimerFireOutcome>;
+  fire?: (firing: TriggerFiring) => Promise<TriggerFireOutcome>;
   authorization?: BehaviorRunAuthorization;
   resolveTargets?: ResolveTriggerTargets;
   store?: ReturnType<typeof memoryStore>;
@@ -228,7 +242,8 @@ function harness(options: {
       store.records.delete(key);
       return Promise.resolve();
     },
-    authorize: () => Promise.resolve(options.authorization ?? ALLOWED),
+    authorize: options.authorize ??
+      (() => Promise.resolve(options.authorization ?? ALLOWED)),
     onDenied: () => {
       state.denied++;
     },
@@ -813,7 +828,7 @@ Deno.test("LifecycleTriggerService: with the depth limit raised, a chain of 15 f
     maxDepth: 100,
     countRepeat: chainCounter(store),
     fire: (f) => {
-      const to = Number(f.trigger.run.slice(2));
+      const to = Number(f.trigger.run!.slice(2));
       records.set(
         "b1",
         read(`s${to}`, version++, "g", AT_0900, {
@@ -908,4 +923,205 @@ Deno.test("LifecycleTriggerService: a chain counter that fails fires anyway, and
   assertEquals(skips(repeated.state.audits), ["trigger_chain_repeated"]);
   assertEquals(repeated.state.released, []);
   assertEquals(repeated.store.records.size, 1);
+});
+
+// set on the watch, since the schema accepts no signal trigger
+function signalling(trigger: LifecycleTrigger): LifecycleDefinition {
+  return { ...LIFECYCLE, triggers: [trigger] };
+}
+
+const ON_REVIEW_SIGNAL: LifecycleTrigger = {
+  on: { transition: { to: "review" } },
+  signal: {
+    workflow: "deploy",
+    key: "change-ready",
+    scope: "${{ self.name }}",
+    payload: {
+      since: "${{ lifecycle.since }}",
+      state: "${{ lifecycle.state }}",
+    },
+  },
+};
+
+/** answers each send with the next of outcomes, then accepted */
+function fakeSender(outcomes: Array<SignalSendOutcome | Error> = []) {
+  const sent: SignalSendRequest[] = [];
+  const sender: SignalSender = {
+    send(request) {
+      sent.push(request);
+      const next = outcomes.shift() ?? { outcome: "accepted" as const };
+      return next instanceof Error
+        ? Promise.reject(next)
+        : Promise.resolve(next);
+    },
+  };
+  const fire = (firing: TriggerFiring) =>
+    fireTrigger(firing, new AbortController().signal, {
+      run: () => Promise.resolve({ kind: "ran", runId: "r" }),
+      currentDefinition: () =>
+        Promise.resolve(Definition.create({ name: "change-1", type: B1.type })),
+      globalArgumentsSchema: () => undefined,
+      sender,
+    });
+  return { sent, fire };
+}
+
+const signalled = (audits: LifecycleTriggerAuditEvent[]) =>
+  audits.flatMap((a) => a.kind === "trigger_signalled" ? [a] : []);
+
+Deno.test("LifecycleTriggerService: a signal trigger fires for each skipped version, oldest first, none stale, each payload reading the version that fired", async () => {
+  const { sent, fire } = fakeSender();
+  const { service, state, put } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 5, undefined, before(30))]]),
+    fire,
+  });
+  await service.atLead();
+  assertEquals(sent, []);
+  const [at6, at7] = [new Date(AT_0900.getTime() + 1), AT_0900];
+  put("b1", read("review", 6, undefined, at6, { id: "c", depth: 3 }));
+  put("b1", read("review", 7, undefined, at7));
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.map((f) => [f.event, f.anchor]), [
+    ["v6", undefined],
+    ["v7", undefined],
+  ]);
+  assertEquals(
+    sent.map((s) => [s.payload, s.scope, s.chain]),
+    [
+      [{ since: at6.toISOString(), state: "review" }, "change-1", {
+        id: "c",
+        depth: 4,
+      }],
+      [{ since: at7.toISOString(), state: "review" }, "change-1", {
+        id: "b1:v7",
+        depth: 1,
+      }],
+    ],
+  );
+  assertEquals(
+    signalled(state.audits).map((a) => [a.event, a.scope, a.result.outcome]),
+    [["v6", "change-1", "accepted"], ["v7", "change-1", "accepted"]],
+  );
+  assertEquals(skips(state.audits), []);
+});
+
+Deno.test("LifecycleTriggerService: a signal its delivery refuses for permission is audited, keeps its claim and is not sent again, by this serve or a new leader", async () => {
+  const refusal: SignalSendOutcome = {
+    outcome: "refused",
+    code: "forbidden",
+    message: "no signal grant",
+  };
+  const store = memoryStore();
+  const { sent, fire } = fakeSender([refusal]);
+  const options = {
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    store,
+    fire,
+    // a denied run would be refused here, before the claim
+    authorize: (firing: TriggerFiring) =>
+      authorizeTriggerFiring(
+        firing,
+        () => Promise.resolve({ ...ALLOWED, allowed: false }),
+      ),
+  };
+  const first = harness(options);
+  await first.service.atLead();
+  for (let i = 0; i < 10; i++) await first.service.tick();
+  assertEquals(sent.length, 1);
+  assertEquals(first.state.denied, 0);
+  assertEquals(first.state.released, []);
+  assertEquals(signalled(first.state.audits).map((a) => a.result), [refusal]);
+  const second = harness(options);
+  await second.service.atLead();
+  assertEquals(sent.length, 1);
+  assertEquals(skips(second.state.audits), ["claimed"]);
+});
+
+Deno.test("LifecycleTriggerService: a send that throws releases its claim and is sent again under the same idempotency key", async () => {
+  const { sent, fire } = fakeSender([
+    new Error("connection lost"),
+    { outcome: "duplicate" },
+  ]);
+  const { service, state } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    fire,
+  });
+  await service.atLead();
+  assertEquals(state.released.length, 1);
+  await service.tick();
+  await service.tick();
+  assertEquals(sent.length, 2);
+  assertEquals(sent[0].idempotencyKey, sent[1].idempotencyKey);
+  assertEquals(
+    signalled(state.audits).map((a) => a.result.outcome),
+    ["duplicate"],
+  );
+});
+
+Deno.test("LifecycleTriggerService: a scheduled signal reads the current record, one per behavior in a state that is not final", async () => {
+  const { sent, fire } = fakeSender();
+  const B2: TimerBehavior = { ...B1, id: "b2", name: "change-2" };
+  const lifecycle = signalling({
+    on: { schedule: "0 9 * * *" },
+    signal: {
+      workflow: "digest",
+      key: "daily",
+      payload: {
+        state: "${{ lifecycle.state }}",
+        since: "${{ lifecycle.since }}",
+      },
+    },
+  });
+  const { service, state } = harness({
+    watches: [
+      watch(B1, lifecycle),
+      watch(B2, lifecycle),
+      watch({ ...B1, id: "b3", name: "change-3" }, lifecycle),
+    ],
+    records: new Map([
+      ["b1", read("review", 4)],
+      ["b2", read("approved", 2)],
+    ]),
+    fire,
+  });
+  await service.atLead();
+  state.now = AT_0900;
+  await service.tick();
+  assertEquals(state.fired.map((f) => [f.behavior.id, f.anchor]), [
+    ["b1", undefined],
+    ["b3", undefined],
+  ]);
+  assertEquals(sent.map((s) => s.payload), [
+    { state: "review", since: AT_0859.toISOString() },
+    { state: "draft", since: null },
+  ]);
+});
+
+Deno.test("LifecycleTriggerService: a signal trigger on another type's transition never fires", async () => {
+  const { sent, fire } = fakeSender();
+  const { service, state, put } = harness({
+    watches: [
+      watch(
+        B1,
+        signalling({
+          on: { transition: { type: "@test/release", to: "shipped" } },
+          signal: { workflow: "deploy", key: "shipped" },
+        }),
+      ),
+      watch(S1, RELEASE_LIFECYCLE),
+    ],
+    resolveTargets: () =>
+      Promise.resolve({
+        kind: "targets",
+        targets: [{ id: "b1", name: "change-1" }],
+        missing: [],
+      }),
+    fire,
+  });
+  put("s1", read("shipped", 1));
+  await service.atLead();
+  assertEquals([sent, state.fired, state.audits], [[], [], []]);
 });

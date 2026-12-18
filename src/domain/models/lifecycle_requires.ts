@@ -23,6 +23,28 @@ import {
   expressionRoots,
   selfDataReads,
 } from "../expressions/swamp_namespaces.ts";
+import type { LifecycleRecord } from "./lifecycle.ts";
+
+/** what an expression reads as `lifecycle` */
+export interface LifecycleExpressionRoot {
+  state: string;
+  previousState: string | null;
+  since: string | null;
+  counts: Readonly<Record<string, number>>;
+}
+
+/** state stands in for a behavior with no record */
+export function lifecycleExpressionRoot(
+  state: string,
+  record: LifecycleRecord | undefined,
+): LifecycleExpressionRoot {
+  return {
+    state,
+    previousState: record?.previousState ?? null,
+    since: record?.transitionedAt ?? null,
+    counts: record?.counts ?? {},
+  };
+}
 
 export interface LifecycleRequires {
   /** one ${{ }} expression over the behavior alone; the run is refused unless it is true */
@@ -99,12 +121,7 @@ export interface RequiresInputs {
     /** sensitive arguments already withheld */
     globalArguments: unknown;
   };
-  lifecycle: {
-    state: string;
-    previousState: string | null;
-    since: string | null;
-    counts: Readonly<Record<string, number>>;
-  };
+  lifecycle: LifecycleExpressionRoot;
   /** the latest version of the behavior's own instance, or null when there is none */
   readInstance(name: string): Promise<RequiresInstance | null>;
   /** read only when the condition names args; a refused parse is already masked */

@@ -524,6 +524,15 @@ the `requires_not_met` reason there, which covers both services. Leave
 
 ## L4: transitions send signals
 
+**Status.** L4a, the sending side, has landed and is inert: `TriggerSchema`
+still accepts only `run`, `validateLifecycle` refuses a `signal` trigger built
+in code, and serve passes no `SignalSender`. `fireTrigger` and
+`authorizeTriggerFiring` (`src/serve/lifecycle_trigger_actions.ts`) choose by
+action, `evaluateSignal` (`src/domain/models/lifecycle_signal.ts`) evaluates
+`scope` and `payload`, and `triggerSignalKey`
+(`src/serve/lifecycle_trigger_claims.ts`) derives the idempotency key. L4b turns
+it on.
+
 **The problem.** A trigger can only run a method. Multi-step work belongs in a
 workflow, and nothing can start or wake one when an item changes state. A
 workflow can't loop, so "go back and try again" can only come from the
@@ -576,6 +585,15 @@ triggers: [
   definition. `lifecycle` is the record version that fired, not the latest, as
   in L1. For a scheduled signal, which has no record version, it is the current
   record.
+  - Unlike L3's, `self` has no `data`: an instance belongs to neither the
+    definition nor the record version that fired. L4b refuses `self.data` at
+    load; until then reading it fails the firing.
+  - The definition is read again as the signal is sent, because the one the
+    trigger service watches is only as new as its last rebuild.
+  - A payload value is a literal or exactly one expression, at any depth. Text
+    mixed with an expression, and an argument that is itself an unevaluated
+    expression, fail the firing (`payload_failed`), so expression text is never
+    sent. `scope` must give a non-empty string (`scope_failed`).
 - **Which `on` a signal works with.**
   - **This behavior's own transition:** yes. As today, it takes no `in`: it
     fires in `to`.
@@ -626,9 +644,15 @@ rule. Only the action changes:
   derived key passes `isIdempotencyKey`, schedule events included.
 - The chain carries into the workflow: see
   [Bounding a chain](#bounding-a-chain).
-- Audit events: `lifecycle.trigger.signalled`, with the workflow, key, scope
-  value and the result the signals side returned (`accepted`, `held`,
+- Audit events: `behavior.lifecycle.trigger.signalled`, with the workflow, key,
+  scope value and the result the signals side returned (`accepted`, `held`,
   `started`, `duplicate`, `refused`).
+- **What is tried again.** A refusal keeps its claim, so it is final. That
+  includes the sender's `failed`, a datastore fault during delivery, which loses
+  the signal. The idempotency key would make a retry of it safe, so L4b decides
+  whether to add one, with a limit. A send that throws, or that serve's stop
+  cancels before delivery, releases its claim and is sent again under the same
+  key.
 
 ### Bounding a chain
 

@@ -26,11 +26,16 @@ import {
   triggerStates,
 } from "../domain/models/lifecycle.ts";
 import {
+  type LifecycleExpressionRoot,
+  lifecycleExpressionRoot,
+} from "../domain/models/lifecycle_requires.ts";
+import {
   MAX_TRIGGER_DEPTH,
   triggerId,
   triggerLabel,
 } from "../domain/models/lifecycle_trigger_firing.ts";
 import { ModelType } from "../domain/models/model_type.ts";
+import type { SignalSendOutcome } from "../domain/models/signal_sender.ts";
 import { nextSlotAfter } from "../domain/workflows/cron_slots.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { FIRE_CLAIM_TTL_MS } from "./fire_claim_ttl.ts";
@@ -71,8 +76,26 @@ export interface TriggerFiring {
   event: string;
   depth: number;
   chainId: string;
+  /** the behavior's record version that fired; for any other event, its current record */
+  lifecycle: LifecycleExpressionRoot;
+  /** never set for a signal, which does not change the behavior */
   anchor?: FiringAnchor;
 }
+
+export type TriggerFireOutcome =
+  | TimerFireOutcome
+  /** a refused signal keeps its claim, so it is not sent again */
+  | {
+    kind: "signalled";
+    workflow: string;
+    key: string;
+    scope?: string;
+    result: SignalSendOutcome;
+  };
+
+export type TriggerAuthorizationDecision =
+  | { readonly allowed: true }
+  | BehaviorRunAuthorization;
 
 export interface LifecycleTriggerServiceDeps {
   /** whether this serve may fire: the leader, once its lead work started */
@@ -89,13 +112,13 @@ export interface LifecycleTriggerServiceDeps {
   ): Promise<VersionedLifecycleRead>;
   claim(key: string): Promise<TimerFireClaimResult>;
   release(key: string): Promise<void>;
-  authorize(firing: TriggerFiring): Promise<BehaviorRunAuthorization>;
+  authorize(firing: TriggerFiring): Promise<TriggerAuthorizationDecision>;
   onDenied(
     firing: TriggerFiring,
     authorization: BehaviorRunAuthorization,
   ): void;
   /** signal aborts when the service stops */
-  fire(firing: TriggerFiring, signal: AbortSignal): Promise<TimerFireOutcome>;
+  fire(firing: TriggerFiring, signal: AbortSignal): Promise<TriggerFireOutcome>;
   audit(event: LifecycleTriggerAuditEvent): void;
   reap(): Promise<number>;
   /** absent, a trigger on another type's transition never fires */
@@ -326,8 +349,9 @@ export class LifecycleTriggerService {
       ) {
         continue;
       }
+      const signals = trigger.signal !== undefined;
       // the gate would refuse its anchor: the behavior has moved on
-      if (read.version !== latest) {
+      if (!signals && read.version !== latest) {
         this.deps.audit({
           kind: "trigger_skipped",
           behaviorName: watch.behavior.name,
@@ -344,7 +368,10 @@ export class LifecycleTriggerService {
         event,
         depth: chain.depth,
         chainId: chain.id,
-        anchor: { state: read.value.state, version: read.version },
+        lifecycle: lifecycleExpressionRoot(read.value.state, read.value),
+        ...(signals
+          ? {}
+          : { anchor: { state: read.value.state, version: read.version } }),
       });
     }
     for (const item of await this.#otherTypeFirings(watch, read, chain)) {
@@ -543,6 +570,10 @@ export class LifecycleTriggerService {
             event: sourceEvent,
             depth: chain.depth,
             chainId: chain.id,
+            lifecycle: lifecycleExpressionRoot(
+              state,
+              targetRead.kind === "read" ? targetRead.value : undefined,
+            ),
             ...(targetRead.kind === "read"
               ? { anchor: { state, version: targetRead.version } }
               : {}),
@@ -562,6 +593,8 @@ export class LifecycleTriggerService {
       for (const trigger of watch.lifecycle.triggers ?? []) {
         if (
           !("transition" in trigger.on) ||
+          // a target names behaviors, and a signal goes to a workflow
+          trigger.signal !== undefined ||
           trigger.on.transition.type === undefined ||
           trigger.on.transition.to !== state ||
           !sameType(trigger.on.transition.type, source.behavior.type)
@@ -655,8 +688,12 @@ export class LifecycleTriggerService {
       event,
       depth: 1,
       chainId: `${watch.behavior.id}:${event}`,
+      lifecycle: lifecycleExpressionRoot(
+        state,
+        read.kind === "read" ? read.value : undefined,
+      ),
       // the state it was found in, so a move before the run makes it stale
-      ...(read.kind === "read"
+      ...(read.kind === "read" && trigger.signal === undefined
         ? { anchor: { state, version: read.version } }
         : {}),
     };
@@ -731,10 +768,20 @@ export class LifecycleTriggerService {
       });
       return [];
     }
+    if (outcome.kind === "signalled") {
+      const { kind: _kind, ...sent } = outcome;
+      this.deps.audit({
+        kind: "trigger_signalled",
+        ...base,
+        depth: firing.depth,
+        ...sent,
+      });
+      return [];
+    }
     this.deps.audit({
       kind: "trigger_fired",
       ...base,
-      run: firing.trigger.run,
+      run: firing.trigger.run!,
       depth: firing.depth,
       runId: outcome.runId,
       ...(outcome.kind === "failed" ? { errorCode: outcome.errorCode } : {}),
