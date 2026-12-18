@@ -53,6 +53,34 @@ Deno.test("WorkflowWatcher.scanExisting: reports only workflows with a schedule"
   assertEquals(changes, [[scheduled.id, "0 0 * * *", "nightly"]]);
 });
 
+Deno.test("WorkflowWatcher.scanExisting: passes a schedule's zone and jitter", async () => {
+  const scheduled = {
+    id: "550e8400-e29b-41d4-a716-446655440002",
+    name: "jittered",
+    schedule: "0 0 * * *",
+    timezone: "Europe/Berlin",
+    jitter: 15,
+  } as unknown as Workflow;
+  const changes: unknown[][] = [];
+
+  const watcher = new WorkflowWatcher(
+    "workflows",
+    repoWith([scheduled]),
+    (id, schedule, name, catchUp, timezone, jitter) =>
+      changes.push([id, schedule, name, catchUp, timezone, jitter]),
+  );
+  await watcher.scanExisting();
+
+  assertEquals(changes, [[
+    scheduled.id,
+    "0 0 * * *",
+    "jittered",
+    undefined,
+    "Europe/Berlin",
+    15,
+  ]]);
+});
+
 Deno.test("WorkflowWatcher.start: skips watching when the directory does not exist", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp_watcher_" });
   try {

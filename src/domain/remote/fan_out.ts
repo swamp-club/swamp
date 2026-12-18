@@ -19,6 +19,7 @@
 
 // in remote, not with workflow placement: workflows imports remote, never the reverse
 import { z } from "zod";
+import { JitterSecondsSchema } from "../start_jitter.ts";
 
 // whole percentages only; each schema checks its own bounds
 const PERCENT = /^(\d{1,3})%$/;
@@ -150,6 +151,8 @@ export const FanOutPolicySchema = z.object({
   // never 0: a plan that reaches nobody is refused, not a success
   minWorkers: z.number().int().min(1).default(1),
   rollout: RolloutPolicySchema.optional(),
+  // each lane's first step waits a random offset under this many seconds
+  jitter: JitterSecondsSchema.optional(),
 });
 
 export type FanOutPolicy = z.output<typeof FanOutPolicySchema>;

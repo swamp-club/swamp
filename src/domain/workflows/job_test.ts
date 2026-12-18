@@ -574,3 +574,31 @@ Deno.test("JobSchema: an unknown key in the fanOut object or its rollout is refu
     assertStringIncludes(error.message, key);
   }
 });
+
+Deno.test("Job.fromData: fanOut jitter parses and round-trips beside rollout", () => {
+  const job = Job.fromData(fanOutJob({
+    jitter: 15,
+    rollout: { batches: [1, "100%"] },
+  }));
+  assertEquals(job.fanOutPolicy, {
+    offline: "wait",
+    minWorkers: 1,
+    jitter: 15,
+    rollout: { batches: [1, "100%"] },
+  });
+  assertEquals(Job.fromData(job.toData()).fanOutPolicy, job.fanOutPolicy);
+});
+
+Deno.test("JobSchema: fanOut jitter refuses zero, fractions, values above 3600 and a misplaced rollout key", () => {
+  for (
+    const bad of [
+      { jitter: 0 },
+      { jitter: 1.5 },
+      { jitter: 3601 },
+      { jitter: "15s" },
+      { rollout: { batches: ["100%"], jitter: 15 } },
+    ]
+  ) {
+    assertThrows(() => JobSchema.parse(fanOutJob(bad)), Error);
+  }
+});

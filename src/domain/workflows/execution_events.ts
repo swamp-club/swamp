@@ -54,6 +54,7 @@ export const FAN_OUT_EVENT_KINDS = [
   "job_fanout_waiting",
   "job_fanout_summary",
   "job_fanout_batch_started",
+  "job_fanout_lane_delayed",
   "job_fanout_halted",
 ] as const;
 
@@ -124,6 +125,13 @@ export type WorkflowExecutionEvent =
     batch: number;
     batches: number;
     lanes: string[];
+  }
+  | {
+    kind: "job_fanout_lane_delayed";
+    jobId: string;
+    worker: string;
+    /** how long this lane waits before its first step, from fanOut.jitter */
+    delayMs: number;
   }
   | {
     kind: "job_fanout_halted";

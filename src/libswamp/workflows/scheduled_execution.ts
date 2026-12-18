@@ -36,9 +36,15 @@ import {
 import {
   effectiveSchedule,
   effectiveTimezone,
+  nextFireTime,
   type ScheduleEntry,
   WorkflowScheduler,
 } from "../../domain/workflows/workflow_scheduler.ts";
+import {
+  jitterOffsetMs,
+  type JitterTimer,
+  systemJitterTimer,
+} from "../../domain/start_jitter.ts";
 import {
   CATCH_UP_TAG,
   evaluateMissedFires,
@@ -306,6 +312,10 @@ export interface ScheduledExecutionDeps {
   ) => Promise<Date | null>;
   /** the whole catch-up pass shares this budget for reading run history */
   runHistoryTimeoutMs?: number;
+  /** draws trigger.jitter offsets; Math.random unless a test injects one */
+  jitterRandom?: () => number;
+  /** wakes the queue when a jitter-held run is due; the system's unless a test injects one */
+  jitterTimer?: JitterTimer;
   /** once spent, the catch-up pass checks no further schedule */
   catchUpTimeoutMs?: number;
   cronFireDedupTimeoutMs?: number;
@@ -344,9 +354,24 @@ interface QueuedRun {
   workflowId: WorkflowId;
   workflowName: string;
   fireTime?: Date;
+  /** trigger.jitter holds the run until this long after fireTime */
+  jitterMs?: number;
   enqueuedAt: number;
   replayed: boolean;
   catchUp?: boolean;
+}
+
+// a jittered fire queues from when it was let go, not from its slot
+function queuedSince(entry: QueuedRun): number {
+  return (entry.fireTime?.getTime() ?? entry.enqueuedAt) +
+    (entry.jitterMs ?? 0);
+}
+
+// only jitter holds an entry back: a fire snapped onto a slot just ahead never waits
+function heldUntil(entry: QueuedRun): number | undefined {
+  return entry.jitterMs !== undefined && entry.fireTime !== undefined
+    ? entry.fireTime.getTime() + entry.jitterMs
+    : undefined;
 }
 
 type FireOutcome =
@@ -447,6 +472,10 @@ export class ScheduledExecutionService {
   /** the zone each registered expression is read in; absent is the host's */
   private readonly timezones = new Map<WorkflowId, string>();
   private readonly builtInCatchUp = new Map<WorkflowId, ScheduleCatchUp>();
+  /** trigger.jitter in ms, by workflow; absent for a schedule without one */
+  private readonly jitters = new Map<WorkflowId, number>();
+  /** cancels the wake armed for the earliest jitter-held run */
+  private admissionWake: (() => void) | undefined;
   private readonly scheduleStates = new Map<WorkflowId, ScheduleState>();
   private readonly stateWrites = new Set<Promise<void>>();
   private readonly stateWriteQueues = new Map<WorkflowId, StateWriteQueue>();
@@ -488,13 +517,14 @@ export class ScheduledExecutionService {
     this.watcher = new WorkflowWatcher(
       workflowsDirFor(deps.repoDir),
       deps.workflowRepo,
-      (workflowId, schedule, workflowName, catchUp, timezone) =>
+      (workflowId, schedule, workflowName, catchUp, timezone, jitter) =>
         this.handleScheduleChange(
           workflowId,
           schedule,
           workflowName,
           catchUp,
           timezone,
+          jitter,
         ),
     );
   }
@@ -537,6 +567,8 @@ export class ScheduledExecutionService {
   async drain(timeoutMs: number): Promise<void> {
     this.draining = true;
     this.abortBackgroundReads();
+    this.admissionWake?.();
+    this.admissionWake = undefined;
     await this.watcher.stop();
     this.scheduler.stop();
     // Dropped entries' pending-run writes are observed here, since
@@ -588,6 +620,8 @@ export class ScheduledExecutionService {
   ): Promise<readonly AbortedScheduledRun[]> {
     this.stopped = true;
     this.abortBackgroundReads();
+    this.admissionWake?.();
+    this.admissionWake = undefined;
     await this.watcher.stop();
     this.scheduler.stop();
 
@@ -753,7 +787,7 @@ export class ScheduledExecutionService {
       entry.workflowId === workflowId || entry.workflowName === name
     );
     const oldest = waiting.reduce<number | undefined>((min, entry) => {
-      const at = entry.fireTime?.getTime() ?? entry.enqueuedAt;
+      const at = queuedSince(entry);
       return min === undefined || at < min ? at : min;
     }, undefined);
     return {
@@ -889,6 +923,7 @@ export class ScheduledExecutionService {
     workflowName: string,
     catchUp?: ScheduleCatchUp,
     timezone?: string,
+    jitter?: number,
   ): void {
     const effective = this.resolveSchedule(workflowName, schedule);
     if (catchUp) this.builtInCatchUp.set(workflowId, catchUp);
@@ -898,6 +933,8 @@ export class ScheduledExecutionService {
       const previous = this.cronExpressions.get(workflowId);
       const previousZone = this.timezones.get(workflowId);
       this.scheduler.register(workflowId, effective, zone);
+      if (jitter !== undefined) this.jitters.set(workflowId, jitter * 1000);
+      else this.jitters.delete(workflowId);
       this.workflowNames.set(workflowId, workflowName);
       this.cronExpressions.set(workflowId, effective);
       if (zone) this.timezones.set(workflowId, zone);
@@ -931,6 +968,7 @@ export class ScheduledExecutionService {
       );
     } else {
       this.scheduler.unregister(workflowId);
+      this.jitters.delete(workflowId);
       this.cronExpressions.delete(workflowId);
       this.timezones.delete(workflowId);
       const name = this.workflowNames.get(workflowId) ?? workflowName;
@@ -979,6 +1017,7 @@ export class ScheduledExecutionService {
         workflow.name,
         workflow.catchUp,
         workflow.timezone,
+        workflow.jitter,
       );
     }
   }
@@ -1002,6 +1041,7 @@ export class ScheduledExecutionService {
           workflowName,
           workflow?.catchUp,
           workflow?.timezone,
+          workflow?.jitter,
         );
         changed++;
       }
@@ -1030,6 +1070,7 @@ export class ScheduledExecutionService {
           workflowName,
           workflow?.catchUp,
           workflow?.timezone,
+          workflow?.jitter,
         );
         changed++;
       } else if (newOverride.schedule) {
@@ -1041,6 +1082,7 @@ export class ScheduledExecutionService {
             workflow.name,
             workflow.catchUp,
             workflow.timezone,
+            workflow.jitter,
           );
           changed++;
         } else {
@@ -1612,6 +1654,8 @@ export class ScheduledExecutionService {
       { name: workflowName },
     );
 
+    // a catch-up fire is already late, so only an on-time fire is held
+    const jitterMs = catchUp ? 0 : this.drawJitter(workflowId, fireTime);
     // Queue the run. Up to maxConcurrentRuns entries run at once (default
     // 1, one at a time as before); a workflow never overlaps itself. Two
     // workflows that touch the same model still exclude each other through
@@ -1634,6 +1678,7 @@ export class ScheduledExecutionService {
       workflowId,
       workflowName,
       fireTime,
+      ...(jitterMs > 0 ? { jitterMs } : {}),
       enqueuedAt: this.now(),
       replayed: false,
       ...(catchUp ? { catchUp: true } : {}),
@@ -1648,14 +1693,15 @@ export class ScheduledExecutionService {
     fireTime: Date,
     catchUpFire?: CatchUpFire,
   ): Promise<FireOutcome> {
-    const fire = this.handleFire(workflowId, fireTime, catchUpFire).then(
-      async (outcome) => {
-        if (!catchUpFire && this.catchUpPassed) {
-          await this.reportUncheckedGap(workflowId);
-        }
-        return outcome;
-      },
-    );
+    const fire = this.handleFire(workflowId, fireTime, catchUpFire)
+      .then(
+        async (outcome) => {
+          if (!catchUpFire && this.catchUpPassed) {
+            await this.reportUncheckedGap(workflowId);
+          }
+          return outcome;
+        },
+      );
     const settled: Promise<void> = fire.then(() => {}, () => {}).finally(() =>
       this.inFlightFires.delete(settled)
     );
@@ -1911,13 +1957,18 @@ export class ScheduledExecutionService {
    */
   private processQueue(): void {
     while (this.inFlight.size < this.maxConcurrentRuns) {
+      const now = this.now();
       const index = this.runQueue.findIndex((entry) => {
+        if ((heldUntil(entry) ?? now) > now) return false;
         const identity = this.identityOf(entry);
         return !identity.some((key) => this.claimed.has(key)) &&
           !this.deps.busyElsewhere?.(identity) &&
           !this.deps.continuing?.(identity);
       });
-      if (index === -1) return;
+      if (index === -1) {
+        this.armAdmission(now);
+        return;
+      }
       const [entry] = this.runQueue.splice(index, 1);
       const identity = this.identityOf(entry);
       for (const key of identity) this.claimed.add(key);
@@ -1936,6 +1987,43 @@ export class ScheduledExecutionService {
       });
       this.inFlight.add(settled);
     }
+  }
+
+  /** wakes the queue when the earliest jitter-held run is due */
+  private armAdmission(now: number): void {
+    this.admissionWake?.();
+    this.admissionWake = undefined;
+    if (this.stopped || this.draining) return;
+    const due = this.runQueue.reduce<number | undefined>((min, entry) => {
+      const at = heldUntil(entry);
+      return at !== undefined && at > now && (min === undefined || at < min)
+        ? at
+        : min;
+    }, undefined);
+    if (due === undefined) return;
+    this.admissionWake = (this.deps.jitterTimer ?? systemJitterTimer).setTimer(
+      () => {
+        this.admissionWake = undefined;
+        if (!this.stopped && !this.draining) this.processQueue();
+      },
+      due - now,
+    );
+  }
+
+  /**
+   * a uniform offset under the workflow's trigger.jitter, kept below the gap to
+   * its next slot so a held run never starts after the next fire
+   */
+  private drawJitter(workflowId: WorkflowId, fireTime: Date): number {
+    const maxMs = this.jitters.get(workflowId);
+    const cron = this.cronExpressions.get(workflowId);
+    if (maxMs === undefined || cron === undefined) return 0;
+    const next = nextFireTime(cron, fireTime, this.timezones.get(workflowId));
+    const gap = next ? next.getTime() - fireTime.getTime() : Infinity;
+    return jitterOffsetMs(
+      Math.min(maxMs, gap),
+      this.deps.jitterRandom ?? Math.random,
+    );
   }
 
   /**
@@ -2065,8 +2153,7 @@ export class ScheduledExecutionService {
                 runId = event.runId;
                 const queueDelayMs = Math.max(
                   0,
-                  this.now() -
-                    (entry.fireTime?.getTime() ?? entry.enqueuedAt),
+                  this.now() - queuedSince(entry),
                 );
                 // Keyed by the resolved name, which queueStatus looks up,
                 // even when a replayed entry carries the workflow's id.

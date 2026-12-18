@@ -33,6 +33,7 @@ import {
   ReportSelectionSchema,
 } from "../reports/report_selection.ts";
 import { isValidCronExpression } from "../cron_expression.ts";
+import { JitterSecondsSchema } from "../start_jitter.ts";
 import { type PlacementFields, PlacementFieldsSchema } from "./placement.ts";
 import { WorkflowSchemaError } from "./workflow_schema_error.ts";
 import {
@@ -115,6 +116,8 @@ export const WorkflowObjectSchema = z.object({
     timezone: ScheduleTimeZoneSchema.optional(),
     inputs: z.record(z.string(), z.unknown()).optional(),
     catchUp: ScheduleCatchUpSchema.optional(),
+    /** seconds; each scheduled fire waits a random offset under it */
+    jitter: JitterSecondsSchema.optional(),
   }).refine(
     (trigger) =>
       trigger.catchUp === undefined || trigger.schedule !== undefined,
@@ -126,6 +129,9 @@ export const WorkflowObjectSchema = z.object({
       message: "trigger.timezone requires trigger.schedule",
       path: ["timezone"],
     },
+  ).refine(
+    (trigger) => trigger.jitter === undefined || trigger.schedule !== undefined,
+    { message: "trigger.jitter requires trigger.schedule", path: ["jitter"] },
   ).optional(),
   tags: z.record(z.string(), z.string()).default({}),
   inputs: InputsSchemaSchema,
@@ -192,6 +198,7 @@ export interface WorkflowTrigger {
   timezone?: string;
   inputs?: Record<string, unknown>;
   catchUp?: ScheduleCatchUp;
+  jitter?: number;
 }
 
 export interface CreateWorkflowProps {
@@ -388,6 +395,10 @@ export class Workflow {
 
   get catchUp(): ScheduleCatchUp | undefined {
     return this.trigger?.catchUp;
+  }
+
+  get jitter(): number | undefined {
+    return this.trigger?.jitter;
   }
 
   /**

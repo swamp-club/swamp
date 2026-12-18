@@ -204,6 +204,7 @@ jobs:
     fanOut: # or the short form: fanOut: all (every default)
       offline: wait # wait (default) | skip | fail, for hosts not connected or still being verified
       minWorkers: 2 # default 1; fewer live members refuses the plan
+      jitter: 15 # optional, 1-3600 seconds; spreads each batch's lane starts
       rollout: # optional; without it every lane runs at once
         batches: [1, "25%", "100%"] # count or whole %; the last must be "100%"
         maxFailures: 1 # count, or "10%" of planned lanes (rounds down)
@@ -233,6 +234,15 @@ jobs:
   finished. Once failed lanes exceed `maxFailures`, no new lane starts (running
   lanes finish), the rest are **held**, and the job fails. There is no bake time
   between batches; use `approve: [canary]` to pause after the first batch.
+- **Jitter.** `jitter: N` delays each lane's first step by a random 0–N seconds
+  from the start of its batch (the job's start without `rollout`), so a large
+  fan-out does not dispatch, and fetch bundles from serve, all at once. It sits
+  beside `rollout`, not inside it. A lane that waited for a `concurrency` slot
+  past its offset starts at once; each rollout batch adds up to one window. The
+  run shows `<worker> - starts in 7.3s (jitter)` (`job_fanout_lane_delayed` in
+  `--json`). A cancel or handover ends the wait; a resume re-draws for the lanes
+  it re-runs. A waiting lane holds its `concurrency` slot, so with a low
+  `concurrency` a large jitter stretches the first wave.
 - **Gates.** `approve: [plan]` asks before any lane starts; `approve: [canary]`
   asks after the first batch (needs a second batch). Gates are approval steps
   named `job[approve-plan]` / `job[approve-canary]`; approve or reject them like

@@ -144,6 +144,7 @@ export type WorkflowRunEvent =
         | "job_fanout_waiting"
         | "job_fanout_summary"
         | "job_fanout_batch_started"
+        | "job_fanout_lane_delayed"
         | "job_fanout_halted";
     }
   >
@@ -1090,6 +1091,7 @@ export function mapWorkflowExecutionEvent(
     case "job_fanout_waiting":
     case "job_fanout_summary":
     case "job_fanout_batch_started":
+    case "job_fanout_lane_delayed":
     case "job_fanout_halted":
     case "step_started":
     case "step_skipped":

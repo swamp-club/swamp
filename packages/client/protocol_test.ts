@@ -541,6 +541,7 @@ type NotSentByDefault =
   | "job_fanout_waiting"
   | "job_fanout_summary"
   | "job_fanout_batch_started"
+  | "job_fanout_lane_delayed"
   | "job_fanout_halted";
 
 type ServeWorkflowEvent = Exclude<

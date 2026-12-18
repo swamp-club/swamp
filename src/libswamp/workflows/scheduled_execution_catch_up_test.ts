@@ -2050,3 +2050,172 @@ Deno.test("catchUpMissedFires: a slot whose claimer fired it on time and recorde
   assertEquals(states.saves, 0);
   assertEquals(states.states.get(wf.id), tickState);
 });
+
+class ManualTimer {
+  readonly timers = new Map<number, { at: number; fn: () => void }>();
+  #next = 0;
+  constructor(private readonly clock: () => number) {}
+
+  timer = {
+    now: () => this.clock(),
+    setTimer: (fn: () => void, ms: number) => {
+      const id = this.#next++;
+      this.timers.set(id, { at: this.clock() + ms, fn });
+      return () => this.timers.delete(id);
+    },
+  };
+
+  runDue(): void {
+    for (const [id, timer] of [...this.timers]) {
+      if (timer.at > this.clock()) continue;
+      this.timers.delete(id);
+      timer.fn();
+    }
+  }
+}
+
+type FireDriver = {
+  trackedFire(workflowId: WorkflowId, fireTime: Date): Promise<string>;
+};
+
+function jitterWorkflow(name: string, schedule: string, jitter: number) {
+  return Workflow.create({
+    name,
+    trigger: { schedule, timezone: "UTC", jitter },
+    jobs: [createWorkflow("shape", MONTHLY).jobs[0]],
+  });
+}
+
+Deno.test("ScheduledExecutionService: a jittered fire claims its slot at once and starts its run when the offset has passed", async () => {
+  const workflow = jitterWorkflow("jitter-wf", "0 0 1 1 *", 60);
+  const slot = new Date("2027-01-01T00:00:00Z");
+  const states = new MemoryStateRepo();
+  seed(states, workflow, new Date("2026-01-01T00:00:00Z"));
+  let now = slot.getTime();
+  const timer = new ManualTimer(() => now);
+  const executor = recordingExecutor();
+  const events: ScheduledExecutionEvent[] = [];
+  const service = new ScheduledExecutionService({
+    workflowRepo: createRepo([workflow]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: executor.executeWorkflow,
+    scheduleState: states,
+    now: () => now,
+    jitterRandom: () => 0.5,
+    jitterTimer: timer.timer,
+  });
+
+  try {
+    await service.start((e) => events.push(e));
+    await (service as unknown as FireDriver).trackedFire(workflow.id, slot);
+    assertEquals(states.watermark(workflow.id), slot.toISOString());
+    assertEquals(service.queueStatus(workflow.id).queued, 1);
+    assertEquals(executor.inputs.length, 0);
+
+    now = slot.getTime() + 29_999;
+    timer.runDue();
+    assertEquals(executor.inputs.length, 0);
+    now = slot.getTime() + 30_000;
+    timer.runDue();
+    await waitFor(() => executor.inputs.length === 1, "the held run");
+  } finally {
+    await service.stop();
+  }
+
+  assertEquals(missedEvents(events), []);
+  const fired = events.find((e) => e.kind === "schedule_fired");
+  assertEquals(
+    fired?.kind === "schedule_fired" && fired.fireTime,
+    slot.toISOString(),
+  );
+  const started = events.find((e) => e.kind === "schedule_started");
+  assertEquals(
+    started?.kind === "schedule_started" && started.queueDelayMs,
+    0,
+  );
+});
+
+Deno.test("ScheduledExecutionService: a jitter longer than the cron interval holds a run for less than the gap to the next slot", async () => {
+  const slot = new Date("2027-01-01T00:00:00Z");
+  let now = slot.getTime();
+  const timer = new ManualTimer(() => now);
+  const draws: number[] = [];
+  const executor = recordingExecutor();
+  const service = new ScheduledExecutionService({
+    workflowRepo: createRepo([
+      jitterWorkflow("jitter-cap-wf", "* * * * *", 3600),
+    ]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: executor.executeWorkflow,
+    now: () => now,
+    jitterRandom: () => {
+      draws.push(0.99);
+      return 0.99;
+    },
+    jitterTimer: timer.timer,
+  });
+
+  try {
+    await service.start();
+    const id = service.listSchedules()[0].workflowId;
+    await (service as unknown as FireDriver).trackedFire(id, slot);
+    assertEquals(draws.length, 1);
+    now = slot.getTime() + 59_399;
+    timer.runDue();
+    assertEquals(executor.inputs.length, 0);
+    now = slot.getTime() + 59_400;
+    timer.runDue();
+    await waitFor(() => executor.inputs.length === 1, "the held run");
+  } finally {
+    await service.stop();
+  }
+});
+
+Deno.test("ScheduledExecutionService: a schedule without jitter starts its run at once and arms no wake", async () => {
+  const workflow = createWorkflow("plain-wf", "0 0 1 1 *");
+  const slot = new Date("2027-01-01T00:00:00Z");
+  const now = slot.getTime();
+  const timer = new ManualTimer(() => now);
+  const executor = recordingExecutor();
+  const service = new ScheduledExecutionService({
+    workflowRepo: createRepo([workflow]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: executor.executeWorkflow,
+    now: () => now,
+    jitterRandom: () => 0.5,
+    jitterTimer: timer.timer,
+  });
+
+  try {
+    await service.start();
+    await (service as unknown as FireDriver).trackedFire(workflow.id, slot);
+    await waitFor(() => executor.inputs.length === 1, "the run");
+    assertEquals(timer.timers.size, 0);
+  } finally {
+    await service.stop();
+  }
+});
+
+Deno.test("ScheduledExecutionService: stop cancels the wake of a jitter-held run", async () => {
+  const workflow = jitterWorkflow("jitter-stop-wf", "0 0 1 1 *", 60);
+  const slot = new Date("2027-01-01T00:00:00Z");
+  const now = slot.getTime();
+  const timer = new ManualTimer(() => now);
+  const executor = recordingExecutor();
+  const service = new ScheduledExecutionService({
+    workflowRepo: createRepo([workflow]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: executor.executeWorkflow,
+    now: () => now,
+    jitterRandom: () => 0.5,
+    jitterTimer: timer.timer,
+  });
+
+  await service.start();
+  await (service as unknown as FireDriver).trackedFire(workflow.id, slot);
+  assertEquals(timer.timers.size, 1);
+  await service.stop();
+
+  assertEquals(timer.timers.size, 0);
+  assertEquals(executor.inputs.length, 0);
+});
