@@ -3541,6 +3541,9 @@ async function createArchive(
         ...(input.manifest.apps.length > 0
           ? { apps: input.manifest.apps }
           : {}),
+        ...(input.manifest.shares !== undefined
+          ? { shares: input.manifest.shares }
+          : {}),
         additionalFiles: input.manifest.additionalFiles,
         ...(input.manifest.binaries.length > 0
           ? { binaries: input.manifest.binaries }

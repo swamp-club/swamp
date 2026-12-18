@@ -260,6 +260,12 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    * Absent or empty when tracing is disabled.
    */
   traceHeaders?: Readonly<Record<string, string>>;
+  /**
+   * The serve instance this method runs on. Set only when serve runs the
+   * method on one of its own nodes to collect a federation share, a run that
+   * keeps its resource writes in memory and commits nothing.
+   */
+  serve?: { readonly instanceId: string };
   /** Logger for emitting log messages. */
   logger: Logger;
   /** Write a resource — validates against schema, serializes JSON, returns handle. */

@@ -23,6 +23,7 @@ import {
   SERVE_MEMBER_DATA_NAME,
   SERVE_MEMBER_MODEL_TYPE,
 } from "../../domain/models/serve/serve_member_names.ts";
+import type { ModelType } from "../../domain/models/model_type.ts";
 import { ServeMember } from "../../domain/serve/serve_member.ts";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import {
@@ -105,42 +106,57 @@ export interface RepoMemberMethodRunnerOptions {
 export function repoMemberMethodRunner(
   options: RepoMemberMethodRunnerOptions,
 ): MemberMethodRunner {
+  return async (name, call) =>
+    await runServeMethod(
+      options,
+      SERVE_MEMBER_MODEL_TYPE,
+      name,
+      call.method,
+      call.inputs as unknown as Record<string, unknown>,
+    );
+}
+
+export async function runServeMethod(
+  options: RepoMemberMethodRunnerOptions,
+  type: ModelType,
+  name: string,
+  method: string,
+  inputs: Record<string, unknown>,
+): Promise<void> {
   const { repoDir, repoContext, flush } = options;
-  return async (name, call) => {
-    await runInRootUnitOfWork(repoContext, { flush }, async () => {
-      const deps = await createWorkerModelRunDeps(repoDir, repoContext, {
-        definitionType: SERVE_MEMBER_MODEL_TYPE,
-      });
-      const libCtx = createLibSwampContext({
-        openUnitOfWork: repoUnitOfWorkFactory(repoContext),
-      });
-      // inputs carry text a member chose, so expressions in them are never evaluated
-      for await (
-        const event of runGeneratorWithoutVaultAccess(() =>
-          modelMethodRun(libCtx, deps, {
-            modelIdOrName: name,
-            methodName: call.method,
-            inputs: call.inputs as unknown as Record<string, unknown>,
-            literalInputs: true,
-            lastEvaluated: false,
-            typeArg: SERVE_MEMBER_MODEL_TYPE.normalized,
-            definitionName: name,
-            skipAllReports: true,
-          })
-        )
-      ) {
-        if (event.kind === "error") {
-          const detail = event.error as unknown;
-          throw new Error(
-            detail instanceof Error
-              ? detail.message
-              : typeof detail === "object" && detail !== null &&
-                  "message" in detail
-              ? String((detail as { message: unknown }).message)
-              : String(detail),
-          );
-        }
-      }
+  await runInRootUnitOfWork(repoContext, { flush }, async () => {
+    const deps = await createWorkerModelRunDeps(repoDir, repoContext, {
+      definitionType: type,
     });
-  };
+    const libCtx = createLibSwampContext({
+      openUnitOfWork: repoUnitOfWorkFactory(repoContext),
+    });
+    // inputs carry text a member chose, so expressions in them are never evaluated
+    for await (
+      const event of runGeneratorWithoutVaultAccess(() =>
+        modelMethodRun(libCtx, deps, {
+          modelIdOrName: name,
+          methodName: method,
+          inputs,
+          literalInputs: true,
+          lastEvaluated: false,
+          typeArg: type.normalized,
+          definitionName: name,
+          skipAllReports: true,
+        })
+      )
+    ) {
+      if (event.kind === "error") {
+        const detail = event.error as unknown;
+        throw new Error(
+          detail instanceof Error
+            ? detail.message
+            : typeof detail === "object" && detail !== null &&
+                "message" in detail
+            ? String((detail as { message: unknown }).message)
+            : String(detail),
+        );
+      }
+    }
+  });
 }

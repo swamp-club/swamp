@@ -92,6 +92,8 @@ export interface ModelTestContextOptions<
   onEvent?: (event: MethodExecutionEvent) => void;
   /** W3C trace headers to expose as context.traceHeaders (default: unset). */
   traceHeaders?: Record<string, string>;
+  /** The serve instance to expose as context.serve, as a share collection sees it (default: unset). */
+  serve?: { instanceId: string };
   /**
    * Stub for context.findResource (default: no records and nothing invalid).
    */
@@ -335,6 +337,7 @@ export function createModelTestContext<
     definition,
     methodName: options?.methodName ?? "run",
     traceHeaders: options?.traceHeaders,
+    ...(options?.serve ? { serve: options.serve } : {}),
     logger,
     writeResource,
     readResource,

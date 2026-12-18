@@ -27,6 +27,7 @@ import {
   type Principal,
   principalToString,
 } from "../../domain/access/principal.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { WebhookRejectionCoalescer } from "../webhook_audit_coalescer.ts";
 
@@ -36,6 +37,7 @@ export const FEDERATION_AUDIT_ACTIONS = {
   join: "federation.member.join",
   joinReplayed: "federation.member.join.replayed",
   checkInRejected: "federation.member.check_in.rejected",
+  share: "federation.member.share",
 } as const;
 
 export type JoinRefusalReason = "invalid_token" | "name_taken" | "rate_limited";
@@ -45,7 +47,17 @@ export type CheckInRefusalReason =
   | "instance_limit"
   | "rate_limited";
 
+export type ShareRefusalReason =
+  | "unauthorized"
+  | "unknown_instance"
+  | "share_not_accepted"
+  | "too_large"
+  | "digest_mismatch"
+  | "invalid_document"
+  | "rate_limited";
+
 const CHECK_IN_ROUTE = "federation-check-in";
+const SHARE_ROUTE = "federation-share";
 const JOIN_ROUTE = "federation-join";
 
 export interface FederationAuditOptions {
@@ -142,6 +154,48 @@ export class FederationAudit {
       detail: admission.suppressed > 0
         ? `reason=${reason} suppressed=${admission.suppressed}`
         : `reason=${reason}`,
+    });
+  }
+
+  shareStored(
+    sourceIp: string,
+    memberName: string,
+    share: string,
+    instanceId: string,
+    changed: boolean,
+  ): void {
+    this.#emit({
+      category: "data",
+      outcome: "success",
+      action: FEDERATION_AUDIT_ACTIONS.share,
+      resourceName: memberName,
+      caller: { principal: null, sourceIp },
+      detail: `share=${escapeControlCharacters(share)} instance=${instanceId} ${
+        changed ? "stored" : "unchanged"
+      }`,
+    });
+  }
+
+  /** coalesced per reason, since a member's instances retry on their cadence */
+  shareRefused(
+    sourceIp: string,
+    reason: ShareRefusalReason,
+    share: string,
+  ): void {
+    const admission = this.#coalescer.admit(SHARE_ROUTE, reason);
+    if (!admission.emit) return;
+    const detail = `reason=${reason} share=${escapeControlCharacters(share)}`;
+    const auth = reason === "unauthorized" || reason === "unknown_instance" ||
+      reason === "rate_limited";
+    this.#emit({
+      category: auth ? "auth" : "data",
+      outcome: "failure",
+      action: FEDERATION_AUDIT_ACTIONS.share,
+      resourceName: "share",
+      caller: { principal: null, sourceIp },
+      detail: admission.suppressed > 0
+        ? `${detail} suppressed=${admission.suppressed}`
+        : detail,
     });
   }
 

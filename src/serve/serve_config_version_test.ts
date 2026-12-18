@@ -552,3 +552,54 @@ Deno.test("loadServeConfig: version 2 accepts optional on a webhooks entry", () 
   }));
   assertEquals(config?.webhooks?.[0].optional, true);
 });
+
+Deno.test("loadServeConfig: a member's federation.share lists share names", () => {
+  const config = load(
+    v2({
+      federation: {
+        hub: "https://hub.example",
+        share: ["@swamp/instance-sbom/sbom", "@acme/tools/hosts"],
+      },
+    }),
+  );
+  assertEquals(config?.federation?.share, [
+    "@swamp/instance-sbom/sbom",
+    "@acme/tools/hosts",
+  ]);
+});
+
+Deno.test("loadServeConfig: federation.share refuses a hub, a bad name, a duplicate or a non-list", () => {
+  const refused: Array<[Record<string, unknown>, string]> = [
+    [{ role: "hub", share: ["@swamp/instance-sbom/sbom"] }, "only a member"],
+    [{ hub: "https://hub.example", share: ["sbom"] }, "federation.share[0]"],
+    [
+      {
+        hub: "https://hub.example",
+        share: ["@swamp/x/sbom", "@swamp/x/sbom"],
+      },
+      "listed twice",
+    ],
+    [{ hub: "https://hub.example", share: "@swamp/x/sbom" }, "expected a list"],
+    [
+      {
+        hub: "https://hub.example",
+        share: Array.from({ length: 33 }, (_, i) => `@swamp/x/s${i}`),
+      },
+      "at most 32",
+    ],
+  ];
+  for (const [federation, message] of refused) {
+    assertThrows(() => load(v2({ federation })), Error, message);
+  }
+});
+
+Deno.test("loadServeConfig: a refused share name is never echoed", () => {
+  const error = assertThrows(
+    () =>
+      load(
+        v2({ federation: { hub: "https://hub.example", share: ["SECRET-x"] } }),
+      ),
+    Error,
+  );
+  assertEquals(error.message.includes("SECRET-x"), false);
+});

@@ -26,7 +26,10 @@ import {
   type ExtensionPushPrepareDeps,
   type ExtensionPushPrepareInput,
 } from "./push.ts";
-import type { ExtensionManifest } from "../../domain/extensions/extension_manifest.ts";
+import {
+  type ExtensionManifest,
+  parseExtensionManifest,
+} from "../../domain/extensions/extension_manifest.ts";
 import { resolveExtensionFile } from "../../domain/extensions/extension_file_resolver.ts";
 import { emptyArchiveIndex } from "./extension_tree_index_test_helpers.ts";
 
@@ -878,6 +881,75 @@ Deno.test(
       );
     } finally {
       await Deno.remove(src, { recursive: true });
+    }
+  },
+);
+
+Deno.test(
+  "round-trip: a manifest's shares reach the pushed manifest.yaml unchanged",
+  async () => {
+    const src = await Deno.makeTempDir({ prefix: "rt-src-" });
+    const dst = await Deno.makeTempDir({ prefix: "rt-dst-" });
+    try {
+      const modelsDir = join(src, "extensions", "models");
+      await Deno.mkdir(modelsDir, { recursive: true });
+      await Deno.writeTextFile(
+        join(modelsDir, "echo.ts"),
+        'export const model = { type: "@t/e", version: "1.0.0" };',
+      );
+      const shares = [{
+        name: "sbom",
+        collect: {
+          type: "@testuser/roundtrip",
+          method: "collect",
+          resource: "sbom",
+        },
+        maxBytes: 4096,
+      }];
+      const base: Omit<ExtensionPushPrepareInput, "sourcePlan"> = {
+        manifest: makeManifest({ shares }),
+        bareImports: [],
+        graphDependencies: { packageVersions: {}, unaudited: [] },
+        repoDir: src,
+        manifestDir: src,
+        modelsDir,
+        allModelFiles: [join(modelsDir, "echo.ts")],
+        modelEntryPoints: [join(modelsDir, "echo.ts")],
+        vaultsDir: join(src, "vaults"),
+        allVaultFiles: [],
+        vaultEntryPoints: [],
+        datastoresDir: join(src, "datastores"),
+        allDatastoreFiles: [],
+        datastoreEntryPoints: [],
+        reportsDir: join(src, "reports"),
+        allReportFiles: [],
+        reportEntryPoints: [],
+        webhooksDir: join(src, "webhooks"),
+        appsDir: src,
+        allWebhookFiles: [],
+        webhookEntryPoints: [],
+        workflowFiles: [],
+        skillDirs: [],
+        allSkillFiles: [],
+        includeFilePaths: [],
+        additionalFilePaths: [],
+        binaryFilePaths: [],
+        dryRun: true,
+        registryChecks: "skip",
+      };
+      const prepared = await extensionPushPrepare(
+        createLibSwampContext(),
+        makePrepareDeps(),
+        { ...base, sourcePlan: kindDirectorySourcePlan(base) },
+      );
+      await untarArchiveTo(prepared.archiveBytes, dst);
+      const pushed = parseExtensionManifest(
+        await Deno.readTextFile(join(dst, "extension", "manifest.yaml")),
+      );
+      assertEquals(pushed.shares, shares);
+    } finally {
+      await Deno.remove(src, { recursive: true });
+      await Deno.remove(dst, { recursive: true });
     }
   },
 );

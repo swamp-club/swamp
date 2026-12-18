@@ -25,13 +25,23 @@ import {
   MemberCredentialError,
 } from "../../domain/serve/member_credential.ts";
 import {
+  MAX_SHARES_PER_CHECK_IN,
+  type ShareDigest,
+  ShareName,
+} from "../../domain/serve/share_name.ts";
+import {
   FEDERATION_CHECK_IN_PATH,
   FEDERATION_JOIN_PATH,
   FEDERATION_PROTOCOL_VERSION,
+  FEDERATION_SHARES_PATH_PREFIX,
   MAX_FEDERATION_BODY_BYTES,
+  SHARE_DIGEST_HEADER,
+  SHARE_INSTANCE_HEADER,
 } from "./hub_routes.ts";
 
 export const HUB_REQUEST_TIMEOUT_MS = 10_000;
+/** an upload may carry a document of many megabytes */
+export const SHARE_UPLOAD_TIMEOUT_MS = 60_000;
 
 const NAME = z.string().min(1).max(128);
 
@@ -53,6 +63,7 @@ const JoinReplySchema = z.object({
 const CheckInReplySchema = z.object({
   hub: HubIdentitySchema,
   checkInIntervalSeconds: z.number(),
+  wantShares: z.unknown().optional(),
 });
 
 export type HubIdentityReply = z.infer<typeof HubIdentitySchema>;
@@ -68,6 +79,7 @@ export interface JoinReply {
 export interface CheckInReply {
   readonly hub: HubIdentityReply;
   readonly checkInIntervalSeconds: number;
+  readonly wantShares?: readonly string[];
 }
 
 /** only a successful join's value carries a credential; no failure carries it or the token */
@@ -124,22 +136,54 @@ export class HubClient {
       : { kind: "ok", value: joined };
   }
 
+  /** shares, when given, is this instance's whole list of share digests */
   async checkIn(
     credential: MemberCredential,
     instanceId: string,
     fingerprint: Fingerprint,
+    shares?: ReadonlyMap<string, ShareDigest>,
   ): Promise<HubOutcome<CheckInReply>> {
     const outcome = await this.#post(FEDERATION_CHECK_IN_PATH, {
       instanceId,
       fingerprint: fingerprint.toJSON(),
       protocolVersion: FEDERATION_PROTOCOL_VERSION,
       capabilities: [],
+      ...(shares !== undefined
+        ? {
+          shares: Object.fromEntries(
+            [...shares].map(([name, digest]) => [name, digest.value]),
+          ),
+        }
+        : {}),
     }, credential);
     if (outcome.kind !== "ok") return outcome;
     const reply = CheckInReplySchema.safeParse(outcome.value);
-    return reply.success
-      ? { kind: "ok", value: reply.data }
-      : { kind: "rejected", status: 200 };
+    if (!reply.success) return { kind: "rejected", status: 200 };
+    const { wantShares, ...rest } = reply.data;
+    const wanted = wantedShares(wantShares);
+    return {
+      kind: "ok",
+      value: wanted.length > 0 ? { ...rest, wantShares: wanted } : rest,
+    };
+  }
+
+  async uploadShare(
+    credential: MemberCredential,
+    instanceId: string,
+    share: ShareName,
+    digest: ShareDigest,
+    bytes: Uint8Array,
+  ): Promise<HubOutcome<unknown>> {
+    return await this.#send(
+      `${FEDERATION_SHARES_PATH_PREFIX}${encodeURIComponent(share.value)}`,
+      bytes,
+      {
+        [SHARE_INSTANCE_HEADER]: instanceId,
+        [SHARE_DIGEST_HEADER]: digest.value,
+      },
+      credential,
+      this.#options.timeoutMs ?? SHARE_UPLOAD_TIMEOUT_MS,
+    );
   }
 
   dispose(): void {
@@ -153,17 +197,28 @@ export class HubClient {
     body: Record<string, unknown>,
     credential?: MemberCredential,
   ): Promise<HubOutcome<unknown>> {
+    return await this.#send(path, JSON.stringify(body), {}, credential);
+  }
+
+  async #send(
+    path: string,
+    body: string | Uint8Array,
+    extraHeaders: Record<string, string>,
+    credential?: MemberCredential,
+    timeoutMs: number = this.#options.timeoutMs ?? HUB_REQUEST_TIMEOUT_MS,
+  ): Promise<HubOutcome<unknown>> {
     if (this.#stopped.signal.aborted) return { kind: "stopped" };
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json",
+      ...extraHeaders,
     };
     if (credential !== undefined) {
       headers.authorization = `Bearer ${credential.toWire()}`;
     }
     const signal = AbortSignal.any([
       this.#stopped.signal,
-      AbortSignal.timeout(this.#options.timeoutMs ?? HUB_REQUEST_TIMEOUT_MS),
+      AbortSignal.timeout(timeoutMs),
     ]);
     const client = this.#httpClient();
     let response: Response;
@@ -173,7 +228,7 @@ export class HubClient {
         {
           method: "POST",
           headers,
-          body: JSON.stringify(body),
+          body,
           // a redirect would carry the credential to another location
           redirect: "manual",
           signal,
@@ -202,6 +257,16 @@ export class HubClient {
     });
     return this.#client;
   }
+}
+
+// a name this serve cannot parse is dropped rather than failing the check-in
+function wantedShares(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const names = new Set<string>();
+  for (const entry of value.slice(0, MAX_SHARES_PER_CHECK_IN)) {
+    if (ShareName.problem(entry) === undefined) names.add(entry as string);
+  }
+  return [...names];
 }
 
 function joinReplyOf(reply: z.infer<typeof JoinReplySchema>):

@@ -35,11 +35,13 @@ import {
   type StartDecision,
 } from "../../domain/serve/hub_link.ts";
 import { InstanceId } from "../../domain/serve/instance_id.ts";
+import { ShareName } from "../../domain/serve/share_name.ts";
 import type { MemberCredential } from "../../domain/serve/member_credential.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { HubClient, HubOutcome } from "./hub_client.ts";
 import type { HubLinkStore } from "./hub_link_store.ts";
 import type { MemberCredentialVault } from "./member_credential_vault.ts";
+import type { MemberShares, ShareDocument } from "./member_shares.ts";
 
 const logger = getSwampLogger(["serve", "federation", "member"]);
 
@@ -73,7 +75,11 @@ export interface MemberCheckInServiceOptions {
   readonly instanceId: string;
   readonly links: HubLinkStore;
   readonly credentials: MemberCredentialVault;
-  readonly client: Pick<HubClient, "join" | "checkIn" | "dispose">;
+  readonly client:
+    & Pick<HubClient, "join" | "checkIn" | "dispose">
+    & Partial<Pick<HubClient, "uploadShare">>;
+  /** absent unless SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1: no shares key is sent */
+  readonly shares?: MemberShares;
   /** this serve's fingerprint, runtime fields included */
   readonly fingerprint: () => Promise<Fingerprint>;
   readonly readJoinToken?: (path: string) => Promise<string | undefined>;
@@ -105,6 +111,8 @@ export class MemberCheckInService {
   #joinRetryLogged = false;
   /** the credential this node's own replay got: a 401 on it starts no further replay */
   #rejoined: MemberCredential | undefined;
+  /** each share's last upload failure, logged once until it succeeds */
+  readonly #uploadFailures = new Map<string, string>();
 
   constructor(options: MemberCheckInServiceOptions) {
     this.#options = options;
@@ -130,11 +138,15 @@ export class MemberCheckInService {
     if (this.#run !== undefined) return;
     this.#run = this.#guarded("run", () => this.#main());
     this.#liveness = this.#guarded("liveness", () => this.#keepAlive());
+    this.#options.shares?.start?.();
   }
 
   async stop(): Promise<void> {
     this.#stopped.abort();
     this.#options.client.dispose();
+    await this.#guarded("shares", async () => {
+      await this.#options.shares?.stop?.();
+    });
     await this.#run;
     await this.#liveness;
     if (this.#run === undefined) return;
@@ -381,10 +393,14 @@ export class MemberCheckInService {
     while (!this.#aborted) {
       let delayMs: number;
       try {
+        const shares = await this.#collectShares();
         const outcome = await this.#options.client.checkIn(
           credential,
           this.#instanceId,
           await this.#options.fingerprint(),
+          shares === undefined
+            ? undefined
+            : new Map([...shares].map(([name, doc]) => [name, doc.digest])),
         );
         if (outcome.kind === "stopped") return;
         if (outcome.kind === "unauthorized") {
@@ -399,6 +415,11 @@ export class MemberCheckInService {
             outcome.value.checkInIntervalSeconds,
           );
           await this.#nameHub(credential, outcome.value.hub.name);
+          await this.#uploadWanted(
+            credential,
+            shares,
+            outcome.value.wantShares ?? [],
+          );
           delayMs = this.#intervalDelay();
           await this.#succeeded(delayMs);
         } else {
@@ -411,6 +432,65 @@ export class MemberCheckInService {
         delayMs = await this.#failed({ kind: "unreachable" });
       }
       await this.#sleep(delayMs);
+    }
+  }
+
+  async #collectShares(): Promise<
+    ReadonlyMap<string, ShareDocument> | undefined
+  > {
+    const source = this.#options.shares;
+    if (source === undefined) return undefined;
+    try {
+      return await source.collect();
+    } catch (error) {
+      logger.warn("Shares not read: {error}", { error: messageOf(error) });
+      return undefined;
+    }
+  }
+
+  // an upload failure never fails the check-in: the hub asks again on the next one
+  async #uploadWanted(
+    credential: MemberCredential,
+    shares: ReadonlyMap<string, ShareDocument> | undefined,
+    wanted: readonly string[],
+  ): Promise<void> {
+    const upload = this.#options.client.uploadShare;
+    if (shares === undefined || upload === undefined) return;
+    for (const name of wanted) {
+      if (this.#aborted) return;
+      const document = shares.get(name);
+      if (document === undefined) continue;
+      let result: string;
+      try {
+        const outcome = await upload.call(
+          this.#options.client,
+          credential,
+          this.#instanceId,
+          ShareName.parse(name),
+          document.digest,
+          document.bytes,
+        );
+        if (outcome.kind === "stopped") return;
+        result = outcome.kind === "ok"
+          ? "ok"
+          : outcome.kind === "rejected" || outcome.kind === "server_error"
+          ? `${outcome.kind} ${outcome.status}`
+          : outcome.kind;
+      } catch (error) {
+        result = `failed: ${messageOf(error)}`;
+      }
+      if (result === "ok") {
+        if (this.#uploadFailures.delete(name)) {
+          logger.info("Share {share} uploaded again", { share: name });
+        }
+        continue;
+      }
+      if (this.#uploadFailures.get(name) === result) continue;
+      this.#uploadFailures.set(name, result);
+      logger.warn(
+        "Share {share} was not uploaded ({result}); the hub asks again at the next check-in",
+        { share: name, result },
+      );
     }
   }
 

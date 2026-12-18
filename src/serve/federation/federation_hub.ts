@@ -36,6 +36,7 @@ import {
   type JoinTokenView,
 } from "../../domain/serve/join_token.ts";
 import { MemberCredential } from "../../domain/serve/member_credential.ts";
+import type { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
 import { MemberName, MemberNameError } from "../../domain/serve/member_name.ts";
 import type { MemberSighting } from "../../domain/serve/member_live_view.ts";
 import { MemberRoster } from "../../domain/serve/member_roster.ts";
@@ -102,11 +103,56 @@ export type MemberMethodRunner = (
   call: MemberMethodCall,
 ) => Promise<void>;
 
+/** a stored share as its data tags describe it; no document is read */
+export interface StoredShare {
+  readonly modelId: string;
+  readonly dataName: string;
+  readonly share: string;
+  readonly instanceId: string;
+  readonly memberId: string;
+  readonly digest: string;
+  readonly withdrawn: boolean;
+}
+
+export type ShareMethodCall =
+  | {
+    readonly method: "store";
+    readonly inputs: {
+      readonly memberId: string;
+      readonly instanceId: string;
+      readonly share: string;
+      readonly digest: string;
+      readonly receivedAt: string;
+      readonly document: unknown;
+    };
+  }
+  | {
+    readonly method: "withdraw";
+    readonly inputs: { readonly instanceId: string; readonly share: string };
+  };
+
+/** swamp/serve-share records, one definition per member, named after it */
+export interface ShareRecords {
+  /** every stored share, or only those under that member's definition */
+  list(memberName?: string): Promise<StoredShare[]>;
+  run(memberName: string, call: ShareMethodCall): Promise<void>;
+  /** deletes each share's data, every version */
+  delete(shares: readonly StoredShare[]): Promise<void>;
+}
+
+export interface HubShareOptions {
+  readonly records: ShareRecords;
+  /** the share names extensions installed on the hub declare, with each one's byte cap */
+  readonly accepted: () => Promise<ReadonlyMap<string, number>>;
+}
+
 export interface FederationHubOptions {
   readonly store: ControlPlaneStore;
   readonly hubName: string;
   readonly members: MemberRecords;
   readonly runMemberMethod: MemberMethodRunner;
+  /** absent unless SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1: no share is accepted */
+  readonly shares?: HubShareOptions;
   readonly now?: () => number;
 }
 
@@ -137,13 +183,38 @@ export type JoinOutcome =
   | { readonly kind: "name-taken"; readonly memberName: string };
 
 export type CheckInOutcome =
-  | { readonly kind: "checked-in"; readonly changed: boolean }
+  | {
+    readonly kind: "checked-in";
+    readonly changed: boolean;
+    /** the shares the hub accepts whose stored digest differs or is missing */
+    readonly wantShares: readonly string[];
+  }
   | { readonly kind: "unauthorized" }
   | { readonly kind: "instance-limit" };
+
+export type ShareRefusal = "unauthorized" | "unknown-instance" | "not-accepted";
+
+export type ShareAuthorization =
+  | { readonly kind: ShareRefusal }
+  | {
+    readonly kind: "authorized";
+    readonly memberName: string;
+    readonly maxBytes: number;
+  };
+
+export type ShareStoreOutcome =
+  | { readonly kind: ShareRefusal }
+  | {
+    readonly kind: "stored";
+    readonly memberName: string;
+    readonly changed: boolean;
+  };
 
 export interface SweepReport {
   readonly membersWritten: number;
   readonly seenKeysDeleted: number;
+  /** set only on a hub built with shares */
+  readonly sharesDeleted?: number;
 }
 
 // control-plane records several swamp versions read ignore fields they do not know
@@ -225,6 +296,7 @@ export class FederationHub {
   readonly #store: ControlPlaneStore;
   readonly #members: MemberRecords;
   readonly #run: MemberMethodRunner;
+  readonly #shares: HubShareOptions | undefined;
   readonly #now: () => number;
   readonly #tail = new TransitionTail("federation");
   readonly hubName: string;
@@ -233,6 +305,7 @@ export class FederationHub {
     this.#store = options.store;
     this.#members = options.members;
     this.#run = options.runMemberMethod;
+    this.#shares = options.shares;
     this.#now = options.now ?? Date.now;
     this.hubName = MemberName.create(options.hubName).value;
   }
@@ -342,8 +415,31 @@ export class FederationHub {
         });
       }
       await this.#store.delete(credentialKey(member.memberId));
+      await this.#deleteShares(
+        (shares) => shares.filter((s) => s.memberId === member.memberId),
+        validName.value,
+      );
       return member;
     });
+  }
+
+  // a failure here leaves the shares to the next sweep, which deletes any whose instance is gone
+  async #deleteShares(
+    pick: (shares: StoredShare[]) => StoredShare[],
+    memberName?: string,
+  ): Promise<number | undefined> {
+    const shares = this.#shares;
+    if (shares === undefined) return undefined;
+    try {
+      const doomed = pick(await shares.records.list(memberName));
+      await shares.records.delete(doomed);
+      return doomed.length;
+    } catch (error) {
+      logger.warn("Shares not deleted: {error}", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return 0;
+    }
   }
 
   /**
@@ -480,10 +576,12 @@ export class FederationHub {
     return credential;
   }
 
+  /** shares, when given, is the instance's whole list: a stored share left out of it is withdrawn */
   async checkIn(
     credential: MemberCredential,
     instanceId: InstanceId,
     fingerprint: Fingerprint,
+    shares?: ReadonlyMap<string, ShareDigest>,
   ): Promise<CheckInOutcome> {
     const stored = await this.#readCredential(credential.memberId);
     if (stored === null || !credential.verify(stored.hash)) {
@@ -512,8 +610,147 @@ export class FederationHub {
           inputs: { record: result.member.toJSON() },
         });
       }
-      return { kind: "checked-in", changed: result.changed };
+      const wantShares = shares === undefined
+        ? []
+        : await this.#reconcileShares(result.member, instanceId, shares);
+      return { kind: "checked-in", changed: result.changed, wantShares };
     });
+  }
+
+  // a share failure never fails the check-in: the member asks again on its next one
+  async #reconcileShares(
+    member: ServeMember,
+    instanceId: InstanceId,
+    sent: ReadonlyMap<string, ShareDigest>,
+  ): Promise<string[]> {
+    const shares = this.#shares;
+    if (shares === undefined) return [];
+    try {
+      const accepted = await shares.accepted();
+      const stored = (await shares.records.list(member.name)).filter((s) =>
+        s.memberId === member.memberId && s.instanceId === instanceId.value
+      );
+      const want: string[] = [];
+      for (const [name, digest] of sent) {
+        if (!accepted.has(name)) continue;
+        const held = stored.find((s) => s.share === name);
+        if (
+          held === undefined || held.digest !== digest.value || held.withdrawn
+        ) {
+          want.push(name);
+        }
+      }
+      for (const held of stored) {
+        if (held.withdrawn || sent.has(held.share)) continue;
+        await shares.records.run(member.name, {
+          method: "withdraw",
+          inputs: { instanceId: instanceId.value, share: held.share },
+        });
+      }
+      return want.sort();
+    } catch (error) {
+      logger.warn("Shares of member {name} not reconciled: {error}", {
+        name: member.name,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+  }
+
+  get sharesEnabled(): boolean {
+    return this.#shares !== undefined;
+  }
+
+  /** the byte cap of a share an extension installed on this hub declares; undefined for any other */
+  async acceptedShareCap(share: ShareName): Promise<number | undefined> {
+    if (this.#shares === undefined) return undefined;
+    return (await this.#shares.accepted()).get(share.value);
+  }
+
+  /** read before an upload's body, so a refused caller never sends its document */
+  async authorizeShare(
+    credential: MemberCredential,
+    instanceId: InstanceId,
+    share: ShareName,
+  ): Promise<ShareAuthorization> {
+    const bound = await this.#bindInstance(credential, instanceId);
+    if (bound.kind !== "bound") return bound;
+    const maxBytes = await this.acceptedShareCap(share);
+    if (maxBytes === undefined) return { kind: "not-accepted" };
+    return { kind: "authorized", memberName: bound.member.name, maxBytes };
+  }
+
+  /** every check is repeated under the tail, so a member removed meanwhile writes nothing */
+  async storeShare(
+    credential: MemberCredential,
+    instanceId: InstanceId,
+    share: ShareName,
+    digest: ShareDigest,
+    document: unknown,
+  ): Promise<ShareStoreOutcome> {
+    const shares = this.#shares;
+    if (shares === undefined) return { kind: "not-accepted" };
+    if (!await this.#credentialHolds(credential)) {
+      return { kind: "unauthorized" };
+    }
+    return await this.#tail.run("member_share", async () => {
+      const bound = await this.#bindInstance(credential, instanceId);
+      if (bound.kind !== "bound") return bound;
+      if (await this.acceptedShareCap(share) === undefined) {
+        return { kind: "not-accepted" };
+      }
+      const member = bound.member;
+      const stored = (await shares.records.list(member.name)).find((s) =>
+        s.memberId === member.memberId && s.instanceId === instanceId.value &&
+        s.share === share.value
+      );
+      const changed = stored === undefined || stored.digest !== digest.value ||
+        stored.withdrawn;
+      if (changed) {
+        await shares.records.run(member.name, {
+          method: "store",
+          inputs: {
+            memberId: member.memberId,
+            instanceId: instanceId.value,
+            share: share.value,
+            digest: digest.value,
+            receivedAt: new Date(this.#now()).toISOString(),
+            document,
+          },
+        });
+      }
+      return { kind: "stored", memberName: member.name, changed };
+    });
+  }
+
+  async #credentialHolds(credential: MemberCredential): Promise<boolean> {
+    const stored = await this.#readCredential(credential.memberId);
+    return stored !== null && credential.verify(stored.hash);
+  }
+
+  // the security boundary of shares: a credential reaches only its own member's recorded instances
+  async #bindInstance(
+    credential: MemberCredential,
+    instanceId: InstanceId,
+  ): Promise<
+    | { readonly kind: "bound"; readonly member: ServeMember }
+    | { readonly kind: "unauthorized" | "unknown-instance" }
+  > {
+    const stored = await this.#readCredential(credential.memberId);
+    if (stored === null || !credential.verify(stored.hash)) {
+      return { kind: "unauthorized" };
+    }
+    const member = await this.#members.get(stored.memberName);
+    if (
+      member === null || member.memberId !== credential.memberId ||
+      member.role !== "member" || member.isRemoved
+    ) {
+      return { kind: "unauthorized" };
+    }
+    if (!member.instanceIds().includes(instanceId.value)) {
+      return { kind: "unknown-instance" };
+    }
+    return { kind: "bound", member };
   }
 
   /** the hub's own record, listing the leader's instance: written by the leader only, and only on change */
@@ -635,6 +872,7 @@ export class FederationHub {
       }
       let membersWritten = 0;
       const live = new Set<string>();
+      const liveInstances = new Map<string, Set<string>>();
       for (const member of await this.#members.list()) {
         // the hub's own keys stay until the TTL; its status is not derived
         if (!member.isRemoved && member.role === "hub") {
@@ -645,6 +883,10 @@ export class FederationHub {
         const result = member.applySeen(
           seenByMember.get(member.memberId) ?? new Map(),
           now,
+        );
+        liveInstances.set(
+          member.memberId,
+          new Set(result.member.instanceIds()),
         );
         if (result.changed) {
           await this.#run(member.name, {
@@ -663,7 +905,17 @@ export class FederationHub {
         if (live.has(memberId)) continue;
         for (const key of keys.values()) await drop(key);
       }
-      return { membersWritten, seenKeysDeleted };
+      // a share lives as long as its instance is in its member's record
+      const sharesDeleted = await this.#deleteShares((shares) =>
+        shares.filter((s) =>
+          !(liveInstances.get(s.memberId)?.has(s.instanceId) ?? false)
+        )
+      );
+      return {
+        membersWritten,
+        seenKeysDeleted,
+        ...(sharesDeleted !== undefined ? { sharesDeleted } : {}),
+      };
     });
   }
 

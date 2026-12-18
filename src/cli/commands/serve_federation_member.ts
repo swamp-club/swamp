@@ -23,10 +23,20 @@ import {
   countWorkers,
   type FingerprintWorkerFacts,
 } from "../../domain/serve/fingerprint_collector.ts";
+import {
+  FEDERATION_SHARE_GATE_VARIABLE,
+  isFederationShareEnabled,
+} from "../../domain/serve/federation_share_gate.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { MergedServeOptions } from "../../serve/serve_config.ts";
 import { federationMemberEnabled } from "../../serve/federation/federation_hub.ts";
 import { HubClient } from "../../serve/federation/hub_client.ts";
+import { installedShareDeclarations } from "../../serve/federation/declared_shares.ts";
+import {
+  collectOnThisNode,
+  NodeLocalShares,
+} from "../../serve/federation/member_shares.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
 import { HubLinkStore } from "../../serve/federation/hub_link_store.ts";
 import {
   MemberCheckInService,
@@ -60,6 +70,8 @@ export interface ServeFederationMemberDeps extends ServeFingerprintSources {
   readonly liveWorkers: () => readonly FingerprintWorkerFacts[];
   readonly ready: () => boolean;
   readonly fetch?: typeof fetch;
+  /** reads the experimental gates; Deno.env by default */
+  readonly env?: (name: string) => string | undefined;
   readonly schedule?: MemberCheckInServiceOptions["schedule"];
 }
 
@@ -79,6 +91,13 @@ export function buildServeFederationMember(
 ): ServeFederationMember | undefined {
   const federation = deps.merged.federation;
   if (!federationMemberEnabled(federation)) return undefined;
+  const sharing = isFederationShareEnabled(deps.env);
+  if (!sharing && federation!.share !== undefined) {
+    logger.warn(
+      "serve.yaml sets federation.share, which is ignored without {gate}=1",
+      { gate: FEDERATION_SHARE_GATE_VARIABLE },
+    );
+  }
   try {
     const hubUrl = federation!.hub!;
     const links = new HubLinkStore(deps.store);
@@ -105,6 +124,22 @@ export function buildServeFederationMember(
           ...memberWorkers(deps),
         }, facts),
       ...(deps.schedule !== undefined ? { schedule: deps.schedule } : {}),
+      ...(sharing
+        ? {
+          shares: new NodeLocalShares({
+            names: federation!.share ?? [],
+            declared: installedShareDeclarations({
+              repoDir: deps.repoDir,
+              lockfilePath: deps.lockfilePath,
+            }),
+            collector: collectOnThisNode({
+              repoDir: deps.repoDir,
+              instanceId: deps.instanceId,
+              lookupModel: (type) => modelRegistry.getOrLoad(type),
+            }),
+          }),
+        }
+        : {}),
     });
     return {
       service,

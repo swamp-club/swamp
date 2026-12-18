@@ -26,10 +26,16 @@ import {
   isValidMinimumSwampVersion,
   MINIMUM_SWAMP_VERSION_FORMAT_MESSAGE,
 } from "./minimum_swamp_version.ts";
+import { isScopedExtensionName } from "./extension_name.ts";
+import {
+  MAX_SHARE_SLUG_LENGTH,
+  SHARE_MAX_BYTES_CEILING,
+  shareCollectNameProblem,
+  shareCollectTypeProblem,
+  shareSlugProblem,
+} from "./manifest_share.ts";
 
 const logger = getLogger(["swamp", "extensions", "manifest"]);
-
-const SCOPED_NAME_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+(\/[a-z0-9_-]+)*$/;
 
 export const MAX_LABELS = 20;
 
@@ -95,10 +101,42 @@ const PathsConfigSchema = z.object({
   base: PathsBaseSchema.optional(),
 }).strict();
 
+const ManifestShareSchema = z.object({
+  name: z.string().refine((name) => shareSlugProblem(name) === undefined, {
+    message:
+      `Share name must be a lower-case slug of at most ${MAX_SHARE_SLUG_LENGTH} characters (letters, digits, '-')`,
+  }),
+  collect: z.object({
+    type: z.string().trim().min(1, {
+      message: "Share collect type is required",
+    }),
+    method: z.string().refine(
+      (name) => shareCollectNameProblem(name) === undefined,
+      {
+        message:
+          "Share collect method may contain only letters, digits, '.', '-' and '_'",
+      },
+    ),
+    resource: z.string().refine(
+      (name) => shareCollectNameProblem(name) === undefined,
+      {
+        message:
+          "Share collect resource may contain only letters, digits, '.', '-' and '_'",
+      },
+    ),
+  }),
+  maxBytes: z.number().int().positive().max(SHARE_MAX_BYTES_CEILING, {
+    message: `Share maxBytes must be at most ${SHARE_MAX_BYTES_CEILING}`,
+  }).optional(),
+});
+
+/** a share an extension declares; maxBytes absent means DEFAULT_SHARE_MAX_BYTES */
+export type ManifestShare = z.infer<typeof ManifestShareSchema>;
+
 const ExtensionManifestSchemaV1 = z.object({
   manifestVersion: z.literal(1),
   name: z.string().refine(
-    (name) => SCOPED_NAME_PATTERN.test(name),
+    (name) => isScopedExtensionName(name),
     {
       message:
         "Extension name must be scoped: @collective/name (lowercase, alphanumeric, hyphens, underscores, additional /segments allowed)",
@@ -146,6 +184,11 @@ const ExtensionManifestSchemaV1 = z.object({
   webhooks: manifestList("webhooks", safePathString).optional(),
   skills: manifestList("skills", safePathString).optional(),
   apps: manifestList("apps", safePathString).optional(),
+  shares: manifestList("shares", ManifestShareSchema).refine(
+    (shares) =>
+      new Set(shares.map((share) => share.name)).size === shares.length,
+    { message: "Share names must be unique within an extension" },
+  ).optional(),
   include: manifestList("include", safePathString).optional(),
   additionalFiles: manifestList("additionalFiles", safePathString).optional(),
   binaries: manifestList("binaries", safePathString).optional(),
@@ -176,7 +219,18 @@ const ExtensionManifestSchemaV1 = z.object({
     message:
       "Extension must include at least one behavior, workflow, vault, datastore, report, webhook, skill, or app",
   },
-);
+).superRefine((data, ctx) => {
+  for (const [index, share] of (data.shares ?? []).entries()) {
+    const problem = shareCollectTypeProblem(data.name, share.collect.type);
+    if (problem !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["shares", index, "collect", "type"],
+        message: `Share collect type ${problem}`,
+      });
+    }
+  }
+});
 
 export interface ExtensionManifest {
   manifestVersion: 1;
@@ -206,6 +260,7 @@ export interface ExtensionManifest {
   skills: string[];
   /** Folders holding an `app.yaml`, relative to the manifest. */
   apps: string[];
+  shares?: ManifestShare[];
   include: string[];
   additionalFiles: string[];
   binaries: string[];
@@ -303,6 +358,9 @@ export function parseExtensionManifest(content: string): ExtensionManifest {
     webhooks: result.data.webhooks ?? [],
     skills: result.data.skills ?? [],
     apps: result.data.apps ?? [],
+    ...(result.data.shares !== undefined && result.data.shares.length > 0
+      ? { shares: result.data.shares }
+      : {}),
     include: result.data.include ?? [],
     additionalFiles: result.data.additionalFiles ?? [],
     binaries: result.data.binaries ?? [],

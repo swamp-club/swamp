@@ -204,6 +204,12 @@ export interface MethodContext {
   readonly lifecycle?: { readonly state: string };
 
   /**
+   * the serve instance this method runs on; set only for a node-local run,
+   * which serve starts on each of its own nodes and which commits nothing
+   */
+  readonly serve?: { readonly instanceId: string };
+
+  /**
    * W3C trace headers for this execution; pass them to spawned subprocesses or
    * outbound requests. Always this execution's own context, even with
    * concurrent methods. Empty when tracing is off.

@@ -355,13 +355,13 @@ Deno.test("FederationHub.checkIn: records the instance once, then writes only th
   const instance = InstanceId.create(crypto.randomUUID());
   assertEquals(
     await t.hub.checkIn(parsed, instance, sampleFingerprint()),
-    { kind: "checked-in", changed: true },
+    { kind: "checked-in", changed: true, wantShares: [] },
   );
   assertEquals(t.members.version("edge-1"), 2);
   t.clock.now += 30_000;
   assertEquals(
     await t.hub.checkIn(parsed, instance, sampleFingerprint()),
-    { kind: "checked-in", changed: false },
+    { kind: "checked-in", changed: false, wantShares: [] },
   );
   assertEquals(t.members.version("edge-1"), 2);
   assertEquals(
@@ -394,7 +394,11 @@ Deno.test("FederationHub.checkIn: runtime facts go to the seen record and never 
         ready: i % 2 === 0,
       }),
     );
-    assertEquals(outcome, { kind: "checked-in", changed: false });
+    assertEquals(outcome, {
+      kind: "checked-in",
+      changed: false,
+      wantShares: [],
+    });
   }
   assertEquals(t.members.version("edge-1"), version);
   assertEquals(
@@ -769,7 +773,7 @@ Deno.test("FederationHub.checkIn: a member that moves to a value this hub does n
   const version = t.members.version("edge-1");
   t.clock.now += 30_000;
   const outcome = await t.hub.checkIn(parsed, instance, laterFingerprint());
-  assertEquals(outcome, { kind: "checked-in", changed: true });
+  assertEquals(outcome, { kind: "checked-in", changed: true, wantShares: [] });
   assertEquals(t.members.version("edge-1"), version + 1);
   assertEquals(
     (t.members.raw("edge-1")?.fingerprint as Record<string, unknown>)

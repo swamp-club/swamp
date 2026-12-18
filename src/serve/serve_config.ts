@@ -48,6 +48,10 @@ import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_p
 import type { TokenSecretsKeyRef } from "../domain/vaults/token_secrets_key.ts";
 import { FILTER_KEYS, validateSinkFilter } from "../domain/serve_audit/mod.ts";
 import { MemberName } from "../domain/serve/member_name.ts";
+import {
+  MAX_SHARES_PER_CHECK_IN,
+  ShareName,
+} from "../domain/serve/share_name.ts";
 import { isLoopbackHost } from "../domain/serve/loopback.ts";
 import { findClosestMatch } from "../domain/string_distance.ts";
 import { DEFAULT_TRUSTED_PROXY_HOPS } from "./client_address.ts";
@@ -126,6 +130,8 @@ export interface FederationConfig {
   readonly hub?: string;
   /** resolved against the repository */
   readonly "join-token-file"?: string;
+  /** a member's share names; read only with SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1 */
+  readonly share?: readonly string[];
 }
 
 export type ServeConfigVersion = 1 | 2;
@@ -674,6 +680,7 @@ const KNOWN_FEDERATION_KEYS = new Set([
   "name",
   "hub",
   "join-token-file",
+  "share",
 ]);
 
 export const DEFAULT_HUB_NAME = "hub";
@@ -719,6 +726,12 @@ function validateFederationConfig(
         `Invalid federation.join-token-file in ${path}: a hub joins no hub`,
       );
     }
+    if (obj.share !== undefined) {
+      throw configError(
+        path,
+        `Invalid federation.share in ${path}: only a member shares with its hub`,
+      );
+    }
     if (obj.name === undefined) return { role: "hub" };
     const problem = MemberName.problem(obj.name);
     if (problem !== undefined) {
@@ -736,15 +749,59 @@ function validateFederationConfig(
     );
   }
   const hub = validateHubUrl(obj.hub, path);
+  const share = obj.share === undefined
+    ? undefined
+    : validateShareList(obj.share, path);
+  const shareField = share === undefined ? {} : { share };
   const tokenFile = obj["join-token-file"];
-  if (tokenFile === undefined) return { hub };
+  if (tokenFile === undefined) return { hub, ...shareField };
   if (typeof tokenFile !== "string" || tokenFile === "") {
     throw configError(
       path,
       `Invalid federation.join-token-file in ${path}: expected a path`,
     );
   }
-  return { hub, "join-token-file": resolveServePath(repoDir, tokenFile) };
+  return {
+    hub,
+    "join-token-file": resolveServePath(repoDir, tokenFile),
+    ...shareField,
+  };
+}
+
+// an entry is named by its index, never echoed: it is text the operator wrote
+function validateShareList(value: unknown, path: string): string[] {
+  if (!Array.isArray(value)) {
+    throw configError(
+      path,
+      `Invalid federation.share in ${path}: expected a list of share names, got ${
+        yamlTypeName(value)
+      }`,
+    );
+  }
+  if (value.length > MAX_SHARES_PER_CHECK_IN) {
+    throw configError(
+      path,
+      `Invalid federation.share in ${path}: at most ${MAX_SHARES_PER_CHECK_IN} shares`,
+    );
+  }
+  const names = new Set<string>();
+  value.forEach((entry, index) => {
+    const problem = ShareName.problem(entry);
+    if (problem !== undefined) {
+      throw configError(
+        path,
+        `Invalid federation.share[${index}] in ${path}: ${problem}`,
+      );
+    }
+    if (names.has(entry as string)) {
+      throw configError(
+        path,
+        `Invalid federation.share[${index}] in ${path}: listed twice`,
+      );
+    }
+    names.add(entry as string);
+  });
+  return [...names];
 }
 
 // the value is never echoed: it may carry credentials
