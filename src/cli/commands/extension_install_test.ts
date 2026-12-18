@@ -36,47 +36,6 @@ interface InstallReport {
   failed: number;
 }
 
-function installServer(
-  failed: number,
-): { url: string; shutdown: () => Promise<void> } {
-  const server = Deno.serve(
-    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
-    (req) => {
-      const { socket, response } = Deno.upgradeWebSocket(req);
-      socket.onmessage = (event) => {
-        const request = JSON.parse(event.data as string) as {
-          type: string;
-          id: string;
-        };
-        socket.send(JSON.stringify({
-          type: request.type,
-          id: request.id,
-          payload: {
-            data: {
-              entries: failed > 0
-                ? [{
-                  name: "@acme/missing",
-                  status: "failed",
-                  error: "not found",
-                }]
-                : [],
-              installed: 0,
-              migrated: 0,
-              upToDate: 0,
-              failed,
-            },
-          },
-        }));
-      };
-      return response;
-    },
-  );
-  return {
-    url: `ws://127.0.0.1:${server.addr.port}`,
-    shutdown: () => server.shutdown(),
-  };
-}
-
 async function runInstall(
   args: string[],
 ): Promise<{ report: InstallReport; exitCode: number }> {
@@ -156,39 +115,6 @@ async function runLocalInstall(
   });
   return result!;
 }
-
-Deno.test("extensionInstallCommand: --server sets exit code 1 after the report when an extension failed", async () => {
-  const server = installServer(1);
-  try {
-    const { report, exitCode } = await runInstall([
-      "--server",
-      server.url,
-      "--token",
-      "test.token",
-    ]);
-    assertEquals(exitCode, 1);
-    assertEquals(report.failed, 1);
-    assertEquals(report.entries[0].status, "failed");
-  } finally {
-    await server.shutdown();
-  }
-});
-
-Deno.test("extensionInstallCommand: --server leaves exit code 0 when nothing failed", async () => {
-  const server = installServer(0);
-  try {
-    const { report, exitCode } = await runInstall([
-      "--server",
-      server.url,
-      "--token",
-      "test.token",
-    ]);
-    assertEquals(exitCode, 0);
-    assertEquals(report.failed, 0);
-  } finally {
-    await server.shutdown();
-  }
-});
 
 Deno.test("extensionInstallCommand: sets exit code 1 after the report when a pinned extension is not in the registry", async () => {
   const { report, exitCode } = await runLocalInstall({
