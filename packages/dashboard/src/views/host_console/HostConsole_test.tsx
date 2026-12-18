@@ -40,6 +40,7 @@ const EDGE: ConsoleWorkspace = {
   whose: "host",
   heldBy: "terminal",
   changedAt: "2026-11-17T10:00:00.000Z",
+  observedAt: "2026-11-17T10:00:05.000Z",
   allowed: { suspend: true, resume: true, delete: true },
 };
 
@@ -53,6 +54,7 @@ const COST: ConsoleWorkspace = {
   whose: "operator",
   heldBy: "terminal_closed",
   changedAt: null,
+  observedAt: "2026-11-17T12:00:00.000Z",
   allowed: { suspend: false, resume: false, delete: false },
 };
 
@@ -90,6 +92,11 @@ Deno.test("WorkspacesView: the table shows each workspace's state with its reaso
       ">State<",
       ">Held by<",
       ">Whose<",
+      ">Restarts<",
+      ">/w/cost<",
+      ">/w/edge-dns<",
+      ">Ready<",
+      ">Stopped<",
       "Terminal closed",
       "Its terminal closed, so the host stopped it.",
       "Your repo",
@@ -212,4 +219,43 @@ Deno.test("WorkspacesView: the page header offers New workspace, and the details
   const html = render({ selected: "edge-dns" });
   assertStringIncludes(html, ">Keep running</button>");
   assertStringIncludes(html, 'aria-label="Actions"');
+});
+
+Deno.test("WorkspacesView: the stopped line reads the status file's time for a closed terminal and the wanted file's for a terminal's stop", () => {
+  const closed = render();
+  assertStringIncludes(closed, 'dateTime="2026-11-17T12:00:00.000Z"');
+  assertStringIncludes(text(closed), "stopped");
+  assert(!closed.includes('dateTime="2026-11-17T10:00:05.000Z"'));
+
+  const byTerminal = render({
+    list: [{
+      ...COST,
+      heldBy: "stopped_by_terminal",
+      changedAt: "2026-11-17T09:00:00.000Z",
+    }],
+  });
+  assertStringIncludes(byTerminal, 'dateTime="2026-11-17T09:00:00.000Z"');
+  assert(!byTerminal.includes('dateTime="2026-11-17T12:00:00.000Z"'));
+
+  const terminal = render({ list: [EDGE] });
+  assert(!terminal.includes("host-console-stopped"));
+});
+
+Deno.test("WorkspacesView: restarts are amber above none, red for a failed workspace, and a dash when unknown", () => {
+  const cell = (workspace: ConsoleWorkspace) => {
+    const match = render({ list: [workspace] }).match(
+      /<span class="(host-console-restarts[^"]*)">([^<]*)<\/span>/,
+    );
+    return match === null ? null : [match[1], match[2]];
+  };
+  assertEquals(cell(COST), ["host-console-restarts", "0"]);
+  assertEquals(cell(EDGE), ["host-console-restarts is-warning", "1"]);
+  assertEquals(cell({ ...EDGE, state: "failed", restarts: 5 }), [
+    "host-console-restarts is-failed",
+    "5",
+  ]);
+  assertEquals(cell({ ...COST, restarts: null }), [
+    "host-console-restarts",
+    "—",
+  ]);
 });

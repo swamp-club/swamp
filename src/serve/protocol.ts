@@ -2293,7 +2293,7 @@ export interface HostedWorkspaceSummaryData {
   reason: string | null;
   /** host: one a request created; operator: a repo the host's user registered. An older root sends none */
   owner?: "host" | "operator";
-  /** this and the next two: sent by a gated host's root only */
+  /** this and the next three: sent by a gated host's root only */
   start?: "attached" | null;
   heldBy?:
     | "background"
@@ -2303,6 +2303,8 @@ export interface HostedWorkspaceSummaryData {
     | "terminal"
     | null;
   changedAt?: string | null;
+  /** when the host last wrote its status file */
+  observedAt?: string | null;
   /** sent by a gated host's root on list only: what this caller may change */
   allowed?: { suspend: boolean; resume: boolean; delete: boolean };
 }

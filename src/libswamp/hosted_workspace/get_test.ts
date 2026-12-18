@@ -178,6 +178,7 @@ Deno.test("hostedWorkspaceGet: the root's repo is never one of the workspaces, t
 });
 
 const CHANGED_AT = "2026-11-17T09:00:00.000Z";
+const OBSERVED_AT = "2026-11-17T10:00:00.000Z";
 
 async function getData(
   deps: Parameters<typeof hostedWorkspaceGet>[1],
@@ -249,13 +250,23 @@ Deno.test("hostedWorkspaceGet: a gated root says who holds the workspace, from i
         wanted: "suspended",
         restarts: 0,
         reason,
-        updatedAt: "2026-11-17T10:00:00.000Z",
+        updatedAt: OBSERVED_AT,
       });
     }
     const data = await getData(deps, "edge-dns");
     assertEquals(
-      { start: data.start, heldBy: data.heldBy, changedAt: data.changedAt },
-      { start, heldBy, changedAt: CHANGED_AT },
+      {
+        start: data.start,
+        heldBy: data.heldBy,
+        changedAt: data.changedAt,
+        observedAt: data.observedAt,
+      },
+      {
+        start,
+        heldBy,
+        changedAt: CHANGED_AT,
+        observedAt: reason === undefined ? null : OBSERVED_AT,
+      },
     );
   }
 });
@@ -331,8 +342,14 @@ Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it ca
       start: unreadableStatus.start,
       heldBy: unreadableStatus.heldBy,
       changedAt: unreadableStatus.changedAt,
+      observedAt: unreadableStatus.observedAt,
     },
-    { start: "attached", heldBy: null, changedAt: CHANGED_AT },
+    {
+      start: "attached",
+      heldBy: null,
+      changedAt: CHANGED_AT,
+      observedAt: null,
+    },
   );
 
   await Deno.writeTextFile(join(host.dir, wantedFileName("edge-dns")), "[");
@@ -342,8 +359,9 @@ Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it ca
       start: unreadableWanted.start,
       heldBy: unreadableWanted.heldBy,
       changedAt: unreadableWanted.changedAt,
+      observedAt: unreadableWanted.observedAt,
     },
-    { start: null, heldBy: null, changedAt: null },
+    { start: null, heldBy: null, changedAt: null, observedAt: null },
   );
 });
 
@@ -363,7 +381,9 @@ Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change ti
     start: "attached",
   }));
   const data = await getData(deps, "edge-dns");
-  for (const key of ["start", "heldBy", "changedAt", "creator"]) {
+  for (
+    const key of ["start", "heldBy", "changedAt", "observedAt", "creator"]
+  ) {
     assert(!(key in data), `${key} is sent`);
   }
 });
