@@ -84,6 +84,9 @@ Deno.test("buildServeFederationMember: federation.share without the gate is a wa
       },
       instanceId: crypto.randomUUID(),
       store: new MemoryControlPlaneStore(),
+      repoDir: "/nonexistent",
+      lockfilePath: "/nonexistent/lock.json",
+      repoContext: { unifiedDataRepo: {} },
       env: (name: string) =>
         name === "SWAMP_EXPERIMENTAL_FEDERATION_SHARE" ? gate : undefined,
     } as unknown as ServeFederationMemberDeps;
@@ -100,7 +103,7 @@ Deno.test("buildServeFederationMember: federation.share without the gate is a wa
       reset: true,
     });
     try {
-      buildServeFederationMember(deps);
+      assertEquals(buildServeFederationMember(deps) !== undefined, true);
     } finally {
       await reset();
     }

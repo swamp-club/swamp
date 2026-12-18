@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import { Fingerprint } from "../../domain/serve/fingerprint.ts";
 import { sampleFingerprintProps } from "../../domain/serve/federation_test_helpers.ts";
 import { MemberCredential } from "../../domain/serve/member_credential.ts";
+import { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
 import { HubClient, type HubClientOptions } from "./hub_client.ts";
 
 const HUB = "https://hub.example.com/prefix";
@@ -245,4 +246,75 @@ Deno.test("HubClient: builds its own HTTP client only with CA roots, once, and c
   const plain = clientWith(() => json(401, {}));
   await plain.client.join("t", JOIN_ID, FINGERPRINT);
   assertEquals(plain.sent[0].init.client, undefined);
+});
+
+Deno.test("HubClient.checkIn: sends the shares map only when given, and reads wantShares leniently", async () => {
+  const credential = MemberCredential.issue(crypto.randomUUID());
+  const SHARE = "@swamp/instance-sbom/sbom";
+  const { client, sent } = clientWith(() =>
+    json(200, {
+      hub: HUB_IDENTITY,
+      checkInIntervalSeconds: 15,
+      wantShares: [SHARE, "not a share", 7, SHARE],
+    })
+  );
+  const digest = ShareDigest.parse("a".repeat(64));
+  const outcome = await client.checkIn(
+    credential,
+    INSTANCE,
+    FINGERPRINT,
+    new Map([[SHARE, digest]]),
+  );
+  assertEquals(outcome, {
+    kind: "ok",
+    value: {
+      hub: HUB_IDENTITY,
+      checkInIntervalSeconds: 15,
+      wantShares: [SHARE],
+    },
+  });
+  assertEquals(JSON.parse(sent[0].init.body as string).shares, {
+    [SHARE]: "a".repeat(64),
+  });
+  await client.checkIn(credential, INSTANCE, FINGERPRINT);
+  assertEquals("shares" in JSON.parse(sent[1].init.body as string), false);
+});
+
+Deno.test("HubClient.uploadShare: posts the exact bytes to the share's path with the instance and digest headers", async () => {
+  const credential = MemberCredential.issue(crypto.randomUUID());
+  const { client, sent } = clientWith(() =>
+    json(200, { stored: true, changed: true })
+  );
+  const bytes = new TextEncoder().encode('{"a": 1}');
+  const digest = await ShareDigest.of(bytes);
+  const outcome = await client.uploadShare(
+    credential,
+    INSTANCE,
+    ShareName.parse("@swamp/instance-sbom/sbom"),
+    digest,
+    bytes,
+  );
+  assertEquals(outcome, { kind: "ok", value: { stored: true, changed: true } });
+  assertEquals(
+    sent[0].url,
+    `${HUB}/federation/v1/shares/%40swamp%2Finstance-sbom%2Fsbom`,
+  );
+  const headers = new Headers(sent[0].init.headers);
+  assertEquals(headers.get("x-swamp-instance-id"), INSTANCE);
+  assertEquals(headers.get("x-swamp-share-digest"), digest.value);
+  assertEquals(headers.get("authorization"), `Bearer ${credential.toWire()}`);
+  assertEquals(sent[0].init.body, bytes);
+  assertEquals(sent[0].init.redirect, "manual");
+
+  const refused = clientWith(() => json(404, { error: "share_not_accepted" }));
+  assertEquals(
+    await refused.client.uploadShare(
+      credential,
+      INSTANCE,
+      ShareName.parse("@swamp/instance-sbom/sbom"),
+      digest,
+      bytes,
+    ),
+    { kind: "rejected", status: 404 },
+  );
 });

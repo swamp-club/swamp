@@ -31,6 +31,9 @@ import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { MergedServeOptions } from "../../serve/serve_config.ts";
 import { federationMemberEnabled } from "../../serve/federation/federation_hub.ts";
 import { HubClient } from "../../serve/federation/hub_client.ts";
+import { installedShareDeclarations } from "../../serve/federation/declared_shares.ts";
+import { RepoMemberShares } from "../../serve/federation/member_shares.ts";
+import { InstanceId } from "../../domain/serve/instance_id.ts";
 import { HubLinkStore } from "../../serve/federation/hub_link_store.ts";
 import {
   MemberCheckInService,
@@ -118,6 +121,19 @@ export function buildServeFederationMember(
           ...memberWorkers(deps),
         }, facts),
       ...(deps.schedule !== undefined ? { schedule: deps.schedule } : {}),
+      ...(sharing
+        ? {
+          shares: new RepoMemberShares({
+            names: federation!.share ?? [],
+            declared: installedShareDeclarations({
+              repoDir: deps.repoDir,
+              lockfilePath: deps.lockfilePath,
+            }),
+            dataRepo: deps.repoContext.unifiedDataRepo,
+            instanceId: InstanceId.create(deps.instanceId),
+          }),
+        }
+        : {}),
     });
     return {
       service,

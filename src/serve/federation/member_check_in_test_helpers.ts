@@ -104,6 +104,12 @@ export class FakeHub {
   disposed = 0;
   /** as the real hub does: each join issues a credential that replaces the last */
   rotateCredentials = false;
+  /** each check-in's shares map, undefined when it carried none */
+  readonly sentShares: Array<Record<string, string> | undefined> = [];
+  /** what each successful check-in reply asks for */
+  wantShares: string[] = [];
+  readonly uploads: Array<{ share: string; digest: string; text: string }> = [];
+  readonly scriptedUploads: HubOutcome<unknown>[] = [];
   readonly #current = new Map<string, string>();
 
   mintToken(): string {
@@ -120,11 +126,26 @@ export class FakeHub {
         hook?.();
         return Promise.resolve(this.#join(token, joinId));
       },
-      checkIn: async (credential, instanceId) => {
+      checkIn: async (credential, instanceId, _fingerprint, shares) => {
         const hook = this.beforeCheckIn;
         this.beforeCheckIn = undefined;
         await hook?.();
+        this.sentShares.push(
+          shares === undefined ? undefined : Object.fromEntries(
+            [...shares].map(([name, digest]) => [name, digest.value]),
+          ),
+        );
         return this.#checkIn(credential, instanceId);
+      },
+      uploadShare: (_credential, _instanceId, share, digest, bytes) => {
+        this.uploads.push({
+          share: share.value,
+          digest: digest.value,
+          text: new TextDecoder().decode(bytes),
+        });
+        return Promise.resolve(
+          this.scriptedUploads.shift() ?? { kind: "ok", value: {} },
+        );
       },
       dispose: () => {
         this.disposed++;
@@ -187,6 +208,9 @@ export class FakeHub {
       value: {
         hub: this.#identity(),
         checkInIntervalSeconds: this.intervalSeconds,
+        ...(this.wantShares.length > 0
+          ? { wantShares: [...this.wantShares] }
+          : {}),
       },
     };
   }
@@ -212,6 +236,7 @@ export async function memberNode(
     readonly hubUrl?: string;
     readonly instanceId?: string;
     readonly now?: () => number;
+    readonly shares?: MemberCheckInServiceOptions["shares"];
   } = {},
 ): Promise<MemberNode> {
   const provider = new ControlPlaneVaultProvider(store, { migrate: false });
@@ -229,6 +254,7 @@ export async function memberNode(
     fingerprint: () => Promise.resolve(TEST_FINGERPRINT),
     readJoinToken: () => Promise.resolve(options.token),
     ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.shares !== undefined ? { shares: options.shares } : {}),
     schedule: {
       intervalBounds: { minSeconds: 0.005, maxSeconds: 3600 },
       maxBackoffMs: 40,
