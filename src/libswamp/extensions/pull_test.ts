@@ -1175,6 +1175,32 @@ Deno.test(
 );
 
 Deno.test(
+  "installExtension: missingSourceFiles leaves out import text inside templates",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "from ext" } },
+        files: {
+          "models/gen.ts": [
+            'export const make = (name: string) => `import { x } from "./${name}.ts";`;',
+            'const example = `import { x } from "./example.ts";`;',
+            'export { y } from "./missing.ts";',
+            "",
+          ].join("\n"),
+        },
+      });
+      const result = await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      assertEquals(result?.missingSourceFiles, ["missing.ts"]);
+    });
+  },
+);
+
+Deno.test(
   "installExtension: orphan prune still removes an unclaimed dropped skill dir",
   async () => {
     await withSkillRepo(async (repoDir, lockfile) => {

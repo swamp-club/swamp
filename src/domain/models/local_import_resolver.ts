@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, extname, normalize, resolve } from "@std/path";
+import {
+  type ImportedSpecifierAt,
+  importedSpecifiersAt,
+} from "@swamp-club/extension-scoring/source";
 
 export interface ImportResolverResult {
   resolvedFiles: string[];
@@ -26,6 +30,68 @@ export interface ImportResolverResult {
 
 const IMPORT_PATTERN =
   /(?:import|export)\s+[\s\S]*?from\s+["'](\.\.?\/[^"']+)["']/g;
+// A relative specifier is written starting with `.` or an escape of it, so a
+// module this does not match has no relative `from` import to follow.
+const MIGHT_IMPORT = /\bfrom\s*["'][.\\]/;
+
+// The budget bounds the source held across the warm scan's per-entry resolves.
+const MAX_MEMO_CHARS = 16 * 1024 * 1024;
+const importSitesMemo = new Map<
+  string,
+  readonly ImportedSpecifierAt[] | null
+>();
+let memoChars = 0;
+
+function importSitesOf(
+  content: string,
+  path: string,
+): readonly ImportedSpecifierAt[] | null {
+  const key = `${extname(path).toLowerCase()}\0${content}`;
+  const memoized = importSitesMemo.get(key);
+  if (memoized !== undefined) {
+    // Re-inserting a hit keeps eviction least recently used.
+    importSitesMemo.delete(key);
+    importSitesMemo.set(key, memoized);
+    return memoized;
+  }
+  const sites = importedSpecifiersAt(content, { path });
+  if (key.length <= MAX_MEMO_CHARS) {
+    while (memoChars + key.length > MAX_MEMO_CHARS) {
+      const oldest = importSitesMemo.keys().next().value!;
+      importSitesMemo.delete(oldest);
+      memoChars -= oldest.length;
+    }
+    importSitesMemo.set(key, sites);
+    memoChars += key.length;
+  }
+  return sites;
+}
+
+function isRelative(specifier: string): boolean {
+  return specifier.startsWith("./") || specifier.startsWith("../");
+}
+
+// Requiring `from` before the quote leaves side-effect imports, `import()` and
+// `typeof import()` unfollowed.
+function followsFrom(content: string, quote: number): boolean {
+  let i = quote;
+  while (i > 0 && /\s/.test(content[i - 1])) i--;
+  return content.slice(i - 4, i) === "from" &&
+    !/[\w$]/.test(content[i - 5] ?? "");
+}
+
+// Only a module that does not parse is read as text, where a string, template
+// or comment can pass for an import.
+function relativeImportsIn(content: string, path: string): string[] {
+  if (!MIGHT_IMPORT.test(content)) return [];
+  const sites = importSitesOf(content, path);
+  if (sites === null) {
+    return [...content.matchAll(IMPORT_PATTERN)].map((m) => m[1]);
+  }
+  return sites.filter((s) =>
+    isRelative(s.specifier) && followsFrom(content, s.start)
+  ).map((s) => s.specifier);
+}
 
 export async function resolveLocalImports(
   entryPoints: string[],
@@ -49,8 +115,7 @@ export async function resolveLocalImports(
       return;
     }
 
-    for (const match of content.matchAll(IMPORT_PATTERN)) {
-      const importPath = match[1];
+    for (const importPath of relativeImportsIn(content, normalized)) {
       const resolved = resolveImportPath(normalized, importPath);
 
       if (!resolved.startsWith(normalizedBoundaryDir)) {
