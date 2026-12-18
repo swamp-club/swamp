@@ -42,6 +42,7 @@ import { selectFailedStep } from "./failed_step_selection.ts";
 import type { RunTriggeringPrincipal } from "../vaults/run_vault_access.ts";
 import { DataArtifactRefSchema } from "../models/model_output.ts";
 import type { DataArtifactRef } from "../models/model_output.ts";
+import type { WokenChain } from "../models/lifecycle.ts";
 import { AssertSeveritySchema } from "./step_task.ts";
 import {
   type InheritedPlacement,
@@ -67,6 +68,7 @@ import {
   parseStoredWait,
   persistedWait,
   receiptForCaller,
+  type SignalChain,
   type SignalWait,
   type StoredWait,
   WAIT_TIMEOUT_STEP_ERROR,
@@ -2635,6 +2637,32 @@ export class WorkflowRun implements TriggerEvaluationContext {
       }
     }
     return result;
+  }
+
+  /**
+   * undefined until a signal settles one of the run's waits; after that the
+   * chain of the signal that settled the latest, absent for a person's
+   */
+  wokenChain(): WokenChain | undefined {
+    let latest: { at: number; chain?: SignalChain } | undefined;
+    for (const job of this._jobs) {
+      for (const step of job.steps) {
+        const receipt = step.signalWait?.receipt;
+        // a held signal's receivedAt is when it was held, not when it woke
+        const at = step.completedAt?.getTime();
+        if (!receipt || step.status !== "succeeded" || at === undefined) {
+          continue;
+        }
+        if (latest === undefined || at >= latest.at) {
+          latest = {
+            at,
+            ...(receipt.chain ? { chain: { ...receipt.chain } } : {}),
+          };
+        }
+      }
+    }
+    if (latest === undefined) return undefined;
+    return latest.chain ? { chain: latest.chain } : {};
   }
 
   findSignalWaits(): SignalWaitRef[] {

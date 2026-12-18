@@ -25,6 +25,7 @@ import {
   parseStoredWait,
   persistedWait,
   receiptForCaller,
+  receiptForRunView,
   RESERVED_PAYLOAD_KEYS,
   schemaExpressions,
   SIGNAL_PAYLOAD_MAX_BYTES,
@@ -707,4 +708,76 @@ Deno.test("receiptForCaller: leaves heldAsPending out and keeps everything else"
       .success,
     false,
   );
+});
+
+Deno.test("receiptForCaller: leaves the chain out, as no caller is told it", () => {
+  const receipt = {
+    id: "33333333-3333-4333-8333-333333333333",
+    waitId: "11111111-1111-4111-8111-111111111111",
+    receivedAt: NOW.toISOString(),
+    submittedBy: "service:lifecycle-trigger",
+  };
+  const chain = { id: "behavior-1:v3", depth: 2 };
+  assertEquals(
+    receiptForCaller({ ...receipt, heldAsPending: true, chain }),
+    receipt,
+  );
+});
+
+Deno.test("receiptForRunView: keeps heldAsPending for the run view and leaves the chain out", () => {
+  const receipt = {
+    id: "33333333-3333-4333-8333-333333333333",
+    waitId: "11111111-1111-4111-8111-111111111111",
+    receivedAt: NOW.toISOString(),
+    submittedBy: "service:lifecycle-trigger",
+    heldAsPending: true as const,
+  };
+  assertEquals(
+    receiptForRunView({ ...receipt, chain: { id: "c", depth: 1 } }),
+    receipt,
+  );
+});
+
+Deno.test("SignalReceiptSchema: a chain is kept, a receipt without one still reads, and a malformed one is refused", () => {
+  const receipt = {
+    id: "33333333-3333-4333-8333-333333333333",
+    waitId: "11111111-1111-4111-8111-111111111111",
+    receivedAt: NOW.toISOString(),
+    submittedBy: "service:lifecycle-trigger",
+  };
+  const chain = { id: "behavior-1:v3", depth: 2 };
+  assertEquals(SignalReceiptSchema.parse({ ...receipt, chain }), {
+    ...receipt,
+    chain,
+  });
+  assertEquals(SignalReceiptSchema.parse(receipt), receipt);
+  for (
+    const bad of [
+      { id: "", depth: 1 },
+      { id: "c", depth: 0 },
+      { id: "c", depth: 1.5 },
+      { id: "c" },
+    ]
+  ) {
+    assertEquals(
+      SignalReceiptSchema.safeParse({ ...receipt, chain: bad }).success,
+      false,
+    );
+  }
+});
+
+Deno.test("SignalWait: a settled wait keeps its receipt's chain through its stored form", () => {
+  const open = SignalWait.open(VERDICT, 60, NOW);
+  const chain = { id: "behavior-1:v3", depth: 2 };
+  const wait = open.settledWith({
+    id: crypto.randomUUID(),
+    waitId: open.id,
+    receivedAt: NOW.toISOString(),
+    submittedBy: "service:lifecycle-trigger",
+    chain,
+  });
+
+  const stored = parseStoredWait(wait.toData());
+  assert(stored?.kind === "valid");
+  assertEquals(stored.wait.receipt?.chain, chain);
 });

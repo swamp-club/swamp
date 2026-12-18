@@ -195,6 +195,11 @@ export interface LifecycleChain {
   depth: number;
 }
 
+/** a woken run's latest wake: that signal's chain, or none for a person's */
+export interface WokenChain {
+  readonly chain?: LifecycleChain;
+}
+
 /** the stored record is repo data, so its shape is checked before it decides */
 export const LifecycleRecordSchema = z.object({
   state: z.string().min(1),

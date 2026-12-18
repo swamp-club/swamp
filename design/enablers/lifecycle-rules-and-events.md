@@ -677,11 +677,12 @@ driving:
    repeats but never ends. A control-plane store that fails while counting
    follows the existing claim policy and fires anyway, so an outage never stops
    triggers.
-5. **Carry it through a workflow.** A signal carries the chain id and depth.
-   The workflow run it starts or wakes carries both tags, and every method step
-   that run executes carries them onto its own method run, so a transition
-   recorded inside the workflow continues the chain. This is a requirement of
-   the `SignalSender` contract.
+5. **Carry it through a workflow.** A signal carries the chain id and depth on
+   its receipt. Every method step the run it starts or wakes executes after
+   that carries them onto its own method run, so a transition recorded inside
+   the workflow continues the chain (see
+   [carrying the chain](./signals.md#s1-swamp-sends-a-signal-itself)). This is
+   a requirement of the `SignalSender` contract.
 
 Points 1 to 4 fix the existing triggers too, and can land in their own pull
 request before L4 (see [Delivery](#delivery)). Point 5 is L4's.
@@ -865,7 +866,7 @@ verification workflows. The order respects the dependencies:
 | 7 | L5b: history | — | small–medium | timelines in apps |
 | 8 | Chain: `chain` on the record and the repeat limit, depth still 10 | L1 | small–medium | long automatic processes; loops bounded across a change of leader |
 | 9 | L4a: the sending side, inert. The firing, its idempotency key, the stale skip, `authorize` and `fire` by action, the audit, the chain passed to the sender. No lifecycle can declare a `signal` trigger yet | L1, chain | small–medium | L4b |
-| 10 | L4b: the definition. `signal` accepted on a trigger, its load checks, `type describe`, the real `SignalSender` wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
+| 10 | L4b: the definition. `signal` accepted on a trigger, its load checks, `type describe`, the real `SignalSender` (`createSignalSender`) built in `src/cli/commands/serve.ts` and wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
 | 11 | L4c: the `doctor extensions` warnings for a `signal` trigger | L4b | small | operators finding a missing grant |
 | later | 0b: `unknown_field` refused | 0a, a release, a clean registry check, sign-off | small | full protection |
 | later | Depth backstop 10 → 100 | chain, a release, sign-off | small | processes longer than 10 steps |

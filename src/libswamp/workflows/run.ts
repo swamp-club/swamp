@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { receiptForRunView } from "../../domain/workflows/signal_wait.ts";
 import type { RunHandover } from "../../domain/workflows/run_handover.ts";
 import type { FanOutGatePrompt } from "../../domain/workflows/fan_out_gates.ts";
 import { getLogger } from "@logtape/logtape";
@@ -909,10 +910,8 @@ export function toRunData(
               ...(step.signalWait.key !== undefined
                 ? { key: step.signalWait.key }
                 : {}),
-              // as stored, heldAsPending included: the run view is the one
-              // place that shows it
               ...(step.signalWait.receipt
-                ? { receipt: { ...step.signalWait.receipt } }
+                ? { receipt: receiptForRunView(step.signalWait.receipt) }
                 : {}),
             };
           }

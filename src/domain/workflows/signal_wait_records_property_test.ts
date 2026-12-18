@@ -65,7 +65,14 @@ Deno.test("wait records: any registration and any outcome of it survive their st
       registrationArb,
       fc.constantFrom("ship", "fix"),
       name,
-      (registration, verdict, submittedBy) => {
+      fc.option(
+        fc.record({
+          id: fc.string({ minLength: 1, maxLength: 256 }),
+          depth: fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+        }),
+        { nil: undefined },
+      ),
+      (registration, verdict, submittedBy, chain) => {
         assertEquals(
           decodeWaitRegistration(
             encodeWaitRecord(registration),
@@ -78,6 +85,8 @@ Deno.test("wait records: any registration and any outcome of it survive their st
           { verdict },
           submittedBy,
           OPENED,
+          undefined,
+          chain,
         );
         assert(decision.accepted);
         const later = new Date(new Date(registration.deadline).getTime() + 1);

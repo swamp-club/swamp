@@ -18,9 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * the WebSocket and HTTP signal routes both call this so a signal is
- * authorized, delivered, answered and audited the same way; it decides who the
- * caller is and what they learn, workflowSignal decides acceptance
+ * the WebSocket and HTTP signal routes and serve's own sender all call this so
+ * a signal is authorized, delivered, answered and audited the same way; it
+ * decides who the caller is and what they learn, workflowSignal decides
+ * acceptance
  */
 
 import { consumeStream } from "../libswamp/stream.ts";
@@ -39,13 +40,17 @@ import {
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
 import { principalToString } from "../domain/access/principal.ts";
 import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
+import type { AuditOutcome } from "../domain/serve_audit/audit_event.ts";
 import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import {
   isWaitKey,
   SIGNAL_PAYLOAD_MAX_BYTES,
   SIGNAL_WORKFLOW_MAX_LENGTH,
 } from "../domain/workflows/signal_wait.ts";
-import type { SignalReceipt } from "../domain/workflows/signal_wait.ts";
+import type {
+  SignalChain,
+  SignalReceipt,
+} from "../domain/workflows/signal_wait.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../domain/workflows/signal_wait_store.ts";
 import { declaredEarlyWait } from "../domain/workflows/early_signal.ts";
@@ -117,6 +122,8 @@ export type SignalDeliveryRequest = SignalDeliveryAddress & {
    * whose key matches one already received is answered with that signal.
    */
   readonly idempotencyKey?: string;
+  /** set only by serve's own sender; no request body carries one */
+  readonly chain?: SignalChain;
 };
 
 export interface SignalDeliveryHooks {
@@ -575,6 +582,7 @@ async function deliverSignal(
         ...(request.idempotencyKey !== undefined
           ? { idempotencyKey: request.idempotencyKey }
           : {}),
+        ...(request.chain !== undefined ? { chain: request.chain } : {}),
       }),
       {
         resolving: () => {},
@@ -892,6 +900,76 @@ export async function continueAfterSignal(
       },
     );
   }
+}
+
+export interface SignalTransportHooks extends SignalDeliveryHooks {
+  /**
+   * audits the response, and sends a transport's reply if it has one, before
+   * the run is continued
+   */
+  readonly answer: (result: SignalDeliveryResult) => void | Promise<void>;
+}
+
+/**
+ * every transport, the HTTP route, the WebSocket and serve's own sender, sends
+ * a signal through this, so none can skip the audit or the continuation
+ */
+export async function deliverAnswerAndContinue(
+  ctx: ConnectionContext,
+  caller: AccessCaller,
+  request: SignalDeliveryRequest,
+  subject: DecisionSubject,
+  hooks: SignalTransportHooks,
+): Promise<SignalDeliveryResult> {
+  const result = await deliverSignalForCaller(ctx, caller, request, hooks);
+  await hooks.answer(result);
+  await continueAfterSignal(ctx, result, subject);
+  return result;
+}
+
+/**
+ * the resource is the workflow once the caller was told it, otherwise the name
+ * as sent or its canonical name once resolved. A denial is audited separately
+ * where it is decided.
+ */
+export function emitSignalResponseAudit(
+  ctx: ConnectionContext,
+  caller: AccessCaller,
+  requestId: string,
+  named: string,
+  result: SignalDeliveryResult,
+): void {
+  if (!ctx.auditEmitter) return;
+  const { principal, sourceIp } = caller;
+  const outcome: AuditOutcome =
+    result.status === "delivered" || result.status === "pending" ||
+      result.status === "accepted"
+      ? "success"
+      : "failure";
+  ctx.auditEmitter.emit(buildAuditEvent({
+    instanceId: ctx.instanceId ?? "unknown",
+    category: "execution",
+    stage: "response",
+    outcome,
+    action: "workflow.signal",
+    resourceKind: "workflow",
+    resourceName: (result.status === "delivered" || result.status === "pending"
+      ? result.data.workflowName
+      : undefined) ??
+      named,
+    principalKind: principal?.kind ?? "anonymous",
+    principalId: principal?.id ?? "anonymous",
+    initiatedBy: principal ? resolveDisplayPrincipal(principal, ctx) : "ghost",
+    actor: resolveActorIdentity(
+      principal,
+      ctx.resolvedUserNames,
+      caller.loginIdentity,
+    ),
+    client: caller.client,
+    sourceIp,
+    requestId,
+    detail: result.status === "delivered" ? undefined : result.status,
+  }));
 }
 
 /**

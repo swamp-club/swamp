@@ -222,6 +222,8 @@ import {
   type LentLocks,
   processLockHolderMarker,
 } from "../datastore/lock_holder_marker.ts";
+import type { WokenChain } from "../models/lifecycle.ts";
+import { wokenChainTags } from "../models/lifecycle_trigger_firing.ts";
 import type { OutputRepository } from "../models/repositories.ts";
 import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import { ActiveRun, type ActiveRunStatus } from "../models/active_run.ts";
@@ -1103,6 +1105,8 @@ export interface StepExecutionContext {
   authoredStep?: Step;
   workflowTags?: Record<string, string>;
   runtimeTags?: Record<string, string>;
+  /** read from the run as the step starts, since a wait can be taken mid-run */
+  wokenChain?: WokenChain;
   secretRedactor?: SecretRedactor;
   /**
    * The run's record of sensitive values resolved for expressions. Required,
@@ -3207,7 +3211,10 @@ export class DefaultStepExecutor implements StepExecutor {
           logger: runLogger,
           outputId,
           tagOverrides: workflowTagOverrides,
-          runtimeTags: ctx.runtimeTags,
+          runtimeTags: wokenChainTags(ctx.runtimeTags, ctx.wokenChain),
+          ...(ctx.wokenChain !== undefined
+            ? { wokenChain: ctx.wokenChain }
+            : {}),
           dataOutputOverrides: mergeDataOutputOverrides(
             evaluatedDefinition.resources,
             stepDataOutputOverrides,
@@ -7903,6 +7910,7 @@ export class WorkflowExecutionService {
             this.#awaitStart(run.id, job.name, stepName, forEachIndex),
           workflowTags: options.workflowTags,
           runtimeTags: options.runtimeTags,
+          wokenChain: run.wokenChain(),
           secretRedactor: options.secretRedactor,
           sensitiveValues: options.sensitiveValues,
           sanitizedTasks: options.sanitizedTasks,
@@ -9073,6 +9081,7 @@ export class WorkflowExecutionService {
           datastoreResolver: this.datastoreResolver,
           autoGc: this.autoGc,
           runtimeTags: options.runtimeTags,
+          wokenChain: run.wokenChain(),
           secretRedactor: options.secretRedactor,
           sensitiveValues: options.sensitiveValues,
           sanitizedTasks: options.sanitizedTasks,

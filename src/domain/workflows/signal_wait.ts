@@ -113,6 +113,16 @@ export function signalByKeyCommand(workflowName: string, key: string): string {
   } --key ${quoteShellWord(key)} --payload '<json>'`;
 }
 
+export const SIGNAL_CHAIN_ID_MAX_LENGTH = 256;
+
+/** the lifecycle chain a service's signal carries; only delivery writes it */
+export const SignalChainSchema = z.object({
+  id: z.string().min(1).max(SIGNAL_CHAIN_ID_MAX_LENGTH),
+  depth: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
+
+export type SignalChain = z.infer<typeof SignalChainSchema>;
+
 export const SignalReceiptSchema = z.object({
   id: z.string().uuid(),
   waitId: z.string().uuid(),
@@ -124,12 +134,20 @@ export const SignalReceiptSchema = z.object({
    * outputs and sender replies, whose receipt shape is documented
    */
   heldAsPending: z.literal(true).optional(),
+  /** server-only, as heldAsPending is: receiptForCaller leaves it out */
+  chain: SignalChainSchema.optional(),
 });
 
 export type SignalReceipt = z.infer<typeof SignalReceiptSchema>;
 
 export function receiptForCaller(receipt: SignalReceipt): SignalReceipt {
-  const { heldAsPending: _heldAsPending, ...rest } = receipt;
+  const { heldAsPending: _heldAsPending, chain: _chain, ...rest } = receipt;
+  return rest;
+}
+
+/** heldAsPending included, as the run view shows it; the chain never is */
+export function receiptForRunView(receipt: SignalReceipt): SignalReceipt {
+  const { chain: _chain, ...rest } = receipt;
   return rest;
 }
 

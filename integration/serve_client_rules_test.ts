@@ -93,12 +93,13 @@ Deno.test("serve client rules: no request schema or handler reads a client from 
 });
 
 // Each builds a caller with no client on purpose: auth mode none has no caller,
-// and a deposit is replayed with no session. AccessPrincipal itself requires the
-// key, so the compiler holds every other site.
+// a deposit is replayed with no session, and serve's own sender has no token.
+// AccessPrincipal itself requires the key, so the compiler holds every other site.
 const DECIDES_WITHOUT_CLIENT = [
   "src/serve/datastore_api.ts#3",
   "src/serve/http_caller_auth.ts#1",
   "src/serve/signal_http.ts#1",
+  "src/serve/signal_sender.ts#1",
 ];
 
 // no client on purpose: a trigger has no caller's token, a run's vault use is
