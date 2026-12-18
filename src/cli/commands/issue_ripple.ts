@@ -63,7 +63,9 @@ export function parseRippleContent(content: string): string | null {
 
 export const issueRippleCommand = new Command()
   .name("ripple")
-  .description("Post a ripple (comment) on an existing swamp-club Lab issue")
+  .description(
+    "Post a ripple (comment) on an existing swamp-club Lab issue, and optionally close or reopen it in the same call",
+  )
   .example("Open the editor to write a ripple", "swamp issue ripple 184")
   .example(
     "Post a ripple directly",
@@ -73,15 +75,27 @@ export const issueRippleCommand = new Command()
     "Close with a ripple",
     'swamp issue ripple 327 --body "Fixed in latest build" --close',
   )
+  .example(
+    "Reopen with a ripple",
+    'swamp issue comment 327 --body "Still fails on Windows" --reopen',
+  )
   .alias("comment")
   .arguments("<number:integer>")
   .option("-b, --body <body:string>", "Ripple body (skips editor)")
-  .option("--close", "Close the issue after posting the ripple", {
-    conflicts: ["reopen"],
-  })
-  .option("--reopen", "Reopen the issue after posting the ripple", {
-    conflicts: ["close"],
-  })
+  .option(
+    "--close",
+    "Close the issue after posting the ripple; exits 1 if the close is refused",
+    {
+      conflicts: ["reopen"],
+    },
+  )
+  .option(
+    "--reopen",
+    "Reopen the issue after posting the ripple; exits 1 if the reopen is refused",
+    {
+      conflicts: ["close"],
+    },
+  )
   .option(
     "--no-redact",
     "Skip automatic redaction of sensitive content (use when the content is deliberately sanitized)",

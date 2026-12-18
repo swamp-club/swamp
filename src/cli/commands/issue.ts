@@ -30,7 +30,7 @@ import { issueSecurityCommand } from "./issue_security.ts";
 export const issueCommand = new Command()
   .name("issue")
   .description(
-    "Search, fetch, report, and comment on swamp-club Lab issues",
+    "Search, fetch, report, comment on, close and reopen swamp-club Lab issues",
   )
   .action(groupCommandAction)
   .command("search", issueSearchCommand)

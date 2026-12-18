@@ -36,6 +36,7 @@ export interface IssueCommentData {
   url: string;
   statusChanged?: IssueStatusTransition;
   statusError?: string;
+  statusErrorCode?: string;
 }
 
 export type IssueCommentEvent =
@@ -104,6 +105,9 @@ export async function* issueComment(
           data.statusChanged = input.statusTransition;
         } catch (err) {
           data.statusError = err instanceof Error ? err.message : String(err);
+          data.statusErrorCode = err instanceof UserError && err.code
+            ? err.code
+            : "status_change_failed";
         }
       }
 

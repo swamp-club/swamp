@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { EventHandlers } from "../../libswamp/stream.ts";
-import type { IssueCommentEvent } from "../../libswamp/issues/comment.ts";
+import type {
+  IssueCommentData,
+  IssueCommentEvent,
+} from "../../libswamp/issues/comment.ts";
 import type { IssueCreateEvent } from "../../libswamp/issues/create.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -215,12 +218,7 @@ class LogIssueCommentRenderer implements Renderer<IssueCommentEvent> {
             number: data.issueNumber,
           });
         }
-        if (data.statusError) {
-          logger.warn(
-            "Ripple posted but status change failed: {error}",
-            { error: data.statusError },
-          );
-        }
+        throwIfStatusChangeFailed(data);
       },
       error: (e) => {
         throw new UserError(e.error.message);
@@ -234,12 +232,22 @@ class JsonIssueCommentRenderer implements Renderer<IssueCommentEvent> {
     return {
       completed: (e) => {
         console.log(JSON.stringify(e.data, null, 2));
+        throwIfStatusChangeFailed(e.data);
       },
       error: (e) => {
         throw new UserError(e.error.message);
       },
     };
   }
+}
+
+/** the ripple has already posted; the message says so, so a caller retries only the status change */
+function throwIfStatusChangeFailed(data: IssueCommentData): void {
+  if (data.statusError === undefined) return;
+  throw new UserError(
+    `Ripple posted on issue #${data.issueNumber}, but the status change failed: ${data.statusError}`,
+    data.statusErrorCode ?? "status_change_failed",
+  );
 }
 
 export function createIssueCommentRenderer(

@@ -416,37 +416,78 @@ Deno.test("SwampClubClient - updateIssueStatus sends PATCH with status", async (
   }
 });
 
-Deno.test("SwampClubClient - updateIssueStatus throws on 404", async () => {
-  const mock = startMockServer((_req) =>
-    new Response("Not found", { status: 404 })
-  );
-  try {
-    const client = new SwampClubClient(`http://localhost:${mock.port}`);
-    await assertRejects(
-      () => client.updateIssueStatus("key", 999, "closed"),
-      UserError,
-      "Issue #999 not found",
-    );
-  } finally {
-    await mock.shutdown();
-  }
-});
+const STATUS_REFUSALS: {
+  httpStatus: number;
+  body: string;
+  status: "closed" | "open";
+  code: string;
+  message: string;
+}[] = [
+  {
+    httpStatus: 401,
+    body: '{"error":"Unauthorized"}',
+    status: "closed",
+    code: "invalid_api_key",
+    message: "no longer valid",
+  },
+  {
+    httpStatus: 403,
+    body: '{"error":"Forbidden"}',
+    status: "closed",
+    code: "forbidden",
+    message: "only its author or a Lab admin",
+  },
+  {
+    httpStatus: 404,
+    body: '{"error":"Issue not found"}',
+    status: "closed",
+    code: "not_found",
+    message: "Issue #42 not found",
+  },
+  {
+    httpStatus: 422,
+    body: '{"error":"Cannot close issue in terminal status \\"shipped\\"."}',
+    status: "closed",
+    code: "invalid_transition",
+    message:
+      'Issue #42 cannot be closed: Cannot close issue in terminal status "shipped".',
+  },
+  {
+    httpStatus: 422,
+    body:
+      '{"error":"Cannot reopen issue in status \\"open\\". Expected \\"closed\\"."}',
+    status: "open",
+    code: "invalid_transition",
+    message: "Issue #42 cannot be reopened:",
+  },
+  {
+    httpStatus: 500,
+    body: "upstream exploded",
+    status: "open",
+    code: "status_change_failed",
+    message: "(HTTP 500): upstream exploded",
+  },
+];
 
-Deno.test("SwampClubClient - updateIssueStatus throws on failure", async () => {
-  const mock = startMockServer((_req) =>
-    new Response("Forbidden", { status: 403 })
-  );
-  try {
-    const client = new SwampClubClient(`http://localhost:${mock.port}`);
-    await assertRejects(
-      () => client.updateIssueStatus("key", 42, "open"),
-      UserError,
-      "Failed to update issue #42 status",
+for (const refusal of STATUS_REFUSALS) {
+  Deno.test(`SwampClubClient - updateIssueStatus to ${refusal.status} answers HTTP ${refusal.httpStatus} with code ${refusal.code}`, async () => {
+    const mock = startMockServer((_req) =>
+      new Response(refusal.body, { status: refusal.httpStatus })
     );
-  } finally {
-    await mock.shutdown();
-  }
-});
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      const error = await assertRejects(
+        () => client.updateIssueStatus("key", 42, refusal.status),
+        UserError,
+      );
+      assertEquals(error.code, refusal.code);
+      assertStringIncludes(error.message, refusal.message);
+      assertEquals(error.message.includes('{"error"'), false);
+    } finally {
+      await mock.shutdown();
+    }
+  });
+}
 
 Deno.test("SwampClubClient - updateIssue sends PATCH with title and body", async () => {
   let capturedMethod = "";
