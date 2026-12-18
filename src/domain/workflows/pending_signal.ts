@@ -29,8 +29,8 @@ import {
   isIdempotencyKey,
   isWaitKey,
   SIGNAL_ACCEPT_EARLY_MAX_SECONDS,
-  SignalChainSchema,
   SignalWait,
+  StoredSignalChainSchema,
   WAIT_KEY_FORM,
   type WaitEarly,
 } from "./signal_wait.ts";
@@ -80,7 +80,7 @@ export const PendingSignalSchema = z.object({
    */
   authorizedFor: z.string().min(1).optional(),
   idempotencyKey: z.string().refine(isIdempotencyKey).optional(),
-  chain: SignalChainSchema.optional(),
+  chain: StoredSignalChainSchema,
 });
 
 export type PendingSignal = z.infer<typeof PendingSignalSchema>;

@@ -738,7 +738,7 @@ Deno.test("receiptForRunView: keeps heldAsPending for the run view and leaves th
   );
 });
 
-Deno.test("SignalReceiptSchema: a chain is kept, a receipt without one still reads, and a malformed one is refused", () => {
+Deno.test("SignalReceiptSchema: a chain is kept, a receipt without one still reads, and one out of these limits reads as none", () => {
   const receipt = {
     id: "33333333-3333-4333-8333-333333333333",
     waitId: "11111111-1111-4111-8111-111111111111",
@@ -757,12 +757,15 @@ Deno.test("SignalReceiptSchema: a chain is kept, a receipt without one still rea
       { id: "c", depth: 0 },
       { id: "c", depth: 1.5 },
       { id: "c" },
+      { id: "c".repeat(300), depth: 1 },
+      "behavior-1:v3",
     ]
   ) {
-    assertEquals(
-      SignalReceiptSchema.safeParse({ ...receipt, chain: bad }).success,
-      false,
-    );
+    const { chain: read, ...rest } = SignalReceiptSchema.parse({
+      ...receipt,
+      chain: bad,
+    });
+    assertEquals([read, rest], [undefined, receipt], JSON.stringify(bad));
   }
 });
 

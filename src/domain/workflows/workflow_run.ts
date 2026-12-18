@@ -69,8 +69,8 @@ import {
   persistedWait,
   receiptForCaller,
   type SignalChain,
-  SignalChainSchema,
   type SignalWait,
+  StoredSignalChainSchema,
   type StoredWait,
   WAIT_TIMEOUT_STEP_ERROR,
   WAIT_UNREADABLE_STEP_ERROR,
@@ -436,7 +436,8 @@ export const WorkflowRunSchema = z.object({
   parentRun: z.unknown().optional(),
   inheritedPlacement: InheritedPlacementSchema.optional(),
   // a nested run's steps carry the chain its parent step carried until a wake of its own
-  inheritedChain: z.object({ chain: SignalChainSchema.optional() }).optional(),
+  inheritedChain: z.object({ chain: StoredSignalChainSchema }).optional()
+    .catch(undefined),
   // a resume is held to this principal, never to the resumer
   triggeringPrincipal: TriggeringPrincipalSchema.optional(),
   // a resume is held to this list and the workflow's current one, so an edit

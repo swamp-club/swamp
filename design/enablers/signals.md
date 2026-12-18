@@ -189,7 +189,11 @@ Two rules keep the chain honest:
 An older swamp reads a receipt or pending signal with a chain and drops the
 field, and writes the run back without it. In a fleet that is mid-upgrade a
 lifecycle loop can then start a new chain, held only by `MAX_TRIGGER_DEPTH`.
-Nothing sends a chain until L4b, which lands releases later.
+Nothing sends a chain until L4b, which lands releases later. A stored chain
+outside this release's limits (on a receipt, a pending signal or a run's
+`inheritedChain`) reads as no chain rather than failing the record, as
+`LifecycleRecordSchema` does, so a later release that widens the limits can
+still be rolled back; the sender checks a chain strictly before it is stored.
 
 **Where.** `deliverSignalForCaller` and `continueAfterSignal`
 (`src/serve/signal_delivery.ts`, about lines 385 and 864) and the new shared

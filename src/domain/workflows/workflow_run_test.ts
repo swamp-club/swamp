@@ -5086,3 +5086,31 @@ Deno.test("WorkflowRun.wokenChain: a nested run carries its inherited chain, thr
   cleared.recordInheritedChain({});
   assertEquals(WorkflowRun.fromData(cleared.toData()).wokenChain(), {});
 });
+
+Deno.test("WorkflowRun.wokenChain: a stored chain out of these limits reads as none rather than making the run unreadable", () => {
+  for (
+    const bad of [{ id: "c".repeat(300), depth: 1 }, { id: "c", depth: 0 }]
+  ) {
+    const run = twoWaitRun();
+    wake(run, "first", CHAIN);
+    const data = run.toData() as unknown as Record<string, unknown>;
+    data.inheritedChain = { chain: bad };
+    const job = (data.jobs as { steps: Record<string, unknown>[] }[])[0];
+    const wait = job.steps[0].wait as {
+      receipt: Record<string, unknown>;
+    };
+    wait.receipt.chain = bad;
+    const stored = WorkflowRun.fromData(
+      data as unknown as ReturnType<WorkflowRun["toData"]>,
+    );
+    assertEquals(stored.wokenChain(), {});
+  }
+  const unwoken = twoWaitRun().toData() as unknown as Record<string, unknown>;
+  unwoken.inheritedChain = "not-an-object";
+  assertEquals(
+    WorkflowRun.fromData(
+      unwoken as unknown as ReturnType<WorkflowRun["toData"]>,
+    ).wokenChain(),
+    undefined,
+  );
+});

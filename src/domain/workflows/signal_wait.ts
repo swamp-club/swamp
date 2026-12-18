@@ -123,6 +123,14 @@ export const SignalChainSchema = z.object({
 
 export type SignalChain = z.infer<typeof SignalChainSchema>;
 
+/**
+ * a stored chain another binary wrote out of these limits reads as none, so a
+ * new chain starts rather than the record failing to read
+ */
+export const StoredSignalChainSchema = SignalChainSchema.optional().catch(
+  undefined,
+);
+
 export const SignalReceiptSchema = z.object({
   id: z.string().uuid(),
   waitId: z.string().uuid(),
@@ -135,7 +143,7 @@ export const SignalReceiptSchema = z.object({
    */
   heldAsPending: z.literal(true).optional(),
   /** server-only, as heldAsPending is: receiptForCaller leaves it out */
-  chain: SignalChainSchema.optional(),
+  chain: StoredSignalChainSchema,
 });
 
 export type SignalReceipt = z.infer<typeof SignalReceiptSchema>;
