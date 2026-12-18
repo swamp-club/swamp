@@ -88,6 +88,8 @@ Deno.test("resolveLocalImports: follows exactly the real relative imports, where
   }
 });
 
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/;
+
 Deno.test("resolveLocalImports: never follows an import into a sibling whose name extends the boundary", async () => {
   const dir = await Deno.makeTempDir();
   try {
@@ -96,6 +98,9 @@ Deno.test("resolveLocalImports: never follows an import into a sibling whose nam
         fc.stringMatching(/^[a-z][a-z0-9]{0,7}$/),
         fc.stringMatching(/^[a-z0-9_-]{1,6}$/),
         async (name, suffix) => {
+          // Windows reserves device names such as con and com1 as file names
+          fc.pre(!WINDOWS_RESERVED.test(name));
+          fc.pre(!WINDOWS_RESERVED.test(`${name}${suffix}`));
           const run = join(dir, crypto.randomUUID());
           const boundary = join(run, name);
           const sibling = join(run, `${name}${suffix}`);

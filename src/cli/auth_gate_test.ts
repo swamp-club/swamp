@@ -534,6 +534,13 @@ Deno.test("runAuthGate: a refresh attempt suppresses the next for an hour", asyn
   });
 });
 
+Deno.test("blockMessage: a redirected check names the address remedy, not a retry", () => {
+  const message = blockMessage({ kind: "refused", status: 307 });
+  assertStringIncludes(message, "with a redirect (HTTP 307)");
+  assertStringIncludes(message, "SWAMP_CLUB_URL (or swamp auth login --club)");
+  assertEquals(message.includes("Try again shortly"), false);
+});
+
 Deno.test("blockMessage: waits read in sensible units and days are pluralised", () => {
   assertStringIncludes(
     blockMessage({ kind: "refused", status: 429, retryAfterSeconds: 3600 }),
