@@ -41,13 +41,19 @@ class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
           return;
         }
         for (const entry of data.entries) {
-          const by = entry.principal ?? `a process on ${entry.host}`;
-          if (entry.namespace === "") {
+          const { cursor, at, subject, effect, ops, namespace } = entry;
+          if (entry.principal !== undefined && namespace === "") {
             logger
-              .info`${entry.cursor} at ${entry.at}: ${entry.subject} (${entry.effect}) by ${by}, ${entry.ops} ops`;
+              .info`${cursor} at ${at}: ${subject} (${effect}) by ${entry.principal}, ${ops} ops`;
+          } else if (entry.principal !== undefined) {
+            logger
+              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by ${entry.principal}, ${ops} ops`;
+          } else if (namespace === "") {
+            logger
+              .info`${cursor} at ${at}: ${subject} (${effect}) by a process on ${entry.host}, ${ops} ops`;
           } else {
             logger
-              .info`${entry.cursor} at ${entry.at}: ${entry.subject} in namespace ${entry.namespace} (${entry.effect}) by ${by}, ${entry.ops} ops`;
+              .info`${cursor} at ${at}: ${subject} in namespace ${namespace} (${effect}) by a process on ${entry.host}, ${ops} ops`;
           }
         }
         if (data.nextCursor !== undefined) {

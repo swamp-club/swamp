@@ -120,10 +120,13 @@ function logLeftInV3(
   left: MigrateV3LeftInV3,
 ): void {
   for (const entry of left.firstCommits) {
-    logger
-      .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.subject} by ${
-      entry.principal ?? `a process on ${entry.host}`
-    }`;
+    if (entry.principal !== undefined) {
+      logger
+        .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.subject} by ${entry.principal}`;
+    } else {
+      logger
+        .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.subject} by a process on ${entry.host}`;
+    }
   }
   if (left.commits > left.firstCommits.length) {
     logger.warn`… and ${left.commits - left.firstCommits.length} more commits`;
