@@ -127,3 +127,37 @@ Deno.test("repoShareRecords: stores, lists by tags, versions only on change, wit
     assertEquals((await records.list("edge-1")).length, 1);
   });
 });
+
+Deno.test("repoShareRecords: lists each share with its member and time, and reads a record by version", async () => {
+  await withRepo(async (repoDir) => {
+    const repoContext = createRepositoryContext({ repoDir });
+    const records = repoShareRecords({ repoDir, repoContext });
+    await records.run("edge-1", store(INSTANCE_A, "a".repeat(64), { n: 1 }));
+    await records.run("edge-1", store(INSTANCE_A, "b".repeat(64), { n: 2 }));
+    await records.run("edge-2", store(INSTANCE_B, "c".repeat(64), { n: 3 }));
+
+    const all = await records.list();
+    assertEquals(
+      all.map((s) => [s.memberName, s.instanceId]).sort(),
+      [["edge-1", INSTANCE_A], ["edge-2", INSTANCE_B]],
+    );
+    for (const stored of all) {
+      assertEquals(Number.isNaN(Date.parse(stored.receivedAt)), false);
+    }
+    const [mine] = await records.list("edge-1");
+    assertEquals(mine.memberName, "edge-1");
+
+    const latest = await records.read("edge-1", mine.dataName);
+    assertEquals(latest?.version, 2);
+    assertEquals(latest?.versions, [1, 2]);
+    assertEquals(latest?.record.document, { n: 2 });
+    assertEquals(latest?.record.memberName, "edge-1");
+    const first = await records.read("edge-1", mine.dataName, 1);
+    assertEquals(first?.record.document, { n: 1 });
+    assertEquals(first?.record.digest, "a".repeat(64));
+
+    assertEquals(await records.read("edge-1", mine.dataName, 3), null);
+    assertEquals(await records.read("edge-2", mine.dataName), null);
+    assertEquals(await records.read("nobody", mine.dataName), null);
+  });
+});

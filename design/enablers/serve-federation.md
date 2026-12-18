@@ -532,6 +532,17 @@ bytes uploaded (`ShareDigest`).
 - **Cleanup.** Removing a member deletes its shares. Each sweep deletes the
   shares of any instance no longer in its member's record, which also catches a
   member removed while the hub ran without the gate.
+- **Reading.** `swamp serve member share list [<member>]` lists the stored
+  shares from their tags alone: member, instance, share, digest, the time the
+  hub wrote the latest version, and whether it is withdrawn. `swamp serve member
+  share get <member> <instance> [--share <name>] [--version <n>]` reads one
+  record. The instance is an exact id or a prefix naming one instance
+  (`ambiguous_instance` names the matches); `--share` is needed only when the
+  instance holds several (`ambiguous_share`). Log mode prints a summary with
+  the document's size; `--json` prints the stored record with its document and
+  the versions kept. Both read the repository locally or ask a running hub with
+  `--server`, and refuse while the gate is off. Apps read shares with
+  `data.query`, not these requests.
 
 ## Access
 
@@ -552,6 +563,21 @@ validated only on a hub. Member remove is sync-gated and confirmed. Token
 writes are forwarded to the leader. Lists and get are answered locally. They
 are audited as admin requests, like other access requests.
 
+Two more, experimental with shares, read them: `federation.share.list`
+(`{ member? }`) and `federation.share.get` (`{ member, instance, share?,
+version? }`), both reads answered locally and validated only on a hub. A hub
+built without the gate answers both with `unsupported_operation`. List needs
+`read` on `access:swamp/federation` and is audited as an admin request, like
+member list. Get reads a member's data, so it also needs data `read` on the
+member's `swamp/serve-share` definition, looked up by that type, never by name
+alone, which would find the `swamp/serve-member` definition of the same name.
+That check runs before any document is read, and get is audited as a data read
+naming the member and, once resolved, the share. The CLI sends `inParts: true`,
+and serve then sends the document's JSON text in `federation.share.get.part`
+frames cut by `src/serve/data_get_parts.ts`, then the reply with the record's
+`document` emptied to `null` and `documentParts` and `documentLength` beside
+it, as `model.output.data` does; a request without the key gets one reply.
+
 `federation.link.get`, `read` on the same resource, returns a member's link and
 instance records. It is validated only on a serve that built a member, through a
 member-only request schema, and is answered by any node.
@@ -560,14 +586,15 @@ member-only request schema, and is answered by any node.
 
 All are under `swamp serve`, as ordinary rows of `SERVE_ROUTES`.
 
-| Command                                           | Runs on   | Unit |
-| ------------------------------------------------- | --------- | ---- |
-| `swamp serve fingerprint`                         | any repo  | 1    |
-| `swamp serve member token create, list, revoke`   | hub       | 2    |
-| `swamp serve member list, get, remove`            | hub       | 2    |
-| `swamp serve hub`, `swamp serve hub forget`       | member    | 3    |
-| `swamp serve hub join`                            | member    | 5    |
-| `swamp serve check-config --upgrade`              | any repo  | 5    |
+| Command                                           | Runs on   | Unit   |
+| ------------------------------------------------- | --------- | ------ |
+| `swamp serve fingerprint`                         | any repo  | 1      |
+| `swamp serve member token create, list, revoke`   | hub       | 2      |
+| `swamp serve member list, get, remove`            | hub       | 2      |
+| `swamp serve member share list, get`              | hub       | shares |
+| `swamp serve hub`, `swamp serve hub forget`       | member    | 3      |
+| `swamp serve hub join`                            | member    | 5      |
+| `swamp serve check-config --upgrade`              | any repo  | 5      |
 
 `swamp serve fingerprint` prints the fingerprint and its hash. In JSON mode it
 prints `{ fingerprint, hash }` with runtime fields `null`, since only a running

@@ -111,6 +111,8 @@ import type {
   FederationLinkGetResponse,
   FederationMemberGetResponse,
   FederationMemberResponse,
+  FederationShareGetResponse,
+  FederationShareListResponse,
   FederationTokenCreateResponse,
   FederationTokenRevokeResponse,
   HostedWorkspaceSummaryData,
@@ -1813,6 +1815,49 @@ export const MemberGetReplySchema = accepting<FederationMemberGetResponse>()(
 export const MemberRemoveReplySchema = accepting<FederationMemberResponse>()(
   z.object({ member: z.object({ name: text }) }),
 );
+
+// the table marks a withdrawn share, so a missing flag is refused rather than shown as current
+export const ShareListReplySchema = accepting<FederationShareListResponse>()(
+  z.object({
+    shares: z.array(z.object({
+      member: text,
+      instanceId: text,
+      share: text,
+      digest: text,
+      updatedAt: text,
+      withdrawn: z.boolean(),
+    })),
+  }),
+);
+
+const shareGetRecord = accepting<FederationShareGetResponse["record"]>()(
+  z.object({
+    memberName: text,
+    instanceId: text,
+    share: text,
+    digest: text,
+    receivedAt: text,
+    withdrawn: z.boolean(),
+    document: z.unknown().optional(),
+  }),
+);
+
+const shareGetReply = {
+  record: shareGetRecord,
+  version: num,
+  versions: z.array(num),
+};
+
+export const ShareGetReplySchema = z.union([
+  z.object({
+    ...shareGetReply,
+    documentParts: noParts,
+    documentLength: noParts,
+  }),
+  z.object({ ...shareGetReply, documentParts: num, documentLength: num }),
+]);
+
+export const ShareGetPartReplySchema = contentPart;
 
 export const MemberTokenCreateReplySchema = accepting<
   FederationTokenCreateResponse

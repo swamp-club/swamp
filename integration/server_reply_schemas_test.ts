@@ -126,6 +126,8 @@ import {
   renderMemberRemove,
   renderMemberTokenCreate,
   renderMemberTokenRevoke,
+  renderShareGet,
+  renderShareList,
 } from "../src/presentation/output/serve_member_output.ts";
 import {
   renderWorkspaceChange,
@@ -1328,6 +1330,36 @@ const CASES: Record<string, Case> = {
       },
     },
     render: (r: never) => renderMemberGet(r, "log"),
+  },
+  "member share list": {
+    schema: schemas.ShareListReplySchema,
+    minimal: {
+      shares: [{
+        member: "m",
+        instanceId: "i",
+        share: "s",
+        digest: "d",
+        updatedAt: "r",
+        withdrawn: false,
+      }],
+    },
+    render: (r: never) => renderShareList(r, "log"),
+  },
+  "member share get": {
+    schema: schemas.ShareGetReplySchema,
+    minimal: {
+      record: {
+        memberName: "m",
+        instanceId: "i",
+        share: "s",
+        digest: "d",
+        receivedAt: "r",
+        withdrawn: true,
+      },
+      version: 1,
+      versions: [1],
+    },
+    render: (r: never) => renderShareGet(r, "log"),
   },
   "member remove": {
     schema: schemas.MemberRemoveReplySchema,

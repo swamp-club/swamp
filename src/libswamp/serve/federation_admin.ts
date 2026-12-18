@@ -61,6 +61,8 @@ const HUB_ERROR_CODES: ReadonlySet<string> = new Set([
   "hub_name",
   "invalid_duration",
   "not_found",
+  "ambiguous_instance",
+  "ambiguous_share",
   "token_not_unused",
   // a claimed v3 datastore refusing a direct checkout's write, not the hub's own
   "datastore_claimed",

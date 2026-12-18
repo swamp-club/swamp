@@ -18,15 +18,21 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Data } from "../../domain/data/data.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import { DataDeleteService } from "../../domain/data/data_delete_service.ts";
 import {
   SERVE_SHARE_MODEL_TYPE,
   SHARE_TAGS,
 } from "../../domain/models/serve/serve_share_names.ts";
 import { normalizedUuid } from "../../domain/serve/instance_id.ts";
+import { ServeShareRecordSchema } from "../../domain/serve/serve_share.ts";
 import { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
 import { runInRootUnitOfWork } from "../../infrastructure/persistence/repo_unit_of_work.ts";
-import type { ShareRecords, StoredShare } from "./federation_hub.ts";
+import type {
+  ShareRecords,
+  StoredShare,
+  StoredShareRead,
+} from "./federation_hub.ts";
 import {
   type RepoMemberMethodRunnerOptions,
   runServeMethod,
@@ -37,7 +43,11 @@ function isUuid(value: string | undefined): value is string {
 }
 
 /** undefined for data that is not a share record this hub wrote */
-function storedShareOf(modelId: string, data: Data): StoredShare | undefined {
+function storedShareOf(
+  modelId: string,
+  memberName: string | undefined,
+  data: Data,
+): StoredShare | undefined {
   if (data.isDeleted || data.isRenamed) return undefined;
   const tags = data.tags;
   const share = tags[SHARE_TAGS.share];
@@ -52,12 +62,14 @@ function storedShareOf(modelId: string, data: Data): StoredShare | undefined {
   }
   return {
     modelId,
+    ...(memberName === undefined ? {} : { memberName }),
     dataName: data.name,
     share,
     instanceId,
     memberId,
     digest,
     withdrawn: tags[SHARE_TAGS.withdrawn] === "true",
+    receivedAt: data.createdAt.toISOString(),
   };
 }
 
@@ -71,8 +83,18 @@ export function repoShareRecords(
         const items = await repoContext.unifiedDataRepo.findAllForType(
           SERVE_SHARE_MODEL_TYPE,
         );
+        // share definitions are auto-definitions, which findAll does not scan
+        const names = new Map<string, string | undefined>();
+        for (const { modelId } of items) {
+          if (names.has(modelId)) continue;
+          const definition = await repoContext.definitionRepo.findById(
+            SERVE_SHARE_MODEL_TYPE,
+            createDefinitionId(modelId),
+          );
+          names.set(modelId, definition?.name);
+        }
         return items.flatMap(({ data, modelId }) => {
-          const stored = storedShareOf(modelId, data);
+          const stored = storedShareOf(modelId, names.get(modelId), data);
           return stored === undefined ? [] : [stored];
         });
       }
@@ -86,9 +108,51 @@ export function repoShareRecords(
         definition.id,
       );
       return items.flatMap((data) => {
-        const stored = storedShareOf(definition.id, data);
+        const stored = storedShareOf(definition.id, memberName, data);
         return stored === undefined ? [] : [stored];
       });
+    },
+    async read(memberName, dataName, version) {
+      const definition = await repoContext.definitionRepo.findByName(
+        SERVE_SHARE_MODEL_TYPE,
+        memberName,
+      );
+      if (definition === null) return null;
+      const repo = repoContext.unifiedDataRepo;
+      const latest = await repo.findByName(
+        SERVE_SHARE_MODEL_TYPE,
+        definition.id,
+        dataName,
+      );
+      if (latest === null || latest.isDeleted || latest.isRenamed) return null;
+      const versions = await repo.listVersions(
+        SERVE_SHARE_MODEL_TYPE,
+        definition.id,
+        dataName,
+      );
+      const chosen = version ?? versions.at(-1);
+      if (chosen === undefined || !versions.includes(chosen)) return null;
+      const content = await repo.getContent(
+        SERVE_SHARE_MODEL_TYPE,
+        definition.id,
+        dataName,
+        chosen,
+      );
+      if (content === null) return null;
+      const parsed = ServeShareRecordSchema.safeParse(
+        JSON.parse(new TextDecoder().decode(content)),
+      );
+      if (!parsed.success) {
+        throw new Error(
+          `Version ${chosen} of ${dataName} is not a share record this hub wrote`,
+        );
+      }
+      const read: StoredShareRead = {
+        record: parsed.data,
+        version: chosen,
+        versions,
+      };
+      return read;
     },
     async run(memberName, call) {
       await runServeMethod(

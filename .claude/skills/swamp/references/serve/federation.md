@@ -132,6 +132,20 @@ its behavior shares the member's name, so `data.get` finds the member record. A
 share dropped from `serve.yaml` is kept, marked `withdrawn`; removing the
 member, or its instance ageing out, deletes it.
 
+Read stored shares on the hub (gate on; add `--server <url>` for a running hub,
+which needs `read` on `access:swamp/federation`, plus data `read` on the
+member's `swamp/serve-share` behavior for `get`):
+
+```bash
+swamp serve member share list [<member>]       # tags only: instance, share, digest, withdrawn
+swamp serve member share get <member> <instance> [--share <name>] [--version <n>] --json
+```
+
+`<instance>` is an id or an unambiguous prefix (`ambiguous_instance` lists the
+matches); pass `--share` when the instance holds several (`ambiguous_share`).
+Log mode shows a summary; only `--json` prints the document. Apps use
+`data.query`, not these commands.
+
 ## Rules
 
 - A member belongs to exactly one hub. To move it: `swamp serve member remove`

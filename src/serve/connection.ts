@@ -266,6 +266,8 @@ import {
   handleFederationMemberGet,
   handleFederationMemberList,
   handleFederationMemberRemove,
+  handleFederationShareGet,
+  handleFederationShareList,
   handleFederationTokenCreate,
   handleFederationTokenList,
   handleFederationTokenRevoke,
@@ -1891,6 +1893,24 @@ const FederationTokenRevokeRequestSchema = z.object({
   payload: FederationNamePayloadSchema,
 });
 
+const FederationShareListRequestSchema = z.object({
+  type: z.literal("federation.share.list"),
+  id: z.string().min(1).max(256),
+  payload: z.object({ member: z.string().optional() }).optional(),
+});
+
+const FederationShareGetRequestSchema = z.object({
+  type: z.literal("federation.share.get"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    member: z.string(),
+    instance: z.string(),
+    share: z.string().optional(),
+    version: z.number().int().positive().optional(),
+    inParts: z.boolean().optional(),
+  }),
+});
+
 // kept out of ServerRequestSchema: a serve without a hub refuses these exactly
 // as it refuses a type it has never heard of
 const FEDERATION_REQUEST_SCHEMAS = [
@@ -1900,6 +1920,8 @@ const FEDERATION_REQUEST_SCHEMAS = [
   FederationTokenCreateRequestSchema,
   FederationTokenListRequestSchema,
   FederationTokenRevokeRequestSchema,
+  FederationShareListRequestSchema,
+  FederationShareGetRequestSchema,
 ] as const;
 
 const FederationLinkGetRequestSchema = z.object({
@@ -5312,6 +5334,37 @@ export function handleMessage(
       task = ctx.federationHub === undefined ? notAFederationHub() : audited(
         handleFederationTokenList(socket, ctx, request.id, principal),
         auditOpts("admin", "federation", "*"),
+      );
+      break;
+    case "federation.share.list":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationShareList(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts(
+          "admin",
+          "federation",
+          request.payload?.member === undefined
+            ? "*"
+            : federationAuditName(request.payload.member),
+        ),
+      );
+      break;
+    // audited as the data read; the handler names the share once it resolves one
+    case "federation.share.get":
+      task = ctx.federationHub === undefined ? notAFederationHub() : audited(
+        handleFederationShareGet(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+        ),
+        auditOpts("data", "data", federationAuditName(request.payload.member)),
       );
       break;
     case "federation.token.revoke":

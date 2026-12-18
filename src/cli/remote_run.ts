@@ -322,6 +322,8 @@ export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "federation.link.get",
   "federation.member.get",
   "federation.member.list",
+  "federation.share.get",
+  "federation.share.list",
   "federation.token.list",
   "file.list",
   "file.read",

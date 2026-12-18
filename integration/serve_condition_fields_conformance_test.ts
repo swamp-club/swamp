@@ -212,6 +212,8 @@ const CATEGORIES: Record<string, Category> = {
   "federation.token.create": "access",
   "federation.token.list": "access",
   "federation.token.revoke": "access",
+  "federation.share.list": "access",
+  "federation.share.get": "access",
   "federation.link.get": "access",
   "worker.verify": "access",
   "workspace.create": "access",

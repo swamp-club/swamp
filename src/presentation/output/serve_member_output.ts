@@ -33,6 +33,8 @@ import type { FingerprintRuntime } from "../../domain/serve/fingerprint.ts";
 import type { MemberTokenCreateData } from "../../libswamp/serve/member_token_create.ts";
 import type { MemberTokenListData } from "../../libswamp/serve/member_token_list.ts";
 import type { MemberTokenRevokeData } from "../../libswamp/serve/member_token_revoke.ts";
+import type { ShareListData } from "../../libswamp/serve/share_list.ts";
+import type { ShareGetData } from "../../libswamp/serve/share_get.ts";
 import type { OutputMode } from "./output.ts";
 
 const checkmark = "✓";
@@ -317,5 +319,74 @@ export function renderMemberRemove(data: MemberData, mode: OutputMode): void {
     dim(
       "Its credential no longer checks in; the record is kept, marked removed.",
     ),
+  ].join("\n"));
+}
+
+const SHORT_ID = 8;
+const SHORT_DIGEST = 12;
+
+function shareState(withdrawn: boolean): string {
+  return withdrawn ? "withdrawn" : "current";
+}
+
+function colorShareState(state: string): string {
+  return state === "withdrawn" ? yellow(state) : green(state);
+}
+
+export function renderShareList(data: ShareListData, mode: OutputMode): void {
+  if (mode === "json") return json(data);
+  if (data.shares.length === 0) {
+    writeOutput([
+      "No shares found.",
+      dim(
+        "A member's shares appear once it sends them (federation shares are experimental: SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1)",
+      ),
+    ].join("\n"));
+    return;
+  }
+  writeOutput(
+    table(
+      ["MEMBER", "INSTANCE", "SHARE", "DIGEST", "UPDATED", "STATE"],
+      data.shares.map((share) => [
+        shown(share.member),
+        shown(share.instanceId.slice(0, SHORT_ID)),
+        shown(share.share),
+        shown(share.digest.slice(0, SHORT_DIGEST)),
+        shown(share.updatedAt),
+        shareState(share.withdrawn),
+      ]),
+      (column, value) => column === 5 ? colorShareState(value) : value,
+    ).join("\n"),
+  );
+}
+
+function documentSize(document: unknown): string {
+  const text = JSON.stringify(document);
+  if (text === undefined) return "none";
+  return `${new TextEncoder().encode(text).length} bytes`;
+}
+
+/** log mode summarizes; the document itself prints only with --json */
+export function renderShareGet(data: ShareGetData, mode: OutputMode): void {
+  if (mode === "json") return json(data);
+  const record = data.record;
+  const state = shareState(record.withdrawn);
+  writeOutput([
+    `${key("Share")} ${bold(shown(record.share))}`,
+    `${key("Member")} ${shown(record.memberName)}`,
+    `${key("Instance")} ${shown(record.instanceId)}`,
+    `${key("Digest")} ${shown(record.digest)}`,
+    `${key("Received")} ${shown(record.receivedAt)}`,
+    `${key("State")} ${colorShareState(state)}${
+      record.withdrawn
+        ? dim(" (no longer sent by the member; its last document is kept)")
+        : ""
+    }`,
+    `${key("Version")} ${data.version} ${
+      dim(`(stored: ${data.versions.join(", ")})`)
+    }`,
+    `${key("Document")} ${documentSize(record.document)}`,
+    "",
+    dim("Pass --json to print the document."),
   ].join("\n"));
 }

@@ -34,6 +34,11 @@ import {
   repoMemberMethodRunner,
   repoMemberRecords,
 } from "../../serve/federation/member_record_store.ts";
+import { repoShareRecords } from "../../serve/federation/share_record_store.ts";
+import {
+  FEDERATION_SHARE_GATE_VARIABLE,
+  isFederationShareEnabled,
+} from "../../domain/serve/federation_share_gate.ts";
 import {
   hubName,
   loadServeConfig,
@@ -107,6 +112,33 @@ export async function openLocalHubForReading(
     hubName: name,
     members: repoMemberRecords(repoContext),
     runMemberMethod: NO_MEMBER_WRITES,
+  });
+}
+
+/** reads only, like openLocalHubForReading, with the hub's stored shares */
+export async function openLocalHubForShares(
+  options: LocalHubOptions,
+): Promise<FederationHub> {
+  if (!isFederationShareEnabled()) {
+    throw new UserError(
+      `Federation shares are experimental; set ${FEDERATION_SHARE_GATE_VARIABLE}=1 to read them.`,
+    );
+  }
+  const name = await localHubName(options);
+  const { repoContext } = await requireInitializedRepoReadOnly({
+    repoDir: options.repoDir,
+    outputMode: options.outputMode,
+  });
+  return new FederationHub({
+    store: await localAppControlPlane(options.repoDir),
+    hubName: name,
+    members: repoMemberRecords(repoContext),
+    runMemberMethod: NO_MEMBER_WRITES,
+    shares: {
+      records: repoShareRecords({ repoDir: options.repoDir, repoContext }),
+      // accepting is the running hub's concern; reading needs none
+      accepted: () => Promise.resolve(new Map()),
+    },
   });
 }
 
