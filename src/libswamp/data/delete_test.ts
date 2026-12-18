@@ -655,3 +655,26 @@ Deno.test("dataDelete and dataBatchDelete: pass force to the service only when a
   );
   assertEquals(forced, [undefined, true, true]);
 });
+
+Deno.test("dataDelete: a failing owner lookup is an error event, not a thrown error", async () => {
+  const deps = makeDeps({
+    owners: {
+      lookupDefinition: () =>
+        Promise.reject(new Error("definition read failed")),
+    },
+  });
+
+  const events = await collect<DataDeleteEvent>(
+    dataDelete(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "my-data",
+    }),
+  );
+
+  const last = events.at(-1);
+  assertEquals(last?.kind, "error");
+  assertStringIncludes(
+    last?.kind === "error" ? last.error.message : "",
+    "definition read failed",
+  );
+});

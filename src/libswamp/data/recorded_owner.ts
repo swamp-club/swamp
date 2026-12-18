@@ -162,6 +162,7 @@ export function sameNamedOwnerFinder(
         type,
         owner.modelId,
         name,
+        { scanOnMiss: false },
       );
       if (
         live &&

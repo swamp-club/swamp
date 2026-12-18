@@ -162,14 +162,23 @@ export async function resolveDataOwnerTarget(
 > {
   const requested = parseRequestedType(input.modelType);
   if (!requested.ok) return requested;
-  const owner = await resolveDataOwner(operation, owners, {
-    modelIdOrName: input.modelIdOrName,
-    byId: input.byId,
-    expectedName: input.expectedName,
-    modelType: requested.modelType,
-    canReadOwner: input.canReadOwner,
-    requestedName: input.requestedName,
-  });
+  let owner: Awaited<ReturnType<typeof resolveDataOwner>>;
+  try {
+    owner = await resolveDataOwner(operation, owners, {
+      modelIdOrName: input.modelIdOrName,
+      byId: input.byId,
+      expectedName: input.expectedName,
+      modelType: requested.modelType,
+      canReadOwner: input.canReadOwner,
+      requestedName: input.requestedName,
+    });
+  } catch (error) {
+    // a failed lookup is reported as the service's own failures are
+    return {
+      ok: false,
+      error: carryModelWording(error, dataServiceError(error)),
+    };
+  }
   if (owner.kind === "error") return { ok: false, error: owner.error };
   return {
     ok: true,

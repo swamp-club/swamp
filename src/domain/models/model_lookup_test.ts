@@ -1178,5 +1178,11 @@ Deno.test("findTypedDefinitionById: a file filed under another type's directory 
       await findTypedDefinitionByIdOrName(repo, declared, "misfiled"),
       null,
     );
+    assertEquals(
+      await findTypedDefinitionById(repo, declared, definition.id, "misfiled", {
+        scanOnMiss: false,
+      }),
+      null,
+    );
   });
 });
