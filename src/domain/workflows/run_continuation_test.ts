@@ -288,3 +288,89 @@ Deno.test("decideContinuation: a child that cannot be read here blocks as nested
     );
   }
 });
+
+Deno.test("decideContinuation: with no grant of its own, a caller moves a parent past finished children only once a wait of the parent's own timed out", async () => {
+  for (const kind of ["accepted", "timed_out"] as const) {
+    const run = runOf({ n: "nested", a: "wait" });
+    awaitChild(run, "n");
+    const wait = openWait(run, "a");
+    run.suspend();
+    const store = new InMemorySignalWaitStore();
+    assertEquals(
+      await decideContinuation(
+        run,
+        store,
+        children("finished"),
+        "own_timeout",
+      ),
+      { kind: "blocked", reason: "wait_unsettled" },
+    );
+    await store.settle(
+      kind === "accepted"
+        ? acceptedOutcomeFor(wait, { verdict: "ship" }, { runId: run.id })
+        : unsignalledOutcomeFor(wait, kind, { runId: run.id }),
+    );
+    assertEquals(
+      await decideContinuation(
+        run,
+        store,
+        children("finished"),
+        "own_timeout",
+      ),
+      kind === "timed_out"
+        ? { kind: "resumable" }
+        : { kind: "blocked", reason: "nested_run" },
+    );
+  }
+});
+
+Deno.test("decideContinuation: a timeout of the parent's own does not move it past a child that runs or cannot be read", async () => {
+  for (
+    const [state, reason] of [
+      ["running", "nested_run"],
+      ["unread", "nested_run_unread"],
+    ] as const
+  ) {
+    const run = runOf({ n: "nested", a: "wait" });
+    awaitChild(run, "n");
+    const wait = openWait(run, "a");
+    run.suspend();
+    const store = new InMemorySignalWaitStore();
+    await store.settle(
+      unsignalledOutcomeFor(wait, "timed_out", { runId: run.id }),
+    );
+    assertEquals(
+      await decideContinuation(run, store, children(state), "own_timeout"),
+      { kind: "blocked", reason },
+    );
+  }
+});
+
+Deno.test("decideContinuation: a parent with finished children and no wait of its own is not moved by a timeout-only caller", async () => {
+  const run = runOf({ n: "nested" });
+  awaitChild(run, "n");
+  run.suspend();
+  const store = new InMemorySignalWaitStore();
+  assertEquals(
+    await decideContinuation(run, store, children("finished"), "own_timeout"),
+    { kind: "blocked", reason: "nested_run" },
+  );
+  assertEquals(
+    await decideContinuation(run, store, children("unread"), "own_timeout"),
+    { kind: "blocked", reason: "nested_run" },
+  );
+});
+
+Deno.test("decideContinuation: a timeout-only caller treats a run with no nested wait as any other", async () => {
+  const run = runOf({ a: "wait" });
+  const wait = openWait(run, "a");
+  run.suspend();
+  const store = new InMemorySignalWaitStore();
+  await store.settle(
+    acceptedOutcomeFor(wait, { verdict: "ship" }, { runId: run.id }),
+  );
+  assertEquals(
+    await decideContinuation(run, store, children("finished"), "own_timeout"),
+    { kind: "resumable" },
+  );
+});

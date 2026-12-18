@@ -286,7 +286,9 @@ see [Workflow execution context](#workflow-execution-context). A ceiling allowin
   caller's own ceiling, so someone else can still resume it, held to their own
   vault access and without adding inputs (see [Run-time rule](#run-time-rule)).
   An automatic resume after a gate needs the deciding token's ceiling to cover
-  the parent; otherwise it waits for someone to resume it.
+  the parent; otherwise it waits for someone to resume it, or, once every child
+  finished and a wait of the parent's own timed out, for the continuation sweep,
+  which continues it with no principal as it continues any timed out run.
 
 ### The record
 
