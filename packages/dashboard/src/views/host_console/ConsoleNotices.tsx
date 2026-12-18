@@ -19,6 +19,11 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
+import { Fragment, type ReactNode } from "react";
+import {
+  type ConsoleHeldBy,
+  heldByLabel,
+} from "../../client/host_console_workspaces.ts";
 import { EmptyState } from "../../components/EmptyState.tsx";
 import { CopyableSnippet, type CopyFn } from "../AuditStates.tsx";
 
@@ -56,19 +61,42 @@ export function EmptyWorkspaces({ copy }: { copy: CopyFn }) {
   );
 }
 
-/** the words match heldByLabel and the Keep running action */
+// keyed by the type, so a new Held by value fails the type check until it has a line
+const HELD_BY_MEANINGS: Record<ConsoleHeldBy, ReactNode> = {
+  terminal: (
+    <>
+      started by{" "}
+      <span className="mono">swamp serve</span>; it stops when that terminal
+      exits.
+    </>
+  ),
+  stopped_by_terminal: (
+    <>
+      its <span className="mono">swamp serve</span> was stopped with Ctrl-C.
+    </>
+  ),
+  terminal_closed: "its terminal exited, so the host stopped it.",
+  background: "runs until suspended.",
+  not_running: "suspended, being removed, or not yet started by the host.",
+};
+
+const UNKNOWN_MEANING = "the host could not read its wanted or status file.";
+
 export function HeldByLegend() {
+  const lines: [ConsoleHeldBy | null, ReactNode][] = [
+    ...(Object.entries(HELD_BY_MEANINGS) as [ConsoleHeldBy, ReactNode][]),
+    [null, UNKNOWN_MEANING],
+  ];
   return (
     <p className="host-console-note">
-      Terminal: started by{" "}
-      <span className="mono">swamp serve</span>; it stops when that terminal
-      exits. Stopped by its terminal: its{" "}
-      <span className="mono">swamp serve</span>{" "}
-      was stopped with Ctrl-C. Terminal closed: its terminal exited, so the host
-      stopped it. Background: runs until suspended. Not running: suspended,
-      being removed, or not yet started by the host. Unknown: the host could not
-      read its wanted or status file. Keep running turns a terminal workspace
-      into a background one.
+      {lines.map(([heldBy, meaning]) => (
+        <Fragment key={heldBy ?? "unknown"}>
+          {`${heldByLabel(heldBy)}: `}
+          {meaning}
+          {" "}
+        </Fragment>
+      ))}
+      Keep running turns a terminal workspace into a background one.
     </p>
   );
 }
