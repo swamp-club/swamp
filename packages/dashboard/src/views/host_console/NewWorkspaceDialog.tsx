@@ -25,12 +25,16 @@ import {
   type CreateStep,
   INVALID_NAME_MESSAGE,
   type NewWorkspaceProblem,
+  workspaceAddress,
 } from "../../client/workspace_actions.ts";
 
 export function NewWorkspaceDialog(
-  { step, problem, onEvent, onClose }: {
+  { step, problem, hostAddress, authMode, onEvent, onClose }: {
     step: CreateStep;
     problem: NewWorkspaceProblem;
+    /** null until host.get answers, or when the host record has none */
+    hostAddress: string | null;
+    authMode: string | null;
     onEvent: (event: CreateEvent) => void;
     onClose: () => void;
   },
@@ -39,6 +43,7 @@ export function NewWorkspaceDialog(
   const titleId = useId();
   const nameId = useId();
   const problemId = useId();
+  const addressId = useId();
   useEffect(() => {
     const dialog = ref.current;
     if (dialog && !dialog.open) dialog.showModal();
@@ -54,6 +59,12 @@ export function NewWorkspaceDialog(
     : problem === "taken"
     ? "A workspace with that name is already on the host."
     : null;
+  // a taken name's address is another workspace's, so it is left out too
+  const address = hostAddress === null || step.name === "" || problem !== null
+    ? null
+    : workspaceAddress(hostAddress, step.name);
+  // workspace.create grants no first admin under auth mode none
+  const grantsAdmin = authMode === "token" || authMode === "oauth";
   return (
     <dialog
       ref={ref}
@@ -75,6 +86,11 @@ export function NewWorkspaceDialog(
         }}
       >
         <h2 id={titleId}>New workspace</h2>
+        <p className="host-console-dialog-lead">
+          {grantsAdmin
+            ? "The host sets up an empty repo in the workspace location, with you as its first admin."
+            : "The host sets up an empty repo in the workspace location."}
+        </p>
         {step.kind === "created-not-started"
           ? (
             <div className="notice notice-danger" role="alert">
@@ -94,9 +110,11 @@ export function NewWorkspaceDialog(
                   value={step.name}
                   disabled={!editing}
                   aria-invalid={problemText !== null}
-                  aria-describedby={problemText === null
-                    ? undefined
-                    : problemId}
+                  aria-describedby={problemText !== null
+                    ? problemId
+                    : address !== null
+                    ? addressId
+                    : undefined}
                   onChange={(e) =>
                     onEvent({ type: "name", name: e.currentTarget.value })}
                 />
@@ -104,6 +122,11 @@ export function NewWorkspaceDialog(
               {problemText !== null && (
                 <p id={problemId} className="host-console-field-problem">
                   {problemText}
+                </p>
+              )}
+              {address !== null && (
+                <p id={addressId} className="host-console-field-note">
+                  Address: <span className="mono">{address}</span>
                 </p>
               )}
               <p>
@@ -141,14 +164,14 @@ export function NewWorkspaceDialog(
           {(editing || working) && (
             <button
               type="submit"
-              className="btn-sm"
+              className="btn-sm host-console-primary"
               disabled={working || step.name === "" || problem !== null}
             >
               {step.kind === "creating"
                 ? "Creating…"
                 : step.kind === "starting"
                 ? "Starting…"
-                : "Create"}
+                : "Create workspace"}
             </button>
           )}
         </div>

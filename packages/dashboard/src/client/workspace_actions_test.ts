@@ -30,6 +30,7 @@ import {
   settleWatch,
   type WorkspaceAction,
   workspaceActions,
+  workspaceAddress,
 } from "./workspace_actions.ts";
 
 const ALL = { suspend: true, resume: true, delete: true };
@@ -274,6 +275,17 @@ Deno.test("newWorkspaceProblem: the server's name rule, and a name already liste
     assertEquals(newWorkspaceProblem(bad, null), "invalid", bad);
   }
   assertEquals(newWorkspaceProblem("a".repeat(63), null), null);
+});
+
+Deno.test("workspaceAddress: the host address with /w/<name>, with or without a trailing slash", () => {
+  assertEquals(
+    workspaceAddress("http://127.0.0.1:8080", "billing"),
+    "http://127.0.0.1:8080/w/billing",
+  );
+  assertEquals(
+    workspaceAddress("https://swamp.example.com//", "billing"),
+    "https://swamp.example.com/w/billing",
+  );
 });
 
 Deno.test("nextCreateStep: create then start, a refused create keeps the form, and a refused start keeps the workspace", () => {

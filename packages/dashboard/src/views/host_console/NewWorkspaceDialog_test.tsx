@@ -29,11 +29,20 @@ import {
 } from "../../client/workspace_actions.ts";
 import { NewWorkspaceDialog } from "./NewWorkspaceDialog.tsx";
 
-function render(step: CreateStep, problem: NewWorkspaceProblem = null) {
+function render(
+  step: CreateStep,
+  problem: NewWorkspaceProblem = null,
+  { hostAddress = "http://127.0.0.1:8080", authMode = "token" }: {
+    hostAddress?: string | null;
+    authMode?: string | null;
+  } = {},
+) {
   return renderToStaticMarkup(
     <NewWorkspaceDialog
       step={step}
       problem={problem}
+      hostAddress={hostAddress}
+      authMode={authMode}
       onEvent={() => {}}
       onClose={() => {}}
     />,
@@ -99,4 +108,56 @@ Deno.test("NewWorkspaceDialog: while creating or starting nothing can be sent or
     assertStringIncludes(submit(html), "disabled");
     assertStringIncludes(html, "…");
   }
+});
+
+Deno.test("NewWorkspaceDialog: says what it creates, naming you first admin only where the host grants one", () => {
+  const editing = { kind: "editing", name: "", start: true } as const;
+  for (const authMode of ["token", "oauth"]) {
+    assertStringIncludes(
+      render(editing, null, { authMode }),
+      "The host sets up an empty repo in the workspace location, with you as its first admin.",
+    );
+  }
+  for (const authMode of ["none", null]) {
+    const html = render(editing, null, { authMode });
+    assertStringIncludes(
+      html,
+      "The host sets up an empty repo in the workspace location.",
+    );
+    assert(!html.includes("first admin"), String(authMode));
+  }
+});
+
+Deno.test("NewWorkspaceDialog: a valid, unused name previews its address on the host", () => {
+  const html = render({ kind: "editing", name: "billing", start: true });
+  assertStringIncludes(
+    html,
+    'Address: <span class="mono">http://127.0.0.1:8080/w/billing</span>',
+  );
+  const describedBy = html.match(/aria-describedby="([^"]+)"/)?.[1];
+  assert(describedBy !== undefined, "the name field points at the address");
+  assertStringIncludes(html, `id="${describedBy}"`);
+});
+
+Deno.test("NewWorkspaceDialog: no address for an empty, refused or taken name, or an unknown host address", () => {
+  const cases: Array<[string, string, NewWorkspaceProblem, string | null]> = [
+    ["empty", "", null, "http://127.0.0.1:8080"],
+    ["invalid", "Bad", "invalid", "http://127.0.0.1:8080"],
+    ["taken", "edge-dns", "taken", "http://127.0.0.1:8080"],
+    ["unknown address", "billing", null, null],
+  ];
+  for (const [label, name, problem, hostAddress] of cases) {
+    const html = render({ kind: "editing", name, start: true }, problem, {
+      hostAddress,
+    });
+    assert(!html.includes("Address:"), label);
+  }
+});
+
+Deno.test("NewWorkspaceDialog: the submit reads Create workspace and is the primary button", () => {
+  const button = submit(
+    render({ kind: "editing", name: "billing", start: true }),
+  );
+  assertStringIncludes(button, ">Create workspace</button>");
+  assertStringIncludes(button, 'class="btn-sm host-console-primary"');
 });

@@ -105,7 +105,23 @@ export function WorkspacesView(
               onChange={(e) => setFilter(e.target.value)}
             />
           )}
-          <button type="button" className="btn-sm" onClick={onNewWorkspace}>
+          <button
+            type="button"
+            className="btn-sm host-console-primary"
+            onClick={onNewWorkspace}
+          >
+            <svg
+              aria-hidden="true"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+            >
+              <path d="M12 5v14M5 12h14" />
+            </svg>
             New workspace
           </button>
         </div>

@@ -34,6 +34,7 @@ import {
   parseConsoleWorkspaceList,
 } from "../../client/host_console_workspaces.ts";
 import { parseHostWorkspaceList } from "../../client/host_workspace_list.ts";
+import { hostRecordOfPayload } from "../../client/host_record.ts";
 import {
   followWorkspaceLog,
   type HeldLogTail,
@@ -222,6 +223,29 @@ function useWorkspaceAction(
   return [step, onEvent];
 }
 
+/** the host's address from host.get while the dialog is open; null until read, or when the host has none */
+function useHostAddress(open: boolean): string | null {
+  const { request } = useSwamp();
+  const [address, setAddress] = useState<string | null>(null);
+  useEffect(() => {
+    setAddress(null);
+    if (!open) return;
+    let current = true;
+    request("host.get").then(
+      (payload) => {
+        if (!current) return;
+        const record = hostRecordOfPayload(payload);
+        setAddress(record?.kind === "found" ? record.address : null);
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [open, request]);
+  return address;
+}
+
 /** the New workspace dialog's flow; null while it is closed */
 function useNewWorkspace(
   request: (
@@ -358,6 +382,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     readerRef,
     onSelect,
   );
+  const hostAddress = useHostAddress(createStep !== null);
 
   return (
     <div className={chrome.appClass}>
@@ -432,6 +457,8 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
             problem={createStep.kind === "editing"
               ? newWorkspaceProblem(createStep.name, list ?? null)
               : null}
+            hostAddress={hostAddress}
+            authMode={authMode}
             onEvent={onCreate}
             onClose={() => setCreating(false)}
           />
