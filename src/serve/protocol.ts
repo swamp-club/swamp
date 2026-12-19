@@ -88,6 +88,12 @@ export const SERVE_CAPABILITY_RUN_GC_WORKFLOW = "run-gc-workflow";
 /** an older serve drops a signal's scope and delivers it to whichever run holds the key */
 export const SERVE_CAPABILITY_SIGNAL_SCOPE = "signal-scope";
 
+/**
+ * an older serve drops modelType from data requests and acts on the first
+ * behavior of the name, so a delete or rename could change another's data
+ */
+export const SERVE_CAPABILITY_DATA_MODEL_TYPE = "data-model-type";
+
 /** the HTTP route for client reads too large for a WebSocket frame */
 export const SERVE_REQUEST_PATH = "/api/v1/request";
 
@@ -372,6 +378,8 @@ export interface DataQueryInPartsPayload extends DataQueryPayload {
 
 export interface DataListPayload {
   modelIdOrName?: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   workflowName?: string;
   runId?: string;
   typeFilter?: string;
@@ -619,11 +627,18 @@ export interface ModelLifecycleHistoryPayload {
 
 export interface DataVersionsPayload {
   modelIdOrName: string;
+  /** read the behavior of this type only, for a name several types share */
+  modelType?: string;
   dataName: string;
 }
 
 export interface DataDeletePayload {
   modelIdOrName: string;
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
+  modelType?: string;
   dataName: string;
   version?: number;
   /** delete a result a surviving log still shows */
@@ -632,6 +647,11 @@ export interface DataDeletePayload {
 
 export interface DataRenamePayload {
   modelIdOrName: string;
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
+  modelType?: string;
   oldName: string;
   newName: string;
 }

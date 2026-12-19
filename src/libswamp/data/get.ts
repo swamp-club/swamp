@@ -17,12 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { ModelType } from "../../domain/models/model_type.ts";
+import type { ModelType } from "../../domain/models/model_type.ts";
 import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
-  findTypedDefinitionById,
-  findTypedDefinitionByIdOrName,
 } from "../../domain/models/model_lookup.ts";
 import { WorkflowDataService } from "../../domain/data/workflow_data_service.ts";
 import {
@@ -64,11 +62,13 @@ import {
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
 import {
   type DataOwnerLookupDeps,
+  parseRequestedType,
   type RecordedDataOwner,
   recordedOwnerFinder,
   resolveDataOwner,
   runArtifactOwnerLookup,
   sameNamedOwnerFinder,
+  typedDefinitionLookup,
 } from "./recorded_owner.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -157,6 +157,11 @@ export interface DataGetInput {
   expectedName?: string;
   /** an orphaned owner the caller found and authorized; only it is read */
   recordedOwner?: RecordedDataOwner;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
   /**
    * confines the behavior lookup to this type, for a name that behaviors of
    * several types share
@@ -327,7 +332,7 @@ export function createDataGetDeps(
    */
   options?: {
     runArtifactCatalog?: CatalogStore;
-    /** names same-named owners only in a warning the caller's canReadOwner filters */
+    /** names same-named owners only in a refusal the caller's canReadOwner filters */
     sameNameCatalog?: CatalogStore;
   },
 ): DataGetDeps {
@@ -382,10 +387,7 @@ export function createDataGetDeps(
       findDefinitionByIdOrName(definitionRepo, idOrName),
     lookupDefinitionById: (id, expectedName) =>
       findDefinitionByIdGlobal(definitionRepo, id, expectedName),
-    lookupDefinitionOfType: (type, idOrName, { byId, expectedName }) =>
-      byId
-        ? findTypedDefinitionById(definitionRepo, type, idOrName, expectedName)
-        : findTypedDefinitionByIdOrName(definitionRepo, type, idOrName),
+    lookupDefinitionOfType: typedDefinitionLookup(definitionRepo),
     findRecordedOwners: recordedOwnerFinder(
       injectedCatalogStore ?? ownCatalog,
       dataRepo,
@@ -535,17 +537,12 @@ export async function* dataGet(
           };
           return;
         }
-        try {
-          modelType = ModelType.create(input.modelType);
-        } catch {
-          yield {
-            kind: "error",
-            error: validationFailed(
-              `Not a behavior type: ${input.modelType}`,
-            ),
-          };
+        const requested = parseRequestedType(input.modelType);
+        if (!requested.ok) {
+          yield { kind: "error", error: requested.error };
           return;
         }
+        modelType = requested.modelType;
       }
 
       const events = workflowName
@@ -562,6 +559,7 @@ export async function* dataGet(
           input.recordedOwner,
           modelType,
           input.canReadOwner,
+          input.requestedName,
         );
       for await (const event of events) {
         yield event.kind === "error"
@@ -861,6 +859,7 @@ async function* modelScopedGet(
   recordedOwner?: RecordedDataOwner,
   requestedType?: ModelType,
   canReadOwner?: (owner: DataOwnerInfo) => Promise<boolean>,
+  requestedName?: string,
 ): AsyncIterable<DataGetEvent> {
   if (!dataName) {
     yield {
@@ -879,6 +878,8 @@ async function* modelScopedGet(
     recordedOwner,
     dataName,
     modelType: requestedType,
+    canReadOwner,
+    requestedName,
   });
   if (owner.kind === "error") {
     yield { kind: "error", error: owner.error };
@@ -901,22 +902,17 @@ async function* modelScopedGet(
     data = null;
   }
 
-  const namesakes = await readableOwners(owner.others ?? [], canReadOwner);
   if (!data) {
     const versionInfo = version ? ` (version ${version})` : "";
     const error = notFound(
       "Data",
       `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
     );
-    const notes = [
-      ...(skipped === undefined ? [] : [skipped]),
-      ...(namesakes.length > 0 ? [sameNameWarning(owner, namesakes)] : []),
-    ];
     yield {
       kind: "error",
-      error: notes.length === 0
+      error: skipped === undefined
         ? error
-        : { ...error, message: [error.message, ...notes].join(". ") },
+        : { ...error, message: `${error.message}. ${skipped}` },
     };
     return;
   }
@@ -993,9 +989,6 @@ async function* modelScopedGet(
   );
   output.replacementQuery = replacement;
   output.warnings = [deprecationWarning(replacement, version === undefined)];
-  if (namesakes.length > 0) {
-    output.warnings.push(sameNameWarning(owner, namesakes));
-  }
 
   yield { kind: "completed", data: output };
 }
@@ -1023,29 +1016,6 @@ function replacementFor(
     withEncoding: !isTextContentType(data.contentType) ||
       contentEncoding === "base64",
   });
-}
-
-async function readableOwners(
-  owners: readonly RecordedDataOwner[],
-  canReadOwner: ((owner: DataOwnerInfo) => Promise<boolean>) | undefined,
-): Promise<RecordedDataOwner[]> {
-  if (!canReadOwner) return [...owners];
-  const readable: RecordedDataOwner[] = [];
-  for (const owner of owners) {
-    // an owner whose check fails is left out, as for workflow alternatives
-    if (await canReadOwner(owner).catch(() => false)) readable.push(owner);
-  }
-  return readable;
-}
-
-function sameNameWarning(
-  read: { modelType: ModelType; modelName: string },
-  others: readonly RecordedDataOwner[],
-): string {
-  const types = others.map((o) => o.modelType).join(", ");
-  return `Behaviors of other types are also named ${read.modelName} (${types}); ` +
-    `this used the ${read.modelType.normalized} one. Pass --behavior-type ` +
-    "(modelType on serve's data.get) to choose.";
 }
 
 function deprecationWarning(

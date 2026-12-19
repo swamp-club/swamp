@@ -225,6 +225,35 @@ export function pageError(
   return { kind: "failed", message };
 }
 
+/** The behavior a data or report page reads, by name and, when the link names it, type. */
+export interface BehaviorRef {
+  modelName: string;
+  modelType?: string;
+}
+
+/**
+ * The behavior part of a data.get or data.versions payload: a typed link
+ * always sends its type, so it never falls back to the first behavior of the
+ * name.
+ */
+export function behaviorTarget(
+  ref: BehaviorRef,
+): { modelIdOrName: string; modelType?: string } {
+  return {
+    modelIdOrName: ref.modelName,
+    ...(ref.modelType !== undefined && { modelType: ref.modelType }),
+  };
+}
+
+/** The type a page's own links carry: the item's as read, else the link's. */
+export function typeOfLink(
+  item: { modelType?: string } | null,
+  ref: BehaviorRef,
+): { modelType?: string } {
+  const modelType = item?.modelType ?? ref.modelType;
+  return modelType === undefined ? {} : { modelType };
+}
+
 /** A short run id for breadcrumbs and titles. */
 export function shortRunId(runId: string): string {
   return runId.length > 8 ? runId.slice(0, 8) : runId;

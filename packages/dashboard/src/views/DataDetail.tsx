@@ -33,6 +33,8 @@ import { useDocumentTitle } from "../hooks/useDocumentTitle.ts";
 import { currentBackTarget } from "../hooks/back_target.ts";
 import type { DetailView, RouteState } from "../routes.ts";
 import {
+  type BehaviorRef,
+  behaviorTarget,
   contentBytes,
   contentKind,
   type DataItem,
@@ -49,6 +51,7 @@ import {
   resolveRunReportRefs,
   type RunView,
   shortRunId,
+  typeOfLink,
   type VersionInfo,
 } from "./data_target.ts";
 import { reportDataName } from "./report_name.ts";
@@ -113,19 +116,21 @@ function DataItemPage(
   },
 ) {
   const { modelName, dataName, version } = detail;
+  const behavior = { modelName, modelType: detail.modelType };
   const itemReq = useRequest("data.get", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
     ...(version !== undefined && { version }),
     includeContent: true,
   });
   const versionsReq = useRequest("data.versions", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
   });
   const item = itemReq.error ? null : extractObject<DataItem>(itemReq.data);
   const versions = versionList(versionsReq.data);
-  const json = useReportJson(modelName, item);
+  const linkType = typeOfLink(item, behavior);
+  const json = useReportJson(behavior, item);
   const error = pageError(
     itemReq.error,
     itemReq.errorInfo,
@@ -135,7 +140,7 @@ function DataItemPage(
   const isReport = item?.tags.type === "report";
   const stale = version !== undefined && latest !== null && latest > version;
   const latestReq = useRequest("data.get", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
     includeContent: false,
   }, { enabled: stale && isReport });
@@ -156,7 +161,13 @@ function DataItemPage(
       permalink={version === undefined && item
         ? {
           view: "models",
-          detail: { kind: "data", modelName, dataName, version: item.version },
+          detail: {
+            kind: "data",
+            modelName,
+            modelType: item.modelType,
+            dataName,
+            version: item.version,
+          },
         }
         : undefined}
       loading={loadState(itemReq) === "loading"}
@@ -167,7 +178,12 @@ function DataItemPage(
             <RouteLink
               to={{
                 view: "models",
-                detail: { kind: "data", modelName, dataName },
+                detail: {
+                  kind: "data",
+                  modelName,
+                  ...linkType,
+                  dataName,
+                },
               }}
             >
               View the latest version
@@ -196,7 +212,7 @@ function DataItemPage(
           ),
           to: {
             view: "models",
-            detail: { kind: "data", modelName, dataName },
+            detail: { kind: "data", modelName, ...linkType, dataName },
           },
         }
         : undefined}
@@ -206,7 +222,13 @@ function DataItemPage(
           current: item?.version ?? version,
           linkFor: (v) => ({
             view: "models",
-            detail: { kind: "data", modelName, dataName, version: v },
+            detail: {
+              kind: "data",
+              modelName,
+              ...linkType,
+              dataName,
+              version: v,
+            },
           }),
         }
         : undefined}
@@ -225,14 +247,15 @@ function ModelReportPage(
   },
 ) {
   const { modelName, reportName, variant } = detail;
+  const behavior = { modelName, modelType: detail.modelType };
   const dataName = reportDataName(reportName, variant);
   const itemReq = useRequest("data.get", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
     includeContent: true,
   });
   const versionsReq = useRequest("data.versions", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName,
   });
   const fetched = itemReq.error ? null : extractObject<DataItem>(itemReq.data);
@@ -240,7 +263,8 @@ function ModelReportPage(
   const mismatch = fetched !== null &&
     !isRequestedReport(fetched, reportName, variant);
   const item = mismatch ? null : fetched;
-  const json = useReportJson(modelName, item);
+  const linkType = typeOfLink(item, behavior);
+  const json = useReportJson(behavior, item);
   const versions = versionList(versionsReq.data);
   const error: PageError | null = mismatch
     ? { kind: "not-found", entity: "Report" }
@@ -261,6 +285,7 @@ function ModelReportPage(
           detail: {
             kind: "data",
             modelName,
+            modelType: item.modelType,
             dataName: item.name,
             version: item.version,
           },
@@ -284,7 +309,13 @@ function ModelReportPage(
           current: item?.version,
           linkFor: (v) => ({
             view: "models",
-            detail: { kind: "data", modelName, dataName, version: v },
+            detail: {
+              kind: "data",
+              modelName,
+              ...linkType,
+              dataName,
+              version: v,
+            },
           }),
         }
         : undefined}
@@ -417,19 +448,19 @@ function RunReportPage(
 
 /** Loads the JSON half of a model report, paired to the markdown version. */
 function useReportJson(
-  modelName: string,
+  behavior: BehaviorRef,
   item: DataItem | null,
 ): DataItem | null {
   const jsonName = item ? reportJsonName(item) : null;
   const versionsReq = useRequest("data.versions", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName: jsonName,
   }, { enabled: jsonName !== null });
   const paired = item && jsonName
     ? pairJsonVersion(item.createdAt, versionList(versionsReq.data))
     : null;
   const jsonReq = useRequest("data.get", {
-    modelIdOrName: modelName,
+    ...behaviorTarget(behavior),
     dataName: jsonName,
     version: paired,
     includeContent: true,

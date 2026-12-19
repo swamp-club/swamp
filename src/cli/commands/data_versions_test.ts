@@ -58,3 +58,12 @@ Deno.test("dataVersionsCommand has --name option", async () => {
   const nameOpt = options.find((o) => o.name === "name");
   assertEquals(nameOpt !== undefined, true);
 });
+
+Deno.test("dataVersionsCommand has --behavior-type option", async () => {
+  const mod = await import("./data_versions.ts");
+  const command = Object.values(mod).find((v) =>
+    typeof (v as { getOptions?: unknown }).getOptions === "function"
+  ) as { getOptions: () => Array<{ name: string; flags: string[] }> };
+  const option = command.getOptions().find((o) => o.name === "behavior-type");
+  assertEquals(option?.flags, ["--behavior-type"]);
+});

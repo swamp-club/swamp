@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
@@ -29,7 +29,10 @@ import {
   type DataDeleteDeps,
   type DataDeleteEvent,
   dataDeletePreview,
+  type DataOwnerTarget,
 } from "./delete.ts";
+import type { DataOwnerLookupDeps } from "./recorded_owner.ts";
+import { Definition } from "../../domain/definitions/definition.ts";
 import { DataDeleteService } from "../../domain/data/data_delete_service.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
@@ -105,8 +108,24 @@ Deno.test(
   },
 );
 
+const OWNER_ID = "00000000-0000-4000-8000-000000000001";
+
+function fakeOwners(type = "test/example"): DataOwnerLookupDeps {
+  const found = () =>
+    Promise.resolve({
+      definition: Definition.create({ id: OWNER_ID, name: "my-model" }),
+      type: ModelType.create(type),
+    });
+  return {
+    lookupDefinition: found,
+    lookupDefinitionById: found,
+    lookupDefinitionOfType: found,
+  };
+}
+
 function makeDeps(overrides: Partial<DataDeleteDeps> = {}): DataDeleteDeps {
   return {
+    owners: fakeOwners(),
     delete: () =>
       Promise.resolve({
         modelId: "def-1",
@@ -403,66 +422,121 @@ Deno.test("dataBatchDeletePreview: returns matching items without deleting", asy
   assertEquals(batchDeleteCalled, false);
 });
 
-Deno.test("dataDelete: forwards byId to the delete service", async () => {
-  const calls: Array<boolean | undefined> = [];
+Deno.test("dataDelete: acts on the owner it resolved, by id, name and type", async () => {
+  const targets: DataOwnerTarget[] = [];
   const base = makeDeps();
   const deps = makeDeps({
-    delete: (modelIdOrName, dataName, version, byId) => {
-      calls.push(byId);
-      return base.delete(modelIdOrName, dataName, version);
+    delete: (target, dataName, version) => {
+      targets.push(target);
+      return base.delete(target, dataName, version);
     },
   });
 
   const events = await collect<DataDeleteEvent>(
-    dataDelete(createLibSwampContext(), deps, {
-      modelIdOrName: "00000000-0000-4000-8000-000000000001",
-      dataName: "my-data",
-      byId: true,
-    }),
-  );
-
-  assertEquals(events[1].kind, "completed");
-  assertEquals(calls, [true]);
-});
-
-Deno.test("dataDelete: leaves byId unset when the caller does not pass it", async () => {
-  const calls: Array<boolean | undefined> = [];
-  const base = makeDeps();
-  const deps = makeDeps({
-    delete: (modelIdOrName, dataName, version, byId) => {
-      calls.push(byId);
-      return base.delete(modelIdOrName, dataName, version);
-    },
-  });
-
-  await collect<DataDeleteEvent>(
     dataDelete(createLibSwampContext(), deps, {
       modelIdOrName: "my-model",
       dataName: "my-data",
     }),
   );
 
-  assertEquals(calls, [undefined]);
+  assertEquals(events[1].kind, "completed");
+  assertEquals(
+    targets.map((t) => ({ ...t, modelType: t.modelType?.normalized })),
+    [{
+      ref: OWNER_ID,
+      byId: true,
+      expectedName: "my-model",
+      modelType: "test/example",
+    }],
+  );
 });
 
-Deno.test("dataDeletePreview: forwards byId to the preview service", async () => {
-  const calls: Array<boolean | undefined> = [];
+Deno.test("dataDeletePreview: previews the owner it resolved", async () => {
+  const targets: DataOwnerTarget[] = [];
   const base = makeDeps();
   const deps = makeDeps({
-    preview: (modelIdOrName, dataName, byId) => {
-      calls.push(byId);
-      return base.preview(modelIdOrName, dataName);
+    preview: (target, dataName) => {
+      targets.push(target);
+      return base.preview(target, dataName);
     },
   });
 
   const preview = await dataDeletePreview(createLibSwampContext(), deps, {
-    modelIdOrName: "00000000-0000-4000-8000-000000000001",
+    modelIdOrName: OWNER_ID,
     dataName: "my-data",
     byId: true,
   });
 
   assertEquals(preview.versionsCount, 3);
-  assertEquals(calls, [true]);
+  assertEquals(targets.map((t) => t.ref), [OWNER_ID]);
+});
+
+Deno.test("dataDelete, dataDeletePreview and dataBatchDelete: an untyped name several types share is refused before any delete", async () => {
+  let acted = false;
+  const deps = makeDeps({
+    owners: {
+      ...fakeOwners(),
+      findSameNamedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/other",
+          modelId: "00000000-0000-4000-8000-000000000002",
+          modelName: "my-model",
+        }]),
+    },
+    delete: () => {
+      acted = true;
+      return Promise.reject(new Error("never deleted"));
+    },
+    batchDelete: () => {
+      acted = true;
+      return Promise.reject(new Error("never deleted"));
+    },
+  });
+  const ctx = createLibSwampContext();
+
+  const single = await collect<DataDeleteEvent>(
+    dataDelete(ctx, deps, { modelIdOrName: "my-model", dataName: "my-data" }),
+  );
+  const batch = await collect<DataBatchDeleteEvent>(
+    dataBatchDelete(ctx, deps, {
+      modelIdOrName: "my-model",
+      filter: { kind: "all" },
+      dryRun: false,
+    }),
+  );
+  await assertRejects(
+    () =>
+      dataDeletePreview(ctx, deps, {
+        modelIdOrName: "my-model",
+        dataName: "my-data",
+      }),
+    Error,
+    "several types",
+  );
+
+  for (const events of [single, batch]) {
+    const last = events.at(-1);
+    assertEquals(
+      last?.kind === "error" ? last.error.code : null,
+      "validation_failed",
+    );
+  }
+  assertEquals(acted, false);
+});
+
+Deno.test("dataDelete: an invalid behavior type is refused before any lookup", async () => {
+  const events = await collect<DataDeleteEvent>(
+    dataDelete(createLibSwampContext(), makeDeps(), {
+      modelIdOrName: "my-model",
+      dataName: "my-data",
+      modelType: "//",
+    }),
+  );
+  const last = events.at(-1);
+  assertEquals(
+    last?.kind === "error" ? last.error.code : null,
+    "validation_failed",
+  );
 });
 
 function serviceDepsForIntegrationRecord(): {
@@ -470,6 +544,8 @@ function serviceDepsForIntegrationRecord(): {
   removed: string[];
 } {
   const removed: string[] = [];
+  const integrationType = ModelType.create("swamp/integration");
+  const record = Definition.create({ id: OWNER_ID, name: "rec" });
   const service = new DataDeleteService(
     {
       listVersions: () => Promise.resolve([1]),
@@ -480,21 +556,22 @@ function serviceDepsForIntegrationRecord(): {
       },
     } as never,
     {
-      findByNameGlobal: (name: string) =>
-        Promise.resolve({
-          definition: { id: "def-1", name },
-          type: ModelType.create("swamp/integration"),
-        }),
+      findByName: () => Promise.resolve(record),
       findById: () => Promise.resolve(null),
     } as never,
   );
   return {
     removed,
     deps: {
-      delete: (ref, name, version, byId, expectedName) =>
-        service.delete(ref, name, version, { byId, expectedName }),
+      owners: {
+        lookupDefinition: () =>
+          Promise.resolve({ definition: record, type: integrationType }),
+      },
+      delete: ({ ref, ...owner }, name, version) =>
+        service.delete(ref, name, version, owner),
       preview: () => Promise.reject(new Error("preview failed")),
-      batchDelete: (ref, filter) => service.batchDelete(ref, filter),
+      batchDelete: ({ ref, ...owner }, filter) =>
+        service.batchDelete(ref, filter, owner),
       batchPreview: () => Promise.reject(new Error("preview failed")),
     },
   };
@@ -540,7 +617,7 @@ Deno.test("dataBatchDelete: an integration's record stays when the preview fails
 Deno.test("dataDelete and dataBatchDelete: pass force to the service only when asked", async () => {
   const forced: Array<boolean | undefined> = [];
   const deps = makeDeps({
-    delete: (_ref, _name, _version, _byId, _expected, force) => {
+    delete: (_target, _name, _version, force) => {
       forced.push(force);
       return Promise.resolve({
         modelId: "def-1",
@@ -550,7 +627,7 @@ Deno.test("dataDelete and dataBatchDelete: pass force to the service only when a
         versionsDeleted: 1,
       });
     },
-    batchDelete: (_ref, _filter, force) => {
+    batchDelete: (_target, _filter, force) => {
       forced.push(force);
       return Promise.resolve({
         modelId: "def-1",
@@ -577,4 +654,27 @@ Deno.test("dataDelete and dataBatchDelete: pass force to the service only when a
     }),
   );
   assertEquals(forced, [undefined, true, true]);
+});
+
+Deno.test("dataDelete: a failing owner lookup is an error event, not a thrown error", async () => {
+  const deps = makeDeps({
+    owners: {
+      lookupDefinition: () =>
+        Promise.reject(new Error("definition read failed")),
+    },
+  });
+
+  const events = await collect<DataDeleteEvent>(
+    dataDelete(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "my-data",
+    }),
+  );
+
+  const last = events.at(-1);
+  assertEquals(last?.kind, "error");
+  assertStringIncludes(
+    last?.kind === "error" ? last.error.message : "",
+    "definition read failed",
+  );
 });

@@ -25,16 +25,12 @@ import {
 import { DataMetadataSchema } from "./data_metadata.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
-import {
-  findDefinitionByIdGlobal,
-  findDefinitionByIdOrName,
-} from "../models/model_lookup.ts";
 import { wordedError, wordedText } from "../behavior_wording.ts";
 import {
   lifecycleNameRefusal,
   typeReservesLifecycleName,
 } from "../models/lifecycle.ts";
-import type { ModelRefOptions } from "./data_delete_service.ts";
+import { lookupModel, type ModelRefOptions } from "./data_delete_service.ts";
 
 export interface RenameResult {
   oldName: string;
@@ -67,13 +63,7 @@ export class DataRenameService {
       );
     }
 
-    const result = options.byId
-      ? await findDefinitionByIdGlobal(
-        this.definitionRepo,
-        modelRef,
-        options.expectedName,
-      )
-      : await findDefinitionByIdOrName(this.definitionRepo, modelRef);
+    const result = await lookupModel(this.definitionRepo, modelRef, options);
     if (!result) {
       throw wordedError(
         wordedText((w) => `${w.Noun} not found: ${modelRef}`),

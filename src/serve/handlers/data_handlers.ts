@@ -285,6 +285,69 @@ async function authorizeRecordedOwner(
   return { kind: "owner", owner };
 }
 
+// parsed before any lookup: an invalid type says nothing about a resource
+function requestedModelType(
+  socket: WebSocket,
+  requestId: string,
+  raw: string | undefined,
+  failedCode: string,
+): { ok: true; modelType?: ModelType } | { ok: false } {
+  if (raw === undefined) return { ok: true };
+  try {
+    return { ok: true, modelType: ModelType.create(raw) };
+  } catch {
+    const error = new LibSwampStreamError(
+      validationFailed(`Not a behavior type: ${raw}`),
+    );
+    sendError(
+      socket,
+      requestId,
+      failedCode,
+      error.message,
+      clientErrorDetails(error),
+    );
+    return { ok: false };
+  }
+}
+
+// a request by id or by type is never ambiguous; only one that named the
+// behavior without a type is checked
+function requestedNameOf(
+  target: ResourceResolution,
+  idOrName: string,
+  requestedType: string | undefined,
+): string | undefined {
+  return requestedType === undefined && target.status === "found" &&
+      target.name === idOrName
+    ? idOrName
+    : undefined;
+}
+
+// the read looks the owner up by the type serve resolved, so a name another
+// type shares can never answer for its id
+function resolvedTypeOf(
+  target: ResourceResolution,
+  requestedType: string | undefined,
+): string | undefined {
+  return requestedType ??
+    (target.status === "found" ? target.modelType : undefined);
+}
+
+function resolveDataTarget(
+  ctx: ConnectionContext,
+  idOrName: string,
+  modelType: ModelType | undefined,
+): Promise<ResourceResolution> {
+  return modelType
+    ? resolveModelTargetOfType(
+      ctx.repoContext.definitionRepo,
+      modelType,
+      idOrName,
+      "data",
+    )
+    : resolveModelTarget(ctx.repoContext.definitionRepo, idOrName, "data");
+}
+
 export async function handleDataGet(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -296,29 +359,20 @@ export async function handleDataGet(
   // a model-scoped read resolves its model first and authorizes the model's
   // canonical name; a workflow-scoped read authorizes the workflow, then every
   // owner of the item it returns, and reads exactly that item
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
   let recordedOwner: RecordedOwner | undefined;
-  // parsed before any lookup: an invalid type says nothing about a resource
-  let modelType: ModelType | undefined;
-  if (payload.modelType !== undefined) {
-    try {
-      modelType = ModelType.create(payload.modelType);
-    } catch {
-      const error = new LibSwampStreamError(
-        validationFailed(`Not a behavior type: ${payload.modelType}`),
-      );
-      sendError(
-        socket,
-        requestId,
-        "data_get_failed",
-        error.message,
-        clientErrorDetails(error),
-      );
-      return;
-    }
-  }
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_get_failed",
+  );
+  if (!requested.ok) return;
+  const { modelType } = requested;
   if (!payload.workflowName && !payload.modelIdOrName) {
     // neither: libswamp reports the missing argument. An empty name reads as
     // absent, exactly as libswamp reads it
@@ -327,18 +381,7 @@ export async function handleDataGet(
     ) return;
   } else if (!payload.workflowName) {
     const modelIdOrName = payload.modelIdOrName!;
-    const target = modelType
-      ? await resolveModelTargetOfType(
-        ctx.repoContext.definitionRepo,
-        modelType,
-        modelIdOrName,
-        "data",
-      )
-      : await resolveModelTarget(
-        ctx.repoContext.definitionRepo,
-        modelIdOrName,
-        "data",
-      );
+    const target = await resolveDataTarget(ctx, modelIdOrName, modelType);
     const recorded = await authorizeRecordedOwner(
       socket,
       ctx,
@@ -368,6 +411,8 @@ export async function handleDataGet(
         )
       ) return;
       model = targetArgument(target, modelIdOrName);
+      requestedName = requestedNameOf(target, modelIdOrName, payload.modelType);
+      readType = resolvedTypeOf(target, payload.modelType);
     }
   }
 
@@ -409,8 +454,9 @@ export async function handleDataGet(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
-        modelType: payload.modelType,
+        modelType: readType,
         dataName: payload.dataName,
         workflowName: payload.workflowName,
         runId: payload.runId,
@@ -827,6 +873,8 @@ export async function handleDataList(
   // an empty name reads as absent, exactly as libswamp reads it, so it takes
   // the "*" form and its per-item filtering
   const resourceName = payload.modelIdOrName || "*";
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
@@ -834,12 +882,16 @@ export async function handleDataList(
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
   let recordedOwner: RecordedOwner | undefined;
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_list_failed",
+  );
+  if (!requested.ok) return;
+  const { modelType } = requested;
   if (resourceName !== "*") {
-    const target = await resolveModelTarget(
-      ctx.repoContext.definitionRepo,
-      resourceName,
-      "data",
-    );
+    const target = await resolveDataTarget(ctx, resourceName, modelType);
     const recorded = await authorizeRecordedOwner(
       socket,
       ctx,
@@ -849,6 +901,7 @@ export async function handleDataList(
       resourceName,
       undefined,
       "data_list_failed",
+      modelType,
     );
     if (recorded.kind === "refused") return;
     if (recorded.kind === "owner") {
@@ -868,6 +921,8 @@ export async function handleDataList(
         )
       ) return;
       model = targetArgument(target, resourceName);
+      requestedName = requestedNameOf(target, resourceName, payload.modelType);
+      readType = resolvedTypeOf(target, payload.modelType);
     }
   } else if (payload.workflowName) {
     // a workflow-scoped list reveals the run and its steps, so it needs read on
@@ -915,7 +970,10 @@ export async function handleDataList(
       ctx.repoContext.workflowRepo,
       ctx.repoContext.definitionRepo,
       undefined,
-      { runArtifactCatalog: ctx.repoContext.catalogStore },
+      {
+        runArtifactCatalog: ctx.repoContext.catalogStore,
+        sameNameCatalog: ctx.repoContext.catalogStore,
+      },
     );
 
     let result: Record<string, unknown> | undefined;
@@ -924,7 +982,10 @@ export async function handleDataList(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
+        modelType: readType,
+        canReadOwner: ownerReadCheck(socket, ctx, principal),
         workflowName: workflow?.idOrName ?? payload.workflowName,
         workflowById: workflow?.byId,
         expectedWorkflowName: workflow?.expectedName,
@@ -1116,10 +1177,17 @@ export async function handleDataVersions(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
-  const target = await resolveModelTarget(
-    ctx.repoContext.definitionRepo,
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_versions_failed",
+  );
+  if (!requested.ok) return;
+  const target = await resolveDataTarget(
+    ctx,
     payload.modelIdOrName,
-    "data",
+    requested.modelType,
   );
   const recorded = await authorizeRecordedOwner(
     socket,
@@ -1130,8 +1198,11 @@ export async function handleDataVersions(
     payload.modelIdOrName,
     payload.dataName,
     "data_versions_failed",
+    requested.modelType,
   );
   if (recorded.kind === "refused") return;
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
@@ -1153,6 +1224,12 @@ export async function handleDataVersions(
       )
     ) return;
     model = targetArgument(target, payload.modelIdOrName);
+    requestedName = requestedNameOf(
+      target,
+      payload.modelIdOrName,
+      payload.modelType,
+    );
+    readType = resolvedTypeOf(target, payload.modelType);
   }
 
   try {
@@ -1162,6 +1239,8 @@ export async function handleDataVersions(
       ctx.datastoreResolver,
       ctx.repoContext.unifiedDataRepo,
       ctx.repoContext.definitionRepo,
+      undefined,
+      { sameNameCatalog: ctx.repoContext.catalogStore },
     );
 
     let result: Record<string, unknown> | undefined;
@@ -1170,8 +1249,11 @@ export async function handleDataVersions(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
         dataName: payload.dataName,
+        modelType: readType,
+        canReadOwner: ownerReadCheck(socket, ctx, principal),
       }),
       {
         resolving: () => {},
@@ -1219,10 +1301,17 @@ export async function handleDataDelete(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
-  const resolved = await resolveModelTarget(
-    ctx.repoContext.definitionRepo,
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_delete_failed",
+  );
+  if (!requested.ok) return;
+  const resolved = await resolveDataTarget(
+    ctx,
     payload.modelIdOrName,
-    "data",
+    requested.modelType,
   );
   // deleting a restricted model's data needs admin
   const { action, resolution: target } = restrictedModelAuthorization(
@@ -1249,6 +1338,12 @@ export async function handleDataDelete(
     return;
   }
   const model = targetArgument(target, payload.modelIdOrName);
+  const requestedName = requestedNameOf(
+    target,
+    payload.modelIdOrName,
+    payload.modelType,
+  );
+  const readType = resolvedTypeOf(target, payload.modelType);
 
   await runInRootUnitOfWork(
     ctx.repoContext,
@@ -1261,6 +1356,7 @@ export async function handleDataDelete(
           ctx.datastoreResolver,
           ctx.repoContext.unifiedDataRepo,
           ctx.repoContext.definitionRepo,
+          { sameNameCatalog: ctx.repoContext.catalogStore },
         );
 
         let result: Record<string, unknown> | undefined;
@@ -1269,6 +1365,9 @@ export async function handleDataDelete(
             modelIdOrName: model.idOrName,
             byId: model.byId,
             expectedName: model.expectedName,
+            requestedName,
+            modelType: readType,
+            canReadOwner: ownerReadCheck(socket, ctx, principal),
             dataName: payload.dataName,
             version: payload.version,
             force: payload.force,
@@ -1315,10 +1414,17 @@ export async function handleDataRename(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
-  const resolved = await resolveModelTarget(
-    ctx.repoContext.definitionRepo,
+  const requested = requestedModelType(
+    socket,
+    requestId,
+    payload.modelType,
+    "data_rename_failed",
+  );
+  if (!requested.ok) return;
+  const resolved = await resolveDataTarget(
+    ctx,
     payload.modelIdOrName,
-    "data",
+    requested.modelType,
   );
   // renaming a restricted model's data needs admin
   const { action, resolution: target } = restrictedModelAuthorization(
@@ -1345,6 +1451,12 @@ export async function handleDataRename(
     return;
   }
   const model = targetArgument(target, payload.modelIdOrName);
+  const requestedName = requestedNameOf(
+    target,
+    payload.modelIdOrName,
+    payload.modelType,
+  );
+  const readType = resolvedTypeOf(target, payload.modelType);
 
   await runInRootUnitOfWork(
     ctx.repoContext,
@@ -1357,6 +1469,7 @@ export async function handleDataRename(
           ctx.datastoreResolver,
           ctx.repoContext.unifiedDataRepo,
           ctx.repoContext.definitionRepo,
+          { sameNameCatalog: ctx.repoContext.catalogStore },
         );
 
         let result: Record<string, unknown> | undefined;
@@ -1365,6 +1478,9 @@ export async function handleDataRename(
             modelIdOrName: model.idOrName,
             byId: model.byId,
             expectedName: model.expectedName,
+            requestedName,
+            modelType: readType,
+            canReadOwner: ownerReadCheck(socket, ctx, principal),
             oldName: payload.oldName,
             newName: payload.newName,
           }),

@@ -53,8 +53,7 @@ import type {
   DataGetResponse,
 } from "../../serve/protocol.ts";
 import { assembleDataGetContent } from "../../serve/data_get_parts.ts";
-import { ModelType } from "../../domain/models/model_type.ts";
-import { UserError } from "../../domain/errors.ts";
+import { refuseIgnoredBehaviorType } from "../behavior_type_option.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -71,16 +70,7 @@ export async function requestRemoteDataGet(
     { reply: DataGetReplySchema, part: DataGetPartReplySchema },
   );
   const data = reply.data as unknown as DataGetData;
-  // a serve that predates modelType drops it and reads the first owner of the name
-  if (
-    payload.modelType !== undefined &&
-    !sameModelType(data.modelType, payload.modelType)
-  ) {
-    throw new UserError(
-      `The server read a ${data.modelType} behavior instead of ${payload.modelType}; ` +
-        "it predates --behavior-type, so upgrade it or read with swamp data query.",
-    );
-  }
+  refuseIgnoredBehaviorType(payload.modelType, data);
   if (reply.contentParts === undefined) return data;
   data.content = assembleDataGetContent(
     parts,
@@ -88,14 +78,6 @@ export async function requestRemoteDataGet(
     reply.contentLength,
   );
   return data;
-}
-
-function sameModelType(read: string, asked: string): boolean {
-  try {
-    return ModelType.create(read).equals(ModelType.create(asked));
-  } catch {
-    return false;
-  }
 }
 
 export const dataGetCommand = withRemoteOptions(

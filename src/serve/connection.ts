@@ -50,6 +50,7 @@ import { DelegationPhaseSchema } from "../domain/models/access/delegation_model.
 import {
   SERVE_CAPABILITY_DATA_ARGUMENTS,
   SERVE_CAPABILITY_DATA_INPUTS,
+  SERVE_CAPABILITY_DATA_MODEL_TYPE,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_HTTP_ACTIONS,
   SERVE_CAPABILITY_LITERAL_INPUTS,
@@ -532,6 +533,7 @@ const DataListRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string().optional(),
+    modelType: z.string().min(1).max(256).optional(),
     workflowName: z.string().optional(),
     runId: z.string().optional(),
     typeFilter: z.string().optional(),
@@ -574,6 +576,7 @@ const DataVersionsRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string(),
   }),
 });
@@ -583,6 +586,7 @@ const DataDeleteRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     dataName: z.string(),
     version: z.number().optional(),
     force: z.boolean().optional(),
@@ -594,6 +598,7 @@ const DataRenameRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    modelType: z.string().min(1).max(256).optional(),
     oldName: z.string(),
     newName: z.string(),
   }),
@@ -2645,6 +2650,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_DATA_ARGUMENTS,
                 SERVE_CAPABILITY_RUN_GC_WORKFLOW,
                 SERVE_CAPABILITY_SIGNAL_SCOPE,
+                SERVE_CAPABILITY_DATA_MODEL_TYPE,
               ],
             },
           }),

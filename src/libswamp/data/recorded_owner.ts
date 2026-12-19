@@ -22,6 +22,7 @@ import type { DefinitionRepository } from "../../domain/definitions/repositories
 import {
   type DefinitionLookupResult,
   findTypedDefinitionById,
+  findTypedDefinitionByIdOrName,
 } from "../../domain/models/model_lookup.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { DataQueryService } from "../../domain/data/data_query_service.ts";
@@ -30,8 +31,10 @@ import type { RunArtifactOwnerLookup } from "../../domain/data/workflow_data_ser
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import {
   ambiguousBehavior,
+  ambiguousBehaviorType,
   behaviorNotFound,
   type SwampError,
+  validationFailed,
 } from "../errors.ts";
 import { selectLookup } from "../lookup_by_id.ts";
 
@@ -75,6 +78,16 @@ export interface DataOwnerLookupInput {
   dataName?: string;
   /** confines every lookup, the recorded-owner fallback included, to this type */
   modelType?: ModelType;
+  /**
+   * with byId, the name the request used when it named the behavior without a
+   * type; only such a request is checked for a name several types share
+   */
+  requestedName?: string;
+  /**
+   * whether the caller may read an owner; a refused name lists only owners
+   * that pass, and owners that do not pass never make a name ambiguous
+   */
+  canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
 }
 
 export type DataOwnerResolution =
@@ -83,10 +96,34 @@ export type DataOwnerResolution =
     modelType: ModelType;
     modelId: string;
     modelName: string;
-    /** same-named owners of other types, when found by name without a type */
-    others?: readonly RecordedDataOwner[];
   }
   | { kind: "error"; error: SwampError };
+
+export function typedDefinitionLookup(
+  definitionRepo: DefinitionRepository,
+): NonNullable<DataOwnerLookupDeps["lookupDefinitionOfType"]> {
+  return (type, idOrName, { byId, expectedName }) =>
+    byId
+      ? findTypedDefinitionById(definitionRepo, type, idOrName, expectedName)
+      : findTypedDefinitionByIdOrName(definitionRepo, type, idOrName);
+}
+
+export type RequestedType =
+  | { ok: true; modelType?: ModelType }
+  | { ok: false; error: SwampError };
+
+/** an invalid type is refused before any lookup, so it says nothing of a resource */
+export function parseRequestedType(raw: string | undefined): RequestedType {
+  if (raw === undefined) return { ok: true };
+  try {
+    return { ok: true, modelType: ModelType.create(raw) };
+  } catch {
+    return {
+      ok: false,
+      error: validationFailed(`Not a behavior type: ${raw}`),
+    };
+  }
+}
 
 /** absent without a catalog: the fallback reads only what the catalog records */
 export function recordedOwnerFinder(
@@ -125,6 +162,7 @@ export function sameNamedOwnerFinder(
         type,
         owner.modelId,
         name,
+        { scanOnMiss: false },
       );
       if (
         live &&
@@ -194,24 +232,40 @@ export async function resolveDataOwner(
     );
   const result = await lookup(input.modelIdOrName);
   if (result) {
-    // a lookup that matched the id rather than the name has no namesakes
+    // a caller that resolved the owner itself says whether its request named
+    // it without a type; a lookup that matched the id has no namesakes
     const name = input.byId
-      ? input.expectedName
-      : result.definition.name === input.modelIdOrName
+      ? input.requestedName
+      : !modelType && result.definition.name === input.modelIdOrName
       ? input.modelIdOrName
       : undefined;
-    const others = !modelType && name !== undefined && deps.findSameNamedOwners
-      ? await deps.findSameNamedOwners(name, {
-        modelType: result.type,
-        modelId: result.definition.id,
-      })
+    const others = name !== undefined && deps.findSameNamedOwners
+      ? await readableOwners(
+        await deps.findSameNamedOwners(name, {
+          modelType: result.type,
+          modelId: result.definition.id,
+        }),
+        input.canReadOwner,
+      )
       : [];
+    if (others.length > 0) {
+      return {
+        kind: "error",
+        error: ambiguousBehaviorType(name!, [
+          {
+            modelType: result.type.normalized,
+            modelId: result.definition.id,
+            modelName: result.definition.name,
+          },
+          ...others,
+        ]),
+      };
+    }
     return {
       kind: "found",
       modelType: result.type,
       modelId: result.definition.id,
       modelName: result.definition.name,
-      ...(others.length > 0 && { others }),
     };
   }
   // a by-id read acts only on what the caller authorized, never on a fallback
@@ -235,6 +289,19 @@ export async function resolveDataOwner(
     modelId: owners[0].modelId,
     modelName: owners[0].modelName,
   };
+}
+
+async function readableOwners(
+  owners: readonly RecordedDataOwner[],
+  canReadOwner: DataOwnerLookupInput["canReadOwner"],
+): Promise<RecordedDataOwner[]> {
+  if (!canReadOwner) return [...owners];
+  const readable: RecordedDataOwner[] = [];
+  for (const owner of owners) {
+    // an owner whose check fails is left out, as for workflow alternatives
+    if (await canReadOwner(owner).catch(() => false)) readable.push(owner);
+  }
+  return readable;
 }
 
 // throws when unwired, as selectLookup does, so a typed read never falls back

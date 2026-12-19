@@ -30,6 +30,16 @@ import {
   namespaceFromResolver,
 } from "../../infrastructure/persistence/repository_factory.ts";
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
+import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
+import type {
+  DataOwnerLookupDeps,
+  RecordedDataOwner,
+} from "./recorded_owner.ts";
+import {
+  type DataOwnerTarget,
+  dataOwnerTargetDeps,
+  resolveDataOwnerTarget,
+} from "./delete.ts";
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
@@ -63,15 +73,24 @@ export interface DataRenameInput {
    */
   byId?: boolean;
   expectedName?: string;
+  /** confines the behavior lookup to this type */
+  modelType?: string;
+  /** owners the caller may not read never make a name ambiguous */
+  canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
 }
 
 export interface DataRenameDeps {
+  /** no recorded-owner fallback: renaming needs a definition */
+  owners: DataOwnerLookupDeps;
   rename: (
-    modelIdOrName: string,
+    target: DataOwnerTarget,
     oldName: string,
     newName: string,
-    byId?: boolean,
-    expectedName?: string,
   ) => Promise<RenameResult>;
 }
 
@@ -80,16 +99,23 @@ export function createDataRenameDeps(
   datastoreResolver?: DatastorePathResolver,
   injectedDataRepo?: FileSystemUnifiedDataRepository,
   injectedDefinitionRepo?: YamlDefinitionRepository,
+  options?: {
+    /** names same-named owners only in a refusal the caller's canReadOwner filters */
+    sameNameCatalog?: CatalogStore;
+  },
 ): DataRenameDeps {
   const dsPath = (subdir: string): string | undefined =>
     datastoreResolver?.resolvePath(subdir);
   // Reuse an injected shared data repo (e.g. serve's process-scoped
   // RepositoryContext) so we don't open a new file-based catalog store — and
   // leak its 3 FDs — on every request.
+  const ownCatalog = injectedDataRepo
+    ? undefined
+    : createCatalogStore(repoDir, datastoreResolver);
   const dataRepo = injectedDataRepo ?? new FileSystemUnifiedDataRepository(
     repoDir,
     dsPath(SWAMP_SUBDIRS.data),
-    createCatalogStore(repoDir, datastoreResolver),
+    ownCatalog!,
     undefined,
     undefined,
     namespaceFromResolver(datastoreResolver),
@@ -103,8 +129,13 @@ export function createDataRenameDeps(
     new YamlDefinitionRepository(repoDir);
   const service = new DataRenameService(dataRepo, definitionRepo);
   return {
-    rename: (modelIdOrName, oldName, newName, byId, expectedName) =>
-      service.rename(modelIdOrName, oldName, newName, { byId, expectedName }),
+    owners: dataOwnerTargetDeps(
+      definitionRepo,
+      dataRepo,
+      options?.sameNameCatalog ?? ownCatalog,
+    ),
+    rename: ({ ref, ...owner }, oldName, newName) =>
+      service.rename(ref, oldName, newName, owner),
   };
 }
 
@@ -133,14 +164,21 @@ export async function* dataRename(
           return;
         }
 
+        const resolved = await resolveDataOwnerTarget(
+          "data rename",
+          deps.owners,
+          input,
+        );
+        if (!resolved.ok) {
+          yield { kind: "error", error: resolved.error };
+          return;
+        }
         let result: RenameResult;
         try {
           result = await deps.rename(
-            input.modelIdOrName,
+            resolved.target,
             input.oldName,
             input.newName,
-            input.byId,
-            input.expectedName,
           );
         } catch (error) {
           yield {

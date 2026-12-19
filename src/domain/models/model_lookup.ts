@@ -235,27 +235,37 @@ function declaredOfType(
 
 /**
  * by id within one type; ids are not unique, so with expectedName only the
- * definition of that type with both the name and the id is accepted
+ * definition of that type with both the name and the id is accepted. A miss
+ * scans every definition, so a caller probing many owners turns it off.
  */
 export async function findTypedDefinitionById(
   definitionRepo: DefinitionRepository,
   type: ModelType,
   id: string,
   expectedName?: string,
+  options: { scanOnMiss?: boolean } = {},
 ): Promise<DefinitionLookupResult | null> {
   if (!isUuid(id)) return null;
   const definitionId = createDefinitionId(id);
-  if (expectedName !== undefined) {
-    const byName = declaredOfType(
-      await definitionRepo.findByName(type, expectedName),
-      type,
-    );
-    return byName?.definition.id === definitionId ? byName : null;
+  const inTypeDirectory = expectedName !== undefined
+    ? declaredOfType(await definitionRepo.findByName(type, expectedName), type)
+    : declaredOfType(await definitionRepo.findById(type, definitionId), type);
+  if (inTypeDirectory?.definition.id === definitionId) return inTypeDirectory;
+  if (options.scanOnMiss === false) return null;
+  // a file filed under another type's directory still answers for the type it
+  // declares; the scan by id runs only on a miss
+  for (const found of await findDefinitionsByIdGlobal(definitionRepo, id)) {
+    const declared = found.definition.type
+      ? ModelType.create(found.definition.type)
+      : found.type;
+    if (
+      declared.equals(type) &&
+      (expectedName === undefined || found.definition.name === expectedName)
+    ) {
+      return { definition: found.definition, type: declared };
+    }
   }
-  return declaredOfType(
-    await definitionRepo.findById(type, definitionId),
-    type,
-  );
+  return null;
 }
 
 export async function findTypedDefinitionByIdOrName(

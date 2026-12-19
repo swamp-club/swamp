@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { Definition } from "../../domain/definitions/definition.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import {
@@ -228,7 +228,6 @@ Deno.test("resolveDataOwner: a type finds the definition of that type when anoth
     modelType: SHARE_TYPE,
   });
   assertEquals(result.kind === "found" ? result.modelId : null, SHARE.id);
-  assertEquals(result.kind === "found" ? result.others : null, undefined);
   assertEquals(calls, [{
     type: "test/share",
     idOrName: "edge-1",
@@ -326,7 +325,7 @@ Deno.test("resolveDataOwner: a typed read without a typed lookup wired throws", 
   );
 });
 
-Deno.test("resolveDataOwner: an untyped read by name reports same-named owners of other types", async () => {
+Deno.test("resolveDataOwner: an untyped name shared by owners of other types is refused, naming each", async () => {
   const byName = await resolveDataOwner("data get", typedDeps(), {
     modelIdOrName: "edge-1",
   });
@@ -334,22 +333,82 @@ Deno.test("resolveDataOwner: an untyped read by name reports same-named owners o
     modelIdOrName: MEMBER.id,
     byId: true,
     expectedName: "edge-1",
+    requestedName: "edge-1",
   });
-  const share = {
-    modelType: SHARE_TYPE.normalized,
-    modelId: SHARE.id,
-    modelName: "edge-1",
-  };
-  assertEquals(byName.kind === "found" ? byName.others : null, [share]);
-  assertEquals(byIdWithName.kind === "found" ? byIdWithName.others : null, [
-    share,
-  ]);
+  for (const result of [byName, byIdWithName]) {
+    assertEquals(
+      result.kind === "error" ? result.error.code : null,
+      "validation_failed",
+    );
+    assertEquals(
+      result.kind === "error" ? result.error.details : null,
+      {
+        name: "edge-1",
+        owners: [
+          {
+            modelType: MEMBER_TYPE.normalized,
+            modelId: MEMBER.id,
+            modelName: "edge-1",
+          },
+          {
+            modelType: SHARE_TYPE.normalized,
+            modelId: SHARE.id,
+            modelName: "edge-1",
+          },
+        ],
+      },
+    );
+  }
+  assertStringIncludes(
+    byName.kind === "error" ? byName.error.message : "",
+    "test/member, test/share",
+  );
 });
 
-Deno.test("resolveDataOwner: a read that matched an id rather than a name reports no namesakes", async () => {
+Deno.test("resolveDataOwner: a same-named owner the caller may not read never makes a name ambiguous", async () => {
+  for (
+    const canReadOwner of [
+      () => Promise.resolve(false),
+      () => Promise.reject(new Error("lookup failed")),
+    ]
+  ) {
+    const result = await resolveDataOwner("data get", typedDeps(), {
+      modelIdOrName: "edge-1",
+      canReadOwner,
+    });
+    assertEquals(result.kind === "found" ? result.modelId : null, MEMBER.id);
+  }
+});
+
+Deno.test("resolveDataOwner: a read that matched an id rather than a name is never ambiguous", async () => {
   const result = await resolveDataOwner("data get", typedDeps(), {
     modelIdOrName: MEMBER.id,
   });
   assertEquals(result.kind === "found" ? result.modelId : null, MEMBER.id);
-  assertEquals(result.kind === "found" ? result.others : null, undefined);
+});
+
+Deno.test("resolveDataOwner: a typed read is never ambiguous", async () => {
+  let asked = false;
+  const result = await resolveDataOwner(
+    "data get",
+    {
+      ...typedDeps(),
+      findSameNamedOwners: () => {
+        asked = true;
+        return Promise.resolve([]);
+      },
+    },
+    { modelIdOrName: "edge-1", modelType: MEMBER_TYPE },
+  );
+  assertEquals(result.kind === "found" ? result.modelId : null, MEMBER.id);
+  assertEquals(asked, false);
+});
+
+Deno.test("resolveDataOwner: a by-id read of a request that sent the id, not the name, is never ambiguous", async () => {
+  const result = await resolveDataOwner("data get", typedDeps(), {
+    modelIdOrName: MEMBER.id,
+    byId: true,
+    expectedName: "edge-1",
+  });
+  assertEquals(result.kind === "found" ? result.modelId : null, MEMBER.id);
 });

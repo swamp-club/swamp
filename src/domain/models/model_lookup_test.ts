@@ -1139,3 +1139,50 @@ Deno.test("findTypedDefinitionById: with an expected name accepts only the defin
     );
   });
 });
+
+Deno.test("findTypedDefinitionById: a file filed under another type's directory answers by id for the type it declares", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    const shell = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "misfiled",
+      globalArguments: {},
+    });
+    await repo.save(shell, definition);
+    const path = repo.getPath(shell, definition.id);
+    await Deno.writeTextFile(
+      path,
+      (await Deno.readTextFile(path)).replace(
+        "type: command/shell",
+        "type: test/declared-type",
+      ),
+    );
+    const declared = ModelType.create("test/declared-type");
+
+    const byIdAndName = await findTypedDefinitionById(
+      repo,
+      declared,
+      definition.id,
+      "misfiled",
+    );
+    const byId = await findTypedDefinitionById(repo, declared, definition.id);
+
+    assertEquals(byIdAndName?.definition.id, definition.id);
+    assertEquals(byIdAndName?.type.normalized, "test/declared-type");
+    assertEquals(byId?.definition.id, definition.id);
+    assertEquals(
+      await findTypedDefinitionById(repo, declared, definition.id, "other"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionByIdOrName(repo, declared, "misfiled"),
+      null,
+    );
+    assertEquals(
+      await findTypedDefinitionById(repo, declared, definition.id, "misfiled", {
+        scanOnMiss: false,
+      }),
+      null,
+    );
+  });
+});
