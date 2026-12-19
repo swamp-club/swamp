@@ -383,7 +383,7 @@ export function renderShareGet(data: ShareGetData, mode: OutputMode): void {
         : ""
     }`,
     ...(record.withdrawn && data.updatedAt !== undefined
-      ? [`${key("Updated")} ${shown(data.updatedAt)}`]
+      ? [`${key("Withdrawn")} ${shown(data.updatedAt)}`]
       : []),
     `${key("Version")} ${data.version} ${
       dim(`(stored: ${data.versions.join(", ")})`)

@@ -574,7 +574,8 @@ Deno.test("renderShareGet: a withdrawn share shows when it was withdrawn; a curr
   const withdrawn = stripAnsiCode(
     captureRaw(() => renderShareGet({ ...SHARE_GET, updatedAt }, "log")),
   );
-  assertStringIncludes(withdrawn, `Updated: ${updatedAt}`);
+  assertStringIncludes(withdrawn, `Withdrawn: ${updatedAt}`);
+  assertEquals(withdrawn.includes("Updated"), false);
   const current = stripAnsiCode(captureRaw(() =>
     renderShareGet({
       ...SHARE_GET,
@@ -582,9 +583,9 @@ Deno.test("renderShareGet: a withdrawn share shows when it was withdrawn; a curr
       record: { ...SHARE_GET.record, withdrawn: false },
     }, "log")
   ));
-  assertEquals(current.includes("Updated"), false);
+  assertEquals(current.includes("Withdrawn:"), false);
   const older = stripAnsiCode(
     captureRaw(() => renderShareGet(SHARE_GET, "log")),
   );
-  assertEquals(older.includes("Updated"), false);
+  assertEquals(older.includes("Withdrawn:"), false);
 });
