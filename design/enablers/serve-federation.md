@@ -275,7 +275,9 @@ deletes any credential whose member record it reads as removed or of another
 member id, so a removal interrupted between the two never leaves a credential
 that verifies, even after the name rejoins; member ids are never reused. A
 record that cannot be read keeps its credential, so one failed read never
-revokes a live member.
+revokes a live member. A credential that cannot be checked at all, or a
+credential list that fails, is logged once until its error changes, and the
+rest of the sweep still runs.
 `src/domain/serve/`, `src/serve/federation/`.
 
 ### The member
@@ -461,11 +463,14 @@ Plain HTTPS JSON on serve's existing listener. It is mounted only on a hub.
   `federation.member.join.replayed` event. They never carry a token, credential
   or `joinId`, and refused check-ins are coalesced per reason.
 
-## Shares (experimental, phase 2)
+## Shares
 
-Built behind `SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1`. Without the gate a hub
-serves no share route and never replies `wantShares`, a member never sends
-`shares`, and a `federation.share` key is a startup warning that it is ignored.
+Shares are generally available: every hub serves the share route and replies
+`wantShares`, and every member honours `federation.share`, with no setting.
+Both a hub and its members, and every node of a hub team, need this release for
+shares. Older releases keep working as the protocol allows: an older hub never
+asks for a share, an older member never sends one, and an upload that reaches
+an older follower is refused and retried on the next check-in.
 
 A **share** is a named JSON document a member instance sends its hub. Core never
 reads its contents. Its name is `<extension>/<share>`: a scoped extension name
@@ -473,24 +478,27 @@ and a lower-case slug of at most 32 characters (`ShareName`,
 `src/domain/serve/share_name.ts`). Its digest is the SHA-256 hex of the exact
 bytes uploaded (`ShareDigest`).
 
-- **Declaration.** An extension manifest's optional `shares` lists
-  `{ name, collect: { type, method, resource }, maxBytes? }`: a model type the
-  extension provides, the method that produces the document, and the resource
-  spec whose written content is the document. `maxBytes` defaults to 8 MiB and
-  may not exceed 32 MiB. `collect.type` must be an extension type of the
-  declaring extension's own collective, never a built-in or another collective's
-  type: the manifest refuses it, and each node skips such a declaration, or one
-  whose full share name is too long, with a warning, keeping its other shares.
-  Rules:
-  `src/domain/extensions/manifest_share.ts`. Declarations come from the
-  repo's own extensions (the loader's extension dirs), mounted extension
-  sources (a source whose `only:` leaves out `models` declares none) and pulled
-  extensions, read at most every 30 s
-  (`src/serve/federation/declared_shares.ts`). Manifests are found as
-  cross-kind discovery finds them. Precedence follows the loader: the repo's
-  own, then sources in `.swamp-sources.yaml` order, then pulled; a shadowed
-  declaration is warned naming both, and warnings are logged again only once
-  they change. A source mounted while serve runs declares its shares within
+- **Declaration.** An extension manifest's optional `shares` lists `{ name,
+  collect: { type, method, resource }, maxBytes? }`: a model type the extension
+  provides, the method that produces the document, and the resource spec whose
+  written content is the document. `maxBytes` defaults to 8 MiB and may not
+  exceed 32 MiB. `collect.type` must be an extension type of the declaring
+  extension's own collective, never a built-in or another collective's type: the
+  manifest refuses it, and each node skips such a declaration, or one whose full
+  share name is too long, with a warning, keeping its other shares. Rules:
+  `src/domain/extensions/manifest_share.ts`. Declarations come from the repo's
+  own extensions (the loader's extension dirs), mounted extension sources (a
+  source whose `only:` leaves out `models` declares none) and pulled extensions,
+  read at most every 30 s (`src/serve/federation/declared_shares.ts`). The repo
+  and each source are searched in their resolved kind dirs, as cross-kind
+  discovery walks them, plus only the manifest file at their root
+  (`manifest.yaml`, else `manifest.yml`), so a manifest beside a kind a source
+  is not mounted for is not read; a flat source's root is one of its kind dirs.
+  Precedence follows the loader: the repo's own, then sources in
+  `.swamp-sources.yaml` order, then pulled, and within one dir the paths in
+  sorted order, so a walk's order never decides a winner; a shadowed declaration
+  is warned naming both, and warnings are logged again only once they change, in
+  whatever order. A source mounted while serve runs declares its shares within
   30 s, but collects only once its types load, at an extension reload or
   restart.
 - **Member config.** `federation.share` lists share names, members only, closed
@@ -514,13 +522,23 @@ bytes uploaded (`ShareDigest`).
   resource. A run is cut off after 5 minutes; a failed run keeps the share's
   last document, and a run that writes no such resource, or a document over its
   cap, drops it with a warning. Collection never delays or fails a check-in.
-- **Check-in.** With the gate on, the body gains `shares: { name: digest }` for
-  each configured share this instance holds a document for. Until the first
-  collection ends, or when the declarations cannot be read, no `shares` key is
-  sent, which changes nothing on the hub. The reply gains `wantShares` for each
-  share the hub accepts whose stored digest for this instance differs or is
-  missing; shares it does not accept are ignored. A stored share of that
-  instance the map leaves out is marked `withdrawn`, keeping its last document.
+- **Check-in.** The body gains `shares: { name: digest }` for each configured
+  share this instance holds a document for. A member whose `serve.yaml` names no
+  share (no `federation.share`, or an empty list) builds no collector, reads no
+  declarations and sends no `shares` key; names are fixed for the process. Until
+  the first collection ends, or when the declarations cannot be read, no
+  `shares` key is sent either, which changes nothing on the hub. A member that
+  names shares sends its map even when it is empty, since an empty map is how
+  the hub withdraws an instance's shares. The hub reads its accepted
+  declarations after the credential check and before its write tail, and only
+  for a non-empty map; a read that fails wants nothing and still withdraws, so a
+  check-in never fails on it. The reply gains `wantShares` for each share the
+  hub accepts whose stored digest for this instance differs or is missing;
+  shares it does not accept are ignored. A stored share of that instance the map
+  leaves out is marked `withdrawn`, keeping its last document. A member
+  restarted with every name dropped leaves its previous instance's shares to age
+  out with that instance, which shows current until `INSTANCE_TTL_MS` (24 h), as
+  before.
 - **Upload.** `POST /federation/v1/shares/<share name>` (percent-encoded or raw)
   with the member credential, `x-swamp-instance-id` and
   `x-swamp-share-digest`; the body is the document. Refusals: 401
@@ -551,9 +569,11 @@ bytes uploaded (`ShareDigest`).
   with `data.get` and `modelType: "swamp/serve-share"`: a share's behavior is
   named after its member, as the member record's is, so a data request that
   names the member without a type is refused as ambiguous.
-- **Cleanup.** Removing a member deletes its shares. Each sweep deletes the
+- **Cleanup.** Removing a member deletes its shares, through serve or a local
+  `swamp serve member remove`; on a claimed v3 datastore the local remove is
+  refused before any write, leaving them in place. Each sweep deletes the
   shares of any instance no longer in its member's record, which also catches a
-  member removed while the hub ran without the gate.
+  member removed by an older release.
 - **Reading.** `swamp serve member share list [<member>]` lists the stored
   shares from their tags alone: member, instance, share, digest, the time the
   hub wrote the latest version, and whether it is withdrawn. `swamp serve member
@@ -563,8 +583,8 @@ bytes uploaded (`ShareDigest`).
   instance holds several (`ambiguous_share`). Log mode prints a summary with
   the document's size, and for a withdrawn share when it was withdrawn;
   `--json` prints the stored record with its document and the versions kept.
-  Both read the repository locally or ask a running hub with `--server`, and
-  refuse while the gate is off. Apps read shares with `data.query` or a typed
+  Both read the repository locally or ask a running hub with `--server`. Apps
+  read shares with `data.query` or a typed
   `data.get`, not these requests.
 
 ## Access
@@ -586,10 +606,11 @@ validated only on a hub. Member remove is sync-gated and confirmed. Token
 writes are forwarded to the leader. Lists and get are answered locally. They
 are audited as admin requests, like other access requests.
 
-Two more, experimental with shares, read them: `federation.share.list`
-(`{ member? }`) and `federation.share.get` (`{ member, instance, share?,
-version? }`), both reads answered locally and validated only on a hub. A hub
-built without the gate answers both with `unsupported_operation`. List needs
+Two more read shares: `federation.share.list` (`{ member? }`) and
+`federation.share.get` (`{ member, instance, share?, version? }`), both reads
+answered locally and validated only on a hub. Serve's own hub always keeps
+shares; a hub built without them answers both with `unsupported_operation`,
+and an older serve answers with its old message. List needs
 `read` on `access:swamp/federation` and is audited as an admin request, like
 member list. Get reads a member's data, so it also needs data `read` on the
 member's `swamp/serve-share` definition, looked up by that type, never by name
