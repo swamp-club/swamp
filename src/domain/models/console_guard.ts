@@ -187,6 +187,8 @@ export async function withConsoleGuard<T>(
           logModeWrite(runFileSink.redactActive(line));
           return;
         }
+        // Capture masks sensitive JSON only. Consumers must redact other secrets.
+        // Stderr always uses every active redactor, regardless of the writer.
         const captured = runFileSink.redactCaptured(line);
         for (const logArray of allActiveLogs) {
           logArray.push(captured);
