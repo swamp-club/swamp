@@ -52,19 +52,15 @@ export class SecretRedactor {
     return this.logOnly !== undefined;
   }
 
-  maskLogValue(value: unknown): unknown {
+  maskLogValue(value: unknown, maskScalars = true): unknown {
     if (!this.logOnly) return value;
     return maskedLogValue(
       value,
       this.containers,
-      this.scalars,
+      maskScalars ? this.scalars : undefined,
       new WeakMap(),
       0,
     );
-  }
-
-  redactJsonText(text: string): string {
-    return this.logOnly?.redact(text) ?? text;
   }
 
   redactLog(text: string): string {
@@ -201,7 +197,7 @@ export class SecretRedactor {
 function maskedLogValue(
   value: unknown,
   containers: WeakSet<object>,
-  scalars: Set<number | boolean | string>,
+  scalars: Set<number | boolean | string> | undefined,
   seen: WeakMap<object, unknown>,
   depth: number,
 ): unknown {
@@ -209,7 +205,7 @@ function maskedLogValue(
     typeof value === "number" || typeof value === "boolean" ||
     typeof value === "string"
   ) {
-    return scalars.has(value) ? "***" : value;
+    return scalars?.has(value) ? "***" : value;
   }
   if (!value || typeof value !== "object") return value;
   if (containers.has(value) || depth >= 64) return "***";

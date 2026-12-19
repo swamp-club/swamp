@@ -245,6 +245,15 @@ Deno.test("OTel: masks restored JSON before encoding the body and attributes", a
     assertEquals(rec.attributes.token, "***");
     assertEquals(rec.attributes.count, "***");
     assertEquals(rec.attributes.other, 18);
+    sink(
+      makeRecord("info", ["unrelated"], { count: 17, value }, [
+        "serve",
+        "metrics",
+      ]),
+    );
+    const metrics = exporter.getFinishedLogRecords()[1];
+    assertEquals(metrics.attributes.count, 17);
+    assertEquals(metrics.attributes.value, "***");
   } finally {
     runFileSink.unregisterRedactor(handle);
     await provider.shutdown();

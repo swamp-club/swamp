@@ -840,11 +840,12 @@ selected, because a `Secret` has no keys.
 Expressions deliver an object or list at such a place as JSON text.
 `readResource` restores the parsed value. Before formatting logs, the run
 masks restored containers and their nested containers by identity, even after
-mutation. It also masks exact scalar arguments and matches string leaves of
-three or more characters within log text. Equal values can therefore be masked
-elsewhere in the same run's logs. This additional matching never applies to
-resource writes. A method that transforms a secret into new text must still
-avoid logging that text.
+mutation. It also masks exact scalar arguments in method logs and matches
+string leaves of three or more characters within log text. Equal values can
+therefore be masked elsewhere in method logs. Shared sinks apply text matching
+across active runs, and console capture has no run identifier. This additional
+matching never applies to resource writes. A method that transforms a secret
+into new text must still avoid logging that text.
 
 A number or boolean prints as exactly the text the loader registers, so
 delivering it parsed adds no new exposure, except where a sink exports it as a

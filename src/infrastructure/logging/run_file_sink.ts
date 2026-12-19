@@ -38,6 +38,11 @@ function categoryMatchesPrefix(
 
 export const RUN_ID_PROPERTY = "swampRunId";
 
+function isMethodRecord(record: LogRecord): boolean {
+  return categoryMatchesPrefix(record.category, ["model", "method"]) ||
+    categoryMatchesPrefix(record.category, ["worker", "method-context"]);
+}
+
 interface FileWriter {
   fd: Deno.FsFile;
   encoder: TextEncoder;
@@ -134,26 +139,31 @@ export class RunFileSink {
     this.redactors.delete(handle);
   }
 
-  maskActiveValue(value: unknown): unknown {
+  maskActiveValue(value: unknown, record?: LogRecord): unknown {
+    const method = !record || isMethodRecord(record);
     for (const writer of this.writers.values()) {
-      if (writer.redactor?.hasSensitiveJson) {
-        value = writer.redactor.maskLogValue(value);
-      }
+      if (!writer.redactor?.hasSensitiveJson) continue;
+      const scoped = !record ||
+        (categoryMatchesPrefix(record.category, writer.prefix) &&
+          (!writer.runId ||
+            record.properties[RUN_ID_PROPERTY] === writer.runId));
+      value = writer.redactor.maskLogValue(value, method && scoped);
     }
     for (const redactor of this.redactors.values()) {
-      if (redactor.hasSensitiveJson) value = redactor.maskLogValue(value);
+      if (redactor.hasSensitiveJson) {
+        value = redactor.maskLogValue(value, method);
+      }
     }
     return value;
   }
 
-  redactCaptured(text: string): string {
-    for (const writer of this.writers.values()) {
-      text = writer.redactor?.redactJsonText(text) ?? text;
-    }
-    for (const redactor of this.redactors.values()) {
-      text = redactor.redactJsonText(text);
-    }
-    return text;
+  get hasActiveSensitiveJson(): boolean {
+    return [...this.writers.values()].some((writer) =>
+      writer.redactor?.hasSensitiveJson
+    ) ||
+      [...this.redactors.values()].some((redactor) =>
+        redactor.hasSensitiveJson
+      );
   }
 
   get hasActiveSecrets(): boolean {
@@ -177,11 +187,7 @@ export class RunFileSink {
     );
   }
 
-  /**
-   * applies the union of all active redactors for sinks beyond the run files
-   * (OTLP, stderr, console guard); over-redaction across concurrent runs is
-   * negligible since secrets are long and unique
-   */
+  // Shared sinks can receive lines without a run ID, so every redactor applies.
   redactActive(text: string): string {
     let result = text;
     for (const writer of this.writers.values()) {
@@ -215,7 +221,7 @@ export class RunFileSink {
             ? formatRecord({
               ...record,
               message: record.message.map((value) =>
-                redactor.maskLogValue(value)
+                redactor.maskLogValue(value, isMethodRecord(record))
               ),
             })
             : (formatted ??= formatRecord(record));

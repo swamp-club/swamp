@@ -86,7 +86,7 @@ function redactRecord(record: LogRecord): LogRecord {
     typeof value === "string" ? runFileSink.redactActive(value) : value;
   const render = (value: unknown) =>
     runFileSink.redactActive(
-      Deno.inspect(runFileSink.maskActiveValue(redactString(value)), {
+      Deno.inspect(runFileSink.maskActiveValue(redactString(value), record), {
         colors: false,
         strAbbreviateSize: Infinity,
         breakLength: Infinity,
@@ -104,7 +104,7 @@ function redactRecord(record: LogRecord): LogRecord {
         key,
         value !== null && typeof value === "object"
           ? render(value)
-          : runFileSink.maskActiveValue(redactString(value)),
+          : runFileSink.maskActiveValue(redactString(value), record),
       ]),
     ),
   };

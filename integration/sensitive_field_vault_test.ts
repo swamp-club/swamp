@@ -47,7 +47,10 @@ import {
   isSecret,
   secretParts,
 } from "../src/infrastructure/cel/secret_value.ts";
-import { runFileSink } from "../src/infrastructure/logging/run_file_sink.ts";
+import {
+  RUN_ID_PROPERTY,
+  runFileSink,
+} from "../src/infrastructure/logging/run_file_sink.ts";
 import {
   createStderrSink,
   initializeLogging,
@@ -1249,6 +1252,49 @@ Deno.test("sensitive JSON reads: log masking leaves the returned object and subs
     } finally {
       for (const handle of handles) runFileSink.unregister(handle);
       w.catalog.close();
+    }
+  });
+});
+
+Deno.test("sensitive JSON reads: scalar matches are scoped to the method and run", async () => {
+  await withTempDir(async (dir) => {
+    const redactor = new SecretRedactor();
+    const value = { enabled: true };
+    redactor.registerSensitiveJson(value);
+    const handle = await runFileSink.register(
+      ["model", "method", "first"],
+      join(dir, "scoped.log"),
+      redactor,
+      undefined,
+      { runId: "one" },
+    );
+    try {
+      const record = (method: string, run: string) => ({
+        level: "info" as const,
+        category: ["model", "method", method],
+        properties: { [RUN_ID_PROPERTY]: run },
+        timestamp: Date.now(),
+        message: ["enabled ", true, ""],
+        rawMessage: "enabled {flag}",
+      });
+      assertEquals(
+        runFileSink.maskActiveValue(true, record("first", "one")),
+        "***",
+      );
+      assertEquals(
+        runFileSink.maskActiveValue(true, record("first", "two")),
+        true,
+      );
+      assertEquals(
+        runFileSink.maskActiveValue(true, record("second", "one")),
+        true,
+      );
+      assertEquals(
+        runFileSink.maskActiveValue(value, record("second", "two")),
+        "***",
+      );
+    } finally {
+      runFileSink.unregister(handle);
     }
   });
 });
