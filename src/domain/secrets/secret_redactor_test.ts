@@ -184,3 +184,36 @@ Deno.test("SecretRedactor.isSecret: answers for a registered value matched whole
   assertEquals(redactor.isSecret("ab"), false);
   assertEquals(redactor.isSecret(""), false);
 });
+
+Deno.test("SecretRedactor: log masking preserves siblings and handles cycles and shared values", () => {
+  const redactor = new SecretRedactor();
+  const secret = { token: "private-token", short: "ab", flag: false };
+  redactor.registerSensitiveJson(secret);
+  const shared = Object.freeze({
+    length: secret,
+    safe: "public",
+    ["__proto__"]: secret,
+  });
+  const cycle: unknown[] = [shared, shared];
+  cycle.push(cycle);
+  const masked = { length: "***", safe: "public", ["__proto__"]: "***" };
+  assertEquals(redactor.maskLogValue(cycle), [masked, masked, "***"]);
+  assertEquals(redactor.maskLogValue([false, true, "ab", "table"]), [
+    "***",
+    true,
+    "***",
+    "table",
+  ]);
+  assertEquals(redactor.redactLog("table private-token"), "table ***");
+  assertEquals(redactor.redact("table private-token"), "table private-token");
+  assertEquals(redactor.maskLogValue(new Map([[secret, 1]])), "***");
+  assertEquals(redactor.maskLogValue(new Set([secret])), "***");
+  assertEquals(
+    redactor.maskLogValue({
+      get value() {
+        throw new Error("getter");
+      },
+    }),
+    "***",
+  );
+});

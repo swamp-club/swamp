@@ -25,6 +25,48 @@ import {
 
 export class SecretRedactor {
   private secrets: Set<string> = new Set();
+  private logOnly?: SecretRedactor;
+  private readonly containers = new WeakSet<object>();
+  private readonly scalars = new Set<number | boolean | string>();
+
+  // Log-only values must never enter the matcher used for resource writes.
+  registerSensitiveJson(value: object): void {
+    const log = this.logOnly ??= new SecretRedactor();
+    const pending: unknown[] = [value];
+    while (pending.length) {
+      const next = pending.pop();
+      if (next !== null && typeof next === "object") {
+        if (this.containers.has(next)) continue;
+        this.containers.add(next);
+        for (const child of Object.values(next)) pending.push(child);
+      } else if (typeof next === "string" && next.length > 0) {
+        this.scalars.add(next);
+        log.addSecret(next);
+      } else if (typeof next === "number" || typeof next === "boolean") {
+        this.scalars.add(next);
+      }
+    }
+  }
+
+  get hasSensitiveJson(): boolean {
+    return this.logOnly !== undefined;
+  }
+
+  maskLogValue(value: unknown, maskScalars = true): unknown {
+    if (!this.logOnly) return value;
+    return maskedLogValue(
+      value,
+      this.containers,
+      maskScalars ? this.scalars : undefined,
+      new WeakMap(),
+      0,
+    );
+  }
+
+  redactLog(text: string): string {
+    return this.maskText(text, this.logOnly);
+  }
+
   private readonly indentedSecrets = new Map<string, RegExp>();
   private readonly sentinels = new Set<SecretBagRegistry>();
   private readonly sentinelPattern = new RegExp(SENTINEL_SOURCE, "g");
@@ -108,6 +150,10 @@ export class SecretRedactor {
    * it apart; longer secrets go first to handle substring overlap
    */
   redact(text: string): string {
+    return this.maskText(text);
+  }
+
+  private maskText(text: string, extra?: SecretRedactor): string {
     let result = text;
     if (this.masksSentinels && result.includes(SENTINEL_MARK)) {
       result = result.replace(
@@ -115,12 +161,15 @@ export class SecretRedactor {
         (sentinel) => this.isMaskedSentinel(sentinel) ? "***" : sentinel,
       );
     }
-    if (this.secrets.size > 0) {
-      const sorted = Array.from(this.secrets).sort((a, b) =>
-        b.length - a.length
-      );
+    if (this.secrets.size > 0 || extra?.secrets.size) {
+      const sorted = Array.from(this.secrets);
+      if (extra) {
+        for (const form of extra.secrets) sorted.push(form);
+      }
+      sorted.sort((a, b) => b.length - a.length);
       for (const secret of sorted) {
-        const indented = this.indentedSecrets.get(secret);
+        const indented = this.indentedSecrets.get(secret) ??
+          extra?.indentedSecrets.get(secret);
         if (indented) result = result.replace(indented, "***");
         result = result.split(secret).join("***");
       }
@@ -142,5 +191,64 @@ export class SecretRedactor {
    */
   get hasSecrets(): boolean {
     return this.secrets.size > 0 || this.masksSentinels;
+  }
+}
+
+function maskedLogValue(
+  value: unknown,
+  containers: WeakSet<object>,
+  scalars: Set<number | boolean | string> | undefined,
+  seen: WeakMap<object, unknown>,
+  depth: number,
+): unknown {
+  if (
+    typeof value === "number" || typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
+    return scalars?.has(value) ? "***" : value;
+  }
+  if (!value || typeof value !== "object") return value;
+  if (containers.has(value) || depth >= 64) return "***";
+  if (seen.has(value)) return seen.get(value);
+  seen.set(value, "***");
+  const mask = (child: unknown) =>
+    maskedLogValue(child, containers, scalars, seen, depth + 1);
+  try {
+    if (value instanceof Map) {
+      for (const [k, v] of value) {
+        if (!Object.is(k, mask(k)) || !Object.is(v, mask(v))) return "***";
+      }
+    } else if (value instanceof Set) {
+      for (const v of value) if (!Object.is(v, mask(v))) return "***";
+    }
+    if (ArrayBuffer.isView(value)) return value;
+    const array = Array.isArray(value);
+    const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(
+      value,
+    );
+    let changed = false;
+    for (const key of Reflect.ownKeys(descriptors)) {
+      if (array && key === "length") continue;
+      const descriptor = descriptors[key];
+      // Accessors could return a marked object when the formatter reads them.
+      if (!("value" in descriptor)) return "***";
+      const masked = mask(descriptor.value);
+      if (Object.is(masked, descriptor.value)) continue;
+      descriptor.value = masked;
+      changed = true;
+    }
+    let result = value;
+    if (changed) {
+      const proto = Object.getPrototypeOf(value);
+      if (!array && proto !== Object.prototype && proto !== null) return "***";
+      result = Object.defineProperties(
+        array ? [] : Object.create(proto),
+        descriptors,
+      );
+    }
+    seen.set(value, result);
+    return result;
+  } catch {
+    return "***";
   }
 }

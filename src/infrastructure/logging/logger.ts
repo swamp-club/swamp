@@ -85,12 +85,14 @@ function redactRecord(record: LogRecord): LogRecord {
   const redactString = (value: unknown) =>
     typeof value === "string" ? runFileSink.redactActive(value) : value;
   const render = (value: unknown) =>
-    runFileSink.redactActive(Deno.inspect(redactString(value), {
-      colors: false,
-      strAbbreviateSize: Infinity,
-      breakLength: Infinity,
-      iterableLimit: Infinity,
-    }));
+    runFileSink.redactActive(
+      Deno.inspect(runFileSink.maskActiveValue(redactString(value), record), {
+        colors: false,
+        strAbbreviateSize: Infinity,
+        breakLength: Infinity,
+        iterableLimit: Infinity,
+      }),
+    );
   const message = record.message.map((value, index) =>
     index % 2 === 0 ? String(value) : render(value)
   ).join("");
@@ -102,7 +104,7 @@ function redactRecord(record: LogRecord): LogRecord {
         key,
         value !== null && typeof value === "object"
           ? render(value)
-          : redactString(value),
+          : runFileSink.maskActiveValue(redactString(value), record),
       ]),
     ),
   };

@@ -220,3 +220,42 @@ Deno.test("otel_log_sink: imports nothing from the tracing module (no import cyc
     );
   assertEquals(importsTracing, false);
 });
+
+Deno.test("OTel: masks restored JSON before encoding the body and attributes", async () => {
+  const { exporter, provider } = newCapture();
+  const sink = createOtelLogRecordSink(provider);
+  const redactor = new SecretRedactor();
+  const value = [{ token: "private-token", count: 17 }];
+  redactor.registerSensitiveJson(value);
+  const handle = runFileSink.registerRedactor(redactor);
+  try {
+    const token = value[0].token;
+    value[0].token = "changed";
+    sink(
+      makeRecord("info", ["msg ", value], {
+        nested: { value: value[0] },
+        token,
+        count: 17,
+        other: 18,
+      }),
+    );
+    const rec = exporter.getFinishedLogRecords()[0];
+    assertEquals(rec.body, "msg ***");
+    assertEquals(rec.attributes.nested, JSON.stringify({ value: "***" }));
+    assertEquals(rec.attributes.token, "***");
+    assertEquals(rec.attributes.count, "***");
+    assertEquals(rec.attributes.other, 18);
+    sink(
+      makeRecord("info", ["unrelated"], { count: 17, value }, [
+        "serve",
+        "metrics",
+      ]),
+    );
+    const metrics = exporter.getFinishedLogRecords()[1];
+    assertEquals(metrics.attributes.count, 17);
+    assertEquals(metrics.attributes.value, "***");
+  } finally {
+    runFileSink.unregisterRedactor(handle);
+    await provider.shutdown();
+  }
+});
