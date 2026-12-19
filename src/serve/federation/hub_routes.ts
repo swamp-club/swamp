@@ -710,7 +710,7 @@ export interface FederationLeaderForward {
   forward(req: Request, options: ForwardOptions): Promise<Response>;
 }
 
-// the leader's refusals that say the caller is wrong; any other reply leaves the member in good standing
+// the leader's refusals that say the caller is wrong; a neutral reply leaves the count as it is, any other clears it
 const COUNTED_LEADER_REFUSALS: ReadonlySet<number> = new Set([
   400,
   401,
@@ -742,7 +742,9 @@ async function forwardShareUpload(
       });
       return {
         ok: !COUNTED_LEADER_REFUSALS.has(response.status),
-        neutral: response.status === 429 || response.status >= 500,
+        // a 404 is share_not_accepted or an older leader's unknown path, neither the member's fault
+        neutral: response.status === 404 || response.status === 429 ||
+          response.status >= 500,
         response,
       };
     });

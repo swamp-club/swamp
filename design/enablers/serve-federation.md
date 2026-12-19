@@ -538,7 +538,8 @@ bytes uploaded (`ShareDigest`).
   read under the share's declared cap, or the 64 KiB check-in cap for a share
   the follower does not accept, and forwarded; the leader checks everything
   again and audits its own refusals. The follower counts the leader's 400, 401,
-  403 and 413 against the member; a 429 or 5xx neither counts nor clears.
+  403 and 413 against the member; a 404 (`share_not_accepted`, or an older
+  leader's unknown path), a 429 or a 5xx neither counts nor clears.
 - **Storage.** Built-in type `swamp/serve-share`, user data like
   `swamp/serve-member`: one definition per member, one data item per share and
   instance (`share-<hash of the name>-<instanceId>`), tagged `share`,
