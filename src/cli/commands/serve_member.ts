@@ -43,7 +43,7 @@ export const serveMemberTokenCommand = new Command()
 export const serveMemberShareCommand = new Command()
   .name("share")
   .description(
-    "Read the shares this hub stores from its members (experimental: SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1)",
+    "Read the shares this hub stores from its members",
   )
   .error(unknownCommandErrorHandler)
   .action(groupCommandAction)

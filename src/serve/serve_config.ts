@@ -130,7 +130,7 @@ export interface FederationConfig {
   readonly hub?: string;
   /** resolved against the repository */
   readonly "join-token-file"?: string;
-  /** a member's share names; read only with SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1 */
+  /** a member's share names */
   readonly share?: readonly string[];
 }
 

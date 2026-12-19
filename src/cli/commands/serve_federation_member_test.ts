@@ -17,14 +17,23 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import {
   buildServeFederationMember,
+  memberShares,
   memberWorkers,
   type ServeFederationMemberDeps,
 } from "./serve_federation_member.ts";
 import { MemoryControlPlaneStore } from "../../serve/federation/federation_hub_test_helpers.ts";
+import {
+  AtomicMemoryStore,
+  FakeHub,
+  memberNode,
+} from "../../serve/federation/member_check_in_test_helpers.ts";
+
+const SHARE = "@swamp/instance-sbom/sbom";
 
 const LIVE = [
   { swampVersion: "1.0.0", labelKeys: ["region", "gpu"] },
@@ -73,44 +82,72 @@ Deno.test("buildServeFederationMember: reports whether serve.yaml names a join-t
   }
 });
 
-Deno.test("buildServeFederationMember: federation.share without the gate is a warning that it is ignored", async () => {
-  for (const gate of [undefined, "1"]) {
-    const deps = {
-      merged: {
-        federation: {
-          hub: "https://hub.example.com",
-          share: ["@swamp/instance-sbom/sbom"],
-        },
+Deno.test("buildServeFederationMember: federation.share is honoured with no environment variable, and nothing warns", async () => {
+  const deps = {
+    merged: {
+      federation: {
+        hub: "https://hub.example.com",
+        share: ["@swamp/instance-sbom/sbom"],
       },
-      instanceId: crypto.randomUUID(),
-      store: new MemoryControlPlaneStore(),
+    },
+    instanceId: crypto.randomUUID(),
+    store: new MemoryControlPlaneStore(),
+    repoDir: "/nonexistent",
+    lockfilePath: "/nonexistent/lock.json",
+    ownExtensionDirs: [],
+    repoContext: { unifiedDataRepo: {} },
+  } as unknown as ServeFederationMemberDeps;
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [{
+      category: ["serve"],
+      lowestLevel: "warning",
+      sinks: ["capture"],
+    }],
+    reset: true,
+  });
+  try {
+    assertEquals(buildServeFederationMember(deps) !== undefined, true);
+  } finally {
+    await reset();
+  }
+  assertEquals(records, []);
+  assert(memberShares(deps, ["@swamp/instance-sbom/sbom"]) !== undefined);
+});
+
+Deno.test("memberShares: a member naming no share reads no declarations and sends no shares key; one naming shares sends its map, even empty", async () => {
+  for (const names of [undefined, [], [SHARE]]) {
+    let declarationReads = 0;
+    const shares = memberShares({
       repoDir: "/nonexistent",
       lockfilePath: "/nonexistent/lock.json",
       ownExtensionDirs: [],
-      repoContext: { unifiedDataRepo: {} },
-      env: (name: string) =>
-        name === "SWAMP_EXPERIMENTAL_FEDERATION_SHARE" ? gate : undefined,
-    } as unknown as ServeFederationMemberDeps;
-    const records: string[] = [];
-    await configure({
-      sinks: {
-        capture: (record: LogRecord) => records.push(JSON.stringify(record)),
+      instanceId: crypto.randomUUID(),
+      declaredShares: () => {
+        declarationReads++;
+        return Promise.resolve(new Map());
       },
-      loggers: [{
-        category: ["serve"],
-        lowestLevel: "debug",
-        sinks: ["capture"],
-      }],
-      reset: true,
+    }, names);
+    const hub = new FakeHub();
+    hub.intervalSeconds = 0.01;
+    const node = await memberNode(new AtomicMemoryStore(), hub, {
+      token: hub.mintToken(),
+      ...(shares !== undefined ? { shares } : {}),
     });
+    node.service.start();
     try {
-      assertEquals(buildServeFederationMember(deps) !== undefined, true);
+      await waitFor(() => hub.sentShares.length >= 3, "three check-ins");
     } finally {
-      await reset();
+      await node.service.stop();
     }
-    assertEquals(
-      records.some((line) => line.includes("ignored without")),
-      gate === undefined,
-    );
+    const label = JSON.stringify(names);
+    if (names === undefined || names.length === 0) {
+      assertEquals(declarationReads, 0, label);
+      assertEquals(hub.sentShares.every((s) => s === undefined), true, label);
+    } else {
+      assert(declarationReads > 0, label);
+      assertEquals(hub.sentShares.at(-1), {}, label);
+    }
   }
 });

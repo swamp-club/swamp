@@ -50,7 +50,13 @@ import {
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
 } from "../src/cli/repo_context.ts";
-import { openLocalHubForTokens } from "../src/cli/commands/serve_member_local.ts";
+import {
+  openLocalHubForShares,
+  openLocalHubForTokens,
+  withLocalHubForMember,
+} from "../src/cli/commands/serve_member_local.ts";
+import { repoShareRecords } from "../src/serve/federation/share_record_store.ts";
+import { sampleFingerprint } from "../src/domain/serve/federation_test_helpers.ts";
 import { openLocalHubLinkForForget } from "../src/cli/commands/serve_hub_local.ts";
 import type { V3OwnerCheck } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
@@ -625,6 +631,72 @@ Deno.test("datastore claim: a direct checkout's control-plane writes (join token
       (await (await hubOf()).listTokens()).map((t) => t.memberName),
       ["edge-1", "edge-2", "edge-3"],
     );
+  });
+});
+
+Deno.test("datastore claim: a local member remove on a claimed datastore is refused before any write, leaving the member's shares in place", async () => {
+  await withV3RowRepos({}, async (repos) => {
+    await closeV3Datastores();
+    await Deno.writeTextFile(
+      join(repos.repoB, ".swamp", "serve.yaml"),
+      "version: 2\nfederation:\n  role: hub\n  name: central\n",
+    );
+    const local = { repoDir: repos.repoB, outputMode: "json" as const };
+    const memberId = await withLocalHubForMember(
+      local,
+      "edge-1",
+      async (hub) => {
+        const { plaintext } = await hub.createToken("edge-1");
+        const joined = await hub.join(
+          plaintext,
+          crypto.randomUUID(),
+          sampleFingerprint(),
+        );
+        if (joined.kind !== "joined") throw new Error(joined.kind);
+        return joined.memberId;
+      },
+    );
+    await closeV3Datastores();
+    const context = await hold(repos.repoB);
+    try {
+      await repoShareRecords({
+        repoDir: context.repoDir,
+        repoContext: context.repoContext,
+      }).run("edge-1", {
+        method: "store",
+        inputs: {
+          memberId,
+          instanceId: crypto.randomUUID(),
+          share: "@swamp/instance-sbom/sbom",
+          digest: "a".repeat(64),
+          receivedAt: new Date().toISOString(),
+          document: {},
+        },
+      });
+    } finally {
+      await closeV3Datastores();
+    }
+
+    await claim(repos.repoA, OWNER);
+    const refused = await assertRejects(
+      () =>
+        withLocalHubForMember(
+          local,
+          "edge-1",
+          async (hub) => await hub.removeMember("edge-1"),
+        ),
+      DatastoreClaimedError,
+    );
+    assertEquals(refused.code, DATASTORE_CLAIMED_CODE);
+    await closeV3Datastores();
+    try {
+      const hub = await openLocalHubForShares(local);
+      assertEquals((await hub.listShares("edge-1")).length, 1);
+      assertEquals((await hub.getMember("edge-1"))?.isRemoved, false);
+    } finally {
+      await closeV3Datastores();
+    }
+    await release(repos.repoA);
   });
 });
 

@@ -36,10 +36,6 @@ import {
 } from "../../serve/federation/member_record_store.ts";
 import { repoShareRecords } from "../../serve/federation/share_record_store.ts";
 import {
-  FEDERATION_SHARE_GATE_VARIABLE,
-  isFederationShareEnabled,
-} from "../../domain/serve/federation_share_gate.ts";
-import {
   hubName,
   loadServeConfig,
   mergeServeOptions,
@@ -119,11 +115,6 @@ export async function openLocalHubForReading(
 export async function openLocalHubForShares(
   options: LocalHubOptions,
 ): Promise<FederationHub> {
-  if (!isFederationShareEnabled()) {
-    throw new UserError(
-      `Federation shares are experimental; set ${FEDERATION_SHARE_GATE_VARIABLE}=1 to read them.`,
-    );
-  }
   const name = await localHubName(options);
   const { repoContext } = await requireInitializedRepoReadOnly({
     repoDir: options.repoDir,
@@ -195,26 +186,32 @@ export async function withLocalHubForMember<T>(
     const namespace = isCustomDatastoreConfig(datastoreConfig)
       ? datastoreConfig.namespace
       : undefined;
+    const runner = {
+      repoDir,
+      repoContext,
+      flush: locks?.push ??
+        (syncService
+          ? async () => {
+            await pushNamespace(
+              syncService,
+              namespace,
+              pushBoundOf(datastoreConfig),
+            );
+          }
+          : undefined),
+    };
     const hub = new FederationHub({
       store: await localServeControlPlane(repoDir, {
         claimedWayOut: memberWayOut,
       }),
       hubName: name,
       members: repoMemberRecords(repoContext),
-      runMemberMethod: repoMemberMethodRunner({
-        repoDir,
-        repoContext,
-        flush: locks?.push ??
-          (syncService
-            ? async () => {
-              await pushNamespace(
-                syncService,
-                namespace,
-                pushBoundOf(datastoreConfig),
-              );
-            }
-            : undefined),
-      }),
+      runMemberMethod: repoMemberMethodRunner(runner),
+      // a remove deletes the member's shares; accepting one is the running hub's concern
+      shares: {
+        records: repoShareRecords(runner),
+        accepted: () => Promise.resolve(new Map()),
+      },
     });
     return await fn(hub);
   } finally {

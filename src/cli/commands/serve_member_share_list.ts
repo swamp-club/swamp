@@ -48,7 +48,7 @@ export const serveMemberShareListCommand = withRemoteOptions(
   new Command()
     .name("list")
     .description(
-      "List the shares this hub stores, every member's or one member's (experimental)",
+      "List the shares this hub stores, every member's or one member's",
     )
     .example("List every stored share", "swamp serve member share list")
     .example(

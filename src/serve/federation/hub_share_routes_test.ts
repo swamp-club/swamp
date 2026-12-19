@@ -683,6 +683,53 @@ Deno.test("routeFederationRequest: a follower counts a leader's 401 against the 
   assertEquals(f.forwards.length, 7);
 });
 
+for (
+  const [label, notFound] of [
+    [
+      "share_not_accepted",
+      () =>
+        Response.json({ error: "share_not_accepted", message: "no" }, {
+          status: 404,
+        }),
+    ],
+    [
+      "an older leader's plain Not found",
+      () => new Response("Not found", { status: 404 }),
+    ],
+  ] as const
+) {
+  Deno.test(`routeFederationRequest: a follower treats a leader's 404 (${label}) as neutral, so earlier failures stay counted`, async () => {
+    resetRateLimitState();
+    const t = createTestShareHub();
+    const ip = address();
+    const { credential, instanceId } = await joinedInstance(t, ip);
+    const replies: Array<() => Response> = [];
+    const f = followerOf(
+      t,
+      () => (replies.shift() ?? (() => new Response(null, { status: 200 })))(),
+    );
+    const send = async () => {
+      const response = await viaFollower(
+        f,
+        await upload({ credential, instanceId }),
+        ip,
+      );
+      await response.body?.cancel();
+      return response.status;
+    };
+    const status = (code: number) => () => new Response(null, { status: code });
+    replies.push(status(401), status(401), status(401), status(401), notFound);
+    for (const expected of [401, 401, 401, 401, 404]) {
+      assertEquals(await send(), expected);
+    }
+    replies.push(status(403));
+    assertEquals(await send(), 403);
+    assertEquals(f.forwards.length, 6);
+    assertEquals(await send(), 429);
+    assertEquals(f.forwards.length, 6);
+  });
+}
+
 Deno.test("routeFederationRequest: a follower whose credential read throws answers 500 and forwards nothing", async () => {
   resetRateLimitState();
   const t = createTestShareHub();

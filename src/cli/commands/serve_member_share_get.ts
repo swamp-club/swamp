@@ -94,7 +94,7 @@ export const serveMemberShareGetCommand = withRemoteOptions(
   new Command()
     .name("get")
     .description(
-      "Show one stored share of a member's instance; --json prints its document (experimental)",
+      "Show one stored share of a member's instance; --json prints its document",
     )
     .example(
       "Show the share an instance of edge-1 sent",

@@ -12,7 +12,7 @@ members). It needs `serve.yaml` version 2 on the hub and on every member (see
 - [Join a serve to a hub](#join-a-serve-to-a-hub)
 - [Watch and manage members](#watch-and-manage-members)
 - [The serve-hub app](#the-serve-hub-app)
-- [Shares (experimental)](#shares-experimental)
+- [Shares](#shares)
 - [Rules](#rules)
 
 ## Set up a hub
@@ -84,17 +84,17 @@ app that reads members asks for `federation:read` (`app.yaml` `platform: "1.6"`
 or newer); the viewer still needs `read` on `access:swamp/federation`, and
 `data:read` on `swamp/serve-member` for history.
 
-## Shares (experimental)
+## Shares
 
-Off unless every serve involved runs with
-`SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1`; without it a `federation.share` key is
-a startup warning and is ignored. A share is a JSON document a member sends its
-hub, named `<extension>/<share>` (e.g. `@swamp/instance-sbom/sbom`). The
-extension declares it in its manifest, and it must be installed on the member
-and on the hub (the hub refuses names no installed extension declares). The
-repo's own extensions and mounted sources declare shares too; the repo's own win
-over sources, which win over pulled ones, and a source mounted while serve runs
-collects only after an extension reload or restart:
+Shares need a swamp release that has them on the hub and on every member, every
+node of a hub team included: an older hub never asks for a share and an older
+member never sends one. A share is a JSON document a member sends its hub, named
+`<extension>/<share>` (e.g. `@swamp/instance-sbom/sbom`). The extension declares
+it in its manifest, and it must be installed on the member and on the hub (the
+hub refuses names no installed extension declares). The repo's own extensions
+and mounted sources declare shares too; the repo's own win over sources, which
+win over pulled ones, and a source mounted while serve runs collects only after
+an extension reload or restart:
 
 ```yaml
 # extension manifest.yaml
@@ -139,9 +139,9 @@ member's name, so an untyped `data.get` finds the member record. A share dropped
 from `serve.yaml` is kept, marked `withdrawn`; removing the member, or its
 instance ageing out, deletes it.
 
-Read stored shares on the hub (gate on; add `--server <url>` for a running hub,
-which needs `read` on `access:swamp/federation`, plus data `read` on the
-member's `swamp/serve-share` behavior for `get`):
+Read stored shares on the hub (add `--server <url>` for a running hub, which
+needs `read` on `access:swamp/federation`, plus data `read` on the member's
+`swamp/serve-share` behavior for `get`):
 
 ```bash
 swamp serve member share list [<member>]       # tags only: instance, share, digest, withdrawn

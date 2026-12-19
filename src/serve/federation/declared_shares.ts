@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { join } from "@std/path";
 import { loadInstalledExtensionManifest } from "../../domain/extensions/installed_extension_lookup.ts";
 import {
   type ExtensionManifest,
@@ -60,6 +61,9 @@ export interface ShareDeclarationSources {
 export interface InstalledShareOptions extends ShareDeclarationSources {
   readonly ttlMs?: number;
   readonly now?: () => number;
+  readonly read?: (
+    sources: ShareDeclarationSources,
+  ) => Promise<ShareDeclarationRead>;
 }
 
 export interface ShareDeclarationWarning {
@@ -140,48 +144,85 @@ async function readManifestFile(path: string): Promise<ExtensionManifest> {
   return parseExtensionManifest(await Deno.readTextFile(path));
 }
 
+/** a kind dir, walked as the loader's manifest discovery walks it, or a root, of which only the manifest file is read */
+interface ManifestSearch {
+  readonly dir: string;
+  readonly rootOnly?: boolean;
+}
+
+// manifest.yaml wins over manifest.yml, so one root never declares twice
+const ROOT_MANIFEST_NAMES = ["manifest.yaml", "manifest.yml"] as const;
+
+async function rootManifestPath(dir: string): Promise<string | undefined> {
+  for (const name of ROOT_MANIFEST_NAMES) {
+    const path = join(dir, name);
+    try {
+      if ((await Deno.stat(path)).isFile) return path;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+  return undefined;
+}
+
+// sorted within a dir only: the order of dirs is the loader's precedence
+async function manifestPathsOf(search: ManifestSearch): Promise<string[]> {
+  if (search.rootOnly) {
+    const path = await rootManifestPath(search.dir);
+    return path === undefined ? [] : [path];
+  }
+  return (await discoverManifestPaths([search.dir])).sort();
+}
+
+function rootAndDirs(root: string, dirs: readonly string[]): ManifestSearch[] {
+  return [{ dir: root, rootOnly: true }, ...dirs.map((dir) => ({ dir }))];
+}
+
 // a manifest already read, as when a source sits inside the repo's own dirs, is read once
 async function manifestsUnder(
-  dirs: readonly string[],
+  searches: readonly ManifestSearch[],
   label: string,
   seen: Set<string>,
   warnings: ShareDeclarationWarning[],
 ): Promise<Array<{ manifest: ExtensionManifest; origin: string }>> {
   const out: Array<{ manifest: ExtensionManifest; origin: string }> = [];
-  let paths: string[];
-  try {
-    paths = await discoverManifestPaths(dirs);
-  } catch (error) {
-    warnings.push({
-      message: "Extension manifests not searched for shares: {error}",
-      properties: { error: errorText(error) },
-    });
-    return out;
-  }
-  for (const path of paths) {
-    if (seen.has(path)) continue;
-    seen.add(path);
-    const origin = `${label} ${escapeControlCharacters(path)}`;
+  for (const search of searches) {
+    let paths: string[];
     try {
-      out.push({ manifest: await readManifestFile(path), origin });
+      paths = await manifestPathsOf(search);
     } catch (error) {
       warnings.push({
-        message: "The manifest of {origin} is not read for shares: {error}",
-        properties: { origin, error: errorText(error) },
+        message: "Extension manifests not searched for shares: {error}",
+        properties: { error: errorText(error) },
       });
+      continue;
+    }
+    for (const path of paths) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      const origin = `${label} ${escapeControlCharacters(path)}`;
+      try {
+        out.push({ manifest: await readManifestFile(path), origin });
+      } catch (error) {
+        warnings.push({
+          message: "The manifest of {origin} is not read for shares: {error}",
+          properties: { origin, error: errorText(error) },
+        });
+      }
     }
   }
   return out;
 }
 
-async function sourcedDirs(
+// a flat source's dirs include its root, so its root is walked as a kind dir
+async function sourcedSearches(
   repoDir: string,
   warnings: ShareDeclarationWarning[],
-): Promise<string[]> {
+): Promise<ManifestSearch[]> {
   try {
     return (await resolveMountedSources(repoDir))
       .filter((source) => source.kinds.includes("models"))
-      .flatMap((source) => [source.root, ...source.dirs]);
+      .flatMap((source) => rootAndDirs(source.root, source.dirs));
   } catch (error) {
     warnings.push({
       message: "Mounted extension sources are not read for shares: {error}",
@@ -225,13 +266,13 @@ export async function readShareDeclarations(
   const warnings: ShareDeclarationWarning[] = [];
   const seen = new Set<string>();
   const local = await manifestsUnder(
-    sources.localDirs,
+    rootAndDirs(sources.repoDir, sources.localDirs),
     "the repo's extension at",
     seen,
     warnings,
   );
   const sourced = await manifestsUnder(
-    await sourcedDirs(sources.repoDir, warnings),
+    await sourcedSearches(sources.repoDir, warnings),
     "the mounted source extension at",
     seen,
     warnings,
@@ -261,8 +302,9 @@ export async function readShareDeclarations(
   };
 }
 
+// sorted, so the same warnings in another order are not logged again
 function warningsKey(warnings: readonly ShareDeclarationWarning[]): string {
-  return JSON.stringify(warnings);
+  return JSON.stringify(warnings.map((w) => JSON.stringify(w)).sort());
 }
 
 /**
@@ -279,7 +321,7 @@ export function installedShareDeclarations(
   let logged: string | undefined;
   return async () => {
     if (cached !== undefined && now() - cached.at < ttlMs) return cached.value;
-    pending ??= readShareDeclarations(options).then(
+    pending ??= (options.read ?? readShareDeclarations)(options).then(
       ({ declared, warnings }) => {
         const key = warningsKey(warnings);
         if (key !== logged) {

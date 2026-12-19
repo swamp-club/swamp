@@ -65,7 +65,12 @@ export class MemoryControlPlaneStore implements ControlPlaneStore {
     return Promise.resolve();
   }
 
+  /** a list of exactly this prefix rejects with its error */
+  readonly failingLists = new Map<string, Error>();
+
   list(prefix: string): Promise<string[]> {
+    const failure = this.failingLists.get(prefix);
+    if (failure !== undefined) return Promise.reject(failure);
     return Promise.resolve(
       [...this.entries.keys()].filter((key) => key.startsWith(prefix)).sort(),
     );
@@ -153,8 +158,13 @@ export class InMemoryMembers implements MemberRecords {
   }
 
   get(name: string): Promise<ServeMember | null> {
+    const failure = this.failing.get(name);
+    if (failure !== undefined) return Promise.reject(failure);
     return Promise.resolve(this.#read(name));
   }
+
+  /** names whose get rejects with their error, as a store read that throws does; list is unaffected */
+  readonly failing = new Map<string, Error>();
 
   version(name: string): number {
     return this.#contexts.get(name)?.versions.get(SERVE_MEMBER_DATA_NAME) ?? 0;

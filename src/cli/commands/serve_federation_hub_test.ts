@@ -66,19 +66,15 @@ Deno.test("hubRuntime: the hub reports serve's own readiness, read each time", a
   });
 });
 
-Deno.test("buildServeFederationHub: the hub takes shares only with SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1", () => {
-  for (const gate of [undefined, "0", "1"]) {
-    const built = buildServeFederationHub({
-      merged: { federation: { role: "hub" } } as MergedServeOptions,
-      repoDir: "/nonexistent",
-      repoContext: {},
-      lockfilePath: "/nonexistent/lock.json",
-      ownExtensionDirs: [],
-      instanceId: crypto.randomUUID(),
-      auditEmitter: () => undefined,
-      env: (name: string) =>
-        name === "SWAMP_EXPERIMENTAL_FEDERATION_SHARE" ? gate : undefined,
-    } as unknown as ServeFederationHubDeps);
-    assertEquals(built?.hub.sharesEnabled, gate === "1");
-  }
+Deno.test("buildServeFederationHub: the hub takes shares with no environment variable", () => {
+  const built = buildServeFederationHub({
+    merged: { federation: { role: "hub" } } as MergedServeOptions,
+    repoDir: "/nonexistent",
+    repoContext: {},
+    lockfilePath: "/nonexistent/lock.json",
+    ownExtensionDirs: [],
+    instanceId: crypto.randomUUID(),
+    auditEmitter: () => undefined,
+  } as unknown as ServeFederationHubDeps);
+  assertEquals(built?.hub.sharesEnabled, true);
 });

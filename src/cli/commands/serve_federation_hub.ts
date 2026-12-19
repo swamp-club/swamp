@@ -44,7 +44,6 @@ import {
   installedShareDeclarations,
 } from "../../serve/federation/declared_shares.ts";
 import { repoShareRecords } from "../../serve/federation/share_record_store.ts";
-import { isFederationShareEnabled } from "../../domain/serve/federation_share_gate.ts";
 import { MemberStatusSweeper } from "../../serve/federation/member_status_sweeper.ts";
 import {
   collectServeFingerprint,
@@ -72,8 +71,6 @@ export interface ServeFederationHubDeps {
   /** serve's own readiness, as a member reports it */
   readonly ready: () => boolean;
   readonly flush: () => Promise<void>;
-  /** reads the experimental gates; Deno.env by default */
-  readonly env?: (name: string) => string | undefined;
 }
 
 export interface ServeFederationHub {
@@ -102,20 +99,16 @@ export function buildServeFederationHub(
     hubName: hubName(federation!),
     members: repoMemberRecords(deps.repoContext),
     runMemberMethod: repoMemberMethodRunner(runner),
-    ...(isFederationShareEnabled(deps.env)
-      ? {
-        shares: {
-          records: repoShareRecords(runner),
-          accepted: acceptedShareCaps(
-            installedShareDeclarations({
-              repoDir: deps.repoDir,
-              lockfilePath: deps.lockfilePath,
-              localDirs: deps.ownExtensionDirs,
-            }),
-          ),
-        },
-      }
-      : {}),
+    shares: {
+      records: repoShareRecords(runner),
+      accepted: acceptedShareCaps(
+        installedShareDeclarations({
+          repoDir: deps.repoDir,
+          lockfilePath: deps.lockfilePath,
+          localDirs: deps.ownExtensionDirs,
+        }),
+      ),
+    },
   });
   const facts = new FingerprintFactsCache();
   const selfRecord = new HubSelfRecord({

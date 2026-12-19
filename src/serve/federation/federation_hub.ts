@@ -172,7 +172,7 @@ export interface FederationHubOptions {
   readonly hubName: string;
   readonly members: MemberRecords;
   readonly runMemberMethod: MemberMethodRunner;
-  /** absent unless SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1: no share is accepted */
+  /** absent on a hub that keeps no shares, as the local CLI's hubs for tokens and reads */
   readonly shares?: HubShareOptions;
   readonly now?: () => number;
 }
@@ -298,6 +298,10 @@ function parseSeenKey(
   return { memberId: memberId!, instanceId: instanceId! };
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function memberName(input: unknown): MemberName {
   try {
     return MemberName.create(input);
@@ -320,6 +324,7 @@ export class FederationHub {
   readonly #shares: HubShareOptions | undefined;
   readonly #now: () => number;
   readonly #tail = new TransitionTail("federation");
+  readonly #sweepFailures = new Map<string, string>();
   readonly hubName: string;
 
   constructor(options: FederationHubOptions) {
@@ -608,6 +613,10 @@ export class FederationHub {
     if (stored === null || !credential.verify(stored.hash)) {
       return { kind: "unauthorized" };
     }
+    // read before the tail: a declaration read walks the disk and must not hold up other federation writes
+    const accepted = shares === undefined
+      ? undefined
+      : await this.#acceptedFor(shares);
     return await this.#tail.run("member_check_in", async () => {
       const member = await this.#members.get(stored.memberName);
       if (
@@ -633,9 +642,30 @@ export class FederationHub {
       }
       const wantShares = shares === undefined
         ? []
-        : await this.#reconcileShares(result.member, instanceId, shares);
+        : await this.#reconcileShares(
+          result.member,
+          instanceId,
+          shares,
+          accepted ?? new Map(),
+        );
       return { kind: "checked-in", changed: result.changed, wantShares };
     });
+  }
+
+  // an empty map wants nothing, so only a share actually sent costs a declaration read
+  async #acceptedFor(
+    sent: ReadonlyMap<string, ShareDigest>,
+  ): Promise<ReadonlyMap<string, number>> {
+    const shares = this.#shares;
+    if (shares === undefined || sent.size === 0) return new Map();
+    try {
+      return await shares.accepted();
+    } catch (error) {
+      logger.warn("Share declarations not read; no share is wanted: {error}", {
+        error: errorText(error),
+      });
+      return new Map();
+    }
   }
 
   // a share failure never fails the check-in: the member asks again on its next one
@@ -643,11 +673,11 @@ export class FederationHub {
     member: ServeMember,
     instanceId: InstanceId,
     sent: ReadonlyMap<string, ShareDigest>,
+    accepted: ReadonlyMap<string, number>,
   ): Promise<string[]> {
     const shares = this.#shares;
     if (shares === undefined) return [];
     try {
-      const accepted = await shares.accepted();
       const stored = (await shares.records.list(member.name)).filter((s) =>
         s.memberId === member.memberId && s.instanceId === instanceId.value
       );
@@ -965,17 +995,58 @@ export class FederationHub {
   // a removal interrupted before its credential delete leaves one that still verifies; ids are never reused.
   // Only a record read and found removed or replaced deletes: a record that cannot be read keeps its credential.
   async #deleteOrphanedCredentials(): Promise<void> {
-    for (const key of await this.#store.list(CREDENTIALS_PREFIX)) {
-      const memberId = key.slice(CREDENTIALS_PREFIX.length);
-      if (normalizedUuid(memberId) !== memberId) continue;
-      const stored = await this.#readCredential(memberId);
-      if (stored === null) continue;
-      const member = await this.#members.get(stored.memberName);
-      if (member === null) continue;
-      if (member.isRemoved || member.memberId !== memberId) {
-        await this.#store.delete(key);
+    let keys: string[];
+    try {
+      keys = await this.#store.list(CREDENTIALS_PREFIX);
+      this.#sweepFailures.delete(CREDENTIALS_PREFIX);
+    } catch (error) {
+      this.#warnSweepFailure(
+        CREDENTIALS_PREFIX,
+        error,
+        () =>
+          logger.warn("Member credentials not listed for clean-up: {error}", {
+            error: errorText(error),
+          }),
+      );
+      return;
+    }
+    for (const key of this.#sweepFailures.keys()) {
+      if (key !== CREDENTIALS_PREFIX && !keys.includes(key)) {
+        this.#sweepFailures.delete(key);
       }
     }
+    for (const key of keys) {
+      const memberId = key.slice(CREDENTIALS_PREFIX.length);
+      if (normalizedUuid(memberId) !== memberId) continue;
+      try {
+        await this.#deleteIfOrphaned(key, memberId);
+        this.#sweepFailures.delete(key);
+      } catch (error) {
+        this.#warnSweepFailure(key, error, () =>
+          logger.warn(
+            "Member credential {memberId} kept; it could not be checked: {error}",
+            { memberId, error: errorText(error) },
+          ));
+      }
+    }
+  }
+
+  async #deleteIfOrphaned(key: string, memberId: string): Promise<void> {
+    const stored = await this.#readCredential(memberId);
+    if (stored === null) return;
+    const member = await this.#members.get(stored.memberName);
+    if (member === null) return;
+    if (member.isRemoved || member.memberId !== memberId) {
+      await this.#store.delete(key);
+    }
+  }
+
+  // the sweep runs every 30 s, so one failure is logged once until its error changes
+  #warnSweepFailure(key: string, error: unknown, warn: () => void): void {
+    const text = errorText(error);
+    if (this.#sweepFailures.get(key) === text) return;
+    this.#sweepFailures.set(key, text);
+    warn();
   }
 
   async #readToken(name: MemberName): Promise<JoinToken | null> {
