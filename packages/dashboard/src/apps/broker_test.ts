@@ -627,6 +627,24 @@ Deno.test("AppBroker: the host echoing the app's own move keeps a held redirect"
   assertEquals(went, [["/old", false], ["/", true]]);
 });
 
+Deno.test("AppBroker: a path outside the app while a move is held snaps back to the held move", async () => {
+  const went: string[] = [];
+  const timers = fakeTimers();
+  const { app, received } = setup({ capabilities: [], run: [] }, {
+    navigate: (path) => went.push(path),
+    now: () => 10_000,
+  }, { navigationTimers: timers });
+  await drain();
+  received.length = 0;
+  app.postMessage({ kind: "navigate", path: "/a" });
+  app.postMessage({ kind: "navigate", path: "/b" });
+  app.postMessage({ kind: "navigate", path: "/../x" });
+  await drain();
+  assertEquals(received, [{ kind: "path", path: "/b" }]);
+  timers.fire();
+  assertEquals(went, ["/a", "/b"]);
+});
+
 Deno.test("AppBroker: moves inside the gap become one, a push if any pushed", async () => {
   const went: [string, boolean][] = [];
   const timers = fakeTimers();

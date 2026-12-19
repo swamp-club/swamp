@@ -246,7 +246,10 @@ export class AppBroker {
       case "navigate": {
         if (!isAppPath(message.path)) {
           // the app moved its own view already; put it back where the address bar is
-          this.#post({ kind: "path", path: this.#path });
+          this.#post({
+            kind: "path",
+            path: this.#heldMove?.path ?? this.#path,
+          });
           return;
         }
         const move = { path: message.path, replace: message.replace === true };

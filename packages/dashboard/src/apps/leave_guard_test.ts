@@ -185,6 +185,21 @@ Deno.test("LeaveGuard: a second Back before the restore lands is asked about, no
   assertEquals(guard.popped(), "follow");
 });
 
+Deno.test("LeaveGuard: the app moving while the person is asked cancels the held Leave", () => {
+  const { history, guard } = fresh();
+  guard.move("/apps/x/a", false);
+  guard.move("/apps/x/edit", false);
+  guard.setUnsaved(true);
+  history.traverse(-1);
+  assertEquals(guard.popped(), "ask");
+  assertEquals(guard.popped(), "ignore");
+  guard.move("/apps/x/edit2", false);
+  const pops = history.pops;
+  guard.leave();
+  assertEquals(history.pops, pops);
+  assertEquals(history.url, "/apps/x/edit2");
+});
+
 Deno.test("LeaveGuard: an entry it did not write is followed", () => {
   const history = new FakeHistory([
     { state: null, url: "/elsewhere" },

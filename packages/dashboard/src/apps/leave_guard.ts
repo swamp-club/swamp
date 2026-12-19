@@ -78,6 +78,8 @@ export class LeaveGuard {
   }
 
   move(to: string, replace: boolean): void {
+    // the app moved while the person was asked; the held move no longer applies
+    this.#delta = 0;
     if (replace) {
       this.#history.replaceState(withIndex(null, this.#index), "", to);
       return;
