@@ -30,6 +30,7 @@ import type { TelemetryService } from "../domain/telemetry/telemetry_service.ts"
 import type { DatastoreConfigData } from "../domain/datastore/datastore_config.ts";
 import type { VaultConfigData } from "../domain/vaults/vault_config.ts";
 import { consumesNextArg } from "./boolean_flags.ts";
+import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 
 const BUILTIN_VAULT_TYPES = new Set(["local_encryption", "mock"]);
 
@@ -90,6 +91,22 @@ export function clearActiveTelemetryContext(): void {
 
 export function getActiveTelemetryContext(): TelemetryContext | null {
   return activeTelemetryContext;
+}
+
+const methodRunType = processRuntimeSlot<{ modelType: string | undefined }>(
+  () => ({ modelType: undefined }),
+);
+
+export function noteInvocationModelType(modelType: string): void {
+  methodRunType().modelType = modelType;
+}
+
+export function invocationModelType(): string | undefined {
+  return methodRunType().modelType;
+}
+
+export function clearInvocationModelType(): void {
+  methodRunType().modelType = undefined;
 }
 
 /**

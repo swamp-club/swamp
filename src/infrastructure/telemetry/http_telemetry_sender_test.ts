@@ -553,3 +553,43 @@ Deno.test("HttpTelemetrySender.sendBatch: a redirect is a failed send and the ke
     await target.shutdown();
   }
 });
+
+Deno.test("HttpTelemetrySender.sendBatch sends an entry's modelType in its properties", async () => {
+  let capturedBody: string | undefined;
+  const server = Deno.serve({ port: 0 }, async (req: Request) => {
+    capturedBody = await req.text();
+    return new Response(JSON.stringify({ accepted: 1 }), { status: 202 });
+  });
+
+  const sender = new HttpTelemetrySender(
+    `http://localhost:${server.addr.port}`,
+  );
+  const startedAt = new Date("2024-03-10T10:00:00Z");
+  const entry = TelemetryEntry.create({
+    id: "typed-uuid",
+    invocation: {
+      command: "model",
+      subcommand: "method",
+      args: ["run", "importer", "import"],
+      optionKeys: [],
+      globalOptions: [],
+    },
+    result: { status: "success", exitCode: 0 },
+    startedAt,
+    completedAt: new Date(startedAt.getTime() + 1000),
+    swampVersion: "1.0.0",
+    denoVersion: "2.1.0",
+    platform: "linux",
+    modelType: "@swamp/agent-sessions",
+  });
+
+  const result = await sender.sendBatch([entry], "repo-uuid-123");
+
+  assertEquals(result.ok, true);
+  assertEquals(
+    JSON.parse(capturedBody!).properties.modelType,
+    "@swamp/agent-sessions",
+  );
+
+  await server.shutdown();
+});

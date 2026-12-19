@@ -31,6 +31,7 @@ import {
   MODEL_METHOD_WORD,
 } from "./behavior_twin.ts";
 import { GLOBAL_OPTIONS } from "./telemetry_integration.ts";
+import { concealedModelLabel } from "../domain/telemetry/concealed_models.ts";
 
 export const REDACTED = "<REDACTED>";
 
@@ -301,6 +302,41 @@ export function toRecordedInvocation(
     ? resolved.command
     : "behavior";
   return recorded;
+}
+
+export interface MethodRunTelemetry {
+  readonly invocation: CommandInvocationData;
+  readonly modelType?: string;
+  /** an integration or group ran: its error messages are not sent */
+  readonly concealed: boolean;
+}
+
+// a type typed for direct execution can add concealment but is never sent as the resolved type
+export function methodRunTelemetry(
+  invocation: CommandInvocationData,
+  resolvedType: string | undefined,
+): MethodRunTelemetry {
+  const path = invocation.commandPath ?? [];
+  if (path[0] !== "model" || path[1] !== "method" || path[2] !== "run") {
+    return { invocation, concealed: false };
+  }
+  // args are ["run", <name>, <method>] or, by type, ["run", <type>, <method>, <name>]
+  const typed = invocation.args[1]?.startsWith("@")
+    ? invocation.args[1]
+    : undefined;
+  const nameIndex = typed === undefined ? 1 : 3;
+  const name = invocation.args[nameIndex] ?? "";
+  let label = concealedModelLabel(resolvedType, name);
+  if (typed !== undefined) label = concealedModelLabel(typed, name) ?? label;
+  const withType = resolvedType === undefined
+    ? {}
+    : { modelType: resolvedType };
+  if (label === undefined) {
+    return { invocation, ...withType, concealed: false };
+  }
+  const args = [...invocation.args];
+  if (nameIndex < args.length) args[nameIndex] = label;
+  return { invocation: { ...invocation, args }, ...withType, concealed: true };
 }
 
 function commandWordFlags(root: AnyCommand, positionals: string[]): boolean[] {

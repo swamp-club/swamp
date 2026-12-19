@@ -700,3 +700,35 @@ Deno.test("TelemetryEntry: serve fields round-trip, stay absent when unset, and 
   assertEquals("serveCollectives" in malformed, false);
   assertEquals("cancelledCount" in malformed, false);
 });
+
+Deno.test("TelemetryEntry: modelType round-trips and stays absent on older entries", () => {
+  const common = {
+    invocation: {
+      command: "model",
+      subcommand: "method",
+      args: ["run", "importer", "import"],
+      optionKeys: [],
+      globalOptions: [],
+    },
+    result: { status: "success" as const, exitCode: 0 },
+    startedAt: new Date("2026-02-05T10:00:00Z"),
+    completedAt: new Date("2026-02-05T10:00:01Z"),
+    swampVersion: "1.0.0",
+    denoVersion: "2.1.0",
+    platform: "linux",
+  };
+
+  const data = TelemetryEntry.create({
+    ...common,
+    modelType: "@swamp/agent-sessions",
+  }).toData();
+  assertEquals(data.modelType, "@swamp/agent-sessions");
+  assertEquals(
+    TelemetryEntry.fromData(data).modelType,
+    "@swamp/agent-sessions",
+  );
+
+  const older = TelemetryEntry.create(common).toData();
+  assertEquals("modelType" in older, false);
+  assertEquals(TelemetryEntry.fromData(older).modelType, undefined);
+});

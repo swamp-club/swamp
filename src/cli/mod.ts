@@ -181,6 +181,7 @@ import {
   buildInvocationContext,
   clearActiveTelemetryContext,
   clearActiveTelemetryService,
+  clearInvocationModelType,
   extractCommandInfo,
   isExternalDatastoreConfigured,
   isExternalVaultConfigured,
@@ -288,6 +289,10 @@ import {
   toRecordedInvocation,
 } from "./telemetry_invocation.ts";
 import { findEmptyOptionValue } from "./empty_option_value.ts";
+import {
+  recordCommandFailure,
+  recordCommandSuccess,
+} from "./telemetry_record.ts";
 import type { AnyCommand } from "./cli_schema.ts";
 import {
   flushDatastoreSync,
@@ -2301,7 +2306,8 @@ async function recordAndFlushError(
   error: Error,
   sensitiveValues: readonly string[],
 ): Promise<void> {
-  await telemetryCtx.service.recordError(
+  await recordCommandFailure(
+    telemetryCtx.service,
     invocation,
     startTime,
     error,
@@ -2315,6 +2321,7 @@ function endInvocation(): void {
   // runCli is the single setter and must be the single clearer.
   clearActiveTelemetryService();
   clearActiveTelemetryContext();
+  clearInvocationModelType();
   setStartupRepo(undefined);
   setApiKeyFileOverride(undefined);
   endAuthGateSession();
@@ -3024,7 +3031,8 @@ async function runInvocation(
       if (telemetryCtx) {
         await withSpan("swamp.cli.teardown.telemetry", {}, async () => {
           try {
-            await telemetryCtx.service.recordSuccess(
+            await recordCommandSuccess(
+              telemetryCtx.service,
               telemetryInvocation,
               startTime,
             );

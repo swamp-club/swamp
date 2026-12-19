@@ -180,6 +180,7 @@ export class TelemetryService {
   async recordSuccess(
     invocation: CommandInvocationData,
     startedAt: Date,
+    modelType?: string,
   ): Promise<void> {
     const entry = TelemetryEntry.create({
       id: this.invocationId,
@@ -196,6 +197,7 @@ export class TelemetryService {
       endpoint: this.endpoint,
       ...this.identity,
       ...this.serveFields,
+      ...(modelType !== undefined ? { modelType } : {}),
     });
 
     await this.repository.save(entry);
@@ -206,6 +208,7 @@ export class TelemetryService {
     startedAt: Date,
     error: Error,
     knownValues: readonly string[] = [],
+    modelType?: string,
   ): Promise<void> {
     const isUserError = error instanceof UserError;
     const result: InvocationResultData = {
@@ -227,6 +230,7 @@ export class TelemetryService {
       endpoint: this.endpoint,
       ...this.identity,
       ...this.serveFields,
+      ...(modelType !== undefined ? { modelType } : {}),
     });
 
     await this.repository.save(entry);
@@ -243,6 +247,7 @@ export class TelemetryService {
         errorType: string;
         cancelledCount?: number;
       },
+    modelType?: string,
   ): Promise<void> {
     const entry = TelemetryEntry.create({
       id: this.invocationId,
@@ -264,6 +269,7 @@ export class TelemetryService {
       ...(outcome.cancelledCount !== undefined
         ? { cancelledCount: outcome.cancelledCount }
         : {}),
+      ...(modelType !== undefined ? { modelType } : {}),
     });
 
     await this.repository.save(entry);
@@ -302,6 +308,10 @@ export class TelemetryService {
       endpoint: this.endpoint,
       ...this.identity,
       ...this.serveFields,
+      // top level as well, so one field reads direct runs and workflow steps
+      ...(workflowContext.modelType !== undefined
+        ? { modelType: workflowContext.modelType }
+        : {}),
     });
 
     await this.repository.save(entry);
