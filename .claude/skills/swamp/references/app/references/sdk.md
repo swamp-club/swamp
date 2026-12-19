@@ -35,7 +35,8 @@ paths; run `bunx tsc --noEmit` to type-check. Import platform types with
 | `connected`           | the dashboard's socket is up; requests sent while it is down wait for it (up to 30 s from platform 1.12), then fail          |
 | `request(type, p?)`   | one typed request; same names and types as `useRequest`                                                                      |
 | `client`              | the `SwampClient`, for streams                                                                                               |
-| `path`, `navigate(p)` | the app's sub-path and a way to change it (deep links)                                                                       |
+| `path`, `navigate(p)` | the app's sub-path, and a move that adds a history entry; `navigate(p, { replace: true })` overwrites it (platform 1.14)     |
+| `navigationGuard`     | `{ supported }`: whether the dashboard asks before a move loses changes reported with `useUnsavedChanges` (platform 1.14)    |
 | `pageUrl`             | the app's root page on the dashboard, absolute; null on a swamp older than platform 1.11                                     |
 | `theme`, `visible`    | light/dark plus tokens; whether the tab is showing                                                                           |
 
@@ -55,6 +56,24 @@ click with a modifier key, or a middle click, is left to the browser, which
 opens the dashboard on that view in a new tab. Without `pageUrl` (an older
 swamp) there is no `href` and a click still moves in place. A path outside the
 app, or with a query or fragment, gets no `href` and its click does nothing.
+
+From platform 1.14 every move adds a history entry, and browser Back and Forward
+send the app a new `path`. Render the view from `path`, never from state of the
+app's own, or Back moves the address bar but not the screen. Pass
+`{ replace: true }` for a redirect or a fixed-up address, so Back does not land
+on it and bounce forward again.
+
+## Unsaved changes
+
+```ts
+useUnsavedChanges(form.dirty); // platform "1.14"
+```
+
+While any mounted caller passes true, the dashboard asks Stay or Leave before
+Back, Forward and its own links, and the browser may ask before reload or tab
+close. Pass false once the changes are saved or discarded; unmounting clears it.
+The app's own `navigate` is never asked about, so save or discard before moving
+in code. The frame cannot show its own prompt: the sandbox has no modals.
 
 ## Hooks
 

@@ -39,6 +39,7 @@ import {
   type HostMessage,
   isAppMessage,
   isAppPath,
+  NAVIGATION_GUARD_FEATURE,
 } from "../../../app-sdk/bridge.ts";
 import { decideClipboardWrite } from "../../../app-sdk/clipboard.ts";
 import {
@@ -64,7 +65,10 @@ export interface BrokerHost {
   isHttpRead(type: string): boolean;
   request(type: string, payload?: Record<string, unknown>): Promise<unknown>;
   subscribeHealth(onSnapshot: (snapshot: unknown) => void): () => void;
-  navigate(path: string): void;
+  /** `replace` overwrites the current history entry instead of adding one. */
+  navigate(path: string, replace: boolean): void;
+  /** Hears whether the app holds unsaved changes; without it the host offers no guard. */
+  setUnsaved?(unsaved: boolean): void;
   /** Closes the app's socket; serve ends what was in flight on it. */
   close(): void;
   now?(): number;
@@ -98,10 +102,13 @@ export class AppBroker {
   #closed = false;
   #sequence = 0;
   #lastNavigation = 0;
+  #path: string;
+  #unsaved = false;
 
   constructor(port: BridgePort, options: BrokerOptions) {
     this.#port = port;
     this.#options = options;
+    this.#path = options.path;
     this.#grant = {
       capabilities: options.app.capabilities,
       run: options.app.run,
@@ -128,6 +135,9 @@ export class AppBroker {
         ...(options.clipboard === undefined
           ? []
           : [CLIPBOARD_WRITE_FEATURE] as const),
+        ...(options.host.setUnsaved === undefined
+          ? []
+          : [NAVIGATION_GUARD_FEATURE] as const),
       ] satisfies BridgeFeature[],
     });
   }
@@ -142,6 +152,7 @@ export class AppBroker {
   }
 
   setPath(path: string): void {
+    this.#path = path;
     this.#post({ kind: "path", path });
   }
 
@@ -163,6 +174,9 @@ export class AppBroker {
     if (this.#closed) return;
     this.#closed = true;
     this.#recorder?.close();
+    // a frame that is gone can never hold the guard
+    if (this.#unsaved) this.#options.host.setUnsaved?.(false);
+    this.#unsaved = false;
     this.#unsubscribeHealth?.();
     this.#unsubscribeHealth = null;
     this.#inFlight.clear();
@@ -217,8 +231,22 @@ export class AppBroker {
         return;
       case "navigate":
         if (isAppPath(message.path) && this.#mayNavigate()) {
-          this.#options.host.navigate(message.path);
+          this.#path = message.path;
+          this.#options.host.navigate(message.path, message.replace === true);
+        } else {
+          // the app moved its own view already; put it back where the address bar is
+          this.#post({ kind: "path", path: this.#path });
         }
+        return;
+      case "unsaved":
+        if (
+          this.#options.host.setUnsaved === undefined ||
+          message.unsaved === this.#unsaved
+        ) {
+          return;
+        }
+        this.#unsaved = message.unsaved;
+        this.#options.host.setUnsaved(message.unsaved);
         return;
       case "audio-record-start":
         if (this.#recorder === null) return;

@@ -31,6 +31,7 @@ import {
   CLIPBOARD_WRITE_FEATURE,
   isAppMessage,
   isAppPath,
+  NAVIGATION_GUARD_FEATURE,
 } from "./bridge.ts";
 import { decideClipboardWrite } from "./clipboard.ts";
 import {
@@ -242,6 +243,11 @@ function pair(): [BridgePort, BridgePort] {
   return [a, b];
 }
 
+export interface MockMove {
+  readonly path: string;
+  readonly replace: boolean;
+}
+
 /** Applies the broker's capability rules; one conformance suite holds both to them. */
 export function createMockHost(options: MockHostOptions = {}): {
   readonly port: BridgePort;
@@ -253,6 +259,12 @@ export function createMockHost(options: MockHostOptions = {}): {
   readonly copied: readonly string[];
   /** Each path the app moved to and the broker would accept, oldest first. */
   readonly navigations: readonly string[];
+  /** Each accepted move with whether it replaced the history entry, oldest first. */
+  readonly moves: readonly MockMove[];
+  /** Whether the app last reported unsaved changes. */
+  readonly unsaved: boolean;
+  /** Moves the app as the host does on Back or Forward. */
+  setPath(path: string): void;
 } {
   const [appPort, hostPort] = pair();
   const app: AppInfo = {
@@ -310,11 +322,24 @@ export function createMockHost(options: MockHostOptions = {}): {
   const finishing = new Set<string>();
   const copied: string[] = [];
   const navigations: string[] = [];
+  const moves: MockMove[] = [];
+  let currentPath = options.path ?? "/";
+  let unsaved = false;
   hostPort.onmessage = (event) => {
     const message = event.data;
     if (!isAppMessage(message)) return;
     if (message.kind === "navigate") {
-      if (isAppPath(message.path)) navigations.push(message.path);
+      if (!isAppPath(message.path)) {
+        post({ kind: "path", path: currentPath });
+        return;
+      }
+      currentPath = message.path;
+      navigations.push(message.path);
+      moves.push({ path: message.path, replace: message.replace === true });
+      return;
+    }
+    if (message.kind === "unsaved") {
+      unsaved = message.unsaved;
       return;
     }
     if (message.kind === "clipboard-write") {
@@ -528,6 +553,7 @@ export function createMockHost(options: MockHostOptions = {}): {
       ...(options.clipboard === undefined
         ? []
         : [CLIPBOARD_WRITE_FEATURE] as const),
+      NAVIGATION_GUARD_FEATURE,
     ] satisfies BridgeFeature[],
   });
 
@@ -539,5 +565,13 @@ export function createMockHost(options: MockHostOptions = {}): {
     setConnected,
     copied,
     navigations,
+    moves,
+    get unsaved() {
+      return unsaved;
+    },
+    setPath(path: string) {
+      currentPath = path;
+      post({ kind: "path", path });
+    },
   };
 }

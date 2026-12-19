@@ -271,8 +271,11 @@ UI kit is types only, so test logic modules, not rendered kit components.
 - Keep `swampApp()` in `vite.config.ts` and do not set `base`; the app is served
   under a per-launch path.
 - Use `navigate(path)` and `path` from `useSwamp()` for deep links; there is no
-  router to install. Put in-app links on `useAppLink(path)`, never a bare
-  `href`: the frame's own address opens a broken page in a new tab.
+  router to install. Render each view from `path` so browser Back works, and
+  pass `{ replace: true }` for redirects. Report an edited, unsaved form with
+  `useUnsavedChanges(dirty)` so the dashboard asks before it is lost. Put in-app
+  links on `useAppLink(path)`, never a bare `href`: the frame's own address
+  opens a broken page in a new tab.
 
 ## Enable and ship
 

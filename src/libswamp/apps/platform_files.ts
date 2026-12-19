@@ -53,6 +53,7 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
     "repo_files_client.ts",
     "run_state.ts",
     "theme.css",
+    "unsaved.ts",
     "vite.ts",
   ],
   client: [

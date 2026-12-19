@@ -557,6 +557,103 @@ Deno.test("AppBroker: navigation is checked and rate limited", async () => {
   assertEquals(went, ["/one", "/three"]);
 });
 
+Deno.test("AppBroker: a move adds a history entry unless the app asks to replace", async () => {
+  const went: [string, boolean][] = [];
+  let now = 10_000;
+  const { app } = setup({ capabilities: [], run: [] }, {
+    navigate: (path, replace) => went.push([path, replace]),
+    now: () => now,
+  });
+  app.postMessage({ kind: "navigate", path: "/one" });
+  await drain();
+  now += MIN_NAVIGATION_GAP_MS;
+  app.postMessage({ kind: "navigate", path: "/one/detail", replace: true });
+  await drain();
+  assertEquals(went, [["/one", false], ["/one/detail", true]]);
+});
+
+Deno.test("AppBroker: a refused move puts the app back on the host's path", async () => {
+  let now = 10_000;
+  const { app, broker, received } = setup({ capabilities: [], run: [] }, {
+    now: () => now,
+  });
+  await drain();
+  received.length = 0;
+  app.postMessage({ kind: "navigate", path: "/one" });
+  app.postMessage({ kind: "navigate", path: "/two" });
+  app.postMessage({ kind: "navigate", path: "/../vaults" });
+  await drain();
+  assertEquals(received, [
+    { kind: "path", path: "/one" },
+    { kind: "path", path: "/one" },
+  ]);
+  received.length = 0;
+  broker.setPath("/back");
+  now += MIN_NAVIGATION_GAP_MS * 2;
+  app.postMessage({ kind: "navigate", path: "/%zz" });
+  await drain();
+  assertEquals(received, [
+    { kind: "path", path: "/back" },
+    { kind: "path", path: "/back" },
+  ]);
+});
+
+Deno.test("AppBroker: offers the guard only when the host can hear unsaved changes", async () => {
+  const without = setup({ capabilities: [], run: [] });
+  const withGuard = setup({ capabilities: [], run: [] }, {
+    setUnsaved: () => {},
+  });
+  await drain();
+  const featuresOf = (received: HostMessage[]) => {
+    const init = received[0];
+    assert(init?.kind === "init");
+    return init.features ?? [];
+  };
+  assertEquals(
+    featuresOf(without.received).includes("navigation-guard"),
+    false,
+  );
+  assertEquals(
+    featuresOf(withGuard.received).includes("navigation-guard"),
+    true,
+  );
+});
+
+Deno.test("AppBroker: passes unsaved changes on only when they change", async () => {
+  const heard: boolean[] = [];
+  const { app } = setup({ capabilities: [], run: [] }, {
+    setUnsaved: (unsaved) => heard.push(unsaved),
+  });
+  for (const unsaved of [false, true, true, false, false, true]) {
+    app.postMessage({ kind: "unsaved", unsaved });
+  }
+  await drain();
+  assertEquals(heard, [true, false, true]);
+});
+
+Deno.test("AppBroker: closing clears the guard the app held", async () => {
+  const heard: boolean[] = [];
+  const { app, broker } = setup({ capabilities: [], run: [] }, {
+    setUnsaved: (unsaved) => heard.push(unsaved),
+  });
+  app.postMessage({ kind: "unsaved", unsaved: true });
+  await drain();
+  broker.close();
+  app.postMessage({ kind: "unsaved", unsaved: true });
+  await drain();
+  assertEquals(heard, [true, false]);
+});
+
+Deno.test("AppBroker: closing a clean app reports nothing", async () => {
+  const heard: boolean[] = [];
+  const { broker } = setup({ capabilities: [], run: [] }, {
+    setUnsaved: (unsaved) => heard.push(unsaved),
+  });
+  broker.close();
+  await drain();
+  assertEquals(heard, []);
+});
+
 Deno.test("AppBroker: a run is tagged and claims no locks", async () => {
   const { sent, post } = setup({ capabilities: [], run: ["@acme/nightly"] });
   await post({

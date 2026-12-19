@@ -86,10 +86,27 @@ export type AppMessage =
   | { readonly kind: "frame"; readonly frame: BridgeFrame }
   | { readonly kind: "health-subscribe" }
   | { readonly kind: "health-unsubscribe" }
-  | { readonly kind: "navigate"; readonly path: string }
+  | NavigateMessage
+  | UnsavedMessage
   | AudioRecordStart
   | { readonly kind: "audio-record-stop"; readonly id: string }
   | ClipboardWrite;
+
+/** A move inside the app; `replace` overwrites the current history entry instead of adding one. */
+export interface NavigateMessage {
+  readonly kind: "navigate";
+  readonly path: string;
+  readonly replace?: boolean;
+}
+
+/** Whether the app holds changes a move away would lose. */
+export interface UnsavedMessage {
+  readonly kind: "unsaved";
+  readonly unsaved: boolean;
+}
+
+/** The host asks before a move would leave an app's unsaved changes. */
+export const NAVIGATION_GUARD_FEATURE = "navigation-guard";
 
 /** The host records from the microphone for an app granted `microphone`. */
 export const AUDIO_RECORD_FEATURE = "audio-record";
@@ -99,7 +116,8 @@ export const CLIPBOARD_WRITE_FEATURE = "clipboard-write";
 
 export type BridgeFeature =
   | typeof AUDIO_RECORD_FEATURE
-  | typeof CLIPBOARD_WRITE_FEATURE;
+  | typeof CLIPBOARD_WRITE_FEATURE
+  | typeof NAVIGATION_GUARD_FEATURE;
 
 /** The most text one copy may carry, in UTF-16 code units. */
 export const CLIPBOARD_MAX_CHARS = 1024 * 1024;
@@ -201,7 +219,12 @@ export function isAppMessage(value: unknown): value is AppMessage {
   const kind = (value as { kind?: unknown }).kind;
   if (kind === "health-subscribe" || kind === "health-unsubscribe") return true;
   if (kind === "navigate") {
-    return typeof (value as { path?: unknown }).path === "string";
+    const { path, replace } = value as { path?: unknown; replace?: unknown };
+    return typeof path === "string" &&
+      (replace === undefined || typeof replace === "boolean");
+  }
+  if (kind === "unsaved") {
+    return typeof (value as { unsaved?: unknown }).unsaved === "boolean";
   }
   if (kind === "clipboard-write") {
     // length is the broker's call, so an oversized copy is answered, not dropped

@@ -93,3 +93,37 @@ Deno.test("isAppPath: only a path inside the app", () => {
     assertEquals(isAppPath(path), false, path);
   }
 });
+
+Deno.test("isAppMessage: accepts a move with or without replace", () => {
+  assertEquals(isAppMessage({ kind: "navigate", path: "/a" }), true);
+  assertEquals(
+    isAppMessage({ kind: "navigate", path: "/a", replace: true }),
+    true,
+  );
+  assertEquals(
+    isAppMessage({ kind: "navigate", path: "/a", replace: false }),
+    true,
+  );
+});
+
+Deno.test("isAppMessage: refuses a move whose replace is not a boolean", () => {
+  for (const replace of ["true", 1, null, {}]) {
+    assertEquals(
+      isAppMessage({ kind: "navigate", path: "/a", replace }),
+      false,
+      String(replace),
+    );
+  }
+});
+
+Deno.test("isAppMessage: an unsaved report carries a boolean", () => {
+  assertEquals(isAppMessage({ kind: "unsaved", unsaved: true }), true);
+  assertEquals(isAppMessage({ kind: "unsaved", unsaved: false }), true);
+  for (const unsaved of [undefined, "true", 1, null]) {
+    assertEquals(
+      isAppMessage({ kind: "unsaved", unsaved }),
+      false,
+      String(unsaved),
+    );
+  }
+});

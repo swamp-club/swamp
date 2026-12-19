@@ -59,7 +59,9 @@ import {
   type BridgePort,
   CLIPBOARD_WRITE_FEATURE,
   type ClipboardWriteResult,
+  NAVIGATION_GUARD_FEATURE,
 } from "./bridge.ts";
+import { UnsavedReports } from "./unsaved.ts";
 import {
   type ClipboardChannel,
   ClipboardWriteError,
@@ -96,8 +98,10 @@ interface SwampAppValue {
     type: K,
     ...payload: PayloadArg<K>
   ): Promise<AppRequestMap[K]["reply"]>;
-  /** Moves the dashboard's address to this path inside the app. */
-  navigate(path: string): void;
+  /** Moves the dashboard's address to this path inside the app, adding a history entry unless `replace` is set. */
+  navigate(path: string, options?: NavigateOptions): void;
+  /** Whether the host asks before a move would lose changes reported with `useUnsavedChanges`. */
+  readonly navigationGuard: { readonly supported: boolean };
   subscribeHealth(): () => void;
   /** Recording through the dashboard, for an app granted `microphone`. */
   readonly audio: AudioChannel;
@@ -121,7 +125,13 @@ function sendRequest<K extends AppRequestType>(
   );
 }
 
+export interface NavigateOptions {
+  /** Overwrite the current history entry, for a redirect or a fixed-up address, so Back does not return to it. */
+  readonly replace?: boolean;
+}
+
 const SwampAppContext = createContext<SwampAppValue | null>(null);
+const UnsavedContext = createContext<UnsavedReports | null>(null);
 
 /** Applies host tokens as `--swamp-*`, which `theme.css` maps for shadcn. */
 export function applyTheme(theme: AppTheme): void {
@@ -149,6 +159,7 @@ export function SwampAppProvider(
       pageUrl: string | null;
       recordsAudio: boolean;
       copiesText: boolean;
+      guardsNavigation: boolean;
     } | null
   >(null);
   const [error, setError] = useState<string | null>(null);
@@ -197,6 +208,7 @@ export function SwampAppProvider(
         pageUrl: session.pageUrl ?? null,
         recordsAudio: session.features.includes(AUDIO_RECORD_FEATURE),
         copiesText: session.features.includes(CLIPBOARD_WRITE_FEATURE),
+        guardsNavigation: session.features.includes(NAVIGATION_GUARD_FEATURE),
       });
     }).catch((reason: unknown) => {
       if (active) {
@@ -219,10 +231,25 @@ export function SwampAppProvider(
     },
     [client],
   );
-  const navigate = useCallback((next: string) => {
-    transport?.post({ kind: "navigate", path: next });
+  const navigate = useCallback((next: string, options?: NavigateOptions) => {
+    transport?.post(
+      options?.replace === true
+        ? { kind: "navigate", path: next, replace: true }
+        : { kind: "navigate", path: next },
+    );
     setPath(next);
   }, [transport]);
+  const unsaved = useMemo(
+    () =>
+      new UnsavedReports((value) =>
+        transport?.post({ kind: "unsaved", unsaved: value })
+      ),
+    [transport],
+  );
+  const guardsNavigation = state?.guardsNavigation ?? false;
+  const navigationGuard = useMemo(() => ({ supported: guardsNavigation }), [
+    guardsNavigation,
+  ]);
 
   const subscribeHealth = useCallback(() => {
     if (subscribers.current++ === 0) {
@@ -270,12 +297,15 @@ export function SwampAppProvider(
         health,
         request,
         navigate,
+        navigationGuard,
         subscribeHealth,
         audio,
         clipboard,
       }}
     >
-      {children}
+      <UnsavedContext.Provider value={unsaved}>
+        {children}
+      </UnsavedContext.Provider>
     </SwampAppContext.Provider>
   );
 }
@@ -286,6 +316,22 @@ export function useSwamp(): SwampAppValue {
     throw new Error("useSwamp must be used within SwampAppProvider");
   }
   return value;
+}
+
+/**
+ * Reports changes a move away would lose; the host asks before Back, its own links, reload or close while any
+ * mounted caller passes true. Pass false once they are saved or discarded; unmounting clears it too.
+ */
+export function useUnsavedChanges(unsaved: boolean): void {
+  const reports = useContext(UnsavedContext);
+  if (reports === null) {
+    throw new Error("useUnsavedChanges must be used within SwampAppProvider");
+  }
+  const holder = useMemo(() => Symbol("unsaved"), []);
+  useEffect(() => {
+    reports.report(holder, unsaved);
+  }, [reports, holder, unsaved]);
+  useEffect(() => () => reports.report(holder, false), [reports, holder]);
 }
 
 /** Spread on an `<a>`: a plain click moves in place, Cmd-click or middle-click opens the view in a new dashboard tab. */
