@@ -32,9 +32,7 @@ import { sampleFingerprint } from "../../domain/serve/federation_test_helpers.ts
 import { InstanceId } from "../../domain/serve/instance_id.ts";
 import { MemberCredential } from "../../domain/serve/member_credential.ts";
 import { createRepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { repoShareRecords } from "../../serve/federation/share_record_store.ts";
-import { FEDERATION_SHARE_GATE_VARIABLE } from "../../domain/serve/federation_share_gate.ts";
 
 import "../../domain/models/models.ts";
 
@@ -386,9 +384,6 @@ async function storeShares(dir: string): Promise<void> {
   });
 }
 
-const sharing = <T>(fn: () => Promise<T>) =>
-  withMockedEnv({ [FEDERATION_SHARE_GATE_VARIABLE]: "1" }, fn);
-
 Deno.test({
   name:
     "serve member share: local list and get read the hub's stored shares by instance id or prefix, share and version",
@@ -397,100 +392,128 @@ Deno.test({
   fn: async () => {
     await withRepo(HUB_YAML, async (dir) => {
       await storeShares(dir);
-      await sharing(async () => {
-        const listed = await runJson(["share", "list", "--repo-dir", dir]) as {
-          shares: Array<Record<string, unknown>>;
-        };
-        assertEquals(
-          listed.shares.map((s) => [s.instanceId, s.share, s.withdrawn]),
-          [
-            [SHARE_A, SHARE, false],
-            [SHARE_B, OTHER_SHARE, true],
-            [SHARE_B, SHARE, false],
-          ],
-        );
-        const none = await runJson([
-          "share",
-          "list",
-          "edge-2",
-          "--repo-dir",
-          dir,
-        ]) as { shares: unknown[] };
-        assertEquals(none.shares, []);
+      const listed = await runJson(["share", "list", "--repo-dir", dir]) as {
+        shares: Array<Record<string, unknown>>;
+      };
+      assertEquals(
+        listed.shares.map((s) => [s.instanceId, s.share, s.withdrawn]),
+        [
+          [SHARE_A, SHARE, false],
+          [SHARE_B, OTHER_SHARE, true],
+          [SHARE_B, SHARE, false],
+        ],
+      );
+      const none = await runJson([
+        "share",
+        "list",
+        "edge-2",
+        "--repo-dir",
+        dir,
+      ]) as { shares: unknown[] };
+      assertEquals(none.shares, []);
 
-        const latest = await runJson([
-          "share",
-          "get",
-          "edge-1",
-          "aaaa1",
-          "--repo-dir",
-          dir,
-        ]) as {
-          record: Record<string, unknown>;
-          version: number;
-          versions: number[];
-        };
-        assertEquals(latest.record.document, { n: 2 });
-        assertEquals([latest.version, latest.versions], [2, [1, 2]]);
-        const first = await runJson([
-          "share",
-          "get",
-          "edge-1",
-          SHARE_A,
-          "--version",
-          "1",
-          "--repo-dir",
-          dir,
-        ]) as { record: Record<string, unknown> };
-        assertEquals(first.record.document, { n: 1 });
-        const withdrawn = await runJson([
-          "share",
-          "get",
-          "edge-1",
-          "aaaa2",
-          "--share",
-          OTHER_SHARE,
-          "--repo-dir",
-          dir,
-        ]) as { record: Record<string, unknown> };
-        assertEquals(withdrawn.record.withdrawn, true);
-        assertEquals(withdrawn.record.document, { n: 4 });
+      const latest = await runJson([
+        "share",
+        "get",
+        "edge-1",
+        "aaaa1",
+        "--repo-dir",
+        dir,
+      ]) as {
+        record: Record<string, unknown>;
+        version: number;
+        versions: number[];
+      };
+      assertEquals(latest.record.document, { n: 2 });
+      assertEquals([latest.version, latest.versions], [2, [1, 2]]);
+      const first = await runJson([
+        "share",
+        "get",
+        "edge-1",
+        SHARE_A,
+        "--version",
+        "1",
+        "--repo-dir",
+        dir,
+      ]) as { record: Record<string, unknown> };
+      assertEquals(first.record.document, { n: 1 });
+      const withdrawn = await runJson([
+        "share",
+        "get",
+        "edge-1",
+        "aaaa2",
+        "--share",
+        OTHER_SHARE,
+        "--repo-dir",
+        dir,
+      ]) as { record: Record<string, unknown> };
+      assertEquals(withdrawn.record.withdrawn, true);
+      assertEquals(withdrawn.record.document, { n: 4 });
 
-        const codeOf = async (args: string[]) =>
-          (await assertRejects(
-            () => runJson(["share", "get", ...args, "--repo-dir", dir]),
-            UserError,
-          )).code;
-        assertEquals(await codeOf(["edge-1", "aaaa"]), "ambiguous_instance");
-        assertEquals(await codeOf(["edge-1", "aaaa2"]), "ambiguous_share");
-        assertEquals(await codeOf(["edge-1", "ffff"]), "not_found");
-        assertEquals(await codeOf(["nobody", "aaaa1"]), "not_found");
-        assertEquals(
-          await codeOf(["edge-1", SHARE_A, "--version", "9"]),
-          "not_found",
-        );
-        assertEquals(await codeOf(["bad name", "aaaa1"]), "invalid_name");
-      });
+      const codeOf = async (args: string[]) =>
+        (await assertRejects(
+          () => runJson(["share", "get", ...args, "--repo-dir", dir]),
+          UserError,
+        )).code;
+      assertEquals(await codeOf(["edge-1", "aaaa"]), "ambiguous_instance");
+      assertEquals(await codeOf(["edge-1", "aaaa2"]), "ambiguous_share");
+      assertEquals(await codeOf(["edge-1", "ffff"]), "not_found");
+      assertEquals(await codeOf(["nobody", "aaaa1"]), "not_found");
+      assertEquals(
+        await codeOf(["edge-1", SHARE_A, "--version", "9"]),
+        "not_found",
+      );
+      assertEquals(await codeOf(["bad name", "aaaa1"]), "invalid_name");
     });
   },
 });
 
-Deno.test("serve member share: local mode is refused while the experimental share gate is off", async () => {
-  await withRepo(HUB_YAML, async (dir) => {
-    await withMockedEnv(
-      { [FEDERATION_SHARE_GATE_VARIABLE]: undefined },
-      async () => {
-        for (
-          const args of [["share", "list"], ["share", "get", "edge-1", "aaaa1"]]
-        ) {
-          await assertRejects(
-            () => runJson([...args, "--repo-dir", dir]),
-            UserError,
-            FEDERATION_SHARE_GATE_VARIABLE,
-            args.join(" "),
-          );
-        }
-      },
-    );
-  });
+Deno.test({
+  name:
+    "serve member remove: local mode deletes the member's stored shares and leaves another member's",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    await withRepo(HUB_YAML, async (dir) => {
+      const memberIds: Record<string, string> = {};
+      for (const name of ["edge-1", "edge-2"]) {
+        await withLocalHubForMember(
+          { repoDir: dir, outputMode: "json" },
+          name,
+          async (hub) => {
+            const { plaintext } = await hub.createToken(name);
+            const joined = await hub.join(
+              plaintext,
+              crypto.randomUUID(),
+              sampleFingerprint(),
+            );
+            if (joined.kind !== "joined") throw new Error(joined.kind);
+            memberIds[name] = joined.memberId;
+          },
+        );
+      }
+      const records = repoShareRecords({
+        repoDir: dir,
+        repoContext: createRepositoryContext({ repoDir: dir }),
+      });
+      for (const name of ["edge-1", "edge-2"]) {
+        await records.run(name, {
+          method: "store",
+          inputs: {
+            memberId: memberIds[name],
+            instanceId: SHARE_A,
+            share: SHARE,
+            digest: "a".repeat(64),
+            receivedAt: "2026-12-18T12:00:00.000Z",
+            document: {},
+          },
+        });
+      }
+      await runJson(["remove", "edge-1", "--repo-dir", dir]);
+      const listed = await runJson(["share", "list", "--repo-dir", dir]) as {
+        shares: Array<Record<string, unknown>>;
+      };
+      assertEquals(listed.shares.map((s) => s.member), ["edge-2"]);
+    });
+  },
 });

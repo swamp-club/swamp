@@ -172,7 +172,7 @@ export interface FederationHubOptions {
   readonly hubName: string;
   readonly members: MemberRecords;
   readonly runMemberMethod: MemberMethodRunner;
-  /** absent unless SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1: no share is accepted */
+  /** absent on a hub that keeps no shares, as the local CLI's hubs for tokens and reads */
   readonly shares?: HubShareOptions;
   readonly now?: () => number;
 }
@@ -613,6 +613,10 @@ export class FederationHub {
     if (stored === null || !credential.verify(stored.hash)) {
       return { kind: "unauthorized" };
     }
+    // read before the tail: a declaration read walks the disk and must not hold up other federation writes
+    const accepted = shares === undefined
+      ? undefined
+      : await this.#acceptedFor(shares);
     return await this.#tail.run("member_check_in", async () => {
       const member = await this.#members.get(stored.memberName);
       if (
@@ -638,9 +642,30 @@ export class FederationHub {
       }
       const wantShares = shares === undefined
         ? []
-        : await this.#reconcileShares(result.member, instanceId, shares);
+        : await this.#reconcileShares(
+          result.member,
+          instanceId,
+          shares,
+          accepted ?? new Map(),
+        );
       return { kind: "checked-in", changed: result.changed, wantShares };
     });
+  }
+
+  // an empty map wants nothing, so only a share actually sent costs a declaration read
+  async #acceptedFor(
+    sent: ReadonlyMap<string, ShareDigest>,
+  ): Promise<ReadonlyMap<string, number>> {
+    const shares = this.#shares;
+    if (shares === undefined || sent.size === 0) return new Map();
+    try {
+      return await shares.accepted();
+    } catch (error) {
+      logger.warn("Share declarations not read; no share is wanted: {error}", {
+        error: errorText(error),
+      });
+      return new Map();
+    }
   }
 
   // a share failure never fails the check-in: the member asks again on its next one
@@ -648,11 +673,11 @@ export class FederationHub {
     member: ServeMember,
     instanceId: InstanceId,
     sent: ReadonlyMap<string, ShareDigest>,
+    accepted: ReadonlyMap<string, number>,
   ): Promise<string[]> {
     const shares = this.#shares;
     if (shares === undefined) return [];
     try {
-      const accepted = await shares.accepted();
       const stored = (await shares.records.list(member.name)).filter((s) =>
         s.memberId === member.memberId && s.instanceId === instanceId.value
       );

@@ -260,13 +260,14 @@ export function handleFederationTokenRevoke(
   );
 }
 
+// serve's own hub always keeps shares; this guards a hub built without them
 function sharesKept(socket: WebSocket, requestId: string, hub: Hub): boolean {
   if (hub.sharesEnabled) return true;
   sendError(
     socket,
     requestId,
     "unsupported_operation",
-    "This hub keeps no shares; federation shares are experimental and need SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1",
+    "This hub keeps no shares",
   );
   return false;
 }

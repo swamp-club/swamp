@@ -78,7 +78,7 @@ export interface MemberCheckInServiceOptions {
   readonly client:
     & Pick<HubClient, "join" | "checkIn" | "dispose">
     & Partial<Pick<HubClient, "uploadShare">>;
-  /** absent unless SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1: no shares key is sent */
+  /** absent when serve.yaml names no share: no shares key is sent */
   readonly shares?: MemberShares;
   /** this serve's fingerprint, runtime fields included */
   readonly fingerprint: () => Promise<Fingerprint>;

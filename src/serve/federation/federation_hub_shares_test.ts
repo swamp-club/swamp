@@ -19,6 +19,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { sampleFingerprint } from "../../domain/serve/federation_test_helpers.ts";
 import { InstanceId } from "../../domain/serve/instance_id.ts";
@@ -29,6 +30,7 @@ import { FederationHub } from "./federation_hub.ts";
 import {
   createTestHub,
   createTestShareHub,
+  InMemoryShares,
   TEST_SHARE,
   type TestHub,
 } from "./federation_hub_test_helpers.ts";
@@ -336,4 +338,86 @@ Deno.test("FederationHub.sweep: a credential list that throws is logged once and
       1,
     );
   });
+});
+
+function countingShareHub(
+  accepted: () => Promise<ReadonlyMap<string, number>>,
+) {
+  const shares = new InMemoryShares();
+  const counts = { accepted: 0, lists: 0 };
+  const list = shares.list.bind(shares);
+  shares.list = (memberName?: string) => {
+    counts.lists++;
+    return list(memberName);
+  };
+  const t = createTestHub({
+    shares: {
+      records: shares,
+      accepted: () => {
+        counts.accepted++;
+        return accepted();
+      },
+    },
+  });
+  return { ...t, shares, counts };
+}
+
+const ACCEPTED = () => Promise.resolve(new Map([[TEST_SHARE, 1024]]));
+
+Deno.test("FederationHub.checkIn: no shares key reads no declarations and lists no shares; an empty map reads no declarations yet still withdraws", async () => {
+  const t = countingShareHub(ACCEPTED);
+  const m = await member(t);
+  await m.checkIn({ [TEST_SHARE]: A });
+  await m.store(A);
+  t.counts.accepted = 0;
+  t.counts.lists = 0;
+  assertEquals(await m.checkIn(), []);
+  assertEquals(t.counts, { accepted: 0, lists: 0 });
+  assertEquals(await m.checkIn({}), []);
+  assertEquals(t.counts.accepted, 0);
+  assertEquals(
+    t.shares.versions("edge-1", TEST_SHARE, m.instanceId.value).at(-1)
+      ?.withdrawn,
+    true,
+  );
+});
+
+Deno.test("FederationHub.checkIn: accepted declarations are read outside the federation tail, so other writes go on while the read waits", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => release = resolve);
+  let blocking = false;
+  const t = countingShareHub(async () => {
+    if (blocking) await gate;
+    return await ACCEPTED();
+  });
+  const m = await member(t);
+  blocking = true;
+  const checkIn = m.checkIn({ [TEST_SHARE]: A });
+  try {
+    await waitFor(() => t.counts.accepted > 0, "the accepted read");
+    let created = false;
+    const token = t.hub.createToken("edge-2").then(() => created = true);
+    await waitFor(() => created, "a token created meanwhile");
+    await token;
+  } finally {
+    release();
+  }
+  assertEquals(await checkIn, [TEST_SHARE]);
+});
+
+Deno.test("FederationHub.checkIn: a declaration read that throws still checks in, wants nothing and withdraws what the map leaves out", async () => {
+  let failing = false;
+  const t = countingShareHub(() =>
+    failing ? Promise.reject(new Error("lockfile mid-pull")) : ACCEPTED()
+  );
+  const m = await member(t);
+  await m.checkIn({ [TEST_SHARE]: A });
+  await m.store(A);
+  failing = true;
+  assertEquals(await m.checkIn({ [OTHER]: A }), []);
+  assertEquals(
+    t.shares.versions("edge-1", TEST_SHARE, m.instanceId.value).at(-1)
+      ?.withdrawn,
+    true,
+  );
 });
