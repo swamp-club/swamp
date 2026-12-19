@@ -203,9 +203,12 @@ views. `navigate(path, { replace: true })` overwrites the entry instead, for a
 redirect or a fixed-up address that Back should not return to. On Back or
 Forward the dashboard sends the app a `path` message; `useSwamp().path` follows
 it, so an app that renders from `path` needs nothing more, and one that keeps its
-view in its own state drifts from the address bar. The broker answers a move it
-refuses (an invalid path, or one inside the rate limit) with the host's current
-path, so the app's view snaps back instead of drifting. Moves replaced the
+view in its own state drifts from the address bar. The broker answers a path
+outside the app with the host's current path, so the app's view snaps back. A
+move inside the 250 ms rate limit waits for the gap to end and is then made, as
+the latest held move, pushing if any move it stands for pushed; a redirect right
+after a push therefore lands as a replace instead of bouncing, and a Back or
+Forward in between drops it. Moves replaced the
 history entry before platform 1.14; every app on major 1 now pushes.
 
 ### Unsaved changes
@@ -266,8 +269,9 @@ the host opens the dialog.
 - Copies text for an app granted `clipboard:write` (see [Clipboard](#clipboard)).
 - Sends a file request on as only the checked path, or the app's own patterns
   (see [Repository files](#repository-files)).
-- Passes `replace` on a move, and answers a refused move with the host's path
-  (see [History](#history)).
+- Passes `replace` on a move, holds one inside the rate limit until the gap
+  ends, and answers a path outside the app with the host's path (see
+  [History](#history)).
 - Passes unsaved changes on when they change, and clears them on close (see
   [Unsaved changes](#unsaved-changes)).
 - Closing closes the socket, which ends what was in flight.
@@ -636,7 +640,8 @@ behaviour change for every app on major 1, and adds `navigate`'s `replace`
 option, `NavigateOptions`, `useUnsavedChanges()`, `useSwamp().navigationGuard`
 and the `navigation-guard` feature (see [Unsaved changes](#unsaved-changes)).
 `createMockHost` records `moves` with their mode and the app's `unsaved` state,
-answers a refused move with its path, and takes `setPath()` to play Back.
+answers a path outside the app with its path, and takes `setPath()` to play
+Back; it applies no rate limit.
 
 ## The app platform
 

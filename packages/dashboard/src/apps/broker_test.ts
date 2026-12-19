@@ -37,7 +37,7 @@ import {
 } from "./audio_media_test_helpers.ts";
 import type { HostClipboard } from "./host_clipboard.ts";
 import { AppConnection } from "./app_connection.ts";
-import type { SocketHandlers } from "../client/connection.ts";
+import type { SocketHandlers, Timers } from "../client/connection.ts";
 
 interface Sent {
   frame: BridgeFrame;
@@ -72,6 +72,7 @@ function setup(
     files?: string[];
   },
   overrides: Partial<BrokerHost> = {},
+  extra: { navigationTimers?: Timers } = {},
 ) {
   const { app, host } = fakePair();
   const sent: Sent[] = [];
@@ -88,6 +89,7 @@ function setup(
     theme: { mode: "light", tokens: {} },
     connected: true,
     path: "/",
+    ...extra,
     host: {
       sendFrame: (frame, onFrame) => sent.push({ frame, onFrame }),
       isHttpRead: () => false,
@@ -572,30 +574,92 @@ Deno.test("AppBroker: a move adds a history entry unless the app asks to replace
   assertEquals(went, [["/one", false], ["/one/detail", true]]);
 });
 
-Deno.test("AppBroker: a refused move puts the app back on the host's path", async () => {
-  let now = 10_000;
-  const { app, broker, received } = setup({ capabilities: [], run: [] }, {
-    now: () => now,
-  });
+Deno.test("AppBroker: a path outside the app puts the app back on the host's path", async () => {
+  const { app, broker, received } = setup({ capabilities: [], run: [] });
   await drain();
   received.length = 0;
-  app.postMessage({ kind: "navigate", path: "/one" });
-  app.postMessage({ kind: "navigate", path: "/two" });
   app.postMessage({ kind: "navigate", path: "/../vaults" });
   await drain();
-  assertEquals(received, [
-    { kind: "path", path: "/one" },
-    { kind: "path", path: "/one" },
-  ]);
-  received.length = 0;
   broker.setPath("/back");
-  now += MIN_NAVIGATION_GAP_MS * 2;
   app.postMessage({ kind: "navigate", path: "/%zz" });
   await drain();
   assertEquals(received, [
+    { kind: "path", path: "/" },
     { kind: "path", path: "/back" },
     { kind: "path", path: "/back" },
   ]);
+});
+
+Deno.test("AppBroker: a redirect right after a push waits out the gap, then replaces", async () => {
+  const went: [string, boolean][] = [];
+  const timers = fakeTimers();
+  const { app, received } = setup({ capabilities: [], run: [] }, {
+    navigate: (path, replace) => went.push([path, replace]),
+    now: () => 10_000,
+  }, { navigationTimers: timers });
+  await drain();
+  received.length = 0;
+  app.postMessage({ kind: "navigate", path: "/runs/42" });
+  app.postMessage({ kind: "navigate", path: "/runs/42/steps", replace: true });
+  await drain();
+  assertEquals(went, [["/runs/42", false]]);
+  assertEquals(received, []);
+  timers.fire();
+  assertEquals(went, [["/runs/42", false], ["/runs/42/steps", true]]);
+});
+
+Deno.test("AppBroker: the host echoing the app's own move keeps a held redirect", async () => {
+  const went: [string, boolean][] = [];
+  const timers = fakeTimers();
+  const { app, broker, received } = setup({ capabilities: [], run: [] }, {
+    navigate: (path, replace) => went.push([path, replace]),
+    now: () => 10_000,
+  }, { navigationTimers: timers });
+  await drain();
+  received.length = 0;
+  app.postMessage({ kind: "navigate", path: "/old" });
+  app.postMessage({ kind: "navigate", path: "/", replace: true });
+  await drain();
+  broker.setPath("/old");
+  await drain();
+  assertEquals(received, []);
+  timers.fire();
+  assertEquals(went, [["/old", false], ["/", true]]);
+});
+
+Deno.test("AppBroker: moves inside the gap become one, a push if any pushed", async () => {
+  const went: [string, boolean][] = [];
+  const timers = fakeTimers();
+  const { app } = setup({ capabilities: [], run: [] }, {
+    navigate: (path, replace) => went.push([path, replace]),
+    now: () => 10_000,
+  }, { navigationTimers: timers });
+  app.postMessage({ kind: "navigate", path: "/a" });
+  app.postMessage({ kind: "navigate", path: "/b" });
+  app.postMessage({ kind: "navigate", path: "/c", replace: true });
+  await drain();
+  assertEquals(timers.pending, 1);
+  timers.fire();
+  assertEquals(went, [["/a", false], ["/c", false]]);
+});
+
+Deno.test("AppBroker: a held move is dropped when the person moves or the app closes", async () => {
+  const went: string[] = [];
+  const timers = fakeTimers();
+  const { app, broker } = setup({ capabilities: [], run: [] }, {
+    navigate: (path) => went.push(path),
+    now: () => 10_000,
+  }, { navigationTimers: timers });
+  app.postMessage({ kind: "navigate", path: "/a" });
+  app.postMessage({ kind: "navigate", path: "/b" });
+  await drain();
+  broker.setPath("/earlier");
+  assertEquals(timers.pending, 0);
+  app.postMessage({ kind: "navigate", path: "/c" });
+  await drain();
+  broker.close();
+  timers.fire();
+  assertEquals(went, ["/a"]);
 });
 
 Deno.test("AppBroker: offers the guard only when the host can hear unsaved changes", async () => {

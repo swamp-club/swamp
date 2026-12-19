@@ -153,6 +153,7 @@ export function AppFrame(
           path: now.path,
           pageUrl: appPageUrl(launch.name, location.origin),
           audio: { media: browserAudioMedia, timers: browserTimers },
+          navigationTimers: browserTimers,
           clipboard: frameClipboard({
             frame: () => frameRef.current,
             activeElement: () => document.activeElement,
