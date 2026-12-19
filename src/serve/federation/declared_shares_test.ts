@@ -493,3 +493,202 @@ Deno.test("installedShareDeclarations: a warning is logged once across refreshes
     assert(records.every((r) => r.level === "warning"));
   });
 });
+
+async function standardSource(dir: string): Promise<void> {
+  await Deno.mkdir(join(dir, "extensions", "models", "a"), { recursive: true });
+  await Deno.writeTextFile(
+    join(dir, "extensions", "models", "a", "m.ts"),
+    "export const model = {};\n",
+  );
+}
+
+async function withSources(
+  fn: (
+    repoDir: string,
+    lockfilePath: string,
+    root: string,
+    mount: (sources: unknown[]) => Promise<void>,
+  ) => Promise<void>,
+): Promise<void> {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    const root = await Deno.makeTempDir({ prefix: "swamp-share-sources-" });
+    try {
+      await fn(repoDir, lockfilePath, root, async (sources) => {
+        await Deno.writeTextFile(
+          swampSourcesPath(repoDir),
+          stringifyYaml({ sources }),
+        );
+      });
+    } finally {
+      await removeDir(root);
+    }
+  });
+}
+
+Deno.test("readShareDeclarations: a standard-layout source declares from its root manifest", async () => {
+  await withSources(async (repoDir, lockfilePath, root, mount) => {
+    const source = join(root, "standard");
+    await standardSource(source);
+    await writeManifest(source, "@acme/rooted", [share("r", "@acme/rooted")]);
+    await mount([{ path: source }]);
+    const read = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [],
+    });
+    assertEquals([...read.declared.keys()], ["@acme/rooted/r"]);
+    assertEquals(read.warnings, []);
+  });
+});
+
+Deno.test("readShareDeclarations: the repo's own root manifest declares, as in an extension checkout", async () => {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    await writeManifest(repoDir, "@acme/checkout", [
+      share("c", "@acme/checkout"),
+    ]);
+    const read = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [join(repoDir, "extensions", "models")],
+    });
+    assertEquals([...read.declared.keys()], ["@acme/checkout/c"]);
+  });
+});
+
+Deno.test("readShareDeclarations: a root manifest.yml declares, and manifest.yaml wins when both exist", async () => {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    await Deno.writeTextFile(
+      join(repoDir, "manifest.yml"),
+      stringifyYaml({
+        manifestVersion: 1,
+        name: "@acme/yml",
+        version: "2026.12.18.1",
+        models: ["m.ts"],
+        shares: [share("s", "@acme/yml")],
+      }),
+    );
+    const yml = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [],
+    });
+    assertEquals([...yml.declared.keys()], ["@acme/yml/s"]);
+    await writeManifest(repoDir, "@acme/yaml", [share("s", "@acme/yaml")]);
+    const both = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [],
+    });
+    assertEquals([...both.declared.keys()], ["@acme/yaml/s"]);
+  });
+});
+
+Deno.test("readShareDeclarations: a manifest beside a kind the source is not mounted for is not read", async () => {
+  await withSources(async (repoDir, lockfilePath, root, mount) => {
+    const source = join(root, "standard");
+    await standardSource(source);
+    await writeManifest(
+      join(source, "extensions", "vaults"),
+      "@acme/vaulted",
+      [share("v", "@acme/vaulted")],
+    );
+    await mount([{ path: source, only: ["models"] }]);
+    const read = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [],
+    });
+    assertEquals(read.declared.size, 0);
+  });
+});
+
+Deno.test("readShareDeclarations: the source listed first wins even when its path sorts after the other's", async () => {
+  await withSources(async (repoDir, lockfilePath, root, mount) => {
+    const later = join(root, "zz-first");
+    const earlier = join(root, "aa-second");
+    await writeManifest(later, "@swamp/instance-sbom", [
+      share("lite", "@swamp/instance-sbom", 111),
+    ]);
+    await writeManifest(earlier, "@swamp/instance-sbom", [
+      share("lite", "@swamp/instance-sbom", 222),
+    ]);
+    await mount([{ path: later }, { path: earlier }]);
+    const read = await readShareDeclarations({
+      repoDir,
+      lockfilePath,
+      localDirs: [],
+    });
+    assertEquals(
+      read.declared.get("@swamp/instance-sbom/lite")!.maxBytes,
+      111,
+    );
+  });
+});
+
+Deno.test("readShareDeclarations: within one dir the first path in sorted order wins, whatever order the filesystem lists", async () => {
+  await withInstalled({}, async (repoDir, lockfilePath) => {
+    const modelsDir = join(repoDir, "extensions", "models");
+    const names = ["zeta", "beta", "yak", "mid", "omega", "c", "b", "alpha"];
+    for (const [i, name] of names.entries()) {
+      await writeManifest(join(modelsDir, name), "@acme/thing", [
+        share("dup", LOCAL_TYPE, 1000 + i),
+      ]);
+    }
+    for (let i = 0; i < 3; i++) {
+      const read = await readShareDeclarations({
+        repoDir,
+        lockfilePath,
+        localDirs: [modelsDir],
+      });
+      assertEquals(
+        read.declared.get("@acme/thing/dup")!.maxBytes,
+        1000 + names.indexOf("alpha"),
+      );
+      assertEquals(
+        read.warnings.map((w) => w.properties.shadowed),
+        [...names].sort().slice(1).map((name) =>
+          `the repo's extension at ${join(modelsDir, name, "manifest.yaml")}`
+        ),
+      );
+    }
+  });
+});
+
+Deno.test("installedShareDeclarations: the same warnings in another order are not logged again", async () => {
+  const first = { message: "first {n}", properties: { n: "1" } };
+  const second = { message: "second {n}", properties: { n: "2" } };
+  const orders = [[first, second], [second, first], [first, second]];
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["serve", "federation"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    const clock = { now: 0 };
+    const declared = installedShareDeclarations({
+      repoDir: "unused",
+      lockfilePath: "unused",
+      localDirs: [],
+      ttlMs: 10,
+      now: () => clock.now,
+      read: () =>
+        Promise.resolve({ declared: new Map(), warnings: orders.shift()! }),
+    });
+    for (let i = 0; i < 3; i++) {
+      clock.now += 10;
+      await declared();
+    }
+  } finally {
+    await reset();
+    await initializeLogging({});
+  }
+  assertEquals(records.length, 2);
+});
