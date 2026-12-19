@@ -75,6 +75,11 @@ close. Pass false once the changes are saved or discarded; unmounting clears it.
 The app's own `navigate` is never asked about, so save or discard before moving
 in code. The frame cannot show its own prompt: the sandbox has no modals.
 
+The reload and tab-close prompt is best effort. Browsers show it only after a
+click or key press in the page (one inside the app counts), write its text
+themselves, and may skip it. Never rely on it to keep data; save drafts the
+person cannot afford to lose.
+
 ## Hooks
 
 ```ts
