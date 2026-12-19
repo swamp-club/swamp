@@ -212,3 +212,34 @@
     padding: 12px 16px;
   }
 }
+
+.app-leave-dialog {
+  margin: auto;
+  width: min(420px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.35);
+}
+
+.app-leave-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 40%, rgb(0 0 0 / 0.55));
+}
+
+.app-leave-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.app-leave-dialog p {
+  margin: 0 0 16px;
+}
+
+.app-leave-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

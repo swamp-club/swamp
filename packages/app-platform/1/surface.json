@@ -1,5 +1,5 @@
 {
-  "minor": 13,
+  "minor": 14,
   "exports": {
     "sdk": [
       "APP_DEVICE_CAPABILITIES",
@@ -174,6 +174,8 @@
       "ModelUsageSummaryReply",
       "ModelUsageSummaryResponse",
       "ModelValidatePayload",
+      "NAVIGATION_GUARD_FEATURE",
+      "NavigateMessage",
       "NestedSignalWaitData",
       "ProjectedData",
       "RUN_REQUEST",
@@ -236,6 +238,7 @@
       "SwampTransport",
       "TriggerCatchUp",
       "TriggerConditionData",
+      "UnsavedMessage",
       "VaultAnnotatePayload",
       "VaultDeletePayload",
       "VaultDescribePayload",
@@ -322,6 +325,7 @@
       "toRepoFile"
     ],
     "sdk-react": [
+      "NavigateOptions",
       "SwampAppProvider",
       "UseAudioRecorder",
       "UseCopyText",
@@ -346,6 +350,7 @@
       "useRequest",
       "useSwamp",
       "useTheme",
+      "useUnsavedChanges",
       "useWorkflowRun"
     ],
     "ui": [

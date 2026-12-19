@@ -194,8 +194,45 @@ blockers would stop it, and hover and Copy link would still show the wrong
 address. A link refuses a path with a query or fragment, which the dashboard
 drops on reload. A plain click on such an `href` that no handler prevents loads
 the dashboard inside the frame, opaque-origin and refused by serve, and the
-frame guard disconnects it as a page the app left. Moves still replace the
-history entry, so back and forward do not step between an app's views.
+frame guard disconnects it as a page the app left.
+
+### History
+
+A move adds a history entry, so browser Back and Forward step between an app's
+views. `navigate(path, { replace: true })` overwrites the entry instead, for a
+redirect or a fixed-up address that Back should not return to. On Back or
+Forward the dashboard sends the app a `path` message; `useSwamp().path` follows
+it, so an app that renders from `path` needs nothing more, and one that keeps its
+view in its own state drifts from the address bar. The broker answers a path
+outside the app with the host's current path, so the app's view snaps back. A
+move inside the 250 ms rate limit waits for the gap to end and is then made, as
+the latest held move, pushing if any move it stands for pushed; a redirect right
+after a push therefore lands as a replace instead of bouncing, and a Back or
+Forward in between drops it. Moves replaced the
+history entry before platform 1.14; every app on major 1 now pushes.
+
+### Unsaved changes
+
+`useUnsavedChanges(unsaved)` reports changes a move would lose. The sandbox has
+no `allow-modals`, so a frame's own `beforeunload` is never shown; the dashboard
+asks instead, as `navigation-guard` in `init` says it will. While any mounted
+caller passes true, the apps area:
+
+- holds a top-level `beforeunload`, for reload, tab close and the Dashboard link.
+  Browsers ask only after a click or key press in the page (one inside the app's
+  frame counts, since activation reaches its ancestors) and write the prompt
+  themselves; this is best effort, never a promise.
+- asks Stay or Leave in its own dialog before Back, Forward or its own links. A
+  popstate cannot be cancelled, so `LeaveGuard`
+  (`packages/dashboard/src/apps/leave_guard.ts`) stamps each entry it writes
+  with its position, steps back to the entry it left, and replays the move on
+  Leave. An entry it did not write is followed without asking.
+- never asks about the app's own `navigate`, which the app chose.
+
+The broker passes the state on only when it changes and clears it when it closes,
+so a frame that left, was replaced or was unmounted cannot hold the guard. An app
+can keep asking for the whole session; Leave always goes in one click, and only
+the host opens the dialog.
 
 `AppBroker` (`packages/dashboard/src/apps/broker.ts`):
 
@@ -232,6 +269,11 @@ history entry, so back and forward do not step between an app's views.
 - Copies text for an app granted `clipboard:write` (see [Clipboard](#clipboard)).
 - Sends a file request on as only the checked path, or the app's own patterns
   (see [Repository files](#repository-files)).
+- Passes `replace` on a move, holds one inside the rate limit until the gap
+  ends, and answers a path outside the app with the host's path (see
+  [History](#history)).
+- Passes unsaved changes on when they change, and clears them on close (see
+  [Unsaved changes](#unsaved-changes)).
 - Closing closes the socket, which ends what was in flight.
 
 ## Capabilities
@@ -592,6 +634,14 @@ refusing them, and `createMockHost` takes `connected: false` and returns
 
 Platform 1.13 adds `model.lifecycle.history`, a behavior's lifecycle
 transitions newest first, under `data:read` as `data.versions` is.
+
+Platform 1.14 makes a move push a history entry (see [History](#history)), a
+behaviour change for every app on major 1, and adds `navigate`'s `replace`
+option, `NavigateOptions`, `useUnsavedChanges()`, `useSwamp().navigationGuard`
+and the `navigation-guard` feature (see [Unsaved changes](#unsaved-changes)).
+`createMockHost` records `moves` with their mode and the app's `unsaved` state,
+answers a path outside the app with its path, and takes `setPath()` to play
+Back; it applies no rate limit.
 
 ## The app platform
 

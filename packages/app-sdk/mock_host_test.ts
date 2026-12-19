@@ -93,6 +93,54 @@ Deno.test("createMockHost: sends the page URL and path, and records accepted mov
   assertEquals(host.navigations, ["/runs/2"]);
 });
 
+Deno.test("createMockHost: records whether each move replaced the entry", async () => {
+  const host = createMockHost();
+  const { session, transport } = await connectApp({}, host.port);
+  assertEquals(session.features.includes("navigation-guard"), true);
+  transport.post({ kind: "navigate", path: "/a" });
+  transport.post({ kind: "navigate", path: "/a/b", replace: true });
+  await settle();
+  assertEquals(host.moves, [
+    { path: "/a", replace: false },
+    { path: "/a/b", replace: true },
+  ]);
+  assertEquals(host.navigations, ["/a", "/a/b"]);
+});
+
+Deno.test("createMockHost: a refused move snaps the app back to the host's path", async () => {
+  const paths: string[] = [];
+  const host = createMockHost({ path: "/start" });
+  const { transport } = await connectApp(
+    { onPath: (path) => paths.push(path) },
+    host.port,
+  );
+  transport.post({ kind: "navigate", path: "/ok" });
+  transport.post({ kind: "navigate", path: "/../vaults" });
+  await settle();
+  assertEquals(paths, ["/ok"]);
+});
+
+Deno.test("createMockHost: setPath plays Back into the app", async () => {
+  const paths: string[] = [];
+  const host = createMockHost();
+  await connectApp({ onPath: (path) => paths.push(path) }, host.port);
+  host.setPath("/earlier");
+  await settle();
+  assertEquals(paths, ["/earlier"]);
+});
+
+Deno.test("createMockHost: keeps the app's last unsaved report", async () => {
+  const host = createMockHost();
+  const { transport } = await connectApp({}, host.port);
+  assertEquals(host.unsaved, false);
+  transport.post({ kind: "unsaved", unsaved: true });
+  await settle();
+  assertEquals(host.unsaved, true);
+  transport.post({ kind: "unsaved", unsaved: false });
+  await settle();
+  assertEquals(host.unsaved, false);
+});
+
 Deno.test("createMockHost: without a page URL the session has none", async () => {
   const { session } = await connectApp({}, createMockHost().port);
   assertEquals(session.pageUrl, undefined);
@@ -331,7 +379,7 @@ Deno.test("createMockHost: files lists only matches of the app's patterns", asyn
 Deno.test("createMockHost: without clipboard it plays a dashboard that cannot copy", async () => {
   const host = createMockHost({ app: { capabilities: ["clipboard:write"] } });
   const { session } = await connectApp({}, host.port);
-  assertEquals(session.features, []);
+  assertEquals(session.features.includes("clipboard-write"), false);
 });
 
 Deno.test("createMockHost: an app asks model.get for the lifecycle graph and reads it", async () => {

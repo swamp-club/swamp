@@ -19,7 +19,12 @@
 
 import { assert } from "@std/assert";
 import type { AnchorHTMLAttributes } from "react";
-import { useAppLink, useRequest, useSwamp } from "./react.tsx";
+import {
+  useAppLink,
+  useRequest,
+  useSwamp,
+  useUnsavedChanges,
+} from "./react.tsx";
 
 // never rendered: these lines are checked by the compiler, not run
 function typedRequests(): Promise<void> {
@@ -68,4 +73,19 @@ function typedLinks() {
 
 Deno.test("useAppLink: its props fit an anchor", () => {
   assert(typeof typedLinks === "function");
+});
+
+// never rendered: a move adds an entry by default and replaces on request
+function typedMoves() {
+  const { navigate, navigationGuard } = useSwamp();
+  navigate("/runs/42");
+  navigate("/runs/42/overview", { replace: true });
+  // @ts-expect-error replace is a boolean
+  navigate("/runs/42", { replace: "yes" });
+  navigationGuard.supported satisfies boolean;
+  useUnsavedChanges(true);
+}
+
+Deno.test("useSwamp: navigate takes replace, and the guard is typed", () => {
+  assert(typeof typedMoves === "function");
 });

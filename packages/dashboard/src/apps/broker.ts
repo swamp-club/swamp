@@ -39,6 +39,7 @@ import {
   type HostMessage,
   isAppMessage,
   isAppPath,
+  NAVIGATION_GUARD_FEATURE,
 } from "../../../app-sdk/bridge.ts";
 import { decideClipboardWrite } from "../../../app-sdk/clipboard.ts";
 import {
@@ -64,7 +65,10 @@ export interface BrokerHost {
   isHttpRead(type: string): boolean;
   request(type: string, payload?: Record<string, unknown>): Promise<unknown>;
   subscribeHealth(onSnapshot: (snapshot: unknown) => void): () => void;
-  navigate(path: string): void;
+  /** `replace` overwrites the current history entry instead of adding one. */
+  navigate(path: string, replace: boolean): void;
+  /** Hears whether the app holds unsaved changes; without it the host offers no guard. */
+  setUnsaved?(unsaved: boolean): void;
   /** Closes the app's socket; serve ends what was in flight on it. */
   close(): void;
   now?(): number;
@@ -82,6 +86,13 @@ export interface BrokerOptions {
   readonly audio?: { readonly media: AudioMedia; readonly timers: Timers };
   /** The dashboard's clipboard; without it the host offers no copying. */
   readonly clipboard?: HostClipboard;
+  /** Delays a move inside the rate limit until the gap ends; without them it is dropped. */
+  readonly navigationTimers?: Timers;
+}
+
+interface Move {
+  readonly path: string;
+  readonly replace: boolean;
 }
 
 /** Runs in the dashboard's realm, out of the app's reach, so what it refuses stays refused. */
@@ -98,10 +109,15 @@ export class AppBroker {
   #closed = false;
   #sequence = 0;
   #lastNavigation = 0;
+  #path: string;
+  #unsaved = false;
+  #heldMove: Move | null = null;
+  #heldTimer: number | null = null;
 
   constructor(port: BridgePort, options: BrokerOptions) {
     this.#port = port;
     this.#options = options;
+    this.#path = options.path;
     this.#grant = {
       capabilities: options.app.capabilities,
       run: options.app.run,
@@ -128,6 +144,9 @@ export class AppBroker {
         ...(options.clipboard === undefined
           ? []
           : [CLIPBOARD_WRITE_FEATURE] as const),
+        ...(options.host.setUnsaved === undefined
+          ? []
+          : [NAVIGATION_GUARD_FEATURE] as const),
       ] satisfies BridgeFeature[],
     });
   }
@@ -142,6 +161,11 @@ export class AppBroker {
   }
 
   setPath(path: string): void {
+    // the echo of the app's own move: the app is already there, or ahead with a held move
+    if (path === this.#path) return;
+    // the person moved; a move the app made before it no longer applies
+    this.#dropHeldMove();
+    this.#path = path;
     this.#post({ kind: "path", path });
   }
 
@@ -162,7 +186,11 @@ export class AppBroker {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#dropHeldMove();
     this.#recorder?.close();
+    // a frame that is gone can never hold the guard
+    if (this.#unsaved) this.#options.host.setUnsaved?.(false);
+    this.#unsaved = false;
     this.#unsubscribeHealth?.();
     this.#unsubscribeHealth = null;
     this.#inFlight.clear();
@@ -215,10 +243,29 @@ export class AppBroker {
         this.#unsubscribeHealth?.();
         this.#unsubscribeHealth = null;
         return;
-      case "navigate":
-        if (isAppPath(message.path) && this.#mayNavigate()) {
-          this.#options.host.navigate(message.path);
+      case "navigate": {
+        if (!isAppPath(message.path)) {
+          // the app moved its own view already; put it back where the address bar is
+          this.#post({
+            kind: "path",
+            path: this.#heldMove?.path ?? this.#path,
+          });
+          return;
         }
+        const move = { path: message.path, replace: message.replace === true };
+        if (this.#heldMove === null && this.#mayNavigate()) this.#move(move);
+        else this.#holdMove(move);
+        return;
+      }
+      case "unsaved":
+        if (
+          this.#options.host.setUnsaved === undefined ||
+          message.unsaved === this.#unsaved
+        ) {
+          return;
+        }
+        this.#unsaved = message.unsaved;
+        this.#options.host.setUnsaved(message.unsaved);
         return;
       case "audio-record-start":
         if (this.#recorder === null) return;
@@ -408,10 +455,47 @@ export class AppBroker {
   }
 
   #mayNavigate(): boolean {
-    const now = this.#options.host.now?.() ?? Date.now();
+    const now = this.#now();
     if (now - this.#lastNavigation < MIN_NAVIGATION_GAP_MS) return false;
     this.#lastNavigation = now;
     return true;
+  }
+
+  #now(): number {
+    return this.#options.host.now?.() ?? Date.now();
+  }
+
+  #move(move: Move): void {
+    this.#path = move.path;
+    this.#options.host.navigate(move.path, move.replace);
+  }
+
+  /** The latest move inside the gap wins; it pushes if any move it stands for pushed. */
+  #holdMove(move: Move): void {
+    const timers = this.#options.navigationTimers;
+    if (timers === undefined) return;
+    this.#heldMove = {
+      path: move.path,
+      replace: move.replace && (this.#heldMove?.replace ?? true),
+    };
+    if (this.#heldTimer !== null) return;
+    const wait = MIN_NAVIGATION_GAP_MS - (this.#now() - this.#lastNavigation);
+    this.#heldTimer = timers.setTimer(() => {
+      this.#heldTimer = null;
+      const held = this.#heldMove;
+      this.#heldMove = null;
+      if (held === null || this.#closed) return;
+      this.#lastNavigation = this.#now();
+      this.#move(held);
+    }, Math.max(0, wait));
+  }
+
+  #dropHeldMove(): void {
+    if (this.#heldTimer !== null) {
+      this.#options.navigationTimers?.clearTimer(this.#heldTimer);
+    }
+    this.#heldTimer = null;
+    this.#heldMove = null;
   }
 }
 

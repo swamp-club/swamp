@@ -27,6 +27,8 @@ import { Logo } from "../components/Logo.tsx";
 import { ThemeToggle } from "../components/ThemeToggle.tsx";
 import { ThemePicker } from "../theme/ThemePicker.tsx";
 import { AppFrame } from "./AppFrame.tsx";
+import { LeaveDialog } from "./LeaveDialog.tsx";
+import { holdUnload, LeaveGuard } from "./leave_guard.ts";
 import { useApps } from "./useApps.ts";
 import {
   appPagePath,
@@ -38,26 +40,65 @@ import {
 import type { AppEntry } from "./app_types.ts";
 import { isPlainLeftClick } from "../routes.ts";
 
-function usePathname(): [string, (to: string, replace?: boolean) => void] {
+/** A move the host held back while the open app had unsaved changes. */
+interface HeldMove {
+  leave(): void;
+  stay(): void;
+}
+
+function useGuardedPathname() {
+  const [guard] = useState(() => new LeaveGuard(history));
   const [pathname, setPathname] = useState(location.pathname);
+  const [unsaved, setUnsavedState] = useState(false);
+  const [held, setHeld] = useState<HeldMove | null>(null);
   useEffect(() => {
-    const onPop = () => setPathname(location.pathname);
+    const onPop = () => {
+      const decision = guard.popped();
+      if (decision === "follow") setPathname(location.pathname);
+      else if (decision === "ask") {
+        setHeld({ leave: () => guard.leave(), stay: () => guard.stay() });
+      }
+    };
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
-  }, []);
-  const go = useCallback((to: string, replace = false) => {
+  }, [guard]);
+  useEffect(() => {
+    if (!unsaved) return;
+    addEventListener("beforeunload", holdUnload);
+    return () => removeEventListener("beforeunload", holdUnload);
+  }, [unsaved]);
+  const move = useCallback((to: string, replace: boolean) => {
     if (to === location.pathname) return;
-    if (replace) history.replaceState(null, "", to);
-    else history.pushState(null, "", to);
+    guard.move(to, replace);
     setPathname(to);
-  }, []);
-  return [pathname, go];
+  }, [guard]);
+  /** The host's own links ask first while the app has unsaved changes. */
+  const go = useCallback((to: string) => {
+    if (!guard.unsaved) {
+      move(to, false);
+      return;
+    }
+    setHeld({ leave: () => move(to, false), stay: () => {} });
+  }, [guard, move]);
+  const setUnsaved = useCallback((next: boolean) => {
+    guard.setUnsaved(next);
+    setUnsavedState(next);
+  }, [guard]);
+  const answer = (leave: boolean) => {
+    if (held === null) return;
+    setHeld(null);
+    if (leave) held.leave();
+    else held.stay();
+  };
+  // the app chose its own moves, so they are never asked about
+  return { pathname, go, appMove: move, setUnsaved, held, answer };
 }
 
 /** The signed-in viewer's apps, outside the dashboard's chrome. */
 export function AppsArea({ onLogout }: { onLogout: () => void }) {
   const { local, authMode } = useSwamp();
-  const [pathname, go] = usePathname();
+  const { pathname, go, appMove, setUnsaved, held, answer } =
+    useGuardedPathname();
   const segments = appsSegments(pathname);
   const appOpen = segments.length > 0;
   const apps = useApps(appOpen);
@@ -122,10 +163,19 @@ export function AppsArea({ onLogout }: { onLogout: () => void }) {
               name={page.name}
               path={page.path}
               health={health}
-              onNavigate={(path) => go(appPagePath(page.name, path), true)}
+              onNavigate={(path, replace) =>
+                appMove(appPagePath(page.name, path), replace)}
+              onUnsavedChange={setUnsaved}
             />
           )}
       </main>
+      {held !== null && (
+        <LeaveDialog
+          title={current?.title ?? "This app"}
+          onStay={() => answer(false)}
+          onLeave={() => answer(true)}
+        />
+      )}
     </div>
   );
 }

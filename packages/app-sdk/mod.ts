@@ -76,6 +76,9 @@ export {
   type ClipboardWriteResult,
   type HostMessage,
   isAppMessage,
+  type NavigateMessage,
+  NAVIGATION_GUARD_FEATURE,
+  type UnsavedMessage,
 } from "./bridge.ts";
 export {
   type AudioChannel,

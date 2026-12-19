@@ -457,7 +457,7 @@ export function appBridgeConformanceSuite(
   test("offers recording in its init message", async () => {
     const session = open(startRecording({ capabilities: [], run: [] }));
     await settle();
-    assertEquals(session.received[0]?.features, ["audio-record"]);
+    assert(session.received[0]?.features?.includes("audio-record"));
   });
 
   test("refuses to record for an app without microphone", async () => {

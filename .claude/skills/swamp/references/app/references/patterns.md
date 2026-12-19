@@ -294,6 +294,17 @@ function RunLink({ id }: { id: string }) {
 ```
 
 Keep `navigate(path)` for moves that are not links, such as after a form saves.
+Each move adds a history entry (platform `"1.14"`), so browser Back returns to
+the previous view; pass `{ replace: true }` when the move fixes up an address,
+such as defaulting `/runs/42` to `/runs/42/steps`.
+
+A form that edits something reports unsaved changes, and clears them on save or
+discard, so the dashboard asks before Back or a reload loses them:
+
+```tsx
+const [draft, setDraft] = useState(saved);
+useUnsavedChanges(draft !== saved);
+```
 
 ## Large result sets
 
