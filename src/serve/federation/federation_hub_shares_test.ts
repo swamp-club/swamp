@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { sampleFingerprint } from "../../domain/serve/federation_test_helpers.ts";
 import { InstanceId } from "../../domain/serve/instance_id.ts";
 import { MemberCredential } from "../../domain/serve/member_credential.ts";
@@ -245,4 +247,93 @@ Deno.test("FederationHub.verifyCredential: reads only the credential record, and
   const other = await member(t, "edge-2");
   await t.hub.removeMember("edge-2");
   assertEquals(await t.hub.verifyCredential(other.credential), false);
+});
+
+async function capturingWarnings(
+  fn: (records: LogRecord[]) => Promise<void>,
+): Promise<void> {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["serve", "federation"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await fn(records);
+  } finally {
+    await reset();
+    await initializeLogging({});
+  }
+}
+
+Deno.test("FederationHub.sweep: a member read that throws for one credential keeps it, logged once until the error changes, and the rest of the sweep runs", async () => {
+  await capturingWarnings(async (records) => {
+    const t = createTestShareHub();
+    const broken = await member(t, "edge-1");
+    await broken.checkIn({});
+    const expiring = await member(t, "edge-2");
+    await expiring.checkIn({ [TEST_SHARE]: A });
+    await expiring.store(A);
+    const before = t.members.version("edge-2");
+    t.members.failing.set("edge-1", new Error("store read failed"));
+    t.clock.now += INSTANCE_TTL_MS;
+    const report = await t.hub.sweep();
+    assertEquals(report.sharesDeleted, 1);
+    assert(report.seenKeysDeleted >= 1);
+    assert(report.membersWritten >= 1);
+    assert(t.members.version("edge-2") > before);
+    assertEquals(await t.shares.list("edge-2"), []);
+    assertEquals(
+      await t.store.list(
+        `federation/credentials/${broken.credential.memberId}`,
+      ),
+      [`federation/credentials/${broken.credential.memberId}`],
+    );
+    const warned = () =>
+      records.filter((r) => r.message.join("").includes("credential"));
+    assertEquals(warned().length, 1);
+    await t.hub.sweep();
+    assertEquals(warned().length, 1);
+    t.members.failing.set("edge-1", new Error("another failure"));
+    await t.hub.sweep();
+    assertEquals(warned().length, 2);
+    t.members.failing.delete("edge-1");
+    await t.hub.sweep();
+    t.members.failing.set("edge-1", new Error("another failure"));
+    await t.hub.sweep();
+    assertEquals(warned().length, 3);
+    assertEquals(
+      await t.hub.verifyCredential(broken.credential),
+      true,
+    );
+  });
+});
+
+Deno.test("FederationHub.sweep: a credential list that throws is logged once and the rest of the sweep runs", async () => {
+  await capturingWarnings(async (records) => {
+    const t = createTestShareHub();
+    const m = await member(t);
+    await m.checkIn({ [TEST_SHARE]: A });
+    await m.store(A);
+    t.store.failingLists.set(
+      "federation/credentials/",
+      new Error("list failed"),
+    );
+    t.clock.now += INSTANCE_TTL_MS;
+    const report = await t.hub.sweep();
+    assertEquals(report.sharesDeleted, 1);
+    assert(report.membersWritten >= 1);
+    await t.hub.sweep();
+    assertEquals(
+      records.filter((r) => r.message.join("").includes("credential")).length,
+      1,
+    );
+  });
 });
