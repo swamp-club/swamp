@@ -1024,10 +1024,7 @@ import {
   type ServeLeader,
 } from "../../domain/datastore_v3/serve_leader.ts";
 import { SERVE_WRITER_LEASE_TTL_MS } from "../../domain/datastore_v3/writer_lease.ts";
-import {
-  coLocatedTokenKeyWarning,
-  TOKEN_SECRETS_KEY_RECORD,
-} from "../../serve/token_key_exposure.ts";
+import { coLocatedTokenKeyWarningFor } from "../../serve/token_key_exposure.ts";
 import {
   ADDRESS_DESCRIPTION,
   ADVERTISE_ADDRESS_DESCRIPTION,
@@ -3714,16 +3711,18 @@ export const serveCommand = new Command()
       hasRemoteControlPlane,
     });
 
-    // team mode keeps token secrets in the datastore: a co-located key lets
-    // read access decrypt every secret and write access sign a leader record
-    // that followers forward credentials to; warn, never refuse
-    if (v3Location !== undefined) {
-      const warning = coLocatedTokenKeyWarning(
-        await controlPlaneStore.get(TOKEN_SECRETS_KEY_RECORD).catch(() => null),
-        advertiseAddress !== undefined || v3Follows,
-      );
-      if (warning !== undefined) logger.warn(warning);
-    }
+    // a shared control plane keeps token secrets in the datastore: a co-located
+    // key lets read access decrypt every secret, and in team mode write access
+    // sign a leader record that followers forward credentials to; warn, never refuse
+    const tokenKeyWarning = await coLocatedTokenKeyWarningFor(
+      controlPlaneStore,
+      {
+        sharedControlPlane: hasRemoteControlPlane,
+        team: v3Location !== undefined &&
+          (advertiseAddress !== undefined || v3Follows),
+      },
+    );
+    if (tokenKeyWarning !== undefined) logger.warn(tokenKeyWarning);
 
     const refreshTokenRecord = serverTokenRecordRefreshOver(
       datastoreConfig,
