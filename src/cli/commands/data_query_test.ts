@@ -312,3 +312,30 @@ Deno.test("requestRemoteQuery: a reply missing parts is refused, never shown sho
     "sent 1 of the 3 query results",
   );
 });
+
+Deno.test("renderRemoteQueryResponse: hints on a projected miss without another request", async () => {
+  const { requestRemoteQuery, renderRemoteQueryResponse } = await import(
+    "./data_query.ts"
+  );
+  const predicate = 'workflowRunId == "old"';
+  const serve = serveAnswering((id) => [
+    { type: "data.query", id, payload: { data: { ...summary, total: 0 } } },
+  ]);
+  const data = await requestRemoteQuery(serve, { predicate, select: "name" });
+  let hint = "";
+  await renderRemoteQueryResponse(
+    predicate,
+    data,
+    "json",
+    false,
+    (bytes) => Promise.resolve(bytes.length),
+    {
+      stderr: (bytes) => {
+        hint += new TextDecoder().decode(bytes);
+        return Promise.resolve(bytes.length);
+      },
+    },
+  );
+  assertEquals(hint.includes("&& version >= 0"), true);
+  assertEquals(serve.sent.length, 1);
+});

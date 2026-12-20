@@ -1059,3 +1059,20 @@ Deno.test("dataQuery: a projected query carries the warning too, and none withou
   );
   assertEquals("warnings" in clean, false);
 });
+
+Deno.test("dataQuery: an empty workflow run query executes once", async () => {
+  const calls: string[] = [];
+  const predicate = 'workflowRunId == "old"';
+  const deps: DataQueryDeps = {
+    query: (expr) => {
+      calls.push(expr);
+      return Promise.resolve([]);
+    },
+  };
+  completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), deps, { predicate }),
+    ),
+  );
+  assertEquals(calls, [predicate]);
+});

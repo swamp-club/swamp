@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { createQueryEnvironment } from "../../domain/data/data_query_service.ts";
+import {
+  type ASTNode,
+  isLatestOnlyRunQuery,
+} from "../../domain/data/query_predicate.ts";
 import type {
   DataQueryData,
   DataQueryEvent,
@@ -371,10 +376,28 @@ function renderSpecNameHint(hint: SpecNameHint): string {
   return lines.join("\n");
 }
 
+function suggestHistory(predicate: string): boolean {
+  try {
+    return isLatestOnlyRunQuery(
+      createQueryEnvironment().parse(predicate).ast as ASTNode,
+    );
+  } catch {
+    // A remote server may understand syntax this client cannot parse.
+    return false;
+  }
+}
+
 export function createDataQueryRenderer(
   outputMode: OutputMode,
   showNamespace = false,
-  options: { single?: boolean; sink?: Sink } = {},
+  options: {
+    single?: boolean;
+    sink?: Sink;
+    stderr?: Sink;
+    predicate?: string;
+    limit?: number;
+    cursor?: string;
+  } = {},
 ): { handlers: () => EventHandlers<DataQueryEvent> } {
   return {
     handlers: () => ({
@@ -382,6 +405,15 @@ export function createDataQueryRenderer(
       match: () => {},
       projected_match: () => {},
       completed: async (event: DataQueryEvent & { kind: "completed" }) => {
+        if (
+          event.data.total === 0 && !options.single && options.limit !== 0 &&
+          options.cursor === undefined && options.predicate &&
+          suggestHistory(options.predicate)
+        ) {
+          await writeTextChunks([
+            "Hint: Queries search only the latest versions by default. Add && version >= 0 to include historical versions.\n",
+          ], options.stderr ?? ((bytes) => Deno.stderr.write(bytes)));
+        }
         if (outputMode === "json") {
           await renderJson(event.data, options.single ?? false, options.sink);
           return;

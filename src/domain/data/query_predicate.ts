@@ -102,6 +102,12 @@ export interface ASTNode {
   args: unknown;
 }
 
+export function isLatestOnlyRunQuery(ast: ASTNode): boolean {
+  const fields = collectRootIdentifiers(ast);
+  return fields.includes("workflowRunId") &&
+    !fields.some((field) => HISTORY_OPT_IN_FIELDS.has(field));
+}
+
 export function collectRootIdentifiers(node: ASTNode): string[] {
   return rootIdentifiers(node, new Set());
 }

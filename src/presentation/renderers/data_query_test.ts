@@ -88,7 +88,7 @@ function collectingSink() {
 async function renderText(
   mode: "json" | "log",
   data: DataQueryData,
-  options: { single?: boolean } = {},
+  options: Parameters<typeof createDataQueryRenderer>[2] = {},
 ): Promise<string> {
   const out = collectingSink();
   await createDataQueryRenderer(mode, false, { ...options, sink: out.sink })
@@ -941,4 +941,43 @@ Deno.test("renderJson: warnings are included only when present", async () => {
     warnings: undefined,
   });
   assertEquals("warnings" in without, false);
+});
+
+Deno.test("createDataQueryRenderer: a history suggestion changes only stderr", async () => {
+  const predicate = 'workflowRunId == "old"';
+  const data = { predicate, results: [], total: 0, limited: false };
+  for (const mode of ["log", "json"] as const) {
+    const err = collectingSink();
+    const output = await renderText(mode, data, {
+      predicate,
+      stderr: err.sink,
+    });
+    assertEquals(output, await renderText(mode, data));
+    assertEquals(
+      err.text(),
+      "Hint: Queries search only the latest versions by default. Add && version >= 0 to include historical versions.\n",
+    );
+  }
+});
+
+Deno.test("createDataQueryRenderer: skips pages, explicit history, unrelated filters and matches", async () => {
+  const predicate = 'workflowRunId == "old"';
+  const data = { predicate, results: [], total: 0, limited: false };
+  const err = collectingSink();
+  for (
+    const options of [
+      { predicate, limit: 0 },
+      { predicate, cursor: "next" },
+      { predicate: predicate + " && version >= 0" },
+      { predicate: "true" },
+      { predicate: "(" },
+    ]
+  ) {
+    await renderText("json", data, { ...options, stderr: err.sink });
+  }
+  await renderText("json", { ...data, total: 1, results: [makeRecord()] }, {
+    predicate,
+    stderr: err.sink,
+  });
+  assertEquals(err.text(), "");
 });
