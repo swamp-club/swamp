@@ -366,15 +366,19 @@ Deno.test("workflow_approval_list and workflow_wait_list: narrowed to one run wh
 
 Deno.test("workflow_approve: sends the gate the approval list named", async () => {
   const deps = depsAnswering({ ok: true, payload: { autoResumed: true } });
-  await tool("workflow_approve").run(
-    {
-      runId: RUN_ID,
-      workflow: "deploy",
-      step: "gate",
-      job: "main",
-      suspendedAt: "2026-11-01T00:00:00.000Z",
-      reason: "ok",
-    },
+  const approveTool = tool("workflow_approve");
+  const args = approveTool.inputSchema.parse({
+    runId: RUN_ID,
+    workflow: "deploy",
+    step: "gate",
+    job: "main",
+    suspendedAt: "2026-11-01T00:00:00.000Z",
+    reason: "ok",
+    idempotencyKey: "receipt-1",
+  });
+  assertEquals(args.idempotencyKey, "receipt-1");
+  await approveTool.run(
+    args,
     CALLER,
     deps,
   );
@@ -387,6 +391,7 @@ Deno.test("workflow_approve: sends the gate the approval list named", async () =
       jobName: "main",
       suspendedAt: "2026-11-01T00:00:00.000Z",
       reason: "ok",
+      idempotencyKey: "receipt-1",
     },
   }]);
 });
@@ -1385,5 +1390,27 @@ Deno.test("behavior_search: a workspace name in the endpoint hint is URL-encoded
   assertStringIncludes(
     (result.structuredContent?.warnings as { message: string }[])[0].message,
     "connect to https://host.example/w/a%20b%2F..%2Fc/mcp",
+  );
+});
+
+Deno.test("workflow decision tools: schemas retain receipt keys and cancel does not advertise one", async () => {
+  const args = {
+    runId: RUN_ID,
+    workflow: "deploy",
+    step: "gate",
+    suspendedAt: "2026-11-01T00:00:00.000Z",
+    idempotencyKey: "receipt-1",
+  };
+  for (const name of ["workflow_approve", "workflow_reject"]) {
+    const decision = tool(name);
+    const parsed = decision.inputSchema.parse(args);
+    assertEquals(parsed.idempotencyKey, "receipt-1");
+    const deps = depsAnswering({ ok: true, payload: { data: {} } });
+    await decision.run(parsed, CALLER, deps);
+    assertEquals(deps.sent[0].payload.idempotencyKey, "receipt-1");
+  }
+  assertEquals(
+    "idempotencyKey" in tool("workflow_cancel").inputSchema.parse(args),
+    false,
   );
 });

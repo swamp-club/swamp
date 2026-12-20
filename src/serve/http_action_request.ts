@@ -47,6 +47,7 @@ const DecisionSchema = z.strictObject({
   jobName: z.string().min(1).optional(),
   suspendedAt: z.string().datetime(),
   reason: z.string().optional(),
+  idempotencyKey: IdempotencyKeySchema.optional(),
 });
 
 interface ActionContext {

@@ -250,6 +250,17 @@ carries neither `autoResumed` nor `ownerResumes`; serve authorizes that
 request against `run`, so an `approve`-only caller gets the approval saved
 and the resume refused.
 
+**Decision receipts.** Approve and reject accept an optional `--idempotency-key`
+with a full `--run` ID and `--suspended-at` time. If a step name appears in
+more than one job, name the job with `--job`. The key uses the same
+character rules as signal keys. A retry by the same caller for the same gate
+attempt returns the original decision and decision time with `replayed: true`.
+A changed decision or reason is refused. A replay does not resume the workflow.
+Receipts survive gate reset and remain with the run until it is deleted. A run
+holds at most 1024 receipts. Once full, it refuses new keyed decisions.
+Serve checks authorization on every request. Local actor names follow the local
+CLI convention and do not authenticate the caller.
+
 **Auto-resume.** Approve and resume are separate so that resume can take
 inputs. Most gated workflows need none, so serve can continue the run itself.
 When a `workflow.approve` decides the run's last gate (`allGatesDecided` on

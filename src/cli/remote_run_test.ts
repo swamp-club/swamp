@@ -61,6 +61,7 @@ import {
   requestServerParts,
   requestServerResponse,
   requireDataModelType,
+  requireDecisionReceipts,
   requireGateAttemptCheck,
   requireRunGcWorkflowScope,
   requireSignalScope,
@@ -4606,6 +4607,17 @@ Deno.test("requireGateAttemptCheck: refuses a serve that would drop the attempt,
           UserError,
           "--suspended-at",
         );
+        const jobError = await assertRejects(
+          () => requireGateAttemptCheck(target, "--job"),
+          UserError,
+          "--job",
+        );
+        assertEquals(jobError.message.includes("--suspended-at"), false);
+        await assertRejects(
+          () => requireGateAttemptCheck(target, "--job and --suspended-at"),
+          UserError,
+          "--job and --suspended-at",
+        );
       } else {
         await requireGateAttemptCheck(target);
       }
@@ -6291,4 +6303,34 @@ Deno.test({
       await server.shutdown();
     }
   },
+});
+
+Deno.test("requireDecisionReceipts: refuses older servers that ignore the key", async () => {
+  for (const capabilities of [[], ["decision-receipts"]]) {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) => {
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        socket.onmessage = (event) => {
+          const { id } = JSON.parse(event.data as string);
+          socket.send(JSON.stringify({
+            type: "server.version",
+            id,
+            payload: { version: "1", capabilities },
+          }));
+        };
+        return response;
+      },
+    );
+    try {
+      const target = { server: `ws://127.0.0.1:${server.addr.port}` };
+      if (capabilities.length === 0) {
+        await assertRejects(() => requireDecisionReceipts(target), UserError);
+      } else {
+        await requireDecisionReceipts(target);
+      }
+    } finally {
+      await server.shutdown();
+    }
+  }
 });

@@ -958,3 +958,244 @@ Deno.test("workflowApprove: a decision without a username records no username ke
   const decision = run.getJob("main")!.getStep("gate")!.approvalDecision!;
   assertEquals("decidedByUsername" in decision, false);
 });
+
+Deno.test("workflowApprove: replays a saved decision after the run advances", async () => {
+  const workflow = makeWorkflow(["gate"]);
+  const run = suspendAtGates(workflow, ["gate"]);
+  const deps = makeDeps(workflow, run);
+  const input = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "receipt-1",
+    decidedBy: "user:alice",
+    reason: "reviewed",
+  };
+  const call = async () =>
+    (await collect<WorkflowApproveEvent>(
+      workflowApprove(createLibSwampContext(), deps, input),
+    )).at(-1);
+  const first = await call();
+  assertEquals(first?.kind, "completed");
+  run.start();
+  const replay = await call();
+  assertEquals(replay?.kind, "completed");
+  if (first?.kind === "completed" && replay?.kind === "completed") {
+    assertEquals(replay.data.replayed, true);
+    assertEquals(replay.data.decidedAt, first.data.decidedAt);
+    assertEquals(replay.data.allGatesDecided, false);
+  }
+  assertEquals(run.approvalReceipts.length, 1);
+  const otherClient = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, {
+      ...input,
+      client: "new-client",
+    }),
+  );
+  const otherClientResult = otherClient.at(-1);
+  assertEquals(otherClientResult?.kind, "completed");
+  if (otherClientResult?.kind === "completed") {
+    assertEquals(otherClientResult.data.client, undefined);
+  }
+  const conflict = await collect<WorkflowRejectEvent>(
+    workflowReject(createLibSwampContext(), rejectDeps(deps), input),
+  );
+  assertEquals(conflict.at(-1)?.kind, "error");
+  const other = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, {
+      ...input,
+      decidedBy: "user:bob",
+    }),
+  );
+  assertEquals(other.at(-1)?.kind, "error");
+});
+
+Deno.test("workflowReject: returns its receipt after rejection and rejects changed reason", async () => {
+  const workflow = makeWorkflow(["gate"]);
+  const run = suspendAtGates(workflow, ["gate"]);
+  const deps = rejectDeps(makeDeps(workflow, run));
+  const input = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "receipt-2",
+    decidedBy: "user:alice",
+    reason: "not ready",
+  };
+  const call = async (reason: string) =>
+    (await collect<WorkflowRejectEvent>(
+      workflowReject(createLibSwampContext(), deps, { ...input, reason }),
+    )).at(-1);
+  const first = await call("not ready");
+  const replay = await call("not ready");
+  assertEquals(first?.kind, "completed");
+  assertEquals(replay?.kind, "completed");
+  if (first?.kind === "completed" && replay?.kind === "completed") {
+    assertEquals(replay.data.replayed, true);
+    assertEquals(replay.data.decidedAt, first.data.decidedAt);
+  }
+  assertEquals((await call("changed"))?.kind, "error");
+  assertEquals(run.approvalReceipts.length, 1);
+  run.start();
+  const gate = run.getJob("main")!.getStep("gate")!;
+  gate.resetToPending();
+  gate.start();
+  gate.waitForApproval();
+  run.suspend();
+  const reopened = await call("not ready");
+  assertEquals(reopened?.kind, "completed");
+  if (reopened?.kind === "completed") {
+    assertEquals(reopened.data.replayed, true);
+    assertEquals(reopened.data.runStatus, "suspended");
+  }
+  assertEquals(gate.status, "waiting_approval");
+});
+
+Deno.test("workflowApprove: replay checks authorization before reading a receipt", async () => {
+  const workflow = makeWorkflow(["gate"]);
+  const run = suspendAtGates(workflow, ["gate"]);
+  const deps = makeDeps(workflow, run);
+  const input = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "approval-1",
+    decidedBy: "user:alice",
+  };
+  await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, input),
+  );
+  deps.authorizeRun = () => false;
+  const events = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, input),
+  );
+  assertEquals(events.at(-1)?.kind, "error");
+});
+
+Deno.test("workflowApprove: replay-only misses never decide a waiting gate", async () => {
+  const workflow = makeWorkflow(["gate"]);
+  const run = suspendAtGates(workflow, ["gate"]);
+  const deps = makeDeps(workflow, run);
+  const events = await collect<WorkflowApproveEvent>(workflowApprove(
+    createLibSwampContext(),
+    deps,
+    {
+      workflowIdOrName: workflow.name,
+      runId: run.id,
+      stepName: "gate",
+      suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!
+        .toISOString(),
+      idempotencyKey: "approval-1",
+      replayOnly: true,
+    },
+  ));
+  const result = events.at(-1);
+  assertEquals(result?.kind, "error");
+  if (result?.kind === "error") {
+    assertStringIncludes(result.error.message, "Retry the request");
+  }
+  assertEquals(run.getJob("main")!.getStep("gate")!.status, "waiting_approval");
+});
+
+Deno.test("workflowApprove: replay for an earlier attempt never decides a reopened gate", async () => {
+  const workflow = makeWorkflow(["gate"]);
+  const run = suspendAtGates(workflow, ["gate"]);
+  const deps = makeDeps(workflow, run);
+  const step = run.getJob("main")!.getStep("gate")!;
+  const input = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: step.startedAt!.toISOString(),
+    idempotencyKey: "first-attempt",
+    decidedBy: "user:alice",
+  };
+  await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, input),
+  );
+  step.resetToPending();
+  step.start();
+  step.waitForApproval();
+  const replay = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, input),
+  );
+  assertEquals(replay.at(-1)?.kind, "completed");
+  assertEquals(step.status, "waiting_approval");
+  const stale = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, {
+      ...input,
+      idempotencyKey: "another-key",
+      suspendedAt: "2000-01-01T00:00:00.000Z",
+    }),
+  );
+  assertEquals(stale.at(-1)?.kind, "error");
+  assertEquals(step.status, "waiting_approval");
+});
+
+Deno.test("workflowApprove: a full receipt history refuses a new decision", async () => {
+  const workflow = makeWorkflow(["gate"]);
+  const run = suspendAtGates(workflow, ["gate"]);
+  const gate = run.getJob("main")!.getStep("gate")!;
+  const suspendedAt = gate.startedAt!.toISOString();
+  for (let index = 0; index < 1024; index++) {
+    run.addApprovalReceipt({
+      key: `receipt-${index}`,
+      principal: "user:alice",
+      jobName: "main",
+      stepName: "gate",
+      suspendedAt,
+      decision: {
+        approved: true,
+        decidedBy: "user:alice",
+        decidedAt: suspendedAt,
+      },
+    });
+  }
+  const input = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt,
+    idempotencyKey: "new-key",
+    decidedBy: "user:alice",
+  };
+  const deps = makeDeps(workflow, run);
+  const refused = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, input),
+  );
+  assertEquals(refused.at(-1)?.kind, "error");
+  assertEquals(gate.status, "waiting_approval");
+  const replay = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, {
+      ...input,
+      idempotencyKey: "receipt-0",
+    }),
+  );
+  assertEquals(replay.at(-1)?.kind, "completed");
+  assertEquals(gate.status, "waiting_approval");
+});
+
+Deno.test("workflowApprove: keyed decisions require the job when gate names repeat", async () => {
+  const { workflow, run } = twoJobGates();
+  const deps = makeDeps(workflow, run);
+  const input = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("b")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "decision-1",
+  };
+  const ambiguous = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, input),
+  );
+  assertEquals(ambiguous.at(-1)?.kind, "error");
+  const named = await collect<WorkflowApproveEvent>(
+    workflowApprove(createLibSwampContext(), deps, { ...input, jobName: "b" }),
+  );
+  assertEquals(named.at(-1)?.kind, "completed");
+  assertEquals(run.getJob("a")!.getStep("gate")!.status, "waiting_approval");
+  assertEquals(run.getJob("b")!.getStep("gate")!.status, "succeeded");
+});

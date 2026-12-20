@@ -5208,3 +5208,86 @@ Deno.test("StepRun.fromData: a malformed nested wake reads as none, and its chai
   assertEquals(malformed.latestWake(), undefined);
   assertEquals(malformed.wokenChain(), { chain: CHAIN });
 });
+
+Deno.test("WorkflowRun: approval receipts survive serialization and gate reset", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  const receipt = {
+    key: "decision-1",
+    principal: "user:alice",
+    jobName: "job1",
+    stepName: "step1",
+    suspendedAt: "2026-01-01T00:00:00.000Z",
+    decision: {
+      approved: true,
+      decidedBy: "user:alice",
+      decidedAt: "2026-01-01T00:01:00.000Z",
+    },
+  };
+  run.addApprovalReceipt(receipt);
+  run.getJob("job1")?.getStep("step1")?.resetToPending();
+  const restored = WorkflowRun.fromData(run.toData());
+  assertEquals(restored.approvalReceipts, [receipt]);
+  assertEquals(
+    restored.findApprovalReceipt(
+      "decision-1",
+      "user:alice",
+      "step1",
+      "2026-01-01T00:00:00.000Z",
+      "job1",
+    ),
+    receipt,
+  );
+  assertEquals(
+    restored.findApprovalReceipt(
+      "decision-1",
+      "user:bob",
+      "step1",
+      "2026-01-01T00:00:00.000Z",
+    ),
+    undefined,
+  );
+  assertEquals(
+    restored.findApprovalReceipt(
+      "decision-1",
+      "user:alice",
+      "step1",
+      "2026-01-02T00:00:00.000Z",
+    ),
+    undefined,
+  );
+  const read = restored.approvalReceipts;
+  read[0].decision.decidedBy = "changed";
+  assertEquals(restored.approvalReceipts, [receipt]);
+});
+
+Deno.test("WorkflowRun.findApprovalReceipt: an unnamed job cannot choose between matching receipts", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  const base = {
+    key: "key-1",
+    principal: "user:alice",
+    stepName: "gate",
+    suspendedAt: "2026-01-01T00:00:00.000Z",
+    decision: { approved: true, decidedAt: "2026-01-01T00:01:00.000Z" },
+  };
+  run.addApprovalReceipt({ ...base, jobName: "one" });
+  run.addApprovalReceipt({ ...base, jobName: "two" });
+  assertEquals(
+    run.findApprovalReceipt(
+      base.key,
+      base.principal,
+      base.stepName,
+      base.suspendedAt,
+    ),
+    "ambiguous",
+  );
+  assertEquals(
+    run.findApprovalReceipt(
+      base.key,
+      base.principal,
+      base.stepName,
+      base.suspendedAt,
+      "two",
+    ),
+    { ...base, jobName: "two" },
+  );
+});

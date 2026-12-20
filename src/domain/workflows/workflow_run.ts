@@ -100,6 +100,19 @@ export const ApprovalDecisionSchema = z.object({
 
 export type ApprovalDecisionData = z.infer<typeof ApprovalDecisionSchema>;
 
+export const APPROVAL_RECEIPT_LIMIT = 1024;
+
+export const ApprovalReceiptSchema = z.object({
+  key: z.string().min(1).max(128),
+  principal: z.string(),
+  jobName: z.string(),
+  stepName: z.string(),
+  suspendedAt: z.string().datetime(),
+  decision: ApprovalDecisionSchema,
+});
+
+export type ApprovalReceipt = z.infer<typeof ApprovalReceiptSchema>;
+
 export const AssertResultSchema = z.object({
   passed: z.boolean(),
   expr: z.string(),
@@ -366,6 +379,7 @@ export const WorkflowRunSchema = z.object({
   startedAt: z.string().datetime().optional(),
   completedAt: z.string().datetime().optional(),
   jobs: z.array(JobRunSchema),
+  approvalReceipts: z.array(ApprovalReceiptSchema).optional(),
   workflowDataArtifacts: z.array(DataArtifactRefSchema).optional(),
   logFile: z.string().optional(),
   pid: z.number().int().positive().optional(),
@@ -1537,6 +1551,7 @@ export interface RunOwner {
 }
 
 export class WorkflowRun implements TriggerEvaluationContext {
+  private _approvalReceipts: ApprovalReceipt[] = [];
   private _inputsProvenance: ProvenanceMap | undefined;
   private _persistedInputsProvenance: ProvenanceMap | undefined;
   private _replayedEvaluatedCache = false;
@@ -1778,6 +1793,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
       validated.recovered ?? false,
       validated.client,
     );
+    run._approvalReceipts = structuredClone(validated.approvalReceipts ?? []);
     run._replayedEvaluatedCache = validated.replayedEvaluatedCache === true;
     if (validated.resumedAt) run._resumedAt = new Date(validated.resumedAt);
     run._recoveredAutomatically = validated.recoveredAutomatically === true &&
@@ -2798,6 +2814,35 @@ export class WorkflowRun implements TriggerEvaluationContext {
     }
   }
 
+  get approvalReceipts(): readonly ApprovalReceipt[] {
+    return structuredClone(this._approvalReceipts);
+  }
+
+  findApprovalReceipt(
+    key: string,
+    principal: string,
+    stepName: string,
+    suspendedAt: string,
+    jobName?: string,
+  ): ApprovalReceipt | "ambiguous" | undefined {
+    const receipts = this._approvalReceipts.filter((entry) =>
+      entry.key === key && entry.principal === principal &&
+      entry.stepName === stepName && entry.suspendedAt === suspendedAt &&
+      (jobName === undefined || entry.jobName === jobName)
+    );
+    if (receipts.length > 1) return "ambiguous";
+    return receipts.length === 0 ? undefined : structuredClone(receipts[0]);
+  }
+
+  addApprovalReceipt(receipt: ApprovalReceipt): void {
+    if (this._approvalReceipts.length >= APPROVAL_RECEIPT_LIMIT) {
+      throw new Error(
+        `This run has reached its limit of ${APPROVAL_RECEIPT_LIMIT} decision receipts`,
+      );
+    }
+    this._approvalReceipts.push(ApprovalReceiptSchema.parse(receipt));
+  }
+
   toData(): WorkflowRunData {
     const data: WorkflowRunData = {
       id: this.id,
@@ -2809,6 +2854,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
       jobs: this._jobs.map((j) => j.toData()),
       tags: { ...this._tags },
     };
+    if (this._approvalReceipts.length > 0) {
+      data.approvalReceipts = structuredClone(this._approvalReceipts);
+    }
     if (this._pid !== undefined) {
       data.pid = this._pid;
     }

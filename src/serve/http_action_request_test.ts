@@ -215,3 +215,18 @@ Deno.test("parseActionRequest: a signal's scope is passed on as sent, and refuse
     false,
   );
 });
+
+Deno.test("parseActionRequest: approval keys are validated and forwarded", () => {
+  for (const type of ["workflow.approve", "workflow.reject"] as const) {
+    const valid = parseActionRequest({
+      type,
+      payload: { ...VALID[type], idempotencyKey: "decision-1" },
+    }, named);
+    assertEquals(frameOf(valid).payload.idempotencyKey, "decision-1");
+    const invalid = parseActionRequest({
+      type,
+      payload: { ...VALID[type], idempotencyKey: "invalid key" },
+    }, named);
+    assertEquals(invalid.ok, false);
+  }
+});

@@ -523,6 +523,7 @@ export interface WorkflowSchemaPayload {
 }
 
 export interface WorkflowApprovePayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   stepName: string;
   jobName?: string;
@@ -535,6 +536,7 @@ export interface WorkflowApprovePayload {
 }
 
 export interface WorkflowRejectPayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   stepName: string;
   jobName?: string;

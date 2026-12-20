@@ -2110,6 +2110,7 @@ export async function handleWorkflowApprove(
           ctx,
           workflow,
           payload.runId,
+          payload.idempotencyKey !== undefined,
         );
         if (!reserved.ok) {
           const busy = payload.strictGate === true
@@ -2161,6 +2162,8 @@ export async function handleWorkflowApprove(
             expectedName: workflow.expectedName,
             ...gateTargetOf(payload),
             reason: payload.reason,
+            idempotencyKey: payload.idempotencyKey,
+            replayOnly: reserved.replayOnly,
             runId: reserved.runId,
             decidedBy: principal
               ? principalToString(principal)
@@ -2237,8 +2240,8 @@ export async function handleWorkflowApprove(
   let autoResumed = false;
   let ownerResumes = false;
   try {
-    ownerResumes = await ownerResumesRun(ctx, result);
-    autoResumed = await autoResumeAfterApproval(
+    ownerResumes = !result.replayed && await ownerResumesRun(ctx, result);
+    autoResumed = !result.replayed && await autoResumeAfterApproval(
       ctx,
       result,
       principal ? principalToString(principal) : null,
@@ -2559,6 +2562,7 @@ export async function handleWorkflowReject(
           ctx,
           workflow,
           payload.runId,
+          payload.idempotencyKey !== undefined,
         );
         if (!reserved.ok) {
           const busy = payload.strictGate === true
@@ -2621,6 +2625,8 @@ export async function handleWorkflowReject(
             expectedName: workflow.expectedName,
             ...gateTargetOf(payload),
             reason: payload.reason,
+            idempotencyKey: payload.idempotencyKey,
+            replayOnly: reserved.replayOnly,
             runId: reserved.runId,
             decidedBy: principal
               ? principalToString(principal)
@@ -2709,7 +2715,7 @@ export async function handleWorkflowReject(
   // launched once the decision is saved, pushed and released; it may wait on a
   // parent this instance still drives, so the reply does not wait
   const rejectedRun = rejected;
-  if (rejectedRun) {
+  if (rejectedRun && !rejectedRun.replayed) {
     autoResumeParentAfterChild(
       ctx,
       { workflowId: rejectedRun.workflowId, runId: rejectedRun.runId },
@@ -2832,7 +2838,12 @@ async function windingDownRuns(
 }
 
 type ReservedSuspendedRun =
-  | { ok: true; runId: string; release: (() => void) | undefined }
+  | {
+    ok: true;
+    runId: string;
+    release: (() => void) | undefined;
+    replayOnly?: boolean;
+  }
   | { ok: false; message: string };
 
 /**
@@ -2843,13 +2854,14 @@ async function reserveSuspendedRun(
   ctx: ConnectionContext,
   workflow: { idOrName: string; byId: boolean; expectedName?: string },
   runId: string | undefined,
+  allowSettled = false,
 ): Promise<ReservedSuspendedRun> {
   const { run } = await resolveSuspendedRun(
     ctx.repoContext.workflowRepo,
     ctx.repoContext.workflowRunRepo,
     workflow.idOrName,
     runId,
-    { byId: workflow.byId, expectedName: workflow.expectedName },
+    { byId: workflow.byId, expectedName: workflow.expectedName, allowSettled },
   ).catch((error: unknown) => {
     // the code approve and reject give the same refusal locally
     throw error instanceof UserError
@@ -2859,7 +2871,11 @@ async function reserveSuspendedRun(
   const registry = ctx.activeRunRegistry;
   if (!registry) return { ok: true, runId: run.id, release: undefined };
   const release = registry.reserve(run.id);
-  if (!release) return { ok: false, message: SUSPENDED_RUN_BUSY_MESSAGE };
+  if (!release) {
+    return allowSettled
+      ? { ok: true, runId: run.id, release: undefined, replayOnly: true }
+      : { ok: false, message: SUSPENDED_RUN_BUSY_MESSAGE };
+  }
   return { ok: true, runId: run.id, release };
 }
 

@@ -1854,3 +1854,11 @@ End-to-end workflow creation:
   [references/remote-execution.md](references/remote-execution.md) for worker
   provisioning and step placement (target/labels/platform), and fan-out jobs
   that run on every matching worker (`fanOut`, rollouts, approval gates)
+
+### Retrying approval decisions
+
+For a decision that may be retried after a lost response, pass a unique
+`--idempotency-key`, the full `--run` ID, and the gate's `--suspended-at`. Retry
+the same decision and reason with the same key. The original receipt returns
+with `replayed: true` and does not resume the workflow again. Receipts remain
+with the run and are limited to 1024 per run.

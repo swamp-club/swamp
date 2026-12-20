@@ -37,6 +37,7 @@ import {
   HTTP_REQUEST_TYPES,
   type ModelMethodRunPayload,
   SERVE_CAPABILITY_DATA_MODEL_TYPE,
+  SERVE_CAPABILITY_DECISION_RECEIPTS,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SIGNAL_SCOPE,
@@ -462,6 +463,8 @@ export function remoteGateRefusalUserError(
 /** an older serve would drop the field and decide whichever attempt now waits */
 export async function requireGateAttemptCheck(
   target: Parameters<typeof requestServerResponse>[0],
+  requested: "--job" | "--suspended-at" | "--job and --suspended-at" =
+    "--suspended-at",
 ): Promise<void> {
   const version = await requestServerResponse<
     { version: string; capabilities?: string[] }
@@ -472,8 +475,26 @@ export async function requireGateAttemptCheck(
   );
   if (!version.capabilities?.includes(SERVE_CAPABILITY_GATE_ATTEMPT)) {
     throw new UserError(
-      `The server (swamp ${version.version}) can't check which attempt of this gate a decision answers, so it could decide a later one. Upgrade swamp serve, or drop --suspended-at to decide whichever attempt now waits.`,
+      `The server (swamp ${version.version}) cannot safely use ${requested} for this decision. Upgrade swamp serve.`,
       "gate_attempt_unsupported",
+    );
+  }
+}
+
+export async function requireDecisionReceipts(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_DECISION_RECEIPTS)) {
+    throw new UserError(
+      "The server does not support approval decision receipts. Upgrade swamp serve.",
+      "decision_receipts_unsupported",
     );
   }
 }

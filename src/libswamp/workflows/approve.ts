@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
+import { APPROVAL_RECEIPT_LIMIT } from "../../domain/workflows/workflow_run.ts";
+import type {
+  ApprovalReceipt,
+  WorkflowRun,
+} from "../../domain/workflows/workflow_run.ts";
+import { decisionKeyError } from "../../domain/workflows/gate_state.ts";
 import type {
   WorkflowRepository,
   WorkflowRunRepository,
@@ -62,6 +67,8 @@ export interface WorkflowApproveData {
   stepName: string;
   approved: true;
   decidedBy: string;
+  replayed?: boolean;
+  decidedAt?: string;
   client?: string;
   reason: string | null;
   allGatesDecided: boolean;
@@ -101,6 +108,8 @@ export interface WorkflowApproveInput extends GateTarget {
    */
   expectedName?: string;
   reason?: string;
+  idempotencyKey?: string;
+  replayOnly?: boolean;
   runId?: string;
   decidedBy?: string;
   /** serve-internal: the name serve knows for decidedBy; never set from a client */
@@ -137,7 +146,12 @@ export function createWorkflowApproveDeps(
 type ApproveOutcome =
   | { error: SwampError }
   | { storedAs: string }
-  | { run: WorkflowRun; workflowName: string; decidedBy: string };
+  | {
+    run: WorkflowRun;
+    workflowName: string;
+    decidedBy: string;
+    replay?: ApprovalReceipt;
+  };
 
 async function approveClaimedRun(
   deps: WorkflowApproveDeps,
@@ -152,7 +166,11 @@ async function approveClaimedRun(
       deps.runRepo,
       input.workflowIdOrName,
       runId,
-      { byId: input.byId, expectedName: input.expectedName },
+      {
+        byId: input.byId,
+        expectedName: input.expectedName,
+        allowSettled: input.idempotencyKey !== undefined,
+      },
     );
   } catch (error) {
     return {
@@ -169,6 +187,68 @@ async function approveClaimedRun(
   // first, on the record this claim holds, before anything here writes
   if (deps.authorizeRun && !deps.authorizeRun(run)) {
     return { error: validationFailed("Not authorized to decide this run") };
+  }
+
+  if (input.idempotencyKey !== undefined) {
+    const ambiguous = ambiguousGateRefusal(run, { ...input, strictGate: true });
+    if (ambiguous) return { error: ambiguous };
+  }
+
+  const decidedBy = input.decidedBy ?? Deno.env.get("USER") ??
+    Deno.env.get("USERNAME") ?? "unknown";
+  if (input.idempotencyKey !== undefined && input.suspendedAt !== undefined) {
+    const replay = run.findApprovalReceipt(
+      input.idempotencyKey,
+      decidedBy,
+      input.stepName,
+      new Date(input.suspendedAt).toISOString(),
+      input.jobName,
+    );
+    if (replay === "ambiguous") {
+      return {
+        error: validationFailed(
+          "Multiple decision receipts match; name the job",
+        ),
+      };
+    }
+    if (replay) {
+      if (
+        replay.decision.approved !== true ||
+        replay.decision.reason !== input.reason
+      ) {
+        return {
+          error: validationFailed(
+            "The idempotency key was already used for a different decision or reason",
+          ),
+        };
+      }
+      return { run, workflowName, decidedBy, replay };
+    }
+  }
+  if (input.replayOnly) {
+    return {
+      error: validationFailed(
+        "The run is busy and no matching decision receipt is available yet. Retry the request.",
+      ),
+    };
+  }
+  if (run.status !== "suspended") {
+    return {
+      error: validationFailed(
+        `Run ${run.id} is not suspended (status: ${run.status})`,
+      ),
+    };
+  }
+
+  if (
+    input.idempotencyKey !== undefined &&
+    run.approvalReceipts.length >= APPROVAL_RECEIPT_LIMIT
+  ) {
+    return {
+      error: validationFailed(
+        `This run has reached its limit of ${APPROVAL_RECEIPT_LIMIT} decision receipts`,
+      ),
+    };
   }
 
   const orphaned = await settleOrphanedNestedRun(deps, run, workflow);
@@ -208,9 +288,7 @@ async function approveClaimedRun(
     };
   }
 
-  const decidedBy = input.decidedBy ?? Deno.env.get("USER") ??
-    Deno.env.get("USERNAME") ?? "unknown";
-  step.recordApprovalDecision({
+  const decision = {
     approved: true,
     reason: input.reason,
     decidedBy,
@@ -219,7 +297,18 @@ async function approveClaimedRun(
       : {}),
     ...(input.client !== undefined ? { client: input.client } : {}),
     decidedAt: new Date().toISOString(),
-  });
+  };
+  step.recordApprovalDecision(decision);
+  if (input.idempotencyKey !== undefined && input.suspendedAt !== undefined) {
+    run.addApprovalReceipt({
+      key: input.idempotencyKey,
+      principal: decidedBy,
+      jobName,
+      stepName: input.stepName,
+      suspendedAt: new Date(input.suspendedAt).toISOString(),
+      decision,
+    });
+  }
   step.succeed();
   await deps.runRepo.save(createWorkflowId(run.workflowId), run);
   return { run, workflowName, decidedBy };
@@ -261,6 +350,15 @@ export async function* workflowApprove(
       },
       (async function* () {
         yield { kind: "resolving" };
+        const keyError = decisionKeyError(
+          input.idempotencyKey,
+          input.runId,
+          input.suspendedAt,
+        );
+        if (keyError) {
+          yield { kind: "error", error: validationFailed(keyError) };
+          return;
+        }
 
         // Only the read under the run's claim is decided on.
         let claimKey: string;
@@ -307,9 +405,9 @@ export async function* workflowApprove(
           yield { kind: "error", error: outcome.error };
           return;
         }
-        const { run, workflowName, decidedBy } = outcome;
+        const { run, workflowName, decidedBy, replay } = outcome;
         const pendingGates = await pendingGatesOf(deps, run);
-        const allGatesDecided = run.status === "suspended" &&
+        const allGatesDecided = !replay && run.status === "suspended" &&
           pendingGates.approvals.length === 0 &&
           pendingGates.signalWaits.length === 0 &&
           pendingGates.nestedRuns.length === 0;
@@ -325,7 +423,14 @@ export async function* workflowApprove(
             stepName: input.stepName,
             approved: true,
             decidedBy,
-            ...(input.client !== undefined ? { client: input.client } : {}),
+            ...(replay
+              ? { replayed: true, decidedAt: replay.decision.decidedAt }
+              : input.idempotencyKey
+              ? { decidedAt: run.approvalReceipts.at(-1)?.decision.decidedAt }
+              : {}),
+            ...((replay ? replay.decision.client : input.client) !== undefined
+              ? { client: replay ? replay.decision.client : input.client }
+              : {}),
             reason: input.reason ?? null,
             allGatesDecided,
             ...(allGatesDecided ? {} : { pendingGates }),
