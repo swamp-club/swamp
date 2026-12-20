@@ -18,11 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * team mode moves the control plane, token secrets and their co-located key
- * into the datastore, so anyone who can read it can decrypt every token secret.
- * Serve says so at start until the key is held in a vault
+ * a shared control plane keeps token secrets and their co-located key in the
+ * datastore, so anyone who can read it can decrypt every token secret. Serve
+ * says so at start until the key is held in a vault
  */
 
+import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
 import { classifyTokenKeyRecord } from "../domain/vaults/token_secrets_key.ts";
 
 export const TOKEN_SECRETS_KEY_RECORD = "token-secrets/encryption-key";
@@ -46,4 +47,16 @@ export function coLocatedTokenKeyWarning(
     "Keep the key in a vault " +
     "instead: add a token-secrets block to serve.yaml naming a vault and key " +
     "(see 'Token secrets key' in the swamp serve documentation).";
+}
+
+/** a control plane on the serve machine shares nothing, so its key is not read */
+export async function coLocatedTokenKeyWarningFor(
+  store: Pick<ControlPlaneStore, "get">,
+  options: { sharedControlPlane: boolean; team: boolean },
+): Promise<string | undefined> {
+  if (!options.sharedControlPlane) return undefined;
+  return coLocatedTokenKeyWarning(
+    await store.get(TOKEN_SECRETS_KEY_RECORD).catch(() => null),
+    options.team,
+  );
 }
