@@ -1079,7 +1079,11 @@ Deno.test("workflowApprove: replay-only misses never decide a waiting gate", asy
       replayOnly: true,
     },
   ));
-  assertEquals(events.at(-1)?.kind, "error");
+  const result = events.at(-1);
+  assertEquals(result?.kind, "error");
+  if (result?.kind === "error") {
+    assertStringIncludes(result.error.message, "Retry the request");
+  }
   assertEquals(run.getJob("main")!.getStep("gate")!.status, "waiting_approval");
 });
 

@@ -227,7 +227,9 @@ async function approveClaimedRun(
   }
   if (input.replayOnly) {
     return {
-      error: validationFailed("No matching decision receipt is available"),
+      error: validationFailed(
+        "The run is busy and no matching decision receipt is available yet. Retry the request.",
+      ),
     };
   }
   if (run.status !== "suspended") {
