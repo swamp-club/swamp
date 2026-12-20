@@ -126,6 +126,7 @@ export async function renderRemoteQueryResponse(
   outputMode: OutputMode,
   single: boolean,
   sink?: Sink,
+  page: { limit?: number; cursor?: string; stderr?: Sink } = {},
 ): Promise<void> {
   if (single) {
     const matches = data.projected
@@ -140,7 +141,12 @@ export async function renderRemoteQueryResponse(
     });
     if (error) throw userErrorFromSwampError(error);
   }
-  await createDataQueryRenderer(outputMode, false, { single, sink }).handlers()
+  await createDataQueryRenderer(outputMode, false, {
+    single,
+    sink,
+    predicate,
+    ...page,
+  }).handlers()
     .completed({ kind: "completed", data });
 }
 
@@ -247,7 +253,14 @@ export const dataQueryCommand = withRemoteOptions(
         cursor,
       }),
     );
-    await renderRemoteQueryResponse(predicate, data, ctx.outputMode, single);
+    await renderRemoteQueryResponse(
+      predicate,
+      data,
+      ctx.outputMode,
+      single,
+      undefined,
+      { limit: options.limit, cursor },
+    );
     return;
   }
 
@@ -313,6 +326,9 @@ export const dataQueryCommand = withRemoteOptions(
 
   const renderer = createDataQueryRenderer(ctx.outputMode, showNamespace, {
     single,
+    predicate,
+    limit: options.limit,
+    cursor,
   });
   await consumeStream(
     dataQuery(libCtx, deps, {

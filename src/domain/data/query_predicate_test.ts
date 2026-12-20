@@ -34,6 +34,7 @@ import {
   extractStringEquality,
   extractTypeTagEquality,
   extractWorkflowRunIdLatestRun,
+  isLatestOnlyRunQuery,
   MAX_MODEL_REFERENCES,
   predicateConstrainsName,
   QUERY_FIELDS,
@@ -925,5 +926,29 @@ Deno.test("predicateConstrainsName: a history read turns it off", () => {
     ]
   ) {
     assertEquals(predicateConstrainsName(ast(predicate)), false, predicate);
+  }
+});
+
+Deno.test("isLatestOnlyRunQuery: uses unbound fields and the history opt-in rules", () => {
+  const run = 'workflowRunId == "old"';
+  for (
+    const expr of [
+      run,
+      'workflowRunId == latestRun("deploy")',
+      run + ' && attributes.version == "isLatest"',
+    ]
+  ) {
+    assertEquals(isLatestOnlyRunQuery(ast(expr)), true, expr);
+  }
+  for (
+    const expr of [
+      'name == "workflowRunId"',
+      'attributes.workflowRunId == "old"',
+      "[1].exists(workflowRunId, workflowRunId == 1)",
+      run + " && version >= 0",
+      run + " && !isLatest",
+    ]
+  ) {
+    assertEquals(isLatestOnlyRunQuery(ast(expr)), false, expr);
   }
 });

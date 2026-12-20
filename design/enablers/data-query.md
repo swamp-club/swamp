@@ -541,6 +541,10 @@ without `--run` (`WorkflowRunRepository.findLatestByWorkflowId`).
 - Add `version >= 0`, as for any read by `workflowRunId`: a later write
   elsewhere can demote the run's item from latest, and the run still holds it.
   A step that wrote the same name twice in one run then returns both versions.
+  When a latest-only query referencing `workflowRunId` returns no matches,
+  the CLI suggests `&& version >= 0` on stderr, including with `--json`.
+  The hint makes no extra query and does not imply that older versions exist.
+  It skips `--limit 0`, cursor pages and `--single` errors.
 - It is available in `swamp data query` only. The caller passes the resolver
   per query (`DataQueryOptions.latestRunResolver`); `data.query()` in CEL and
   `context.queryData()` pass none, and a query there that calls `latestRun`
