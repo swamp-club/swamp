@@ -126,6 +126,11 @@ export function renderApproveResult(
   if (data.replayed) {
     cliCtx.logger
       .info`Replayed approval of step ${data.stepName} in workflow ${data.workflowName}, decided by ${data.decidedBy} at ${data.decidedAt}`;
+    if (resume && cliCtx.verbosity !== "quiet") {
+      writeOutput(
+        "This replay did not resume the run. Check its status before resuming.",
+      );
+    }
     return;
   }
   cliCtx.logger
