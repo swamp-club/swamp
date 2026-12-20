@@ -165,6 +165,15 @@ each firing, and rebuilds every `LIFECYCLE_TIMER_REBUILD_TICKS` ticks. It checks
 the index on a fixed tick of 30 seconds, so a firing can be up to one tick late.
 With no type declaring timers, a rebuild lists and reads nothing.
 
+A type's behaviors are its definitions under `models/` and its
+auto-definitions, the ones running a method by type creates
+(`findAllIncludingAuto`, `src/infrastructure/persistence/yaml_definition_repository.ts`).
+A definition under `models/` shadows an auto-definition with its name or id, as
+every lookup does, and of auto-definitions sharing an id the one `findById`
+reads is listed, so the index and the firing see the same definition. The
+trigger service watches the same set. `behavior search` still lists only
+`models/` (swamp-club#6152).
+
 A transition can arrive without the timer service seeing it: a person's run
 through serve, or a CLI run in another checkout of the same datastore. The next
 rebuild picks it up, so such a transition delays a firing by at most about five

@@ -88,7 +88,7 @@ export function lifecycleTriggerWatches(
       if (source === undefined) return;
       let definitions;
       try {
-        definitions = await repoContext.definitionRepo.findAll(
+        definitions = await repoContext.definitionRepo.findAllIncludingAuto(
           ModelType.create(type),
         );
       } catch (error) {

@@ -84,7 +84,9 @@ export function lifecycleTimerIndexDeps(
   return {
     timerTypes: () => loadedTimerTypes(registry),
     behaviorsOf: async (type) =>
-      (await repoContext.definitionRepo.findAll(ModelType.create(type))).map(
+      (await repoContext.definitionRepo.findAllIncludingAuto(
+        ModelType.create(type),
+      )).map(
         (definition): TimerBehavior => ({
           id: definition.id,
           name: definition.name,

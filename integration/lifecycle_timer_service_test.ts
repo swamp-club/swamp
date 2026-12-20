@@ -30,6 +30,7 @@ import {
 } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import type { ModelMethodRunEvent } from "../src/libswamp/models/run.ts";
 import { executeMethodRunWithLock } from "../src/serve/deps.ts";
 import { LifecycleTimerIndex } from "../src/serve/lifecycle_timer_index.ts";
@@ -107,6 +108,7 @@ async function withTimedRepo(
     type: ModelType,
     definition: Definition,
   ) => Promise<void>,
+  options: { auto?: boolean } = {},
 ): Promise<void> {
   const repoDir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp_timer_service_" }),
@@ -125,7 +127,11 @@ async function withTimedRepo(
       name: "timed",
       globalArguments: {},
     });
-    await ctx.repoContext.definitionRepo.save(type, definition);
+    if (options.auto) {
+      await saveAutoDefinition(ctx, type, definition);
+    } else {
+      await ctx.repoContext.definitionRepo.save(type, definition);
+    }
     await fn(ctx, type, definition);
   } finally {
     modelRegistry.invalidateType(type);
@@ -134,6 +140,24 @@ async function withTimedRepo(
       if (Deno.build.os !== "windows") throw error;
     });
   }
+}
+
+// as running a method by type saves the definition it creates
+async function saveAutoDefinition(
+  ctx: Opened,
+  type: ModelType,
+  definition: Definition,
+): Promise<void> {
+  const autoRepo = new YamlDefinitionRepository(
+    ctx.repoDir,
+    undefined,
+    ctx.repoContext.autoDefinitionsDir,
+    false,
+  );
+  autoRepo.observeSaves((path) =>
+    ctx.repoContext.definitionRepo.noteSaved(path)
+  );
+  await autoRepo.save(type, definition);
 }
 
 function service(
@@ -193,6 +217,46 @@ Deno.test("lifecycle timer service: a due timer runs its method under its anchor
   });
 });
 
+Deno.test("lifecycle timer service: a behavior created by running a method by type is indexed, and its due timer fires once and moves it", async () => {
+  await withTimedRepo(async (ctx, type, definition) => {
+    assertEquals((await run(ctx, type, definition.id, "activate")).kind, "ran");
+    const audits: LifecycleTimerAuditEvent[] = [];
+    const fired: DueTimer[] = [];
+    const { timers } = service(ctx, type, audits, fired);
+    await timers.atLead();
+    await timers.tick();
+    assertEquals(fired.map((due) => due.entry.behavior.id), [definition.id]);
+    assertEquals(audits.map((a) => a.kind), ["timer_fired"]);
+    const record = await readLifecycleRecordVersioned({
+      repo: ctx.repoContext.unifiedDataRepo,
+      type,
+      modelId: definition.id,
+    });
+    assertEquals(record.kind === "read" && record.value.state, "draft");
+  }, { auto: true });
+});
+
+Deno.test("lifecycle timer index: an auto-definition sharing its name with a definition under models/ is not indexed, and the models/ one is", async () => {
+  await withTimedRepo(async (ctx, type, definition) => {
+    const shadowed = Definition.create({
+      name: definition.name,
+      globalArguments: {},
+    });
+    await saveAutoDefinition(ctx, type, shadowed);
+    assertEquals((await run(ctx, type, definition.id, "activate")).kind, "ran");
+    const { timers, index } = service(ctx, type, [], [], {
+      now: new Date(),
+    });
+    await timers.atLead();
+    assertEquals(index.size, 1);
+    const listed = await lifecycleTimerIndexDeps(
+      modelRegistry,
+      ctx.repoContext,
+    ).behaviorsOf(type.normalized);
+    assertEquals(listed.map((behavior) => behavior.id), [definition.id]);
+  });
+});
+
 Deno.test("lifecycle timer service: a behavior that left the timer's state and came back since the index read it is refused as stale", async () => {
   await withTimedRepo(async (ctx, type, definition) => {
     await run(ctx, type, definition.id, "activate");
@@ -237,7 +301,9 @@ Deno.test("lifecycle timer index: with no timer types, a rebuild on a real repo 
     const calls = { findAll: 0, latest: 0 };
     const definitionRepo = new Proxy(ctx.repoContext.definitionRepo, {
       get(target, prop, receiver) {
-        if (prop === "findAll") calls.findAll++;
+        if (prop === "findAll" || prop === "findAllIncludingAuto") {
+          calls.findAll++;
+        }
         return Reflect.get(target, prop, receiver);
       },
     });

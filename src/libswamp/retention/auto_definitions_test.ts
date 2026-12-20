@@ -22,6 +22,7 @@ import { assert, assertEquals } from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import { ModelType } from "../../domain/models/model_type.ts";
+import { writeLifecycleRecord } from "../../domain/models/lifecycle_store.ts";
 import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import { Workflow } from "../../domain/workflows/workflow.ts";
 import { Job } from "../../domain/workflows/job.ts";
@@ -223,6 +224,32 @@ Deno.test("createAutoDefinitionReaper: a data directory holding only the lock fi
     await ensureDir(dataDir);
     await Deno.writeTextFile(join(dataDir, ".lock"), "{}");
     assertEquals(await drain(f.sources()), ["locked-once"]);
+  });
+});
+
+Deno.test("createAutoDefinitionReaper: keeps an idle definition whose only data is its lifecycle record, so an armed timer keeps its behavior", async () => {
+  await withFixture(async (f) => {
+    const armed = await saveAgedAutoDefinition(
+      f.autoRepo,
+      f.autoDir,
+      TYPE,
+      "armed",
+      40 * DAY_MS,
+    );
+    await writeLifecycleRecord({
+      repo: f.dataRepo,
+      type: TYPE,
+      modelId: armed.definition.id,
+      behaviorName: "armed",
+    }, {
+      state: "armed",
+      previousState: "idle",
+      method: "arm",
+      lifecycleOwner: TYPE.normalized,
+      transitionedAt: new Date(Date.now() - 40 * DAY_MS).toISOString(),
+    });
+    assertEquals(await drain(f.sources()), []);
+    assert(await pathExists(armed.path));
   });
 });
 
