@@ -57,6 +57,8 @@ import {
   renderAwaitingParent,
 } from "./nested_run_hints.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
+import { decisionKeyError } from "../../domain/workflows/gate_state.ts";
+import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
 import {
@@ -123,7 +125,7 @@ export function renderApproveResult(
   }
   if (data.replayed) {
     cliCtx.logger
-      .info`Replayed approval decided by ${data.decidedBy} at ${data.decidedAt}`;
+      .info`Replayed approval of step ${data.stepName} in workflow ${data.workflowName}, decided by ${data.decidedBy} at ${data.decidedAt}`;
     return;
   }
   cliCtx.logger
@@ -208,7 +210,7 @@ export const workflowApproveCommand = withRemoteOptions(
     )
     .option(
       "--idempotency-key <key:string>",
-      "Return the original decision when this request is retried",
+      "Retry a decision with a 1-128 character key using letters, digits, dots, colons, hyphens or underscores; requires full --run and --suspended-at",
     )
     .option("--reason <reason:string>", "Reason for approval")
     .option("--run <run_id:string>", "Target a specific run ID")
@@ -233,16 +235,22 @@ export const workflowApproveCommand = withRemoteOptions(
       "approve",
     ]);
 
+    const keyError = decisionKeyError(
+      options.idempotencyKey as string | undefined,
+      options.run as string | undefined,
+      options.suspendedAt as string | undefined,
+    );
+    if (keyError) throw new UserError(keyError);
     const server = resolveServeUrl(options.server as string | undefined);
     if (server) {
       const token = await resolveServerTokenFromOptions(
         server,
         options,
       );
-      if (options.idempotencyKey !== undefined || options.job !== undefined) {
+      if (options.idempotencyKey !== undefined) {
         await requireDecisionReceipts({ server, token });
       }
-      if (options.suspendedAt !== undefined) {
+      if (options.suspendedAt !== undefined || options.job !== undefined) {
         await requireGateAttemptCheck({ server, token });
       }
       const response = await requestServerResponse<WorkflowApproveResponse>(

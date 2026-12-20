@@ -100,6 +100,8 @@ export const ApprovalDecisionSchema = z.object({
 
 export type ApprovalDecisionData = z.infer<typeof ApprovalDecisionSchema>;
 
+export const APPROVAL_RECEIPT_LIMIT = 1024;
+
 export const ApprovalReceiptSchema = z.object({
   key: z.string().min(1).max(128),
   principal: z.string(),
@@ -2833,6 +2835,11 @@ export class WorkflowRun implements TriggerEvaluationContext {
   }
 
   addApprovalReceipt(receipt: ApprovalReceipt): void {
+    if (this._approvalReceipts.length >= APPROVAL_RECEIPT_LIMIT) {
+      throw new Error(
+        `This run has reached its limit of ${APPROVAL_RECEIPT_LIMIT} decision receipts`,
+      );
+    }
     this._approvalReceipts.push(ApprovalReceiptSchema.parse(receipt));
   }
 

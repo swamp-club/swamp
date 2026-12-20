@@ -443,9 +443,6 @@ export const MCP_TOOLS: readonly McpTool[] = [
       "Cancel a running or suspended workflow run, as you, with an optional reason.",
     inputSchema: z.object({
       runId: runIdArg,
-      idempotencyKey: z.string().refine(isIdempotencyKey).optional().describe(
-        "A key for safely retrying this decision.",
-      ),
       reason: z.string().min(1).max(1024).optional().describe(
         "Why, for the run's record.",
       ),
@@ -952,6 +949,9 @@ function decisionTool(verb: "approve" | "reject"): McpTool {
       ),
       suspendedAt: z.string().datetime().describe(
         "When the gate began to wait, as workflow_approval_list gave it, so a gate asked again is not decided by mistake.",
+      ),
+      idempotencyKey: z.string().refine(isIdempotencyKey).optional().describe(
+        "A key for safely retrying this decision.",
       ),
       reason: z.string().min(1).max(1024).optional().describe(
         "Why, for the run's record.",

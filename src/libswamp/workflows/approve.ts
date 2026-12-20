@@ -17,12 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { APPROVAL_RECEIPT_LIMIT } from "../../domain/workflows/workflow_run.ts";
 import type {
   ApprovalReceipt,
   WorkflowRun,
 } from "../../domain/workflows/workflow_run.ts";
-import { isIdempotencyKey } from "../../domain/workflows/signal_wait.ts";
-import { isUuid } from "../../domain/models/model_lookup.ts";
+import { decisionKeyError } from "../../domain/workflows/gate_state.ts";
 import type {
   WorkflowRepository,
   WorkflowRunRepository,
@@ -239,11 +239,12 @@ async function approveClaimedRun(
   }
 
   if (
-    input.idempotencyKey !== undefined && run.approvalReceipts.length >= 1024
+    input.idempotencyKey !== undefined &&
+    run.approvalReceipts.length >= APPROVAL_RECEIPT_LIMIT
   ) {
     return {
       error: validationFailed(
-        "This run has reached its limit of 1024 decision receipts",
+        `This run has reached its limit of ${APPROVAL_RECEIPT_LIMIT} decision receipts`,
       ),
     };
   }
@@ -347,18 +348,13 @@ export async function* workflowApprove(
       },
       (async function* () {
         yield { kind: "resolving" };
-        if (
-          input.idempotencyKey !== undefined &&
-          (!isIdempotencyKey(input.idempotencyKey) || !input.runId ||
-            !isUuid(input.runId) || !input.suspendedAt ||
-            Number.isNaN(Date.parse(input.suspendedAt)))
-        ) {
-          yield {
-            kind: "error",
-            error: validationFailed(
-              "A valid idempotency key requires --run and --suspended-at",
-            ),
-          };
+        const keyError = decisionKeyError(
+          input.idempotencyKey,
+          input.runId,
+          input.suspendedAt,
+        );
+        if (keyError) {
+          yield { kind: "error", error: validationFailed(keyError) };
           return;
         }
 
