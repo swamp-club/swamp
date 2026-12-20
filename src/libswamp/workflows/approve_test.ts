@@ -1038,6 +1038,19 @@ Deno.test("workflowReject: returns its receipt after rejection and rejects chang
   }
   assertEquals((await call("changed"))?.kind, "error");
   assertEquals(run.approvalReceipts.length, 1);
+  run.start();
+  const gate = run.getJob("main")!.getStep("gate")!;
+  gate.resetToPending();
+  gate.start();
+  gate.waitForApproval();
+  run.suspend();
+  const reopened = await call("not ready");
+  assertEquals(reopened?.kind, "completed");
+  if (reopened?.kind === "completed") {
+    assertEquals(reopened.data.replayed, true);
+    assertEquals(reopened.data.runStatus, "suspended");
+  }
+  assertEquals(gate.status, "waiting_approval");
 });
 
 Deno.test("workflowApprove: replay checks authorization before reading a receipt", async () => {

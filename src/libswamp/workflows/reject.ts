@@ -480,7 +480,7 @@ export async function* workflowReject(
               ? { client: replay ? replay.decision.client : input.client }
               : {}),
             reason: input.reason ?? null,
-            runStatus: "failed",
+            runStatus: replay ? run.status : "failed",
             ...(nested ? nestedCascadeFields(nested) : {}),
             ...(awaitingParent ? { awaitingParent } : {}),
             ...(fanOutHeld !== undefined ? { fanOutHeld } : {}),
