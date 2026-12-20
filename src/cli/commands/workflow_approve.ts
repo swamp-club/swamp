@@ -256,7 +256,12 @@ export const workflowApproveCommand = withRemoteOptions(
         await requireDecisionReceipts({ server, token });
       }
       if (options.suspendedAt !== undefined || options.job !== undefined) {
-        await requireGateAttemptCheck({ server, token });
+        const requested = options.job !== undefined
+          ? options.suspendedAt !== undefined
+            ? "--job and --suspended-at"
+            : "--job"
+          : "--suspended-at";
+        await requireGateAttemptCheck({ server, token }, requested);
       }
       const response = await requestServerResponse<WorkflowApproveResponse>(
         { server, token },

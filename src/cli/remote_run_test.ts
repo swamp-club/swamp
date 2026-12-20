@@ -4607,6 +4607,17 @@ Deno.test("requireGateAttemptCheck: refuses a serve that would drop the attempt,
           UserError,
           "--suspended-at",
         );
+        const jobError = await assertRejects(
+          () => requireGateAttemptCheck(target, "--job"),
+          UserError,
+          "--job",
+        );
+        assertEquals(jobError.message.includes("--suspended-at"), false);
+        await assertRejects(
+          () => requireGateAttemptCheck(target, "--job and --suspended-at"),
+          UserError,
+          "--job and --suspended-at",
+        );
       } else {
         await requireGateAttemptCheck(target);
       }
