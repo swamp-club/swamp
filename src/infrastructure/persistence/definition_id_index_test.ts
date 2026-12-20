@@ -2676,6 +2676,9 @@ Deno.test("DefinitionIdIndex.noteWritten: a save noted during its directory's fi
         `f${i}`,
       );
     }
+    // a coarse clock can stamp the new entry in the warm-up's tick, so the
+    // parent would be trusted and the new directory never found
+    await bump(dirname(freshDir));
     const gate = Promise.withResolvers<void>();
     counter.hold = gate.promise;
     const listing = index.begin();
