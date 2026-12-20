@@ -5761,6 +5761,7 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
     "schedule-timezone",
     "http-actions",
     "gate-attempt",
+    "decision-receipts",
     "data-inputs",
     "data-arguments",
     "run-gc-workflow",
@@ -6716,4 +6717,126 @@ Deno.test("handleMessage: audit.query with newest and a cursor answers with the 
   assertEquals(payload.events[0].action, "action-0");
   assertEquals(payload.events[499].action, "action-499");
   assertEquals(payload.cursor, undefined);
+});
+
+Deno.test("handleMessage: approval receipt retries never resume a second time", async () => {
+  const mock = createMockSocket();
+  const { ctx, registry, run, workflow } = makeApproveCtx(true);
+  using _ctx = ctx;
+  const registered: string[] = [];
+  const register = registry.register.bind(registry);
+  registry.register = (entry) => {
+    registered.push(entry.runId);
+    register(entry);
+  };
+  const payload = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "approval-1",
+  };
+  const send = (id: string) =>
+    handleMessage(
+      mock as unknown as WebSocket,
+      ctx,
+      new Map<string, AbortController>(),
+      makeEvent(JSON.stringify({ type: "workflow.approve", id, payload })),
+      null,
+    );
+  send("first");
+  await waitFor(() => mock.sent.length >= 1, "first decision");
+  const first =
+    (parseSent(mock).payload as { data: Record<string, unknown> }).data;
+  await waitFor(() => registry.get(run.id) === undefined, "resume settled");
+  send("retry");
+  await waitFor(() => mock.sent.length >= 2, "replayed decision");
+  const second =
+    (parseSent(mock, 1).payload as { data: Record<string, unknown> }).data;
+  assertEquals(second.replayed, true);
+  assertEquals(second.decidedAt, first.decidedAt);
+  assertEquals(second.autoResumed, false);
+  assertEquals(registered, [run.id]);
+});
+
+Deno.test("handleMessage: a saved approval can be replayed while the run is reserved", async () => {
+  const mock = createMockSocket();
+  const { ctx, registry, run, workflow } = makeApproveCtx(false);
+  using _ctx = ctx;
+  const payload = {
+    workflowIdOrName: workflow.name,
+    runId: run.id,
+    stepName: "gate",
+    suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!.toISOString(),
+    idempotencyKey: "approval-1",
+  };
+  const send = (id: string) =>
+    handleMessage(
+      mock as unknown as WebSocket,
+      ctx,
+      new Map<string, AbortController>(),
+      makeEvent(JSON.stringify({ type: "workflow.approve", id, payload })),
+      null,
+    );
+  send("first");
+  await waitFor(() => mock.sent.length >= 1, "first decision");
+  const release = registry.reserve(run.id);
+  assert(release != null);
+  try {
+    send("retry");
+    await waitFor(() => mock.sent.length >= 2, "replayed decision");
+    const reply = parseSent(mock, 1);
+    assertEquals(reply.type, "workflow.approve");
+    assertEquals(
+      (reply.payload as { data: { replayed?: boolean } }).data.replayed,
+      true,
+    );
+  } finally {
+    release();
+  }
+});
+
+Deno.test("handleMessage: a rejection replay returns the original decision", async () => {
+  const mock = createMockSocket();
+  const { ctx, run, workflow } = makeApproveCtx(false);
+  using _ctx = ctx;
+  const dir = await Deno.makeTempDir();
+  try {
+    Object.assign(ctx, { datastoreResolver: { resolvePath: () => dir } });
+    const payload = {
+      workflowIdOrName: workflow.name,
+      runId: run.id,
+      stepName: "gate",
+      suspendedAt: run.getJob("main")!.getStep("gate")!.startedAt!
+        .toISOString(),
+      idempotencyKey: "rejection-1",
+      reason: "not ready",
+    };
+    for (const id of ["first", "retry"]) {
+      handleMessage(
+        mock as unknown as WebSocket,
+        ctx,
+        new Map<string, AbortController>(),
+        makeEvent(JSON.stringify({ type: "workflow.reject", id, payload })),
+        null,
+      );
+      await waitFor(
+        () => mock.sent.length >= (id === "first" ? 1 : 2),
+        "decision reply",
+      );
+    }
+    const first =
+      (parseSent(mock).payload as { data: Record<string, unknown> }).data;
+    const retry =
+      (parseSent(mock, 1).payload as { data: Record<string, unknown> }).data;
+    assertEquals(retry.replayed, true);
+    assertEquals(retry.decidedAt, first.decidedAt);
+    assertEquals(retry.reason, "not ready");
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });

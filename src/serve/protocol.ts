@@ -81,6 +81,7 @@ export const SERVE_CAPABILITY_HTTP_ACTIONS = "http-actions";
 
 /** an older serve ignores suspendedAt, deciding whichever attempt now waits */
 export const SERVE_CAPABILITY_GATE_ATTEMPT = "gate-attempt";
+export const SERVE_CAPABILITY_DECISION_RECEIPTS = "decision-receipts";
 
 /** an older serve drops run.gc's workflow and collects every workflow's runs */
 export const SERVE_CAPABILITY_RUN_GC_WORKFLOW = "run-gc-workflow";
@@ -825,6 +826,7 @@ export interface GateTargetPayload {
 }
 
 export interface WorkflowApprovePayload extends GateTargetPayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   reason?: string;
   runId?: string;
@@ -875,6 +877,7 @@ export interface WorkflowWaitsPayload {
 }
 
 export interface WorkflowRejectPayload extends GateTargetPayload {
+  idempotencyKey?: string;
   workflowIdOrName: string;
   reason?: string;
   runId?: string;

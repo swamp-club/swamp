@@ -561,3 +561,61 @@ Deno.test("workflowApprovals: a listing whose signal is already aborted rejects 
     );
   });
 });
+
+Deno.test("workflowApprove: receipt survives persistence and a reopened gate", async () => {
+  await withTempDir(async (repoDir) => {
+    await initializeTestRepo(repoDir);
+    const workflow = Workflow.create({
+      name: "receipt-test",
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({
+          name: "gate",
+          task: StepTask.manualApproval("Approve?"),
+        })],
+      })],
+    });
+    const workflowRepo = new YamlWorkflowRepository(repoDir);
+    const runRepo = new YamlWorkflowRunRepository(repoDir);
+    await workflowRepo.save(workflow);
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    const job = run.getJob("main")!;
+    job.start();
+    const gate = job.getStep("gate")!;
+    gate.start();
+    gate.waitForApproval();
+    run.suspend();
+    await runRepo.save(workflow.id, run);
+    const deps = { workflowRepo, runRepo, runClaims: unclaimedRuns };
+    const input = {
+      workflowIdOrName: workflow.name,
+      stepName: "gate",
+      runId: run.id,
+      suspendedAt: gate.startedAt!.toISOString(),
+      idempotencyKey: "approval-1",
+      decidedBy: "user:alice",
+    };
+    const first = (await collect<WorkflowApproveEvent>(
+      workflowApprove(createLibSwampContext(), deps, input),
+    )).at(-1);
+    assert(first?.kind === "completed");
+    const saved = (await runRepo.findById(workflow.id, run.id))!;
+    const reopened = saved.getJob("main")!.getStep("gate")!;
+    reopened.resetToPending();
+    reopened.start();
+    reopened.waitForApproval();
+    await runRepo.save(workflow.id, saved);
+    const replay = (await collect<WorkflowApproveEvent>(
+      workflowApprove(createLibSwampContext(), deps, input),
+    )).at(-1);
+    assert(replay?.kind === "completed");
+    assertEquals(replay.data.replayed, true);
+    assertEquals(replay.data.decidedAt, first.data.decidedAt);
+    const after = await runRepo.findById(workflow.id, run.id);
+    assertEquals(
+      after!.getJob("main")!.getStep("gate")!.status,
+      "waiting_approval",
+    );
+  });
+});

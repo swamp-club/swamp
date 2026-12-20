@@ -374,6 +374,7 @@ Deno.test("workflow_approve: sends the gate the approval list named", async () =
       job: "main",
       suspendedAt: "2026-11-01T00:00:00.000Z",
       reason: "ok",
+      idempotencyKey: "receipt-1",
     },
     CALLER,
     deps,
@@ -387,6 +388,7 @@ Deno.test("workflow_approve: sends the gate the approval list named", async () =
       jobName: "main",
       suspendedAt: "2026-11-01T00:00:00.000Z",
       reason: "ok",
+      idempotencyKey: "receipt-1",
     },
   }]);
 });

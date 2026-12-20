@@ -2413,6 +2413,8 @@ export const WorkflowApproveReplySchema = dataOf(
     runId: text,
     workflowName: text,
     stepName: text,
+    replayed: flag,
+    decidedAt: optText,
     allGatesDecided: flag,
     ownerResumes: flag,
     autoResumed: flag,
@@ -2439,6 +2441,8 @@ export const WorkflowRejectReplySchema = dataOf(
   accepting<WorkflowRejectData>()(z.object({
     workflowName: text,
     stepName: text,
+    replayed: flag,
+    decidedAt: optText,
     detachedNestedRuns: workflowNestedRuns,
     cancelledNestedRuns: workflowNestedRuns,
     stopRequestedNestedRuns: workflowNestedRuns,

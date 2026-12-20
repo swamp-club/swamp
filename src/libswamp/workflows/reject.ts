@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
+import type {
+  ApprovalReceipt,
+  WorkflowRun,
+} from "../../domain/workflows/workflow_run.ts";
+import { isIdempotencyKey } from "../../domain/workflows/signal_wait.ts";
+import { isUuid } from "../../domain/models/model_lookup.ts";
 import type {
   WorkflowRepository,
   WorkflowRunRepository,
@@ -73,6 +78,8 @@ export interface WorkflowRejectData {
   stepName: string;
   approved: false;
   decidedBy: string;
+  replayed?: boolean;
+  decidedAt?: string;
   client?: string;
   reason: string | null;
   runStatus: string;
@@ -107,6 +114,8 @@ export interface WorkflowRejectInput extends GateTarget {
    */
   expectedName?: string;
   reason?: string;
+  idempotencyKey?: string;
+  replayOnly?: boolean;
   runId?: string;
   decidedBy?: string;
   /** serve-internal: the name serve knows for decidedBy; never set from a client */
@@ -165,6 +174,7 @@ type RejectOutcome =
     workflowName: string;
     workflowId: string;
     decidedBy: string;
+    replay?: ApprovalReceipt;
     fanOutHeld?: WorkflowRejectData["fanOutHeld"];
   };
 
@@ -185,7 +195,11 @@ async function rejectClaimedRun(
       deps.runRepo,
       input.workflowIdOrName,
       runId,
-      { byId: input.byId, expectedName: input.expectedName },
+      {
+        byId: input.byId,
+        expectedName: input.expectedName,
+        allowSettled: input.idempotencyKey !== undefined,
+      },
     );
   } catch (error) {
     return {
@@ -202,6 +216,65 @@ async function rejectClaimedRun(
   // first, on the record this claim holds, before anything here writes
   if (deps.authorizeRun && !deps.authorizeRun(run)) {
     return { error: validationFailed("Not authorized to decide this run") };
+  }
+
+  if (input.idempotencyKey !== undefined) {
+    const ambiguous = ambiguousGateRefusal(run, { ...input, strictGate: true });
+    if (ambiguous) return { error: ambiguous };
+  }
+
+  const decidedBy = input.decidedBy ?? Deno.env.get("USER") ??
+    Deno.env.get("USERNAME") ?? "unknown";
+  if (input.idempotencyKey !== undefined && input.suspendedAt !== undefined) {
+    const replay = run.findApprovalReceipt(
+      input.idempotencyKey,
+      decidedBy,
+      input.stepName,
+      new Date(input.suspendedAt).toISOString(),
+      input.jobName,
+    );
+    if (replay === "ambiguous") {
+      return {
+        error: validationFailed(
+          "Multiple decision receipts match; name the job",
+        ),
+      };
+    }
+    if (replay) {
+      if (
+        replay.decision.approved !== false ||
+        replay.decision.reason !== input.reason
+      ) {
+        return {
+          error: validationFailed(
+            "The idempotency key was already used for a different decision or reason",
+          ),
+        };
+      }
+      return { run, workflowName, workflowId, decidedBy, replay };
+    }
+  }
+  if (input.replayOnly) {
+    return {
+      error: validationFailed("No matching decision receipt is available"),
+    };
+  }
+  if (run.status !== "suspended") {
+    return {
+      error: validationFailed(
+        `Run ${run.id} is not suspended (status: ${run.status})`,
+      ),
+    };
+  }
+
+  if (
+    input.idempotencyKey !== undefined && run.approvalReceipts.length >= 1024
+  ) {
+    return {
+      error: validationFailed(
+        "This run has reached its limit of 1024 decision receipts",
+      ),
+    };
   }
 
   const orphaned = await settleOrphanedNestedRun(deps, run, workflow);
@@ -248,8 +321,6 @@ async function rejectClaimedRun(
     deps.findEvaluatedWorkflow,
   );
 
-  const decidedBy = input.decidedBy ?? Deno.env.get("USER") ??
-    Deno.env.get("USERNAME") ?? "unknown";
   const decision = {
     approved: false,
     reason: input.reason,
@@ -260,6 +331,19 @@ async function rejectClaimedRun(
     ...(input.client !== undefined ? { client: input.client } : {}),
     decidedAt: new Date().toISOString(),
   };
+  if (
+    input.idempotencyKey !== undefined && input.suspendedAt !== undefined &&
+    jobName !== undefined
+  ) {
+    run.addApprovalReceipt({
+      key: input.idempotencyKey,
+      principal: decidedBy,
+      jobName,
+      stepName: input.stepName,
+      suspendedAt: new Date(input.suspendedAt).toISOString(),
+      decision,
+    });
+  }
   const gateJob = jobName !== undefined ? run.getJob(jobName) : undefined;
   let fanOutHeld: WorkflowRejectData["fanOutHeld"];
   if (
@@ -309,6 +393,20 @@ export async function* workflowReject(
       },
       (async function* () {
         yield { kind: "resolving" };
+        if (
+          input.idempotencyKey !== undefined &&
+          (!isIdempotencyKey(input.idempotencyKey) || !input.runId ||
+            !isUuid(input.runId) || !input.suspendedAt ||
+            Number.isNaN(Date.parse(input.suspendedAt)))
+        ) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              "A valid idempotency key requires --run and --suspended-at",
+            ),
+          };
+          return;
+        }
 
         // Only the read under the run's claim is decided on.
         let claimKey: string;
@@ -355,12 +453,14 @@ export async function* workflowReject(
           yield { kind: "error", error: outcome.error };
           return;
         }
-        const { run, workflowName, workflowId, decidedBy, fanOutHeld } =
+        const { run, workflowName, workflowId, decidedBy, fanOutHeld, replay } =
           outcome;
         // The decision is saved: an unreadable linked run must not turn it
         // into an error, so these reads are best effort.
-        const nested = await settleNestedRunsOf(deps, deps.cascade, run)
-          .catch(() => undefined);
+        const nested = replay
+          ? undefined
+          : await settleNestedRunsOf(deps, deps.cascade, run)
+            .catch(() => undefined);
         const awaitingParent = await awaitingParentOf(deps, run).catch(() =>
           undefined
         );
@@ -374,7 +474,14 @@ export async function* workflowReject(
             stepName: input.stepName,
             approved: false,
             decidedBy,
-            ...(input.client !== undefined ? { client: input.client } : {}),
+            ...(replay
+              ? { replayed: true, decidedAt: replay.decision.decidedAt }
+              : input.idempotencyKey
+              ? { decidedAt: run.approvalReceipts.at(-1)?.decision.decidedAt }
+              : {}),
+            ...((replay ? replay.decision.client : input.client) !== undefined
+              ? { client: replay ? replay.decision.client : input.client }
+              : {}),
             reason: input.reason ?? null,
             runStatus: "failed",
             ...(nested ? nestedCascadeFields(nested) : {}),

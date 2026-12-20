@@ -48,6 +48,7 @@ import {
   DECIDED_ON_SERVE_OPTION_TEXTS,
   remoteGateRefusalUserError,
   requestServerResponse,
+  requireDecisionReceipts,
   requireGateAttemptCheck,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -92,8 +93,13 @@ export const workflowRejectCommand = withRemoteOptions(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
     )
+    .option(
+      "--idempotency-key <key:string>",
+      "Return the original decision when this request is retried",
+    )
     .option("--reason <reason:string>", "Reason for rejection")
     .option("--run <run_id:string>", "Target a specific run ID")
+    .option("--job <job:string>", "Target the gate in this job")
     .option(
       "--suspended-at <time:string>",
       "Decide only this attempt of the gate, using suspendedAt from 'swamp workflow approvals --json'; refused if the gate has been asked again since",
@@ -116,6 +122,9 @@ export const workflowRejectCommand = withRemoteOptions(
         server,
         options,
       );
+      if (options.idempotencyKey !== undefined || options.job !== undefined) {
+        await requireDecisionReceipts({ server, token });
+      }
       if (options.suspendedAt !== undefined) {
         await requireGateAttemptCheck({ server, token });
       }
@@ -127,6 +136,8 @@ export const workflowRejectCommand = withRemoteOptions(
             workflowIdOrName,
             stepName,
             reason: options.reason as string | undefined,
+            idempotencyKey: options.idempotencyKey as string | undefined,
+            jobName: options.job as string | undefined,
             runId: options.run as string | undefined,
             suspendedAt: options.suspendedAt as string | undefined,
           },
@@ -202,6 +213,8 @@ export const workflowRejectCommand = withRemoteOptions(
               workflowIdOrName,
               stepName,
               reason: options.reason as string | undefined,
+              idempotencyKey: options.idempotencyKey as string | undefined,
+              jobName: options.job as string | undefined,
               runId: options.run as string | undefined,
               suspendedAt: options.suspendedAt as string | undefined,
             }),
@@ -249,6 +262,11 @@ export function renderRejectResult(
 ): void {
   if (cliCtx.outputMode === "json") {
     console.log(JSON.stringify(data));
+    return;
+  }
+  if (data.replayed) {
+    cliCtx.logger
+      .info`Replayed rejection decided by ${data.decidedBy} at ${data.decidedAt}`;
     return;
   }
   cliCtx.logger

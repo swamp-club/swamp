@@ -298,3 +298,18 @@ Deno.test("renderApproveResult: --resume in JSON mode adds resuming to the appro
     assertEquals(lines.map((l) => JSON.parse(l)), [{ ...data, resuming }]);
   }
 });
+
+Deno.test("remoteResumeDecision: a replay never starts a resume", () => {
+  assertEquals(
+    remoteResumeDecision({ replayed: true, allGatesDecided: true }),
+    "pending",
+  );
+});
+
+Deno.test("workflowApproveCommand: supports receipt keys and job selection", () => {
+  assertEquals(
+    workflowApproveCommand.getOption("idempotency-key") !== undefined,
+    true,
+  );
+  assertEquals(workflowApproveCommand.getOption("job") !== undefined, true);
+});

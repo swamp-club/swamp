@@ -43,6 +43,7 @@ import {
   formatCommandTarget,
   remoteGateRefusalUserError,
   requestServerResponse,
+  requireDecisionReceipts,
   requireGateAttemptCheck,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -81,6 +82,7 @@ export type RemoteResumeDecision =
 export function remoteResumeDecision(
   data: Record<string, unknown>,
 ): RemoteResumeDecision {
+  if (data.replayed === true) return "pending";
   if (serveIsResuming(data)) return "serve_resuming";
   if (data.ownerResumes === true) return "owner_resumes";
   if (data.allGatesDecided !== true) return "pending";
@@ -117,6 +119,11 @@ export function renderApproveResult(
     console.log(
       JSON.stringify(resume ? { ...data, resuming: resume.resuming } : data),
     );
+    return;
+  }
+  if (data.replayed) {
+    cliCtx.logger
+      .info`Replayed approval decided by ${data.decidedBy} at ${data.decidedAt}`;
     return;
   }
   cliCtx.logger
@@ -199,8 +206,13 @@ export const workflowApproveCommand = withRemoteOptions(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
     )
+    .option(
+      "--idempotency-key <key:string>",
+      "Return the original decision when this request is retried",
+    )
     .option("--reason <reason:string>", "Reason for approval")
     .option("--run <run_id:string>", "Target a specific run ID")
+    .option("--job <job:string>", "Target the gate in this job")
     .option(
       "--suspended-at <time:string>",
       "Decide only this attempt of the gate, using suspendedAt from 'swamp workflow approvals --json'; refused if the gate has been asked again since",
@@ -227,6 +239,9 @@ export const workflowApproveCommand = withRemoteOptions(
         server,
         options,
       );
+      if (options.idempotencyKey !== undefined || options.job !== undefined) {
+        await requireDecisionReceipts({ server, token });
+      }
       if (options.suspendedAt !== undefined) {
         await requireGateAttemptCheck({ server, token });
       }
@@ -238,6 +253,8 @@ export const workflowApproveCommand = withRemoteOptions(
             workflowIdOrName,
             stepName,
             reason: options.reason as string | undefined,
+            idempotencyKey: options.idempotencyKey as string | undefined,
+            jobName: options.job as string | undefined,
             runId: options.run as string | undefined,
             suspendedAt: options.suspendedAt as string | undefined,
           },
@@ -330,6 +347,8 @@ export const workflowApproveCommand = withRemoteOptions(
               workflowIdOrName,
               stepName,
               reason: options.reason as string | undefined,
+              idempotencyKey: options.idempotencyKey as string | undefined,
+              jobName: options.job as string | undefined,
               runId: options.run as string | undefined,
               suspendedAt: options.suspendedAt as string | undefined,
             }),
@@ -357,7 +376,10 @@ export const workflowApproveCommand = withRemoteOptions(
     }
 
     const approved = approval.data;
-    if (options.resume === true && approved?.allGatesDecided) {
+    if (
+      options.resume === true && !approved?.replayed &&
+      approved?.allGatesDecided
+    ) {
       // loaded only to resume: it brings in the whole executor
       const { resumeRunLocally } = await import("./workflow_resume.ts");
       await resumeRunLocally(cliCtx, unlocked, {

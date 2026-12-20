@@ -106,6 +106,7 @@ export function lookupWorkflow(
 
 export interface ResolveSuspendedRunOptions extends WorkflowLookupOptions {
   ownerIsDead?: (run: WorkflowRun) => boolean;
+  allowSettled?: boolean;
 }
 
 export async function resolveSuspendedRun(
@@ -134,7 +135,7 @@ export async function resolveSuspendedRun(
     if (!run) {
       throw new SuspendedRunNotFoundError(`Workflow run not found: ${runId}`);
     }
-    if (run.status !== "suspended") {
+    if (run.status !== "suspended" && !lookup.allowSettled) {
       throw new RunNotSuspendedError(
         `Run ${runId} is not suspended (status: ${run.status}).` +
           nextActionForStatus(

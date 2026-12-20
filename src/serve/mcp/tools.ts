@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { z } from "zod";
+import { isIdempotencyKey } from "../../domain/workflows/signal_wait.ts";
 import type { HttpCaller } from "../http_caller_auth.ts";
 import {
   isServerFailureCode,
@@ -442,6 +443,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
       "Cancel a running or suspended workflow run, as you, with an optional reason.",
     inputSchema: z.object({
       runId: runIdArg,
+      idempotencyKey: z.string().refine(isIdempotencyKey).optional().describe(
+        "A key for safely retrying this decision.",
+      ),
       reason: z.string().min(1).max(1024).optional().describe(
         "Why, for the run's record.",
       ),
@@ -963,6 +967,8 @@ function decisionTool(verb: "approve" | "reject"): McpTool {
           stepName: String(args.step),
           ...(typeof args.job === "string" && { jobName: args.job }),
           suspendedAt: String(args.suspendedAt),
+          ...(typeof args.idempotencyKey === "string" &&
+            { idempotencyKey: args.idempotencyKey }),
           ...(typeof args.reason === "string" && { reason: args.reason }),
         });
         if (!reply.ok) return refusedForRun(reply);
