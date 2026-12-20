@@ -981,3 +981,18 @@ Deno.test("createDataQueryRenderer: skips pages, explicit history, unrelated fil
   });
   assertEquals(err.text(), "");
 });
+
+Deno.test("createDataQueryRenderer: unavailable stderr preserves the JSON result", async () => {
+  const predicate = 'workflowRunId == "old"';
+  const data = { predicate, results: [], total: 0, limited: false };
+  let attempts = 0;
+  const output = await renderText("json", data, {
+    predicate,
+    stderr: () => {
+      attempts++;
+      return Promise.reject(new Deno.errors.BadResource("closed"));
+    },
+  });
+  assertEquals(attempts, 1);
+  assertEquals(output, await renderText("json", data));
+});

@@ -410,9 +410,13 @@ export function createDataQueryRenderer(
           options.cursor === undefined && options.predicate &&
           suggestHistory(options.predicate)
         ) {
-          await writeTextChunks([
-            "Hint: Queries search only the latest versions by default. Add && version >= 0 to include historical versions.\n",
-          ], options.stderr ?? ((bytes) => Deno.stderr.write(bytes)));
+          try {
+            await writeTextChunks([
+              "Hint: Queries search only the latest versions by default. Add && version >= 0 to include historical versions.\n",
+            ], options.stderr ?? ((bytes) => Deno.stderr.write(bytes)));
+          } catch {
+            // An unavailable diagnostic stream must not suppress the query result.
+          }
         }
         if (outputMode === "json") {
           await renderJson(event.data, options.single ?? false, options.sink);
