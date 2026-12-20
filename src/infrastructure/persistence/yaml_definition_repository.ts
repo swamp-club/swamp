@@ -303,7 +303,9 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       "swamp.diagnostic.definition_type": type.normalized,
     });
     try {
-      const definitions = await scan.run(() => this.scanTypeDir(type));
+      const definitions = await scan.run(() =>
+        this.scanTypeDir(this.getTypeDir(type), true)
+      );
       scan.tally.add("definitions", definitions.length);
       scan.end();
       return definitions;
@@ -313,14 +315,68 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     }
   }
 
-  private async scanTypeDir(type: ModelType): Promise<Definition[]> {
-    const dir = this.getTypeDir(type);
+  /**
+   * the type's primary definitions, then its auto-definitions that no primary
+   * one shadows by id or name, one per id as findById answers it
+   */
+  async findAllIncludingAuto(type: ModelType): Promise<Definition[]> {
+    const primary = await this.findAll(type);
+    if (!this.secondaryBaseDir) return primary;
+    const autoDir = this.getTypeDir(type, this.secondaryBaseDir);
+    const scan = startDiagnosticPhase("definition_scan", {
+      "swamp.diagnostic.scan_root": "auto",
+      "swamp.diagnostic.scan_strategy": "full_listing",
+      "swamp.diagnostic.definition_type": type.normalized,
+    });
+    let auto: Definition[];
+    try {
+      // no recorded paths: an auto-definition must never become where findById
+      // looks ahead of a primary one with the same id
+      auto = await scan.run(() => this.scanTypeDir(autoDir, false));
+      scan.tally.add("definitions", auto.length);
+      scan.end();
+    } catch (error) {
+      scan.fail(error);
+      throw error;
+    }
+    await warnUnreadableLeftOut(this.unreadableContent, autoDir);
+    const primaryIds = new Set<string>(primary.map((d) => d.id));
+    const primaryNames = new Set(primary.map((d) => d.name));
+    const unshadowed = auto.filter((d) =>
+      !primaryIds.has(d.id) && !primaryNames.has(d.name)
+    );
+    const filesPerId = new Map<string, number>();
+    for (const d of unshadowed) {
+      filesPerId.set(d.id, (filesPerId.get(d.id) ?? 0) + 1);
+    }
+    const listed: Definition[] = [];
+    const settled = new Set<string>();
+    for (const d of unshadowed) {
+      if ((filesPerId.get(d.id) ?? 0) === 1) {
+        listed.push(d);
+        continue;
+      }
+      if (settled.has(d.id)) continue;
+      settled.add(d.id);
+      // a copied file keeps its id, so the one a firing by id reads is listed
+      const answered = await this.findById(type, d.id as DefinitionId);
+      if (answered && !primaryNames.has(answered.name)) listed.push(answered);
+    }
+    return [...primary, ...listed];
+  }
+
+  private async scanTypeDir(
+    dir: string,
+    primary: boolean,
+  ): Promise<Definition[]> {
     const definitions: Definition[] = [];
 
     try {
       for (const entry of await readDirSorted(dir)) {
+        // an auto-definition is never read through a symlink, as by id
         if (
-          (entry.isFile || entry.isSymlink) && entry.name.endsWith(".yaml")
+          (entry.isFile || (primary && entry.isSymlink)) &&
+          entry.name.endsWith(".yaml")
         ) {
           const path = join(dir, entry.name);
           currentDiagnosticTally().add("files_examined");
@@ -331,10 +387,12 @@ export class YamlDefinitionRepository implements DefinitionRepository {
             const data = await readDefinitionData(path);
             if (!data) continue;
             const definition = Definition.fromData(data);
-            this.idToActualPath.set(
-              definition.id as DefinitionId,
-              path,
-            );
+            if (primary) {
+              this.idToActualPath.set(
+                definition.id as DefinitionId,
+                path,
+              );
+            }
             definitions.push(definition);
           } catch (error) {
             if (isIoError(error)) {

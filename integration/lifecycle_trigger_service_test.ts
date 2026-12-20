@@ -49,6 +49,7 @@ import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
+import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import type { ModelMethodRunEvent } from "../src/libswamp/models/run.ts";
 import { executeMethodRunWithLock } from "../src/serve/deps.ts";
 import { claimTimerFire } from "../src/serve/lifecycle_timer_claims.ts";
@@ -137,6 +138,7 @@ async function run(
 
 async function withTriggeredRepo(
   fn: (ctx: Opened, type: ModelType, definition: Definition) => Promise<void>,
+  options: { auto?: boolean } = {},
 ): Promise<void> {
   const repoDir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp_trigger_service_" }),
@@ -155,7 +157,11 @@ async function withTriggeredRepo(
       name: "triggered",
       globalArguments: {},
     });
-    await ctx.repoContext.definitionRepo.save(type, definition);
+    if (options.auto) {
+      await saveAutoDefinition(ctx, type, definition);
+    } else {
+      await ctx.repoContext.definitionRepo.save(type, definition);
+    }
     await fn(ctx, type, definition);
   } finally {
     modelRegistry.invalidateType(type);
@@ -164,6 +170,24 @@ async function withTriggeredRepo(
       if (Deno.build.os !== "windows") throw error;
     });
   }
+}
+
+// as running a method by type saves the definition it creates
+async function saveAutoDefinition(
+  ctx: Opened,
+  type: ModelType,
+  definition: Definition,
+): Promise<void> {
+  const autoRepo = new YamlDefinitionRepository(
+    ctx.repoDir,
+    undefined,
+    ctx.repoContext.autoDefinitionsDir,
+    false,
+  );
+  autoRepo.observeSaves((path) =>
+    ctx.repoContext.definitionRepo.noteSaved(path)
+  );
+  await autoRepo.save(type, definition);
 }
 
 function triggers(
@@ -277,6 +301,61 @@ function triggers(
       }
       : {}),
   });
+}
+
+/** a release type whose shipped transition fires a change type's note trigger on the change it names */
+function registerReleaseAndChange(): {
+  releaseType: ModelType;
+  changeType: ModelType;
+} {
+  const releaseType = ModelType.create(
+    `@test/release-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const changeType = ModelType.create(
+    `@test/change-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const method = () => ({
+    description: "m",
+    arguments: z.object({}),
+    execute: () => Promise.resolve({} as MethodResult),
+  });
+  modelRegistry.register({
+    type: releaseType,
+    version: "2026.12.17.1",
+    globalArguments: z.object({ change: z.string() }),
+    methods: { ship: method(), reopen: method() },
+    lifecycle: LifecycleDefinitionSchema.parse({
+      states: ["open", "shipped"],
+      transitions: {
+        ship: { from: ["open"], to: "shipped" },
+        reopen: { from: ["shipped"], to: "open" },
+      },
+    }),
+  } as ModelDefinition);
+  modelRegistry.register({
+    type: changeType,
+    version: "2026.12.17.1",
+    methods: { note: method(), approve: method() },
+    lifecycle: LifecycleDefinitionSchema.parse({
+      states: ["review", "approved"],
+      transitions: {
+        note: { from: ["review"] },
+        approve: { from: ["review"], to: "approved" },
+      },
+      triggers: [{
+        on: {
+          transition: {
+            type: releaseType.normalized,
+            to: "shipped",
+            target: "${{ self.globalArguments.change }}",
+          },
+        },
+        in: ["review"],
+        run: "note",
+      }],
+    }),
+  } as ModelDefinition);
+  return { releaseType, changeType };
 }
 
 Deno.test("lifecycle trigger service: reaching a same-type trigger's state runs its method once on a real repo, under the record's anchor", async () => {
@@ -408,53 +487,7 @@ Deno.test("lifecycle trigger service: a person's run on this serve is observed o
 
 Deno.test("lifecycle trigger service: two transitions of another type between looks fire its trigger for each version, oldest first", async () => {
   await withTriggeredRepo(async (ctx, type) => {
-    const releaseType = ModelType.create(
-      `@test/release-${crypto.randomUUID().slice(0, 8)}`,
-    );
-    const changeType = ModelType.create(
-      `@test/change-${crypto.randomUUID().slice(0, 8)}`,
-    );
-    const method = () => ({
-      description: "m",
-      arguments: z.object({}),
-      execute: () => Promise.resolve({} as MethodResult),
-    });
-    modelRegistry.register({
-      type: releaseType,
-      version: "2026.12.17.1",
-      globalArguments: z.object({ change: z.string() }),
-      methods: { ship: method(), reopen: method() },
-      lifecycle: LifecycleDefinitionSchema.parse({
-        states: ["open", "shipped"],
-        transitions: {
-          ship: { from: ["open"], to: "shipped" },
-          reopen: { from: ["shipped"], to: "open" },
-        },
-      }),
-    } as ModelDefinition);
-    modelRegistry.register({
-      type: changeType,
-      version: "2026.12.17.1",
-      methods: { note: method(), approve: method() },
-      lifecycle: LifecycleDefinitionSchema.parse({
-        states: ["review", "approved"],
-        transitions: {
-          note: { from: ["review"] },
-          approve: { from: ["review"], to: "approved" },
-        },
-        triggers: [{
-          on: {
-            transition: {
-              type: releaseType.normalized,
-              to: "shipped",
-              target: "${{ self.globalArguments.change }}",
-            },
-          },
-          in: ["review"],
-          run: "note",
-        }],
-      }),
-    } as ModelDefinition);
+    const { releaseType, changeType } = registerReleaseAndChange();
     try {
       const change = Definition.create({
         name: "change-1",
@@ -493,6 +526,65 @@ Deno.test("lifecycle trigger service: two transitions of another type between lo
       modelRegistry.invalidateType(changeType);
     }
   });
+});
+
+Deno.test("lifecycle trigger service: an other-type trigger fires when its source or its target was created by running a method by type", async () => {
+  for (const auto of ["source", "target"] as const) {
+    await withTriggeredRepo(async (ctx, type) => {
+      const { releaseType, changeType } = registerReleaseAndChange();
+      try {
+        const change = Definition.create({
+          name: "change-1",
+          globalArguments: {},
+        });
+        const release = Definition.create({
+          name: "rel-1",
+          globalArguments: { change: "change-1" },
+        });
+        if (auto === "target") {
+          await saveAutoDefinition(ctx, changeType, change);
+          await ctx.repoContext.definitionRepo.save(releaseType, release);
+        } else {
+          await ctx.repoContext.definitionRepo.save(changeType, change);
+          await saveAutoDefinition(ctx, releaseType, release);
+        }
+        const audits: LifecycleTriggerAuditEvent[] = [];
+        const fired: TriggerFiring[] = [];
+        const service = triggers(ctx, type, audits, fired);
+        await service.atLead();
+        assertEquals(
+          (await run(ctx, releaseType, release.id, "ship")).kind,
+          "ran",
+        );
+        for (let i = 0; i < 10; i++) await service.tick();
+        assertEquals(
+          fired.map((f) => [f.behavior.id, f.trigger.run, f.event]),
+          [[change.id, "note", `${release.id}.v1`]],
+          auto,
+        );
+        assertEquals(audits.map((a) => a.kind), ["trigger_fired"], auto);
+      } finally {
+        modelRegistry.invalidateType(releaseType);
+        modelRegistry.invalidateType(changeType);
+      }
+    });
+  }
+});
+
+Deno.test("lifecycle trigger service: a same-type trigger fires for a behavior created by running a method by type", async () => {
+  await withTriggeredRepo(async (ctx, type, definition) => {
+    const audits: LifecycleTriggerAuditEvent[] = [];
+    const fired: TriggerFiring[] = [];
+    const service = triggers(ctx, type, audits, fired);
+    await service.atLead();
+    assertEquals((await run(ctx, type, definition.id, "activate")).kind, "ran");
+    for (let i = 0; i < 20; i++) await service.tick();
+    assertEquals(
+      fired.map((f) => [f.behavior.id, f.trigger.run, f.anchor?.state]),
+      [[definition.id, "deactivate", "active"]],
+    );
+    assertEquals(audits.map((a) => a.kind), ["trigger_fired"]);
+  }, { auto: true });
 });
 
 Deno.test("lifecycle trigger service: a trigger run records its chain, a person's run records none, and a new leader continues the chain from the record and the store", async () => {

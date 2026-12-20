@@ -620,6 +620,122 @@ Deno.test("YamlDefinitionRepository.findAllIncludingAutoGlobal lists primary def
   });
 });
 
+function autoListingRepos(dir: string) {
+  const secondaryDir = join(dir, ".swamp", "auto-definitions");
+  return {
+    secondaryDir,
+    repo: new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      secondaryDir,
+    ),
+    autoRepo: new YamlDefinitionRepository(
+      dir,
+      undefined,
+      secondaryDir,
+      false,
+    ),
+  };
+}
+
+Deno.test("YamlDefinitionRepository.findAllIncludingAuto lists the type's primary definitions, then the auto-definitions none of them shadows by id or name", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo } = autoListingRepos(dir);
+    const primary = createTestDefinition("written-by-hand");
+    await repo.save(testType, primary);
+    const auto = createTestDefinition("made-by-a-run");
+    await autoRepo.save(testType, auto);
+    await autoRepo.save(testType, createTestDefinition("written-by-hand"));
+    const sameId = Definition.fromData({
+      ...primary.toData(),
+      name: "copied-with-its-id",
+    });
+    await autoRepo.save(testType, sameId);
+    await autoRepo.save(
+      ModelType.create("test/other"),
+      createTestDefinition("another-type"),
+    );
+
+    const listed = await repo.findAllIncludingAuto(testType);
+    assertEquals(listed.map((d) => [d.name, d.id]), [
+      ["written-by-hand", primary.id],
+      ["made-by-a-run", auto.id],
+    ]);
+    assertEquals(
+      (await repo.findById(testType, primary.id as DefinitionId))?.name,
+      "written-by-hand",
+    );
+  });
+});
+
+Deno.test("YamlDefinitionRepository.findAllIncludingAuto lists an id several auto-definitions declare once, as findById answers it", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo, secondaryDir } = autoListingRepos(dir);
+    // sorts ahead of the id-named copy, which findById reads first
+    const original = createTestDefinition("000-original");
+    await autoRepo.save(testType, original);
+    await Deno.writeTextFile(
+      join(secondaryDir, testType.toDirectoryPath(), `${original.id}.yaml`),
+      toCleanYaml({ ...original.toData(), name: "copy" }),
+    );
+
+    const listed = await repo.findAllIncludingAuto(testType);
+    const answered = await repo.findById(
+      testType,
+      original.id as DefinitionId,
+    );
+    assertEquals(answered?.name, "copy");
+    assertEquals(listed.map((d) => d.name), ["copy"]);
+  });
+});
+
+Deno.test({
+  name:
+    "YamlDefinitionRepository.findAllIncludingAuto reads no auto-definition through a symlink",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const { repo, secondaryDir } = autoListingRepos(dir);
+      const outside = join(dir, "outside.yaml");
+      await Deno.writeTextFile(
+        outside,
+        toCleanYaml(createTestDefinition("linked").toData()),
+      );
+      const typeDir = join(secondaryDir, testType.toDirectoryPath());
+      await ensureDir(typeDir);
+      await Deno.symlink(outside, join(typeDir, "linked.yaml"), {
+        type: "file",
+      });
+
+      assertEquals(await repo.findAllIncludingAuto(testType), []);
+    });
+  },
+});
+
+Deno.test("YamlDefinitionRepository.findAllIncludingAuto scans the auto-definitions as a definition_scan of its own with its counts", async () => {
+  await withTempDir(async (dir) => {
+    const { repo, autoRepo } = autoListingRepos(dir);
+    await repo.save(testType, createTestDefinition("written-by-hand"));
+    await autoRepo.save(testType, createTestDefinition("made-by-a-run"));
+    await autoRepo.save(testType, createTestDefinition("made-by-another"));
+    await withObservedSpans(async (spans) => {
+      await withDiagnosticArea(
+        "enrollment",
+        () => repo.findAllIncludingAuto(testType),
+      );
+      assertEquals(
+        diagnosticPhases(spans, "definition_scan").map((s) => [
+          s.attributes["swamp.diagnostic.scan_root"],
+          s.attributes["swamp.diagnostic.scan_strategy"],
+          s.attributes["swamp.diagnostic.definitions"],
+        ]),
+        [["primary", "full_listing", 1], ["auto", "full_listing", 2]],
+      );
+    });
+  });
+});
+
 Deno.test("YamlDefinitionRepository.findByNameGlobal prefers primary over secondary", async () => {
   await withTempDir(async (dir) => {
     const primaryDir = join(dir, "models");
