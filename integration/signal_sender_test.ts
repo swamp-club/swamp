@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { z } from "zod";
 import "../src/domain/models/models.ts";
@@ -359,7 +359,8 @@ Deno.test({
 
       const outcome = await send(serve, workflow, "approved");
       assertEquals(outcome.outcome, "refused");
-      assert(outcome.outcome === "refused" && outcome.code === "not_found");
+      assert(outcome.outcome === "refused" && outcome.code === "forbidden");
+      assertStringIncludes(outcome.message, `workflow:${workflow.name}`);
       assertEquals(await runStatus(repo, workflow, runId), "suspended");
       const serviceAudit = serve.audit.splice(0);
 
@@ -408,6 +409,33 @@ Deno.test({
         true,
       );
       assertEquals(shape(serviceAudit), shape(serve.audit));
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a workflow that cannot be read is a failure to try again, not a missing grant, though no grant matched",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const workflow = signalledWorkflow([{
+        key: "approved",
+        method: "activate",
+      }]);
+      const serve = serveOf(repo, []);
+      const down = () => Promise.reject(new Error("store down"));
+      const ctx = {
+        ...serve.ctx,
+        repoContext: {
+          ...serve.ctx.repoContext,
+          workflowRepo: new Proxy(serve.ctx.repoContext.workflowRepo, {
+            get: () => down,
+          }),
+        },
+      } as ConnectionContext;
+      const outcome = await send({ ...serve, ctx }, workflow, "approved");
+      assert(outcome.outcome === "refused");
+      assertEquals(outcome.code, "failed");
     }),
 });
 

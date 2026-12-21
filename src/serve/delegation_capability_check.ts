@@ -19,9 +19,9 @@
 
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
 import {
-  DEFAULT_STALE_TTL_MS,
-  InstanceHeartbeatService,
-} from "./instance_heartbeat.ts";
+  checkPeerCapability,
+  type PeerCapability,
+} from "./peer_capability_check.ts";
 
 // a node that rotates refresh tokens would end a link on a racing refresh
 export const DELEGATION_LINKS_CAPABILITY = "delegation-links-2";
@@ -30,38 +30,17 @@ export const DELEGATION_RELINK_CAPABILITY = "delegation-links-3";
 // an older node drops an MCP sign-in's resource binding and refresh rotation
 export const DELEGATION_OAUTH_CAPABILITY = "delegation-oauth-1";
 
-export type DelegationCapability =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly instances: readonly string[] };
+export type DelegationCapability = PeerCapability;
 
-/**
- * every live node must honour delegated tokens before one is issued; a stale or
- * stopped heartbeat is not live, and a record this build can't parse is a node
- * it knows nothing about, so it counts against
- */
-export async function checkDelegationCapability(
+/** every live node must honour delegated tokens before one is issued */
+export function checkDelegationCapability(
   store: ControlPlaneStore | undefined,
   options: { staleTtlMs?: number; capability?: string } = {},
 ): Promise<DelegationCapability> {
-  if (store === undefined) return { ok: true };
-  const capability = options.capability ?? DELEGATION_LINKS_CAPABILITY;
-  const lacking: string[] = [];
-  for (const key of await store.list("heartbeats/")) {
-    const data = await store.get(key);
-    if (data === null) continue;
-    const record = InstanceHeartbeatService.parseRecord(data);
-    if (record === null) {
-      lacking.push(key.slice("heartbeats/".length));
-      continue;
-    }
-    const ttl = record.staleTtlMs ?? options.staleTtlMs ??
-      DEFAULT_STALE_TTL_MS;
-    if (InstanceHeartbeatService.isStale(record, ttl)) continue;
-    if (!record.capabilities?.includes(capability)) {
-      lacking.push(`${record.instanceId} (${record.hostname})`);
-    }
-  }
-  return lacking.length === 0
-    ? { ok: true }
-    : { ok: false, instances: lacking };
+  return checkPeerCapability(store, {
+    capability: options.capability ?? DELEGATION_LINKS_CAPABILITY,
+    ...(options.staleTtlMs !== undefined
+      ? { staleTtlMs: options.staleTtlMs }
+      : {}),
+  });
 }

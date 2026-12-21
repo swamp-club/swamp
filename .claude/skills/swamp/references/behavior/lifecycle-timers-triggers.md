@@ -1,15 +1,17 @@
 # Lifecycle timers and triggers
 
 Timers and triggers make a lifecycle act on its own: a timer runs a method when
-a behavior has sat in a state too long, and a trigger runs one on a schedule or
-when a behavior reaches a state. Only `swamp serve` fires them, on the serve
-that leads the datastore. Both are optional; a lifecycle without them costs
-nothing. See [lifecycles.md](lifecycles.md) for states and transitions.
+a behavior has sat in a state too long, and a trigger runs one, or signals a
+workflow, on a schedule or when a behavior reaches a state. Only `swamp serve`
+fires them, on the serve that leads the datastore. Both are optional; a
+lifecycle without them costs nothing. See [lifecycles.md](lifecycles.md) for
+states and transitions.
 
 ## Contents
 
 - [Declare a timer](#declare-a-timer)
 - [Declare a trigger](#declare-a-trigger)
+- [Send a workflow signal](#send-a-workflow-signal)
 - [Load checks](#load-checks)
 - [Where and how often they fire](#where-and-how-often-they-fire)
 - [Stop them](#stop-them)
@@ -72,6 +74,55 @@ triggers: [
 - `in` is optional: without it, a trigger fires from every state `run` may run
   from (`"*"` means every non-final state). An explicit `in` must be a subset.
 
+## Send a workflow signal
+
+A trigger takes `signal` instead of `run` to wake or start a workflow:
+
+```typescript
+triggers: [
+  {
+    on: { transition: { to: "approved" } },
+    signal: {
+      workflow: "deploy",
+      key: "change-approved",
+      scope: "${{ self.name }}",
+      payload: { change: "${{ self.name }}", from: "${{ lifecycle.previousState }}" },
+    },
+  },
+],
+```
+
+- `workflow`: a name or ID in the same workspace. `key`: the literal key its
+  `wait_for_signal` step or `trigger.signal` declares.
+- `scope` (optional): one `${{ }}` expression naming the item, for a workflow
+  whose wait or trigger has a scope.
+- `payload` (optional): each value is a literal or one whole `${{ }}`
+  expression, never text around one.
+- Expressions read only `self` and `lifecycle`, never `self.data`.
+- `on` is a schedule (one signal per behavior in `in`, by default every state
+  that is not final) or this behavior's own transition, never another type's.
+- Upgrade every host first: an older swamp refuses the lifecycle, and serve
+  holds signals while an instance too old for them is live.
+- Grant the signal, since there is no default. Without it each firing is refused
+  as `forbidden`, and a grant added later does not send it again:
+
+  ```yaml
+  grants:
+    - subject: "service:lifecycle-trigger"
+      effect: allow
+      actions: [signal]
+      resource: "workflow:deploy"
+  ```
+
+- A signal that is lost is a warning in serve's log, `Lifecycle signal lost`,
+  with the reason. The audit log has it too, when serve audit is on. One still
+  waiting when serve stops is warned of with the time by which serve must lead
+  again.
+- Editing `payload` sends nothing again. A new `workflow`, `key` or `scope`
+  value also gets the transitions of the 15 minutes before serve restarts.
+- A loop back to the same state through the workflow is allowed. It stops at the
+  chain limit; give the transition a `limit` to stop it sooner.
+
 ## Load checks
 
 An invalid timer or trigger stops the type loading with `lifecycle_invalid`,
@@ -85,6 +136,9 @@ listing every issue:
   `trigger_schedule_invalid`, `trigger_target_missing`,
   `trigger_target_invalid`, `trigger_target_unexpected`,
   `trigger_in_unexpected`, `duplicate_trigger`.
+- Signal triggers: `trigger_action_missing`, `trigger_action_both`,
+  `trigger_signal_cross_type`, `trigger_signal_key_invalid`,
+  `trigger_signal_scope_invalid`, `trigger_signal_payload_invalid`.
 - A run started by a trigger chain more than 10 deep is refused with
   `trigger_chain_too_deep`. The chain's depth is kept on the lifecycle record,
   so it carries on across a serve restart or a new leader; a person's run starts
@@ -147,6 +201,11 @@ listing every issue:
 - A timer firing that fails before its method executes is tried at most three
   times (then after one and two minutes), each attempt audited; after that it is
   a failed firing to repair with `swamp behavior lifecycle set`.
+- A signal that meets a datastore fault, a cap on signal-started runs, a busy
+  item that already holds one, or an outdated instance is sent again for about
+  15 minutes, then refused and audited. It can arrive after a newer one. A
+  scheduled one still waiting when serve stops or loses the lead is refused
+  then.
 - No per-type pause yet; use the switches or a deny.
 - A transitioning method placed on a remote worker is refused, so a firing
   always runs on the serve.

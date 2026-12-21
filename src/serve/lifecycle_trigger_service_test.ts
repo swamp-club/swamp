@@ -16,7 +16,13 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { assertEquals, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { Cron } from "croner";
 import { Definition } from "../domain/definitions/definition.ts";
 import {
@@ -46,8 +52,10 @@ import {
   fireTrigger,
 } from "./lifecycle_trigger_actions.ts";
 import {
+  LIFECYCLE_TRIGGER_LOOKBACK_MS,
   LifecycleTriggerService,
   type LifecycleTriggerServiceDeps,
+  SIGNAL_RETRY_DELAYS_MS,
   type TriggerFireOutcome,
   type TriggerFiring,
   type TriggerWatch,
@@ -170,7 +178,7 @@ function harness(options: {
   authorize?: LifecycleTriggerServiceDeps["authorize"];
   records?: Map<string, VersionedLifecycleRead>;
   now?: Date;
-  leads?: boolean;
+  leads?: boolean | (() => boolean);
   claim?: LifecycleTriggerServiceDeps["claim"];
   fire?: (firing: TriggerFiring) => Promise<TriggerFireOutcome>;
   authorization?: BehaviorRunAuthorization;
@@ -179,6 +187,7 @@ function harness(options: {
   lookbackMs?: number;
   countRepeat?: LifecycleTriggerServiceDeps["countRepeat"];
   maxDepth?: number;
+  release?: LifecycleTriggerServiceDeps["release"];
 }) {
   const store = options.store ?? memoryStore();
   const records = options.records ?? new Map([["b1", read("review", 1)]]);
@@ -205,7 +214,10 @@ function harness(options: {
     claims: 0,
   };
   const service = new LifecycleTriggerService({
-    leads: () => options.leads ?? true,
+    leads: () =>
+      typeof options.leads === "function"
+        ? options.leads()
+        : options.leads ?? true,
     now: () => state.now,
     watched: (includeSources) => {
       state.watchedCalls.push(includeSources);
@@ -238,6 +250,7 @@ function harness(options: {
         : claimTimerFire(store, key, "serve-1");
     },
     release: (key) => {
+      if (options.release) return options.release(key);
       state.released.push(key);
       store.records.delete(key);
       return Promise.resolve();
@@ -585,6 +598,50 @@ Deno.test("LifecycleTriggerService: a change made inside the lookback before the
   assertEquals(skips(state.audits), ["claimed", "claimed"]);
 });
 
+Deno.test("LifecycleTriggerService: a lead held only after atLead ran still looks back no further than the lookback", async () => {
+  let held = false;
+  const { sent, fire } = fakeSender(Array(5).fill({ outcome: "accepted" }));
+  const { service, put } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    leads: () => held,
+    fire,
+  });
+  put(
+    "b1",
+    read("review", 1, undefined, before(300)),
+    read("draft", 2, undefined, before(200)),
+    read("review", 3, undefined, before(22)),
+    read("draft", 4, undefined, before(12)),
+    read("review", 5, undefined, before(10)),
+  );
+  await service.atLead();
+  await service.tick();
+  assertEquals(sent.length, 0);
+  held = true;
+  for (let i = 0; i < 20; i++) await service.tick();
+  assertEquals(sent.map((s) => s.idempotencyKey.split(":").at(-1)), ["v5"]);
+});
+
+Deno.test("LifecycleTriggerService: a signal whose payload was edited is not sent again for an event already claimed", async () => {
+  const store = memoryStore();
+  const { sent, fire } = fakeSender(Array(5).fill({ outcome: "started" }));
+  for (const note of ["one", "two"]) {
+    const { service } = harness({
+      watches: [watch(
+        B1,
+        signalling({
+          on: ON_REVIEW_SIGNAL.on,
+          signal: { ...ON_REVIEW_SIGNAL.signal!, payload: { note } },
+        }),
+      )],
+      store,
+      fire,
+    });
+    await service.atLead();
+  }
+  assertEquals(sent.length, 1);
+});
+
 Deno.test("LifecycleTriggerService: the lookback cannot reach the fire claim TTL", () => {
   assertThrows(() => harness({ lookbackMs: FIRE_CLAIM_TTL_MS }));
   harness({ lookbackMs: FIRE_CLAIM_TTL_MS - 1 });
@@ -925,7 +982,6 @@ Deno.test("LifecycleTriggerService: a chain counter that fails fires anyway, and
   assertEquals(repeated.store.records.size, 1);
 });
 
-// set on the watch, since the schema accepts no signal trigger
 function signalling(trigger: LifecycleTrigger): LifecycleDefinition {
   return { ...LIFECYCLE, triggers: [trigger] };
 }
@@ -1052,6 +1108,9 @@ Deno.test("LifecycleTriggerService: a send that throws releases its claim and is
   await service.atLead();
   assertEquals(state.released.length, 1);
   await service.tick();
+  assertEquals(sent.length, 1);
+  state.now = new Date(state.now.getTime() + SIGNAL_RETRY_DELAYS_MS[0]);
+  await service.tick();
   await service.tick();
   assertEquals(sent.length, 2);
   assertEquals(sent[0].idempotencyKey, sent[1].idempotencyKey);
@@ -1059,6 +1118,219 @@ Deno.test("LifecycleTriggerService: a send that throws releases its claim and is
     signalled(state.audits).map((a) => a.result.outcome),
     ["duplicate"],
   );
+});
+
+Deno.test("LifecycleTriggerService: a signal first tried late is given up on at the lookback's end, as a new leader would", async () => {
+  const { sent, fire } = fakeSender(Array(20).fill(BUSY));
+  const { service, state, store } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    now: new Date(AT_0859.getTime() + LIFECYCLE_TRIGGER_LOOKBACK_MS - MIN),
+    fire,
+  });
+  await service.atLead();
+  for (const later of [MIN / 2, MIN / 2]) {
+    assertEquals(signalled(state.audits), []);
+    state.now = new Date(state.now.getTime() + later);
+    await service.tick();
+  }
+  assertEquals(sent.length, 3);
+  assertEquals(signalled(state.audits).map((a) => a.result), [BUSY]);
+  assertEquals(store.records.size, 1);
+});
+
+type Harness = ReturnType<typeof harness>;
+type Lead = { held: boolean };
+
+Deno.test("LifecycleTriggerService: a signal that is lost is warned of in serve's log, and one that is delivered or already claimed is not", async () => {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [{
+      category: [],
+      sinks: ["capture"],
+      lowestLevel: "warning",
+    }],
+    reset: true,
+  });
+  try {
+    const lines = async (options: Parameters<typeof harness>[0]) => {
+      records.length = 0;
+      const { service } = harness({
+        watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+        ...options,
+      });
+      await service.atLead();
+      return records.map((r) => r.message.join(""));
+    };
+    const denied = fakeSender([{
+      outcome: "refused",
+      code: "forbidden",
+      message: "allow it the signal action on workflow:deploy",
+    }]);
+    const [line, ...rest] = await lines({ fire: denied.fire });
+    assertEquals(rest, []);
+    for (const part of ["change-1", "deploy", "forbidden", "allow it"]) {
+      assertStringIncludes(line, part);
+    }
+    assertEquals(
+      (await lines({ countRepeat: () => Promise.resolve("repeated") })).length,
+      1,
+    );
+    assertEquals(
+      (await lines({ claim: () => Promise.resolve("unsupported") })).length,
+      1,
+    );
+    assertEquals(await lines({ claim: () => Promise.resolve("lost") }), []);
+    assertEquals(
+      await lines({ fire: fakeSender([{ outcome: "accepted" }]).fire }),
+      [],
+    );
+    records.length = 0;
+    const stopped = harness({
+      watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+      fire: fakeSender([BUSY]).fire,
+    });
+    await stopped.service.atLead();
+    assertEquals(records, []);
+    await stopped.service.stop();
+    const [waiting, ...others] = records.map((r) => r.message.join(""));
+    assertEquals(others, []);
+    const until = new Date(AT_0859.getTime() + LIFECYCLE_TRIGGER_LOOKBACK_MS);
+    for (const part of ["change-1", "busy", until.toISOString()]) {
+      assertStringIncludes(waiting, part);
+    }
+  } finally {
+    await reset();
+  }
+});
+
+const BUSY: SignalSendOutcome = {
+  outcome: "refused",
+  code: "busy",
+  message: "at the cap",
+};
+
+Deno.test("LifecycleTriggerService: a signal refused for a cause that may pass is sent again after each delay, then audited once as refused with its claim kept", async () => {
+  const { sent, fire } = fakeSender(Array(20).fill(BUSY));
+  const { service, state, store } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    fire,
+  });
+  await service.atLead();
+  for (const [i, delay] of SIGNAL_RETRY_DELAYS_MS.entries()) {
+    state.now = new Date(state.now.getTime() + delay - 1);
+    await service.tick();
+    assertEquals(sent.length, i + 1);
+    assertEquals(signalled(state.audits), []);
+    assertEquals(store.records.size, 0);
+    state.now = new Date(state.now.getTime() + 1);
+    await service.tick();
+    assertEquals(sent.length, i + 2);
+  }
+  assertEquals(new Set(sent.map((s) => s.idempotencyKey)).size, 1);
+  assertEquals(signalled(state.audits).map((a) => a.result), [BUSY]);
+  assertEquals(store.records.size, 1);
+  state.now = new Date(state.now.getTime() + 60 * MIN);
+  await service.tick();
+  assertEquals(sent.length, SIGNAL_RETRY_DELAYS_MS.length + 1);
+});
+
+for (
+  const [when, end] of [
+    ["serve stops", (h: Harness) => h.service.stop()],
+    ["the lead is lost", (h: Harness, lead: Lead) => {
+      lead.held = false;
+      return h.service.tick();
+    }],
+    ["the lead is taken again", (h: Harness) => h.service.atLead()],
+  ] as const
+) {
+  Deno.test(`LifecycleTriggerService: a scheduled signal still waiting when ${when} is audited as refused, since no leader offers its slot again`, async () => {
+    const lead: Lead = { held: true };
+    const { sent, fire } = fakeSender([BUSY]);
+    const h = harness({
+      watches: [
+        watch(
+          B1,
+          signalling({
+            on: { schedule: "0 9 * * *" },
+            signal: { workflow: "deploy", key: "daily" },
+          }),
+        ),
+      ],
+      records: new Map([["b1", read("review", 1)]]),
+      now: AT_0900,
+      leads: () => lead.held,
+      fire,
+    });
+    await h.service.atLead();
+    h.state.now = new Date(h.state.now.getTime() + 24 * 60 * MIN);
+    await h.service.tick();
+    assertEquals(sent.length, 1);
+    assertEquals(signalled(h.state.audits), []);
+    await end(h, lead);
+    await h.service.stop();
+    assertEquals(sent.length, 1);
+    assertEquals(signalled(h.state.audits).map((a) => a.result), [BUSY]);
+  });
+}
+
+Deno.test("LifecycleTriggerService: the waits before further sends stay inside the lookback, so a new leader offers no older signal", () => {
+  assert(
+    SIGNAL_RETRY_DELAYS_MS.reduce((sum, ms) => sum + ms, 0) <=
+      LIFECYCLE_TRIGGER_LOOKBACK_MS,
+  );
+});
+
+Deno.test("LifecycleTriggerService: a signal waiting to be sent again is taken over by a new leader, and the old one does not send it twice", async () => {
+  const { sent, fire } = fakeSender([BUSY]);
+  const store = memoryStore();
+  const options = {
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    store,
+    fire,
+  };
+  const first = harness(options);
+  await first.service.atLead();
+  const second = harness(options);
+  await second.service.atLead();
+  assertEquals(signalled(second.state.audits).length, 1);
+  first.state.now = new Date(first.state.now.getTime() + MIN);
+  await first.service.tick();
+  assertEquals(sent.length, 2);
+  assertEquals(skips(first.state.audits), ["claimed"]);
+});
+
+Deno.test("LifecycleTriggerService: a serve that takes the lead again drops the signals it had waiting and offers them once from the lookback", async () => {
+  const { sent, fire } = fakeSender([BUSY]);
+  const { service, state } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    fire,
+  });
+  await service.atLead();
+  state.now = new Date(state.now.getTime() + MIN);
+  await service.atLead();
+  assertEquals(sent.length, 2);
+  assertEquals(skips(state.audits), []);
+});
+
+Deno.test("LifecycleTriggerService: a waiting signal whose claim cannot be released is audited as refused and not sent again", async () => {
+  const { sent, fire } = fakeSender([BUSY]);
+  const { service, state } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    fire,
+    release: () => Promise.reject(new Error("store down")),
+  });
+  await service.atLead();
+  state.now = new Date(state.now.getTime() + 60 * MIN);
+  await service.tick();
+  assertEquals(sent.length, 1);
+  assertEquals(signalled(state.audits).map((a) => a.result), [BUSY]);
 });
 
 Deno.test("LifecycleTriggerService: a scheduled signal reads the current record, one per behavior in a state that is not final", async () => {

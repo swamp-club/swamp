@@ -1685,7 +1685,9 @@ action, resource) triple:
    with no grant (`src/domain/access/lifecycle_timer_default_grant.ts`). An
    admin-only type is judged as `admin` on `access`, which none of these
    defaults covers. They cover no other action or resource kind, so they never
-   imply `approve` or `signal`. A matching deny in step 5 overrides each.
+   imply `approve` or `signal`: a lifecycle trigger that sends a signal needs an
+   `allow` for `signal` on that workflow to `service:lifecycle-trigger`. A
+   matching deny in step 5 overrides each.
 8. **No match**: if an `admin` grant on `access:*` matches, the request proceeds
    (admin fallback). Otherwise it is denied by default.
 

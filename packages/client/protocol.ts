@@ -1926,13 +1926,27 @@ interface ModelLifecycleData {
     transitionsWithoutMethod: string[];
     timers?: { in: string; after: string; run: string; maxLate?: string }[];
     /** `in` is where the trigger actually fires */
-    triggers?: {
-      on:
-        | { schedule: string }
-        | { transition: { to: string; type?: string; target?: string } };
-      in: string[];
-      run: string;
-    }[];
+    triggers?: (
+      & {
+        on:
+          | { schedule: string }
+          | { transition: { to: string; type?: string; target?: string } };
+        in: string[];
+      }
+      & (
+        /** the method it runs, or the workflow signal it sends instead */
+        | { run: string; signal?: undefined }
+        | {
+          signal: {
+            workflow: string;
+            key: string;
+            scope?: string;
+            payload?: Readonly<Record<string, unknown>>;
+          };
+          run?: undefined;
+        }
+      )
+    )[];
   };
 }
 

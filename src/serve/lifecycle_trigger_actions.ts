@@ -23,7 +23,7 @@ import type { Definition } from "../domain/definitions/definition.ts";
 import { vaultlessRefusingEvaluate } from "../domain/expressions/expression_evaluation_service.ts";
 import type { LifecycleSignal } from "../domain/models/lifecycle.ts";
 import { evaluateSignal } from "../domain/models/lifecycle_signal.ts";
-import { triggerId } from "../domain/models/lifecycle_trigger_firing.ts";
+import { triggerEventId } from "../domain/models/lifecycle_trigger_firing.ts";
 import { withoutSensitiveArguments } from "../domain/models/sensitive_field_extractor.ts";
 import type {
   SignalSender,
@@ -37,7 +37,17 @@ import type {
   TriggerFireOutcome,
   TriggerFiring,
 } from "./lifecycle_trigger_service.ts";
+import type { SignalFleetGuard } from "./signal_fleet_guard.ts";
 import type { BehaviorRunAuthorization } from "./trigger_authorizer.ts";
+
+/** refusals that stored nothing and may pass: a fault, a cap, a busy item, an old instance */
+const PASSING_REFUSALS: ReadonlySet<string> = new Set([
+  "failed",
+  "busy",
+  "already_pending",
+  "instance_outdated",
+  "instance_check_failed",
+]);
 
 /** a signal is let through: its delivery checks `signal` on the workflow */
 export async function authorizeTriggerFiring(
@@ -65,6 +75,8 @@ export interface TriggerActionDeps {
   ): Promise<{ globalArguments?: z.ZodTypeAny } | undefined>;
   /** absent, every signal is refused */
   sender?: SignalSender;
+  /** asked before each send; absent, no signal is held */
+  fleetGuard?: SignalFleetGuard;
 }
 
 export async function fireTrigger(
@@ -81,8 +93,14 @@ export async function fireTrigger(
   } catch (error) {
     // it may have been delivered; the same key then answers duplicate
     return {
-      kind: "retry",
-      error: error instanceof Error ? error.message : String(error),
+      kind: "unsent",
+      workflow: firing.trigger.signal.workflow,
+      key: firing.trigger.signal.key,
+      result: {
+        outcome: "refused",
+        code: "failed",
+        message: error instanceof Error ? error.message : String(error),
+      },
     };
   }
 }
@@ -98,14 +116,16 @@ async function sendSignal(
     result: SignalSendOutcome,
     scope?: string,
   ): TriggerFireOutcome => ({
-    kind: "signalled",
+    kind: result.outcome === "refused" && PASSING_REFUSALS.has(result.code)
+      ? "unsent"
+      : "signalled",
     workflow: action.workflow,
     key: action.key,
     ...(scope === undefined ? {} : { scope }),
     result,
   });
-  const refused = (code: string, message: string) =>
-    signalled({ outcome: "refused", code, message });
+  const refused = (code: string, message: string, scope?: string) =>
+    signalled({ outcome: "refused", code, message }, scope);
 
   if (deps.sender === undefined) {
     return refused("unsupported", "This server does not send signals.");
@@ -135,6 +155,10 @@ async function sendSignal(
     return refused(evaluated.code, evaluated.message);
   }
   const { scope, payload } = evaluated;
+  const hold = await deps.fleetGuard?.();
+  if (hold !== undefined) {
+    return refused(hold.code, hold.message, scope);
+  }
   const result = await deps.sender.send({
     workflow: action.workflow,
     key: action.key,
@@ -142,7 +166,7 @@ async function sendSignal(
     payload,
     idempotencyKey: triggerSignalKey(
       behavior.id,
-      triggerId(firing.trigger),
+      triggerEventId(firing.trigger),
       firing.event,
     ),
     sender: LIFECYCLE_TRIGGER_PRINCIPAL,

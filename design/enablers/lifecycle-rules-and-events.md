@@ -8,9 +8,9 @@ last-verified: 2026-12-17 @ 171998d6b
 
 Proposed; slice 0a (`unknown_field` as a warning), L1 (reliable triggers), L2
 (transition limits), L3 (transition conditions), the chain (bounding a chain,
-points 1 to 4), L5a (the graph on `behavior get`) and L5b (history) have
-landed. The push guard landed and was then removed by the user's decision (see
-slice 0). L4 has not started. This document extends
+points 1 to 4), L4a and L4b (a trigger sends a signal), L5a (the graph on
+`behavior get`) and L5b (history) have landed. The push guard landed and was then removed by the user's decision (see
+slice 0). L4c, the `doctor extensions` warnings, has not. This document extends
 [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
 can run a long process on its own: an item that moves through states over
@@ -524,14 +524,14 @@ the `requires_not_met` reason there, which covers both services. Leave
 
 ## L4: transitions send signals
 
-**Status.** L4a, the sending side, has landed and is inert: `TriggerSchema`
-still accepts only `run`, `validateLifecycle` refuses a `signal` trigger built
-in code, and serve passes no `SignalSender`. `fireTrigger` and
+**Status.** Landed, but for the `doctor extensions` warnings (L4c). A trigger
+takes `run` or `signal` (`TriggerSchema`), `signalIssues`
+(`src/domain/models/lifecycle_signal.ts`) checks the signal at load, and serve
+gives the trigger service its real `SignalSender`. `fireTrigger` and
 `authorizeTriggerFiring` (`src/serve/lifecycle_trigger_actions.ts`) choose by
 action, `evaluateSignal` (`src/domain/models/lifecycle_signal.ts`) evaluates
 `scope` and `payload`, and `triggerSignalKey`
-(`src/serve/lifecycle_trigger_claims.ts`) derives the idempotency key. L4b turns
-it on.
+(`src/serve/lifecycle_trigger_claims.ts`) derives the idempotency key.
 
 **The problem.** A trigger can only run a method. Multi-step work belongs in a
 workflow, and nothing can start or wake one when an item changes state. A
@@ -572,22 +572,25 @@ triggers: [
   because workflows load separately. A missing workflow is a firing error,
   audited and skipped.
 - `key` is a literal wait key with the same rules as a workflow wait key
-  (`isWaitKey`, `src/domain/workflows/signal_wait.ts`). It names which signal of
-  the workflow this is.
+  (`isWaitKey`, `src/domain/signal_form.ts`), or `trigger_signal_key_invalid`.
+  It names which signal of the workflow this is.
 - `scope` is optional: one expression over the source behavior. It picks which
   waiting run, or which item, the signal is for. Its meaning comes from the
-  signals document (one waiting run per item). Load checks only that it parses.
+  signals document (one waiting run per item). Load checks that it is one
+  expression that parses and reads only what it may
+  (`trigger_signal_scope_invalid`).
 - `payload` is optional: an object whose values are literals or `${{ }}`
   expressions over the source behavior. The workflow's wait or start schema
-  checks it when it arrives.
+  checks it when it arrives. Load checks that it is plain data no deeper than a
+  signal may be, and its expressions as it does the scope's
+  (`trigger_signal_payload_invalid`).
 - Expressions in `scope` and `payload` see only `self` and `lifecycle` (as in
   L3, without `args`, since no method ran). `self` is the behavior's current
   definition. `lifecycle` is the record version that fired, not the latest, as
   in L1. For a scheduled signal, which has no record version, it is the current
   record.
   - Unlike L3's, `self` has no `data`: an instance belongs to neither the
-    definition nor the record version that fired. L4b refuses `self.data` at
-    load; until then reading it fails the firing.
+    definition nor the record version that fired. `self.data` is refused at load.
   - The definition is read again as the signal is sent, because the one the
     trigger service watches is only as new as its last rebuild.
   - A payload value is a literal or exactly one expression, at any depth. Text
@@ -630,15 +633,21 @@ rule. Only the action changes:
   unchanged and makes no permission check of its own on it.
 - `doctor extensions` warns when a `signal` trigger's workflow has no `signal`
   grant for `service:lifecycle-trigger`, because every firing would otherwise
-  be denied with nothing but an audit event.
-- **The signal's idempotency key comes from the claim.** The claim key itself
+  be denied, and seen only in serve's log and audit.
+- **The signal's idempotency key comes from the event.** The claim key itself
   can't be used: it contains `/` and may contain `%`, and a signal's
   idempotency key is 1 to 128 letters, digits, dots, colons, hyphens and
   underscores (`isIdempotencyKey`, `src/domain/workflows/signal_wait.ts`). One
   function, next to `triggerFireKey`, derives
-  `lt:<behaviorId>:<triggerId>:<event>` from the same three parts, and uses
+  `lt:<behaviorId>:<triggerEventId>:<event>`, whose middle part hashes only the
+  trigger's `on`, and uses
   `lt:` followed by a sha256 of them when that is longer than 128 or has any
-  other character. The same firing always gets the same key. If a firing is
+  other character. The same firing always gets the same key. Delivery
+  compares keys within one workflow, key and scope value, so a trigger edited
+  inside the lookback reaches an item it already signalled as a `duplicate`. The
+  claim's trigger id leaves out the payload for the same reason, so two triggers
+  that differ only in it are a `duplicate_trigger`. A new workflow, key or scope
+  value is a new signal, sent for the last 15 minutes of events. If a firing is
   retried after the claim but before delivery, the signals side answers
   `duplicate`, so the workflow sees the signal once. A unit test checks every
   derived key passes `isIdempotencyKey`, schedule events included.
@@ -647,13 +656,40 @@ rule. Only the action changes:
 - Audit events: `behavior.lifecycle.trigger.signalled`, with the workflow, key,
   scope value and the result the signals side returned (`accepted`, `held`,
   `started`, `duplicate`, `refused`).
-- **What is tried again.** A refusal keeps its claim, so it is final. That
-  includes the sender's `failed`, a datastore fault during delivery, which loses
-  the signal. The idempotency key would make a retry of it safe, so L4b decides
-  whether to add one, with a limit. A send that throws, or that serve's stop
-  cancels before delivery, releases its claim and is sent again under the same
-  key. Nothing bounds or audits a send that throws every time, so L4b's limit
-  covers it too.
+- **What an operator sees.** Serve's audit log is off by default, so every signal
+  that is lost, refused for good or stopped by a chain limit, is also a warning
+  in serve's log. A transition's signal still waiting when serve stops is warned
+  of with the time by which a serve must lead for it to be sent. A caller outside serve is told only `not_found` when it may not
+  signal a workflow; the sender inside serve is told `forbidden`, with the grant
+  to add.
+- **What is tried again.** A refusal keeps its claim, so it is final. The
+  exceptions stored nothing and may pass: `failed` (a datastore fault, or a send
+  that threw), `busy` (a cap on signal-started runs), `already_pending` (the
+  item's busy run already holds a signal) and a signal the fleet guard holds.
+  Those release the claim and are sent again under the same key after 30
+  seconds, then 1, 2, 4 and 7 minutes (`SIGNAL_RETRY_DELAYS_MS`), and never later
+  than the lookback after the transition or slot. Then the claim is kept and the
+  last refusal is audited. A new leader's lookback ends at the same age, so it
+  takes over a transition's signal and offers none the old one had given up on. No leader offers a past schedule slot, so a
+  scheduled signal still waiting when serve stops or loses the lead is audited as
+  refused. A
+  send that serve's stop cancels releases its claim and uses up no try. A signal
+  sent again can arrive after a newer one, and a burst past
+  `--max-concurrent-signal-runs` whose runs outlast the tries loses the rest,
+  audited.
+- **An instance too old to carry the chain.** While one is live, no signal
+  leaves (`createSignalFleetGuard`, `src/serve/signal_fleet_guard.ts`): a loop
+  through it would not be bounded. Each serve advertises `lifecycle-signals-1` on
+  its heartbeat, and a live heartbeat without it holds every signal as
+  `instance_outdated`. Serve warns once, naming the instances, and a signal still
+  held after the last try is refused. A fleet that cannot be read holds signals
+  too. The hold is at the firing rather than a refusal at load because loading,
+  which every CLI command does, cannot see the fleet, the fleet changes after a
+  load, and a refused lifecycle stops every method that changes data. Builds from
+  S1 up to L4b carry the chain without advertising it, so they count as too old.
+  Only instances with a shared control plane write heartbeats, and a CLI on a
+  shared datastore writes none, so upgrade every host before declaring a `signal`
+  trigger. An older swamp refuses a lifecycle that declares one.
 
 ### Bounding a chain
 
@@ -898,8 +934,8 @@ verification workflows. The order respects the dependencies:
 | 6 | L5a: graph on `behavior get` | — | small | process views in apps |
 | 7 | L5b: history | — | small–medium | timelines in apps |
 | 8 | Chain: `chain` on the record and the repeat limit, depth still 10 | L1 | small–medium | long automatic processes; loops bounded across a change of leader |
-| 9 | L4a: the sending side, inert. The firing, its idempotency key, the stale skip, `authorize` and `fire` by action, the audit, the chain passed to the sender. No lifecycle can declare a `signal` trigger yet | L1, chain | small–medium | L4b |
-| 10 | L4b: the definition. `signal` accepted on a trigger, its load checks (including refusing to load a `signal` trigger while an instance older than S1 is in the fleet, since it would drop the chain), `type describe`, the real `SignalSender` (`createSignalSender`) built in `src/cli/commands/serve.ts` and wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
+| 9 | L4a: the sending side, inert. The firing, its idempotency key, the stale skip, `authorize` and `fire` by action, the audit, the chain passed to the sender. No lifecycle could declare a `signal` trigger until L4b | L1, chain | small–medium | L4b |
+| 10 | L4b: the definition. `signal` accepted on a trigger, its load checks, holding signals while an instance that would drop the chain is in the fleet, the bounded retry, `type describe`, the real `SignalSender` (`createSignalSender`) built in `src/cli/commands/serve.ts` and wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
 | 11 | L4c: the `doctor extensions` warnings for a `signal` trigger | L4b | small | operators finding a missing grant |
 | later | 0b: `unknown_field` refused | 0a, a release, a clean registry check, sign-off | small | full protection |
 | later | Depth backstop 10 → 100 | chain, a release, sign-off | small | processes longer than 10 steps |
@@ -993,6 +1029,10 @@ These were open and are now settled. Each is reflected in the slices above.
 | L4c | A signal trigger with no grant | `doctor extensions` warns |
 | L4a | Scheduled signal trigger | One signal per behavior per slot, told apart by `scope` |
 | L4b | Another workspace | Not allowed |
+| L4b | An instance too old to carry the chain | Signals are held at the firing while it is live, not refused at load (the user's decision) |
+| L4b | A trigger's payload is edited | Not part of the claim or the idempotency key, so no event is signalled again |
+| L4b | A signal that is lost | Warned of in serve's log as well as audited |
+| L4b | A signal that could not be delivered | Sent again up to five times over about 15 minutes under the same key, then refused and audited |
 | L4a | Default `signal` grant for `service:lifecycle-trigger` | None; an operator grants it |
 | L5 | `counts` in history | Yes |
 | L5 | `--with-lifecycle-graph` on search and list | No, `get` only |

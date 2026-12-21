@@ -195,11 +195,25 @@ export function formatLifecycleGraph(
   if (graph.triggers !== undefined) {
     lines.push(`  ${cyan("Triggers:")}`);
     for (const trigger of graph.triggers) {
+      const { signal } = trigger;
+      const action = signal === undefined
+        ? bold(esc(trigger.run))
+        : `${dim("signal")} ${bold(esc(signal.workflow))} ${dim("key")} ${
+          bold(esc(signal.key))
+        }`;
       lines.push(
-        `    ${bold(esc(trigger.run))} ${dim("on")} ${
-          triggerEventText(trigger.on)
-        } ${dim("in")} ${trigger.in.map(esc).join(", ")}`,
+        `    ${action} ${dim("on")} ${triggerEventText(trigger.on)} ${
+          dim("in")
+        } ${trigger.in.map(esc).join(", ")}`,
       );
+      if (signal?.scope !== undefined) {
+        lines.push(`      ${dim("scope")} ${esc(signal.scope)}`);
+      }
+      if (signal?.payload !== undefined) {
+        lines.push(
+          `      ${dim("payload")} ${esc(JSON.stringify(signal.payload))}`,
+        );
+      }
     }
   }
   for (const method of graph.methodsWithoutTransition) {

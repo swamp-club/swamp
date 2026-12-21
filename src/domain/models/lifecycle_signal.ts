@@ -19,7 +19,16 @@
 
 import { valueHoldsDelimiter } from "../expressions/expression_parser.ts";
 import { matchSingleExpression } from "../expressions/expression_scanner.ts";
-import { expressionRoots } from "../expressions/swamp_namespaces.ts";
+import { parsesAsCel } from "../expressions/cel_grammar.ts";
+import {
+  expressionRoots,
+  selfDataReads,
+} from "../expressions/swamp_namespaces.ts";
+import {
+  isWaitKey,
+  RESERVED_PAYLOAD_KEYS,
+  SIGNAL_PAYLOAD_MAX_DEPTH,
+} from "../signal_form.ts";
 import type { LifecycleSignal } from "./lifecycle.ts";
 import type {
   LifecycleExpressionRoot,
@@ -29,6 +38,119 @@ import type {
 
 /** the roots a signal's scope and payload may read; self has no data here */
 const SIGNAL_ROOTS: ReadonlySet<string> = new Set(["self", "lifecycle"]);
+
+export type SignalIssueCode =
+  | "trigger_signal_key_invalid"
+  | "trigger_signal_scope_invalid"
+  | "trigger_signal_payload_invalid";
+
+export interface SignalIssue {
+  code: SignalIssueCode;
+  message: string;
+}
+
+/** checked when the lifecycle loads; evaluateSignal checks the values again as it fires */
+export function signalIssues(signal: LifecycleSignal): SignalIssue[] {
+  const issues: SignalIssue[] = [];
+  if (!isWaitKey(signal.key)) {
+    issues.push({
+      code: "trigger_signal_key_invalid",
+      message:
+        `key "${signal.key}" must be 1 to 64 lowercase letters, digits, hyphens or underscores, starting with a letter or digit, and not a reserved device name.`,
+    });
+  }
+  if (signal.scope !== undefined) {
+    const span = matchSingleExpression(signal.scope.trim(), { exact: true });
+    const problem = span
+      ? expressionProblem(span.inner.trim())
+      : "must be one ${{ }} expression";
+    if (problem !== undefined) {
+      issues.push({
+        code: "trigger_signal_scope_invalid",
+        message: `scope ${problem}.`,
+      });
+    }
+  }
+  const problem = payloadProblem(signal.payload ?? {}, "payload", 1);
+  if (problem !== undefined) {
+    issues.push({
+      code: "trigger_signal_payload_invalid",
+      message: `${problem}.`,
+    });
+  }
+  return issues;
+}
+
+function expressionProblem(cel: string): string | undefined {
+  const data = selfDataReads(cel);
+  if (data === undefined || !parsesAsCel(cel)) {
+    return "holds an expression that does not parse";
+  }
+  const outside = rootsOutside(cel);
+  if (outside.length > 0) {
+    return `may read only self and lifecycle, not ${outside.join(", ")}`;
+  }
+  return data.opaque || data.names.size > 0
+    ? "may not read self.data"
+    : undefined;
+}
+
+// the depth bound also ends a payload that holds itself
+function payloadProblem(
+  value: unknown,
+  path: string,
+  depth: number,
+): string | undefined {
+  if (
+    depth > SIGNAL_PAYLOAD_MAX_DEPTH && value !== null &&
+    typeof value === "object"
+  ) {
+    return `payload nests deeper than ${SIGNAL_PAYLOAD_MAX_DEPTH} levels`;
+  }
+  if (typeof value === "string") {
+    const span = matchSingleExpression(value.trim(), { exact: true });
+    const problem = span
+      ? expressionProblem(span.inner.trim())
+      : valueHoldsDelimiter(value)
+      ? "must be a literal or one ${{ }} expression, not text around one"
+      : undefined;
+    return problem === undefined ? undefined : `${path} ${problem}`;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const problem = payloadProblem(value[i], `${path}[${i}]`, depth + 1);
+      if (problem !== undefined) return problem;
+    }
+    return undefined;
+  }
+  if (isPlainObject(value)) {
+    for (const [key, item] of Object.entries(value)) {
+      if (valueHoldsDelimiter(key)) {
+        return `${path} has a key that holds an expression`;
+      }
+      if (RESERVED_PAYLOAD_KEYS.includes(key)) {
+        return `${path} uses the reserved key "${key}"`;
+      }
+      const problem = payloadProblem(item, `${path}.${key}`, depth + 1);
+      if (problem !== undefined) return problem;
+    }
+    return undefined;
+  }
+  return value === null || typeof value === "boolean" || Number.isFinite(value)
+    ? undefined
+    : `${path} must be plain JSON data`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || prototype === Object.prototype;
+}
+
+function rootsOutside(cel: string): string[] {
+  return [...(expressionRoots(cel) ?? ["(unparsed)"])]
+    .filter((root) => !SIGNAL_ROOTS.has(root)).sort();
+}
 
 export interface SignalInputs {
   /** the behavior's current definition */
@@ -78,13 +200,10 @@ export async function evaluateSignal(
   };
 
   const run = async (cel: string): Promise<unknown> => {
-    const outside = [...(expressionRoots(cel) ?? ["(unparsed)"])]
-      .filter((root) => !SIGNAL_ROOTS.has(root));
+    const outside = rootsOutside(cel);
     if (outside.length > 0) {
       throw new Error(
-        `${cel} may read only self and lifecycle, not ${
-          outside.sort().join(", ")
-        }`,
+        `${cel} may read only self and lifecycle, not ${outside.join(", ")}`,
       );
     }
     try {

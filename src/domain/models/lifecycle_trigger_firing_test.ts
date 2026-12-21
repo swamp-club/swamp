@@ -63,7 +63,7 @@ Deno.test("triggerId: a run trigger keeps the id its stored claims are keyed by"
   );
 });
 
-Deno.test("triggerId: every part of a signal tells two triggers apart, but not the order of payload keys", () => {
+Deno.test("triggerId: a signal's workflow, key and scope tell two triggers apart, but not its payload", () => {
   const on = { transition: { to: "approved" } };
   const signal = {
     workflow: "deploy",
@@ -75,7 +75,7 @@ Deno.test("triggerId: every part of a signal tells two triggers apart, but not t
   assertEquals(
     triggerId({
       on,
-      signal: { ...signal, payload: { b: { d: 3, c: 2 }, a: 1 } },
+      signal: { ...signal, payload: { a: 2 } },
     }),
     id,
   );
@@ -83,11 +83,10 @@ Deno.test("triggerId: every part of a signal tells two triggers apart, but not t
     { ...signal, workflow: "other" },
     { ...signal, key: "other" },
     { ...signal, scope: undefined },
-    { ...signal, payload: { a: 2 } },
   ].map((other) => triggerId({ on, signal: other }));
   assertEquals(
     new Set([id, ...others, triggerId({ on, run: "deploy" })]).size,
-    6,
+    5,
   );
   assertEquals(
     triggerLabel({ on, signal }),

@@ -62,6 +62,15 @@ export const LIFECYCLE_TRIGGER_LOOKBACK_MS = 15 * 60 * 1000;
 /** record versions one behavior offers per look; the newest are kept */
 export const MAX_VERSIONS_PER_LOOK = 50;
 
+/** waits before each further send of a signal that did not leave, cut short at the lookback's end */
+export const SIGNAL_RETRY_DELAYS_MS: readonly number[] = [
+  30_000,
+  60_000,
+  2 * 60_000,
+  4 * 60_000,
+  7 * 60_000,
+];
+
 export interface TriggerWatch {
   behavior: TimerBehavior;
   definition: Definition;
@@ -80,18 +89,23 @@ export interface TriggerFiring {
   lifecycle: LifecycleExpressionRoot;
   /** never set for a signal, which does not change the behavior */
   anchor?: FiringAnchor;
+  /** how often its signal was tried and did not leave */
+  unsent?: number;
+}
+
+interface SignalFireResult {
+  workflow: string;
+  key: string;
+  scope?: string;
+  result: SignalSendOutcome;
 }
 
 export type TriggerFireOutcome =
   | TimerFireOutcome
-  /** a refused signal keeps its claim, so it is not sent again */
-  | {
-    kind: "signalled";
-    workflow: string;
-    key: string;
-    scope?: string;
-    result: SignalSendOutcome;
-  };
+  /** final: a refusal here keeps its claim, so it is not sent again */
+  | ({ kind: "signalled" } & SignalFireResult)
+  /** refused for a cause that may pass, so sent again until its tries run out */
+  | ({ kind: "unsent" } & SignalFireResult);
 
 export type TriggerAuthorizationDecision =
   | { readonly allowed: true }
@@ -151,7 +165,8 @@ interface Observed {
 export class LifecycleTriggerService {
   #ticks = 0;
   #built = false;
-  #leadAt = 0;
+  /** undefined until this serve first leads */
+  #leadAt: number | undefined;
   #stopping = false;
   #inFlight = false;
   #abort = new AbortController();
@@ -162,6 +177,15 @@ export class LifecycleTriggerService {
   #watching = new Map<string, TriggerWatch>();
   #nextSlot = new Map<string, Date>();
   #retry = new Map<string, TriggerFiring>();
+  #waiting = new Map<
+    string,
+    {
+      firing: TriggerFiring;
+      dueAt: number;
+      giveUpAt: number;
+      last: SignalFireResult;
+    }
+  >();
   #deniedAudited = new Set<string>();
   // behavior id to the version seen when this serve recorded its transition
   #marked = new Map<string, number | undefined>();
@@ -187,6 +211,9 @@ export class LifecycleTriggerService {
     this.#nextSlot.clear();
     this.#deniedAudited.clear();
     this.#marked.clear();
+    this.#refuseWaitingSlots();
+    // the lookback offers these again, as it does what another leader left
+    this.#waiting.clear();
     await this.tick();
   }
 
@@ -233,14 +260,35 @@ export class LifecycleTriggerService {
     this.#cancelEvery?.();
     this.#cancelEvery = undefined;
     await this.#tick;
+    this.#refuseWaitingSlots();
+    for (const { firing, giveUpAt, last } of this.#waiting.values()) {
+      const until = new Date(giveUpAt).toISOString();
+      const code = last.result.outcome === "refused" ? last.result.code : "";
+      logger
+        .warn`Lifecycle signal for ${firing.behavior.name}, ${
+        triggerLabel(firing.trigger)
+      } at ${firing.event}, was still waiting to be sent again after ${code}: it is lost unless a serve leads before ${until}`;
+    }
+    this.#waiting.clear();
   }
 
   async tick(): Promise<void> {
-    if (!this.deps.leads() || this.#stopping) return;
+    if (this.#stopping) return;
+    if (!this.deps.leads()) {
+      this.#refuseWaitingSlots();
+      return;
+    }
     this.#ticks++;
     const now = this.deps.now();
+    // the lead may arrive after atLead ran, and without it every version looks new
+    this.#leadAt ??= now.getTime();
     const firings = [...this.#retry.values()];
     this.#retry.clear();
+    for (const [key, { firing, dueAt }] of [...this.#waiting]) {
+      if (dueAt > now.getTime()) continue;
+      this.#waiting.delete(key);
+      firings.push(firing);
+    }
     const periodic = this.#ticks % LIFECYCLE_TIMER_REBUILD_TICKS === 0;
     if (periodic || !this.#built) {
       for (const item of await this.#rebuild()) firings.push(item);
@@ -319,9 +367,8 @@ export class LifecycleTriggerService {
       versions = await this.#versionsAfter(watch, read, previous.version ?? 0);
     } else {
       // only the first look reaches before the lead; a behavior seen later fires from the lead on
-      const cutoff = this.#built
-        ? this.#leadAt
-        : this.#leadAt - this.#lookbackMs;
+      const leadAt = this.#leadAt ?? this.deps.now().getTime();
+      const cutoff = this.#built ? leadAt : leadAt - this.#lookbackMs;
       versions = await this.#versionsSince(watch, read, cutoff);
     }
     for (const version of versions) {
@@ -482,6 +529,10 @@ export class LifecycleTriggerService {
   }
 
   #auditSkipped(watch: TriggerWatch, versions: number[]): void {
+    if (watch.lifecycle.triggers?.some((t) => t.signal !== undefined)) {
+      logger
+        .warn`Lifecycle signals may be lost for ${watch.behavior.name}: ${versions.length} transitions past the limit for one look were not offered`;
+    }
     this.deps.audit({
       kind: "versions_skipped",
       behaviorName: watch.behavior.name,
@@ -712,6 +763,7 @@ export class LifecycleTriggerService {
         ...base,
         reason: "trigger_chain_too_deep",
       });
+      this.#warnLost(firing, "trigger_chain_too_deep");
       return [];
     }
     // before the claim, so a denied firing holds no claim
@@ -736,6 +788,7 @@ export class LifecycleTriggerService {
         ...base,
         reason: claim === "lost" ? "claimed" : "claim_failed",
       });
+      if (claim !== "lost") this.#warnLost(firing, "claim_failed");
       return [];
     }
     if (await this.#repeated(firing)) {
@@ -744,6 +797,7 @@ export class LifecycleTriggerService {
         ...base,
         reason: "trigger_chain_repeated",
       });
+      this.#warnLost(firing, "trigger_chain_repeated");
       return [];
     }
     const outcome = await this.deps.fire(firing, this.#abort.signal);
@@ -760,6 +814,9 @@ export class LifecycleTriggerService {
       }
       return [];
     }
+    if (outcome.kind === "unsent" && await this.#sendLater(firing, outcome)) {
+      return [];
+    }
     if (outcome.kind === "skipped") {
       this.deps.audit({
         kind: "trigger_skipped",
@@ -768,14 +825,9 @@ export class LifecycleTriggerService {
       });
       return [];
     }
-    if (outcome.kind === "signalled") {
+    if (outcome.kind === "signalled" || outcome.kind === "unsent") {
       const { kind: _kind, ...sent } = outcome;
-      this.deps.audit({
-        kind: "trigger_signalled",
-        ...base,
-        depth: firing.depth,
-        ...sent,
-      });
+      this.#auditSignal(firing, sent);
       return [];
     }
     this.deps.audit({
@@ -792,6 +844,84 @@ export class LifecycleTriggerService {
     const seen = await this.#observe(watch, follow);
     if (seen !== undefined) this.#observed.set(watch.behavior.id, seen);
     return follow;
+  }
+
+  /** false once its tries or its time are spent, or while its claim cannot be released */
+  async #sendLater(
+    firing: TriggerFiring,
+    { workflow, key, scope, result }: SignalFireResult,
+  ): Promise<boolean> {
+    const unsent = (firing.unsent ?? 0) + 1;
+    const delay = SIGNAL_RETRY_DELAYS_MS[unsent - 1];
+    if (delay === undefined) return false;
+    const now = this.deps.now().getTime();
+    // measured from the event, as the lookback is, so a new leader gives up no sooner
+    const giveUpAt = Date.parse(
+      "schedule" in firing.trigger.on
+        ? firing.event
+        : firing.lifecycle.since ?? "",
+    ) + this.#lookbackMs;
+    if (!(now < giveUpAt)) return false;
+    try {
+      await this.deps.release(firing.key);
+    } catch (error) {
+      logger
+        .warn`Releasing lifecycle trigger claim ${firing.key} failed: ${error}`;
+      return false;
+    }
+    this.#waiting.set(firing.key, {
+      firing: { ...firing, unsent },
+      dueAt: Math.min(now + delay, giveUpAt),
+      giveUpAt,
+      last: {
+        workflow,
+        key,
+        ...(scope === undefined ? {} : { scope }),
+        result,
+      },
+    });
+    if (result.outcome === "refused") {
+      logger
+        .debug`Lifecycle signal ${firing.key} did not leave, trying again: ${result.code} ${result.message}`;
+    }
+    return true;
+  }
+
+  // no leader offers a past slot again, so one still waiting would go unrecorded
+  #refuseWaitingSlots(): void {
+    for (const [key, { firing, last }] of [...this.#waiting]) {
+      if (!("schedule" in firing.trigger.on)) continue;
+      this.#waiting.delete(key);
+      this.#auditSignal(firing, last);
+    }
+  }
+
+  #auditSignal(firing: TriggerFiring, sent: SignalFireResult): void {
+    this.deps.audit({
+      kind: "trigger_signalled",
+      behaviorName: firing.behavior.name,
+      trigger: triggerLabel(firing.trigger),
+      event: firing.event,
+      depth: firing.depth,
+      ...sent,
+    });
+    if (sent.result.outcome === "refused") {
+      this.#warnLost(firing, sent.result.code, sent.result.message);
+    }
+  }
+
+  // audit is off by default, so a signal nobody receives is also logged
+  #warnLost(firing: TriggerFiring, code: string, message?: string): void {
+    if (firing.trigger.signal === undefined) return;
+    const { name } = firing.behavior;
+    const label = triggerLabel(firing.trigger);
+    if (message === undefined) {
+      logger
+        .warn`Lifecycle signal lost for ${name}, ${label} at ${firing.event}: ${code}`;
+    } else {
+      logger
+        .warn`Lifecycle signal lost for ${name}, ${label} at ${firing.event}: ${code}, ${message}`;
+    }
   }
 
   // an outage of the counter never stops a firing that holds its claim

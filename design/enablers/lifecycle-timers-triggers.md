@@ -375,6 +375,12 @@ triggers: [
 
 `type describe` shows triggers with the rest of the lifecycle.
 
+A trigger on a schedule or on this behavior's own transition can send a workflow
+`signal` instead of running a method: exactly one of `run` and `signal`. The
+checks on `run` below do not apply to it, and it is refused on another type's
+transition. See
+[L4: transitions send signals](./lifecycle-rules-and-events.md#l4-transitions-send-signals).
+
 Load checks a same-type transition trigger the way it checks a timer. The
 transition named by `run` must be allowed from `to`. It must not have `to` as
 its own `to`, or every run would reach `to` again and fire the trigger again:
@@ -387,8 +393,12 @@ Load reports every trigger issue at once, as it does for timers:
 `trigger_state_unknown`, `trigger_method_unknown`, `trigger_not_from_state`,
 `trigger_keeps_state`, `trigger_cycle`, `trigger_schedule_invalid`,
 `trigger_target_missing`, `trigger_target_invalid`, `trigger_target_unexpected`,
-`trigger_in_unexpected` and `duplicate_trigger` (`validateLifecycle`,
-`src/domain/models/lifecycle.ts`). The cron check is the one a workflow
+`trigger_in_unexpected`, `trigger_signal_cross_type`,
+`trigger_signal_key_invalid`, `trigger_signal_scope_invalid`,
+`trigger_signal_payload_invalid` and `duplicate_trigger` (`validateLifecycle`,
+`src/domain/models/lifecycle.ts`). A trigger with neither action or both is
+refused earlier, with the shape (`trigger_action_missing`,
+`trigger_action_both`). The cron check is the one a workflow
 schedule uses (`src/domain/cron_expression.ts`).
 
 ### How triggers relate to workflow triggers

@@ -334,22 +334,161 @@ Deno.test("register: an own lifecycle's trigger on its own type is refused when 
 
 const SIGNAL = { workflow: "deploy", key: "ready" };
 
-Deno.test("LifecycleDefinitionSchema: no definition can declare a signal trigger; beside run it is dropped, alone it is refused", () => {
-  const on = { transition: { to: "approved" } };
-  assertThrows(() => release([{ on, signal: SIGNAL }]));
-  assertEquals(release([{ on, run: "ship", signal: SIGNAL }]).triggers, [
-    { on, run: "ship" },
+const APPROVED = { transition: { to: "approved" } };
+const ON_APPROVED_SIGNAL = { on: APPROVED, signal: SIGNAL };
+
+Deno.test("LifecycleDefinitionSchema: a trigger takes exactly one of run and signal", () => {
+  assertEquals(release([ON_APPROVED_SIGNAL]).triggers, [ON_APPROVED_SIGNAL]);
+  const message = (trigger: unknown) =>
+    assertThrows(() => release([trigger]), z.ZodError).issues
+      .map((issue) => issue.message).join();
+  assertStringIncludes(message({ on: APPROVED }), "trigger_action_missing");
+  assertStringIncludes(
+    message({ ...ON_APPROVED_SIGNAL, run: "ship" }),
+    "trigger_action_both",
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: a misspelt field in a signal is refused", () => {
+  assertThrows(() =>
+    release([{ on: APPROVED, signal: { ...SIGNAL, scop: "x" } }])
+  );
+});
+
+Deno.test("validateLifecycle: a signal trigger on its own transition or a schedule has no issues", () => {
+  const full = {
+    ...SIGNAL,
+    scope: '${{ self["name"] }}',
+    payload: {
+      text: "plain",
+      count: 2,
+      none: null,
+      owner: "${{ self.globalArguments.owner }}",
+      deep: { list: ["${{ lifecycle.counts.retry }}", true] },
+    },
+  };
+  for (
+    const trigger of [
+      ON_APPROVED_SIGNAL,
+      { on: APPROVED, signal: full },
+      { on: WEEKLY.on, signal: full },
+      { on: WEEKLY.on, in: ["draft"], signal: full },
+      // no method runs, so nothing must leave the state or run from it
+      { on: { transition: { to: "shipped" } }, signal: SIGNAL },
+    ]
+  ) {
+    assertEquals(codes(release([trigger])), [], JSON.stringify(trigger));
+  }
+});
+
+Deno.test("validateLifecycle: each signal trigger check reports its own code", () => {
+  const signal = (fields: Record<string, unknown>) => ({
+    on: APPROVED,
+    signal: { ...SIGNAL, ...fields },
+  });
+  const nested = (levels: number): unknown =>
+    levels === 0 ? {} : { a: nested(levels - 1) };
+  const cases: [unknown, string][] = [
+    [
+      { on: ON_OTHER.on, signal: SIGNAL },
+      "trigger_signal_cross_type",
+    ],
+    [signal({ key: "" }), "trigger_signal_key_invalid"],
+    [signal({ key: "Ready" }), "trigger_signal_key_invalid"],
+    [signal({ key: "nul" }), "trigger_signal_key_invalid"],
+    [signal({ key: "${{ self.name }}" }), "trigger_signal_key_invalid"],
+    ...[
+      "",
+      "literal",
+      "change ${{ self.name }}",
+      "${{ self. }}",
+      "${{ self.data.x }}",
+      '${{ self.data["x"].attributes.y }}',
+      "${{ self.data[self.name] }}",
+      "${{ env.HOME }}",
+      "${{ args.x }}",
+    ].map((scope): [unknown, string] => [
+      signal({ scope }),
+      "trigger_signal_scope_invalid",
+    ]),
+    ...[
+      { v: "change ${{ self.name }}" },
+      { v: "${{ self. }}" },
+      { v: { list: ["${{ self.data.x }}"] } },
+      { v: "${{ vault.get('a', 'b') }}" },
+      { "${{ self.name }}": 1 },
+      { constructor: 1 },
+      { v: [{ prototype: 1 }] },
+      { v: Number.NaN },
+      { v: () => 1 },
+      { v: new Date(0) },
+      nested(16),
+    ].map((payload): [unknown, string] => [
+      signal({ payload }),
+      "trigger_signal_payload_invalid",
+    ]),
+    [
+      { on: { transition: { to: "missing" } }, signal: SIGNAL },
+      "trigger_state_unknown",
+    ],
+    [{ ...ON_APPROVED_SIGNAL, in: ["approved"] }, "trigger_in_unexpected"],
+    [
+      { on: WEEKLY.on, in: ["missing"], signal: SIGNAL },
+      "trigger_state_unknown",
+    ],
+    [
+      { on: { schedule: "not cron" }, signal: SIGNAL },
+      "trigger_schedule_invalid",
+    ],
+  ];
+  for (const [trigger, expected] of cases) {
+    assertEquals(
+      codes(release([trigger])),
+      [expected],
+      JSON.stringify(trigger),
+    );
+  }
+  assertEquals(codes(release([signal({ payload: nested(15) })])), []);
+  assertEquals(codes(release([ON_APPROVED_SIGNAL, ON_APPROVED_SIGNAL])), [
+    "duplicate_trigger",
   ]);
 });
 
-Deno.test("validateLifecycle: a signal trigger built in code is refused", () => {
-  const trigger: LifecycleTrigger = {
-    on: { transition: { to: "approved" } },
-    signal: SIGNAL,
+Deno.test("validateLifecycle: a payload that holds itself is refused rather than walked for ever", () => {
+  const payload: Record<string, unknown> = {};
+  payload.self = payload;
+  assertEquals(
+    codes({
+      ...release([]),
+      triggers: [{ on: APPROVED, signal: { ...SIGNAL, payload } }],
+    }),
+    ["trigger_signal_payload_invalid"],
+  );
+});
+
+Deno.test("register: a type declaring a signal trigger registers, and one with an invalid signal is refused", () => {
+  const model = (key: string) => {
+    const type = ModelType.create(
+      `@test/signals-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    return {
+      type,
+      version: "2026.12.21.1",
+      methods: {},
+      lifecycle: release([{ on: APPROVED, signal: { ...SIGNAL, key } }]),
+    } as ModelDefinition;
   };
-  assertEquals(codes({ ...release([]), triggers: [trigger] }), [
-    "trigger_method_unknown",
-  ]);
+  const valid = model("ready");
+  try {
+    modelRegistry.register(valid);
+    assertEquals(
+      modelRegistry.get(valid.type)?.lifecycle?.triggers?.length,
+      1,
+    );
+  } finally {
+    modelRegistry.invalidateType(valid.type);
+  }
+  assertThrows(() => modelRegistry.register(model("Not A Key")), UserError);
 });
 
 Deno.test("triggerStates: a scheduled signal fires from its in, or every state that is not final", () => {

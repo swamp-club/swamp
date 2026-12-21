@@ -40,12 +40,12 @@ export function triggerFireKey(
  */
 export function triggerSignalKey(
   behaviorId: string,
-  triggerId: string,
+  triggerEventId: string,
   event: string,
 ): string {
-  const plain = `lt:${behaviorId}:${triggerId}:${event}`;
+  const plain = `lt:${behaviorId}:${triggerEventId}:${event}`;
   if (isIdempotencyKey(plain)) return plain;
-  const parts = JSON.stringify([behaviorId, triggerId, event]);
+  const parts = JSON.stringify([behaviorId, triggerEventId, event]);
   return `lt:${createHash("sha256").update(parts).digest("hex")}`;
 }
 
