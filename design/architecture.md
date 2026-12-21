@@ -123,11 +123,19 @@ limits guard against a jump. The subcommand decides the role:
 | **dispatch runner**      | `swamp worker exec-dispatch`, one child per dispatch | A scratch directory; reaches serve over the HTTP data plane                                      |
 
 The binary also starts itself as helpers: the telemetry sender, the
-Litestream supervisor and the bundle probe host. Each gets its temp dir from
+Litestream supervisor, the bundle probe host and the serve host's log relay.
+`main.ts` checks each helper's marker before it loads any of the CLI and loads
+only that helper's runner; anything else loads the CLI through one `import()`
+of `cli_main.ts`. Each helper gets its temp dir from
 `helperProcessEnv` (`src/infrastructure/runtime/helper_process_env.ts`), so the
 compiled binary's V8 code cache in the temp dir is written by the CLI, never by
-a helper that ran first. The host log relay is left out: only `swamp serve host`
-starts it, after that CLI process has written the cache.
+a helper that ran first: a helper loads only its own runner, and the cache is
+written once. The helper dir is a private one under the temp dir, or under the
+swamp data dir when that one is unusable; only when neither is does a helper
+share the CLI's temp dir. The log relay needs one too, because after
+`swamp update` swaps the binary, or an attach relaunches a replaced one, the
+relay is the new binary's first process; it hands the `swamp serve host` it
+starts the host's own temp dir back (`parentTempEnv`).
 
 The CLI and serve are two front ends over the same application layer.
 `src/libswamp` has one async-generator use case per verb, and both

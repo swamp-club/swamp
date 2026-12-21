@@ -31,7 +31,10 @@ import type {
 } from "../../domain/extensions/bundle_prober.ts";
 import { installProbeIsolation, probeModule } from "./bundle_probe.ts";
 
-export const BUNDLE_PROBE_HOST_MARKER = "__swamp_bundle_probe_host";
+export {
+  BUNDLE_PROBE_HOST_MARKER,
+  isBundleProbeHostInvocation,
+} from "./bundle_probe_host_marker.ts";
 
 export const BUNDLE_PROBE_FRAME_ENV = "SWAMP_BUNDLE_PROBE_FRAME";
 
@@ -55,10 +58,6 @@ export type BundleProbeHostReply =
     readonly result: BundleProbeResult;
     readonly output: readonly string[];
   };
-
-export function isBundleProbeHostInvocation(args: readonly string[]): boolean {
-  return args[0] === BUNDLE_PROBE_HOST_MARKER;
-}
 
 const encoder = new TextEncoder();
 

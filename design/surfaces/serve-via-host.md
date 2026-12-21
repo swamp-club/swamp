@@ -939,9 +939,11 @@ From item 3 of this plan, behind the gate, the detached start
   relay, a `main.ts` fast path like the telemetry sender's
   (`src/serve/host/host_log_relay.ts`). The relay starts `swamp serve host`
   with piped output and writes it to `logs/host.log`, 0600 on POSIX, rolled at
-  10 MiB. The relay never writes the host's stdin. A detached host reads end
-  of file there as a lost relay: it drains without recording a stop, so its
-  record reads stale.
+  10 MiB. The relay runs in a helper temp dir (`helperProcessEnv`), so as the
+  first process of a freshly updated binary it never leaves the CLI a partial
+  code cache, and gives the host the launch env's own temp dir back. The relay
+  never writes the host's stdin. A detached host reads end of file there as a
+  lost relay: it drains without recording a stop, so its record reads stale.
 - On Unix the relay runs in its own session (`setsid`, from Deno's `detached`).
   On Windows Deno's `detached` sets `DETACHED_PROCESS` and
   `CREATE_NEW_PROCESS_GROUP`, so no console is created and the launcher's

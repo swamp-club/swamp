@@ -451,12 +451,15 @@ Deno.test("command routes: root help from the table prints what the full tree pr
   }
 });
 
-Deno.test("command routes: no command module is in the static import closure of main.ts", async () => {
-  const startup = await staticImportClosure("main.ts");
+Deno.test("command routes: no command module is in the static import closure of main.ts or cli_main.ts", async () => {
+  const startup = new Set([
+    ...await staticImportClosure("main.ts"),
+    ...await staticImportClosure("cli_main.ts"),
+  ]);
   assertPinnedSet(
     [...startup].filter((path) => path.startsWith("src/cli/commands/")),
     ["src/cli/commands/help.ts"],
-    "command modules in the static import closure of main.ts",
+    "command modules in the static import closure of main.ts and cli_main.ts",
     "A command module imported statically from startup code loads its whole\n" +
       "graph on every invocation. Load it through its row in\n" +
       "src/cli/root_routes.ts, or move what startup needs out of\n" +

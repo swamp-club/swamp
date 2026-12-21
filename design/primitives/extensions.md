@@ -4574,8 +4574,8 @@ exited. Listing them needs `pgrep`, so where it is missing they are left
 running. Until then such a process holds the
 host's output pipes open, so stopping a host reads its last output for a short
 grace period rather than to the end. Starting one costs a
-process start of the swamp binary (about half a second, as `main.ts` loads
-the CLI before it reads the marker), paid once per pass that probes.
+process start of the swamp binary, paid once per pass that probes; `main.ts`
+reads the marker before it loads any of the CLI.
 
 ### Self-Healing
 

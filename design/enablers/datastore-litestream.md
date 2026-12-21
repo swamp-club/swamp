@@ -1040,10 +1040,9 @@ with Litestream gone, serve's last connection close checkpoints and deletes
 - **A probe per reuse:** a command holding the sidecar already asks `/info`
   before it shares the hold again, so a sidecar that died is never handed
   out.
-- **Supervisor memory:** about 370 MB resident (Litestream about 35 MB). It
-  imports `main.ts`, and through it the CLI's whole module graph, which
-  `serve_run_entry_scope_rules_test` requires. Accepted while the sidecar is
-  dormant; slimming the supervisor's entry is a 4E question.
+- **Supervisor memory:** about 190 MB resident while replicating (Litestream
+  about 35 MB). `main.ts` dispatches the supervisor before it loads any of the
+  CLI, so it loads only its own runner.
 - **The first restart after an idle exit,** with the teardown order above,
   uploaded 2.9 KB for an 80 KB `commits.db`, not a snapshot, and every commit
   restored. A sidecar killed and restarted within a lineage uploaded less than

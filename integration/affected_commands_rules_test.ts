@@ -103,8 +103,10 @@ Deno.test("affected commands: every top-level path has an explicit rule", async 
   // directory; this fails so the rule table is extended on purpose
   const samples = (await trackedTopLevelSamples())
     // The module graph itself: files here are looked up in it, not in the
-    // rule table.
-    .filter((file) => !file.startsWith("src/") && file !== ENTRY_POINT);
+    // rule table. main.ts reaches cli_main.ts by import(), which deno info follows.
+    .filter((file) =>
+      !file.startsWith("src/") && file !== ENTRY_POINT && file !== "cli_main.ts"
+    );
 
   assert(samples.length >= 20, `only ${samples.length} top-level paths found`);
   assertEquals(
