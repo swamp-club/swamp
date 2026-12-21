@@ -66,6 +66,32 @@ export function hostRootDashboardOff(req: Request): Response | null {
   );
 }
 
+export interface RootDashboardOffResponder {
+  respond(req: Request): Response | null;
+  /** the next refused page warns again */
+  rearm(): void;
+}
+
+// told when someone is refused, not at every start: most roots are never browsed
+export function rootDashboardOffResponder(
+  warn: () => void,
+): RootDashboardOffResponder {
+  let warned = false;
+  return {
+    respond(req) {
+      const refused = hostRootDashboardOff(req);
+      if (refused?.status === 404 && !warned) {
+        warned = true;
+        warn();
+      }
+      return refused;
+    },
+    rearm() {
+      warned = false;
+    },
+  };
+}
+
 export function hostRootDashboardWarning(configPath: string): string {
-  return `This host's root has its dashboard off, so its workspaces' pages at /dashboard/w/<name>/ answer 404. Set dashboard: true in ${configPath} to serve them.`;
+  return `A dashboard page was refused: this host's root has its dashboard off, so its workspaces' pages at /dashboard/w/<name>/ answer 404. Set dashboard: true in ${configPath} to serve them.`;
 }

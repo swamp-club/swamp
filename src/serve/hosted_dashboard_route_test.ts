@@ -22,6 +22,7 @@ import {
   hostedDashboardRedirect,
   hostRootDashboardOff,
   hostRootDashboardWarning,
+  rootDashboardOffResponder,
 } from "./hosted_dashboard_route.ts";
 
 const ADDRESS = { hostAddress: "https://host.example", name: "infra" };
@@ -167,4 +168,31 @@ Deno.test("hostRootDashboardWarning: names the config path and the page address"
   assertStringIncludes(warning, "/srv/host-root/.swamp/serve.yaml");
   assertStringIncludes(warning, "/dashboard/w/<name>/");
   assertStringIncludes(warning, "dashboard: true");
+});
+
+Deno.test("rootDashboardOffResponder: warns once, on the first refused page", async () => {
+  let warnings = 0;
+  const responder = rootDashboardOffResponder(() => warnings++);
+  assertEquals(responder.respond(new Request("http://h/auth/info")), null);
+  const post = responder.respond(
+    new Request("http://h/dashboard", { method: "POST" }),
+  );
+  assertEquals(post?.status, 405);
+  await post?.body?.cancel();
+  assertEquals(warnings, 0);
+  for (const path of ["/dashboard/w/infra/", "/apps/w/infra"]) {
+    const refused = responder.respond(new Request(`http://h${path}`));
+    assertEquals(refused?.status, 404);
+    await refused?.body?.cancel();
+  }
+  assertEquals(warnings, 1);
+});
+
+Deno.test("rootDashboardOffResponder: warns again after rearm", async () => {
+  let warnings = 0;
+  const responder = rootDashboardOffResponder(() => warnings++);
+  await responder.respond(new Request("http://h/dashboard"))?.body?.cancel();
+  responder.rearm();
+  await responder.respond(new Request("http://h/dashboard"))?.body?.cancel();
+  assertEquals(warnings, 2);
 });

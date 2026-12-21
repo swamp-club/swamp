@@ -115,8 +115,8 @@ import {
 } from "../../serve/dashboard_assets.ts";
 import {
   hostedDashboardRedirect,
-  hostRootDashboardOff,
   hostRootDashboardWarning,
+  rootDashboardOffResponder,
 } from "../../serve/hosted_dashboard_route.ts";
 import {
   DashboardThemeStore,
@@ -7431,15 +7431,13 @@ export const serveCommand = new Command()
     const dashboardEnabled = merged.dashboard;
     let dashboardDistDir = dashboardEnabled ? getDashboardDistDir() : null;
     const dashboardThemes = new DashboardThemeStore(resolvedRepoDir);
-    const warnHostRootDashboardOff = (enabled: boolean) => {
-      if (hostedWorkspaces === undefined || enabled) return;
+    const rootDashboardOff = rootDashboardOffResponder(() =>
       logger.warn("{warning}", {
         warning: hostRootDashboardWarning(
           serveConfigPath ?? resolveServePath(repoDir, SERVE_CONFIG_PATH),
         ),
-      });
-    };
-    warnHostRootDashboardOff(dashboardEnabled);
+      })
+    );
 
     if (dashboardEnabled && !isJson) {
       const scheme = tlsEnabled ? "https" : "http";
@@ -7738,7 +7736,7 @@ export const serveCommand = new Command()
       appliers: {
         dashboard: ({ merged }) => {
           dashboardDistDir = merged.dashboard ? getDashboardDistDir() : null;
-          warnHostRootDashboardOff(merged.dashboard);
+          rootDashboardOff.rearm();
         },
         enableInternalApi: ({ merged }) => {
           enableInternalApi = merged.enableInternalApi;
@@ -9579,7 +9577,7 @@ export const serveCommand = new Command()
         } else if (
           connectionCtx.hostedWorkspaces !== undefined && !dashboardDistDir
         ) {
-          const off = hostRootDashboardOff(req);
+          const off = rootDashboardOff.respond(req);
           if (off) return off;
         }
 

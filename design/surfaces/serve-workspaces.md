@@ -1335,7 +1335,9 @@ that and a hosted workspace:
   first, so the browser stays on the origin it used
   (`src/serve/hosted_dashboard_route.ts`). A root that hosts workspaces with
   its `dashboard` setting off answers those pages with a 404 naming the
-  setting, and warns at startup and on a reload that turns it off. Its app frames load
+  setting. It logs a warning naming its `serve.yaml` the first time it refuses
+  one, and again after a reload changes the setting, never at startup: most
+  roots are never browsed. Its app frames load
   `/w/<name>/app-files/…` from the workspace's own serve, which answers them
   without its own `dashboard` setting and names that prefixed path in the
   frame's policy from the router's `X-Forwarded-Prefix`. The frames'
