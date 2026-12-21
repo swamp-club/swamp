@@ -414,6 +414,33 @@ Deno.test({
 
 Deno.test({
   name:
+    "signal sender: a workflow that cannot be read is a failure to try again, not a missing grant, though no grant matched",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const workflow = signalledWorkflow([{
+        key: "approved",
+        method: "activate",
+      }]);
+      const serve = serveOf(repo, []);
+      const down = () => Promise.reject(new Error("store down"));
+      const ctx = {
+        ...serve.ctx,
+        repoContext: {
+          ...serve.ctx.repoContext,
+          workflowRepo: new Proxy(serve.ctx.repoContext.workflowRepo, {
+            get: () => down,
+          }),
+        },
+      } as ConnectionContext;
+      const outcome = await send({ ...serve, ctx }, workflow, "approved");
+      assert(outcome.outcome === "refused");
+      assertEquals(outcome.code, "failed");
+    }),
+});
+
+Deno.test({
+  name:
     "signal sender: a signal sent before the wait opens is held, and the run takes it at the wait in the same execution, chain and all",
   ...opts,
   fn: () =>

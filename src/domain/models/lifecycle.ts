@@ -731,7 +731,6 @@ function triggerIssues(
         }
       }
     }
-    // a payload that is not plain data may have no key
     if (invalid.length > 0) continue;
     const key = triggerKey(trigger);
     if (seen.has(key)) {
@@ -739,7 +738,7 @@ function triggerIssues(
         code: "duplicate_trigger",
         message: trigger.signal === undefined
           ? `${label} is declared more than once.`
-          : `${label} is declared more than once with the same key and scope.`,
+          : `${label} is declared more than once with the same key and scope, and a different payload does not tell them apart.`,
       });
     }
     seen.add(key);

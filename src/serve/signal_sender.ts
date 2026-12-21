@@ -126,7 +126,7 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
       const requestId = crypto.randomUUID();
       let named = request.workflow;
       let resolved = false;
-      let denied: string | undefined;
+      let denied: { workflow: string; lookupFailed: boolean } | undefined;
       const result = await deliverAnswerAndContinue(
         ctx,
         caller,
@@ -147,8 +147,8 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
             named = name;
             resolved = true;
           },
-          onSignalDenied: (workflow) => {
-            denied = workflow;
+          onSignalDenied: (workflow, lookupFailed) => {
+            denied = { workflow, lookupFailed };
           },
           answer: (result) =>
             emitSignalResponseAudit(ctx, caller, requestId, named, result),
@@ -156,14 +156,18 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
       );
       // no outside caller reads this, so it may tell a denial from an absence
       if (result.status === "not_found" && denied !== undefined) {
+        const { workflow, lookupFailed } = denied;
+        if (lookupFailed) {
+          return refused("failed", `Workflow ${workflow} could not be read`);
+        }
         const sender = principalToString(request.sender);
         return refused(
           "forbidden",
-          `${sender} may not signal workflow ${denied}: allow it the signal action on workflow:${denied}`,
+          `${sender} may not signal workflow ${workflow}: allow it the signal action on workflow:${workflow}`,
         );
       }
       if (result.status === "not_found" && !resolved) {
-        return refused("not_found", `No workflow is named ${named}`);
+        return refused("not_found", `No workflow has the name or id ${named}`);
       }
       return signalSendOutcome(result);
     },
