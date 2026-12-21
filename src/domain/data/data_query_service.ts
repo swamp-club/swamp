@@ -705,8 +705,6 @@ export class DataQueryService {
     // rows above the marker gone from disk would outrank its version in
     // upsertNewVersion; a higher promoted version still on disk means the
     // marker lags, so the row stands. Unpromoted deferred writes do not count
-    const higherWhere =
-      "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ?";
     const higherParams = [
       row.namespace,
       row.type_normalized,
@@ -714,6 +712,9 @@ export class DataQueryService {
       row.data_name,
       latest,
     ];
+    // +namespace keeps SQLite off idx_namespace, which walks the whole namespace
+    const higherWhere =
+      "+namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ?";
     // A pending row (an in-flight deferred write) may have no metadata on
     // disk yet; it is not stale.
     const gone = [
@@ -1829,11 +1830,6 @@ export class DataQueryService {
       whereParams.push(modelNameLiteral);
     }
 
-    if (specNameLiteral !== null) {
-      whereClauses.push("spec_name = ?");
-      whereParams.push(specNameLiteral);
-    }
-
     // modelType and modelId map straight to these columns
     // (data_record_mapper.ts), so a literal equality pushes down exactly.
     const modelTypeLiteral = extractStringEquality(userAst, "modelType");
@@ -1898,6 +1894,14 @@ export class DataQueryService {
     if (modelTarget) {
       whereClauses.push("type_normalized = ?", "model_id = ?");
       whereParams.push(modelTarget.modelType, modelTarget.modelId);
+    }
+    if (specNameLiteral !== null) {
+      // beside a model name or id, +spec_name keeps the planner off the
+      // low-cardinality spec index and on the narrower one
+      const narrower = modelNameLiteral !== null || modelIdLiteral !== null ||
+        modelTarget !== undefined;
+      whereClauses.push(narrower ? "+spec_name = ?" : "spec_name = ?");
+      whereParams.push(specNameLiteral);
     }
 
     // A latest-only read by exact name follows rename forwards, as an

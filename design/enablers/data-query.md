@@ -719,6 +719,7 @@ CREATE INDEX idx_namespace               ON catalog(namespace);
 CREATE INDEX idx_catalog_is_latest       ON catalog(namespace, type_normalized, model_id, data_name, is_latest);
 CREATE INDEX idx_catalog_latest_lookup   ON catalog(model_name, data_name, is_latest, namespace);
 CREATE INDEX idx_catalog_step_latest     ON catalog(model_name, is_step_latest);
+CREATE INDEX idx_catalog_model_id         ON catalog(model_id);
 
 CREATE TABLE catalog_renames (
   namespace       TEXT NOT NULL DEFAULT '',
@@ -1076,7 +1077,7 @@ the CEL AST and pushes them into SQL WHERE clauses:
 | implicit, with `specName == "<literal>"` | `SPEC_LATEST_ROWS` (`SPEC_STEP_LATEST_ROWS` with `latestPerStep`) | Spec-latest: a row no newer version of its own spec, nor a newer deletion or rename marker, replaced; replaces the `is_latest` clause when the predicate doesn't reference `version` or `isLatest` |
 | `modelName == "<literal>"`  | `WHERE model_name = ?` | Top-level AND conjuncts only; `behaviorName` pushes down the same way |
 | `model("<literal>")` | `WHERE type_normalized = ? AND model_id = ?` | Top-level AND conjuncts only, with the resolved definition; `behavior("<literal>")` pushes down the same way |
-| `specName == "<literal>"`   | `WHERE spec_name = ?`  | Top-level AND conjuncts only                             |
+| `specName == "<literal>"`   | `WHERE spec_name = ?`  | Top-level AND conjuncts only; written `+spec_name = ?` beside a pushed `model_name`, `model_id` or `model()`, so the planner searches that narrower index instead of the low-cardinality spec index |
 | `modelType == "<literal>"` | `WHERE type_normalized = ?` | Top-level AND conjuncts only; `modelType` is the column value |
 | `modelId == "<literal>"` | `WHERE model_id = ?` | Top-level AND conjuncts only |
 | `lifecycle == "<literal>"` | `WHERE lifecycle = ?` | Top-level AND conjuncts only; catalog pull stores only `active`, `deleted` or `""`, so the column equals the field |

@@ -5368,6 +5368,29 @@ Deno.test("DataQueryService model(): matches data whose modelName tag differs or
   catalog.close();
 });
 
+Deno.test("DataQueryService model(): a spec name beside model() is pushed as +spec_name", async () => {
+  using t = setupModelTest();
+  const { catalog, query } = t;
+  catalog.upsert(
+    makeRow({
+      model_id: NEW_ID,
+      id: "raw-data",
+      data_name: "raw",
+      spec_name: "raw",
+      tags: '{"type":"resource","specName":"raw","modelName":"ingest"}',
+    }),
+  );
+  const filters = recordedFilters(catalog);
+
+  const results = await query(
+    'model("ingest") && specName == "result"',
+  ) as DataRecord[];
+  assertEquals(results.map((r) => r.id), ["new-data"]);
+  assertEquals(filters.length, 1);
+  assertStringIncludes(filters[0], "+spec_name = ?");
+  catalog.close();
+});
+
 Deno.test("DataQueryService model(): requires the definition's model type too", async () => {
   using t = setupModelTest();
   const { catalog, query } = t;
@@ -5890,6 +5913,63 @@ Deno.test("DataQueryService: does not push modelId down from an OR branch", () =
   service.querySync('modelId == "model-002" || name == "a"');
   assertEquals(filters.length, 1);
   assertEquals(filters[0].includes("model_id = ?"), false);
+  catalog.close();
+});
+
+function seedSpecRows(catalog: CatalogStore): void {
+  const rows = [
+    ["model-001", "ingest", "result"],
+    ["model-001", "ingest", "raw"],
+    ["model-002", "scanner", "result"],
+  ];
+  for (const [i, [modelId, modelName, specName]] of rows.entries()) {
+    catalog.upsert(makeRow({
+      id: `00000000-0000-1000-8000-00000000060${i}`,
+      data_name: `d${i}`,
+      model_id: modelId,
+      model_name: modelName,
+      spec_name: specName,
+      tags: JSON.stringify({ type: "resource", specName, modelName }),
+    }));
+  }
+}
+
+Deno.test("DataQueryService pushdown: a spec name beside a model name or id is pushed as +spec_name, so the planner searches the narrower index", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedSpecRows(catalog);
+  const filters = recordedFilters(catalog);
+
+  const cases: Array<[string, string[]]> = [
+    ['modelName == "ingest" && specName == "result"', ["d0"]],
+    [
+      'modelType == "test-model" && modelId == "model-001" && specName == "result"',
+      ["d0"],
+    ],
+    ['modelId == "model-002" && specName == "result"', ["d2"]],
+  ];
+  for (const [predicate, expected] of cases) {
+    filters.length = 0;
+    assertEquals(sortedNames(service.querySync(predicate)), expected);
+    assertEquals(filters.length, 1, predicate);
+    assertStringIncludes(filters[0], "+spec_name = ?", predicate);
+  }
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a spec name alone is pushed as spec_name, so its own index still serves the read", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedSpecRows(catalog);
+  const filters = recordedFilters(catalog);
+
+  assertEquals(
+    sortedNames(service.querySync('specName == "result"')),
+    ["d0", "d2"],
+  );
+  assertEquals(filters.length, 1);
+  assertStringIncludes(filters[0], "spec_name = ?");
+  assertEquals(filters[0].includes("+spec_name"), false);
   catalog.close();
 });
 
