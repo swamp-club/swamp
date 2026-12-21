@@ -5868,6 +5868,12 @@ a direct invocation records the word typed (swamp-club#3411).
 Per-executor and per-behavior-type queries read `workflowContext` directly,
 without joining through the parent.
 
+A child also carries the step's type as a top-level `modelType`, as do direct
+method runs from the CLI and serve's API, so one field counts a behavior type's
+runs wherever they happen. A direct run of an integration or group sends its
+type label in place of its name and its errors without text, as workflow
+children and serve do.
+
 ### Failure Semantics
 
 - A step that fails after `method_executing` was yielded records an error child

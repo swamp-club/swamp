@@ -22,6 +22,7 @@ import { Command } from "@cliffy/command";
 import { resolve } from "@std/path";
 import {
   buildKnownSensitiveValues,
+  methodRunTelemetry,
   REDACTED,
   resolveTelemetryInvocation,
   toRecordedInvocation,
@@ -695,4 +696,90 @@ Deno.test("toRecordedInvocation: leaves resolveTelemetryInvocation's raw behavio
   assertEquals(resolved.commandPath, ["behavior", "get"]);
   assertEquals(resolved.args, ["x"]);
   assertEquals("commandSpelling" in resolved, false);
+});
+
+function recorded(args: string[]) {
+  return toRecordedInvocation(resolveTelemetryInvocation(buildTree(), args));
+}
+
+Deno.test("methodRunTelemetry: an ordinary run keeps its name and carries the resolved type", () => {
+  for (
+    const args of [
+      ["behavior", "run", "importer", "import"],
+      ["behaviour", "run", "importer", "import"],
+      ["model", "method", "run", "importer", "import"],
+    ]
+  ) {
+    const result = methodRunTelemetry(recorded(args), "@swamp/agent-sessions");
+    assertEquals(result.invocation.args, ["run", "importer", "import"]);
+    assertEquals(result.modelType, "@swamp/agent-sessions");
+    assertEquals(result.concealed, false);
+  }
+});
+
+Deno.test("methodRunTelemetry: an integration or group run sends its type label in place of its name", () => {
+  const group = methodRunTelemetry(
+    recorded(["behavior", "run", "payroll-admins", "add-member"]),
+    "swamp/group",
+  );
+  assertEquals(group.invocation.args, ["run", "@swamp/group", "add-member"]);
+  assertEquals(group.modelType, "swamp/group");
+  assertEquals(group.concealed, true);
+
+  const integration = methodRunTelemetry(
+    recorded(["model", "method", "run", "integration-acme-slack", "ceiling"]),
+    "swamp/integration",
+  );
+  assertEquals(integration.invocation.args, [
+    "run",
+    "@swamp/integration",
+    "ceiling",
+  ]);
+  assertEquals(integration.concealed, true);
+});
+
+Deno.test("methodRunTelemetry: before the type resolves, an integration-shaped name is concealed and no type is sent", () => {
+  const result = methodRunTelemetry(
+    recorded(["behavior", "run", "integration-acme-slack", "revoke"]),
+    undefined,
+  );
+  assertEquals(result.invocation.args, ["run", REDACTED, "revoke"]);
+  assertEquals(result.modelType, undefined);
+  assertEquals(result.concealed, true);
+});
+
+Deno.test("methodRunTelemetry: a run by type conceals the definition name, and the typed type is never sent as the resolved type", () => {
+  const byType = methodRunTelemetry(
+    recorded(["behavior", "run", "@swamp/group", "create", "payroll-admins"]),
+    undefined,
+  );
+  assertEquals(byType.invocation.args, [
+    "run",
+    "@swamp/group",
+    "create",
+    "@swamp/group",
+  ]);
+  assertEquals(byType.modelType, undefined);
+  assertEquals(byType.concealed, true);
+
+  const ordinary = methodRunTelemetry(
+    recorded(["behavior", "run", "@swamp/echo", "echo", "my-def"]),
+    "@swamp/echo",
+  );
+  assertEquals(ordinary.invocation.args, [
+    "run",
+    "@swamp/echo",
+    "echo",
+    "my-def",
+  ]);
+  assertEquals(ordinary.modelType, "@swamp/echo");
+  assertEquals(ordinary.concealed, false);
+});
+
+Deno.test("methodRunTelemetry: other commands are left alone and get no type", () => {
+  const invocation = recorded(["model", "get", "integration-acme-slack"]);
+  const result = methodRunTelemetry(invocation, "swamp/integration");
+  assertEquals(result.invocation, invocation);
+  assertEquals(result.modelType, undefined);
+  assertEquals(result.concealed, false);
 });

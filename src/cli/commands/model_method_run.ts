@@ -56,6 +56,7 @@ import { UserError } from "../../domain/errors.ts";
 import { messageFor } from "../../domain/behavior_wording.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
 import { holdFromOutcome } from "../committed_output.ts";
+import { noteInvocationModelType } from "../telemetry_integration.ts";
 import { CommitUnreachableError } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
   findDefinitionByIdOrName,
@@ -1059,7 +1060,19 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                     },
                   );
 
-                  const handlers = holdFromOutcome(renderer.handlers());
+                  const rendered = renderer.handlers();
+                  const handlers = holdFromOutcome({
+                    ...rendered,
+                    model_resolved: (
+                      e: Extract<
+                        ModelMethodRunEvent,
+                        { kind: "model_resolved" }
+                      >,
+                    ) => {
+                      noteInvocationModelType(e.modelType);
+                      return rendered.model_resolved(e);
+                    },
+                  });
                   let heldFailed = false;
                   await runUnderModelLocks(modelLocks, () =>
                     consumeStream(

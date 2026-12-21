@@ -27,6 +27,7 @@ import { getActiveTelemetryService } from "../cli/telemetry_integration.ts";
 import { telemetryClientOf } from "../domain/access/client.ts";
 import { concealedModelLabel } from "../domain/telemetry/concealed_models.ts";
 import { UserError } from "../domain/errors.ts";
+import { ModelType } from "../domain/models/model_type.ts";
 
 export interface RunTelemetry {
   readonly sink: WorkflowTelemetrySink;
@@ -112,11 +113,14 @@ export function createCommandTelemetry(
     serveFieldsFor(caller.client),
   );
   let label = concealedModelLabel(undefined, target.modelName);
+  // only a resolved type is sent; a hinted one may name nothing
+  let sentType: string | undefined;
 
   return {
     resolveType: (modelType) => {
       if (modelType === undefined) return;
       label = concealedModelLabel(modelType, target.modelName);
+      sentType = normalizedType(modelType);
     },
     hintType: (modelType) => {
       if (modelType === undefined) return;
@@ -128,18 +132,32 @@ export function createCommandTelemetry(
         target.methodName,
       );
       if (!error) {
-        await runService.recordSuccess(invocation, startedAt);
+        await runService.recordSuccess(invocation, startedAt, sentType);
       } else if (label !== undefined) {
         // these methods name the integration or group in their messages
         await runService.recordOutcome(invocation, startedAt, {
           status: error instanceof UserError ? "user_error" : "error",
           errorType: error.constructor.name,
-        });
+        }, sentType);
       } else {
-        await runService.recordError(invocation, startedAt, error);
+        await runService.recordError(
+          invocation,
+          startedAt,
+          error,
+          [],
+          sentType,
+        );
       }
     },
   };
+}
+
+function normalizedType(modelType: string): string | undefined {
+  try {
+    return ModelType.create(modelType).normalized;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
