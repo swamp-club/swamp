@@ -71,7 +71,7 @@ export function signalIssues(signal: LifecycleSignal): SignalIssue[] {
       });
     }
   }
-  const problem = payloadProblem(signal.payload ?? {}, "payload", 0);
+  const problem = payloadProblem(signal.payload ?? {}, "payload", 1);
   if (problem !== undefined) {
     issues.push({
       code: "trigger_signal_payload_invalid",

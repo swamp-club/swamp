@@ -422,7 +422,7 @@ Deno.test("validateLifecycle: each signal trigger check reports its own code", (
       { v: Number.NaN },
       { v: () => 1 },
       { v: new Date(0) },
-      nested(17),
+      nested(16),
     ].map((payload): [unknown, string] => [
       signal({ payload }),
       "trigger_signal_payload_invalid",
@@ -448,7 +448,7 @@ Deno.test("validateLifecycle: each signal trigger check reports its own code", (
       JSON.stringify(trigger),
     );
   }
-  assertEquals(codes(release([signal({ payload: nested(16) })])), []);
+  assertEquals(codes(release([signal({ payload: nested(15) })])), []);
   assertEquals(codes(release([ON_APPROVED_SIGNAL, ON_APPROVED_SIGNAL])), [
     "duplicate_trigger",
   ]);

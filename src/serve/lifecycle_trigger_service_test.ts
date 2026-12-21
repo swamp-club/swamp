@@ -1070,6 +1070,25 @@ Deno.test("LifecycleTriggerService: a send that throws releases its claim and is
   );
 });
 
+Deno.test("LifecycleTriggerService: a signal first tried late is given up on at the lookback's end, as a new leader would", async () => {
+  const { sent, fire } = fakeSender(Array(20).fill(BUSY));
+  const { service, state, store } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    records: new Map([["b1", read("review", 1)]]),
+    now: new Date(AT_0859.getTime() + LIFECYCLE_TRIGGER_LOOKBACK_MS - MIN),
+    fire,
+  });
+  await service.atLead();
+  for (const later of [MIN / 2, MIN / 2]) {
+    assertEquals(signalled(state.audits), []);
+    state.now = new Date(state.now.getTime() + later);
+    await service.tick();
+  }
+  assertEquals(sent.length, 3);
+  assertEquals(signalled(state.audits).map((a) => a.result), [BUSY]);
+  assertEquals(store.records.size, 1);
+});
+
 type Harness = ReturnType<typeof harness>;
 type Lead = { held: boolean };
 

@@ -75,7 +75,7 @@ export interface TriggerActionDeps {
   ): Promise<{ globalArguments?: z.ZodTypeAny } | undefined>;
   /** absent, every signal is refused */
   sender?: SignalSender;
-  /** asked before each send; absent, no other instance can share the datastore */
+  /** asked before each send; absent, no signal is held */
   fleetGuard?: SignalFleetGuard;
 }
 

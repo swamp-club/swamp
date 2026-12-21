@@ -31,7 +31,10 @@ import {
   Definition,
 } from "../src/domain/definitions/definition.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
-import { LifecycleDefinitionSchema } from "../src/domain/models/lifecycle.ts";
+import {
+  LifecycleDefinitionSchema,
+  validateLifecycle,
+} from "../src/domain/models/lifecycle.ts";
 import { onTransitionRecorded } from "../src/domain/models/lifecycle_runs.ts";
 import { readLifecycleRecordVersioned } from "../src/domain/models/lifecycle_store.ts";
 import { triggerId } from "../src/domain/models/lifecycle_trigger_firing.ts";
@@ -44,6 +47,7 @@ import { ModelType } from "../src/domain/models/model_type.ts";
 import type { AuditEmitter } from "../src/domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import { Job } from "../src/domain/workflows/job.ts";
+import { SignalWait } from "../src/domain/workflows/signal_wait.ts";
 import { Step } from "../src/domain/workflows/step.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
 import { TriggerCondition } from "../src/domain/workflows/trigger_condition.ts";
@@ -641,4 +645,36 @@ Deno.test({
       assertEquals(serve.reports.at(-1), undefined);
       await serve.settled();
     }),
+});
+
+Deno.test("lifecycle signal trigger: load refuses a payload's depth and keys exactly where delivery does", () => {
+  const nested = (objects: number): Record<string, unknown> =>
+    objects === 1 ? {} : { a: nested(objects - 1) };
+  const wait = SignalWait.open({ type: "object" }, 60, new Date());
+  for (
+    const [payload, accepted] of [
+      [{}, true],
+      [nested(16), true],
+      [nested(17), false],
+      [{ list: [[nested(13)]] }, true],
+      [{ list: [[nested(14)]] }, false],
+      [{ deep: [{ constructor: 1 }] }, false],
+    ] as const
+  ) {
+    const loaded = validateLifecycle(LifecycleDefinitionSchema.parse({
+      states: ["draft", "active"],
+      transitions: { activate: { from: ["draft"], to: "active" } },
+      triggers: [{
+        on: { transition: { to: "active" } },
+        signal: { workflow: "deploy", key: "ready", payload },
+      }],
+    }));
+    const label = JSON.stringify(payload);
+    assertEquals(wait.validatePayload(payload).valid, accepted, label);
+    assertEquals(
+      loaded.map((issue) => issue.code),
+      accepted ? [] : ["trigger_signal_payload_invalid"],
+      label,
+    );
+  }
 });

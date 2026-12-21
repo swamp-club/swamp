@@ -84,3 +84,15 @@ Deno.test("createSignalFleetGuard: a fleet that cannot be read holds the signal"
   assertEquals(hold?.code, "instance_check_failed");
   assertStringIncludes(hold!.message, "store down");
 });
+
+Deno.test("createSignalFleetGuard: a fleet that stays unreadable is reported once, whatever each error says", async () => {
+  const { state, guard } = guardOf([
+    new Error("request 1 failed"),
+    new Error("request 2 failed"),
+  ]);
+  await guard();
+  state.now += 30_000;
+  await guard();
+  assertEquals(state.checks, 2);
+  assertEquals(state.reports, ["instance_check_failed"]);
+});

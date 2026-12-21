@@ -62,7 +62,7 @@ export const LIFECYCLE_TRIGGER_LOOKBACK_MS = 15 * 60 * 1000;
 /** record versions one behavior offers per look; the newest are kept */
 export const MAX_VERSIONS_PER_LOOK = 50;
 
-/** waits before each further send of a signal that did not leave; sends = length + 1 */
+/** waits before each further send of a signal that did not leave, cut short at the lookback's end */
 export const SIGNAL_RETRY_DELAYS_MS: readonly number[] = [
   30_000,
   60_000,
@@ -823,7 +823,7 @@ export class LifecycleTriggerService {
     return follow;
   }
 
-  /** false once its tries are spent, or while its claim cannot be released */
+  /** false once its tries or its time are spent, or while its claim cannot be released */
   async #sendLater(
     firing: TriggerFiring,
     { workflow, key, scope, result }: SignalFireResult,
@@ -831,6 +831,14 @@ export class LifecycleTriggerService {
     const unsent = (firing.unsent ?? 0) + 1;
     const delay = SIGNAL_RETRY_DELAYS_MS[unsent - 1];
     if (delay === undefined) return false;
+    const now = this.deps.now().getTime();
+    // measured from the event, as the lookback is, so a new leader gives up no sooner
+    const giveUpAt = Date.parse(
+      "schedule" in firing.trigger.on
+        ? firing.event
+        : firing.lifecycle.since ?? "",
+    ) + this.#lookbackMs;
+    if (!(now < giveUpAt)) return false;
     try {
       await this.deps.release(firing.key);
     } catch (error) {
@@ -840,7 +848,7 @@ export class LifecycleTriggerService {
     }
     this.#waiting.set(firing.key, {
       firing: { ...firing, unsent },
-      dueAt: this.deps.now().getTime() + delay,
+      dueAt: Math.min(now + delay, giveUpAt),
       last: {
         workflow,
         key,

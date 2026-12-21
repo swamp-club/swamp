@@ -31,7 +31,6 @@ const ANSWER_TTL_MS = 15_000;
 export interface SignalHold {
   code: "instance_outdated" | "instance_check_failed";
   message: string;
-  /** the instances that are too old */
   instances?: readonly string[];
 }
 
@@ -89,7 +88,11 @@ export function createSignalFleetGuard(deps: {
     const before = answered?.hold;
     const hold = await read();
     answered = { at: now(), hold };
-    if (hold?.message !== before?.message) report(hold);
+    // not the message, whose error text may differ on every read
+    if (
+      hold?.code !== before?.code ||
+      hold?.instances?.join() !== before?.instances?.join()
+    ) report(hold);
     return hold;
   };
 }

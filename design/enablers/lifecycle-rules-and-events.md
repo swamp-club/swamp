@@ -655,10 +655,10 @@ rule. Only the action changes:
   that threw), `busy` (a cap on signal-started runs), `already_pending` (the
   item's busy run already holds a signal) and a signal the fleet guard holds.
   Those release the claim and are sent again under the same key after 30
-  seconds, then 1, 2, 4 and 7 minutes (`SIGNAL_RETRY_DELAYS_MS`). After the sixth
-  try the claim is kept and the last refusal is audited. The waits fit inside
-  the lookback, so a new leader takes over a transition's signal and offers none
-  the old one had given up on. No leader offers a past schedule slot, so a
+  seconds, then 1, 2, 4 and 7 minutes (`SIGNAL_RETRY_DELAYS_MS`), and never later
+  than the lookback after the transition or slot. Then the claim is kept and the
+  last refusal is audited. A new leader's lookback ends at the same age, so it
+  takes over a transition's signal and offers none the old one had given up on. No leader offers a past schedule slot, so a
   scheduled signal still waiting when serve stops or loses the lead is audited as
   refused. A
   send that serve's stop cancels releases its claim and uses up no try. A signal
