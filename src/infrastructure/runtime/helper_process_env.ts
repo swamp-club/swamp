@@ -17,9 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { basename as posixBasename, join as posixJoin } from "@std/path/posix";
+import {
+  basename as posixBasename,
+  isAbsolute as posixIsAbsolute,
+  join as posixJoin,
+} from "@std/path/posix";
 import {
   basename as windowsBasename,
+  isAbsolute as windowsIsAbsolute,
   join as windowsJoin,
 } from "@std/path/windows";
 
@@ -45,12 +50,14 @@ export function helperTempDir(
   // also reads TMP and TEMP on Unix, so it could name another dir.
   if (os === "windows") {
     const parent = present(parentEnv.TMP) ?? present(parentEnv.TEMP);
-    if (parent === undefined) return undefined;
-    return windowsBasename(parent) === HELPER_TEMP_DIR_PREFIX
+    // A relative temp dir would be made under the caller's cwd.
+    if (parent === undefined || !windowsIsAbsolute(parent)) return undefined;
+    return windowsBasename(parent).toLowerCase() === HELPER_TEMP_DIR_PREFIX
       ? parent
       : windowsJoin(parent, HELPER_TEMP_DIR_PREFIX);
   }
   const parent = present(parentEnv.TMPDIR) ?? "/tmp";
+  if (!posixIsAbsolute(parent)) return undefined;
   // /tmp is shared between users, so one user's dir must not stand in another's way
   const name = uid === null
     ? HELPER_TEMP_DIR_PREFIX

@@ -112,6 +112,18 @@ Deno.test("helperTempDir: a parent that is already the helper dir is not nested"
   );
 });
 
+Deno.test("helperTempDir: a relative temp dir is undefined", () => {
+  assertEquals(helperTempDir({ TMPDIR: "tmp" }, "linux", 1000), undefined);
+  assertEquals(helperTempDir({ TMP: "tmp" }, "windows", null), undefined);
+});
+
+Deno.test("helperTempDir: on Windows the helper dir name matches in any case", () => {
+  assertEquals(
+    helperTempDir({ TMP: "C:\\t\\Swamp-Helper" }, "windows", null),
+    "C:\\t\\Swamp-Helper",
+  );
+});
+
 Deno.test("helperTempDir: a parent only named like a helper dir is still nested", () => {
   assertEquals(
     helperTempDir({ TMPDIR: "/tmp/swamp-helper-tests" }, "linux", 1000),

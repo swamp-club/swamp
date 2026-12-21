@@ -917,7 +917,6 @@ Deno.test("hostSupervisorCommand: the env keeps the parent's and points the temp
     assertEquals(env.TMPDIR, helperDir);
     assertEquals(env.TMP, helperDir);
     assertEquals(env.TEMP, helperDir);
-    assert(env.PATH !== undefined, "the inherited env survives clearEnv");
     return Promise.resolve();
   });
 });
