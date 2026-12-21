@@ -202,15 +202,16 @@ function triggers(
     runs?: boolean;
     countsChains?: boolean;
     sender?: SignalSender;
-    /** put on every watch, since no definition can declare a signal */
+    /** put on every watch in place of the type's own triggers */
     signalTrigger?: LifecycleTrigger;
+    now?: () => Date;
   } = {},
 ) {
   const claims = new Set<string>();
   const store = options.store;
   return new LifecycleTriggerService({
     leads: () => true,
-    now: () => new Date(),
+    now: options.now ?? (() => new Date()),
     watched: async (includeSources) => {
       const watches = await lifecycleTriggerWatches(
         modelRegistry,
@@ -691,9 +692,11 @@ Deno.test("lifecycle trigger service: a signal trigger sends one signal per tran
       },
     };
     const audits: LifecycleTriggerAuditEvent[] = [];
+    let ahead = 0;
     const service = triggers(ctx, type, audits, [], undefined, {
       store: new FileSystemControlPlaneStore(swampPath(ctx.repoDir)),
       sender,
+      now: () => new Date(Date.now() + ahead),
       signalTrigger: {
         on: { transition: { to: "active" } },
         signal: {
@@ -711,6 +714,9 @@ Deno.test("lifecycle trigger service: a signal trigger sends one signal per tran
     await run(ctx, type, definition.id, "deactivate");
     await run(ctx, type, definition.id, "activate");
     for (let i = 0; i < 20; i++) await service.tick();
+    assertEquals(sent.length, 2);
+    ahead = 60_000;
+    await service.tick();
 
     const payload = { item: "triggered", from: "draft" };
     assertEquals(sent.map((s) => s.payload), [payload, payload, payload]);

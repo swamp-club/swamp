@@ -462,6 +462,43 @@ Deno.test("LogTypeDescribeRenderer: lists a lifecycle's timers and triggers, eac
   assertEquals(json.lifecycle.triggers, timedTypeData.lifecycle.triggers);
 });
 
+Deno.test("TypeDescribeRenderer: a signal trigger shows its workflow, key, scope and payload, escaped in log", async () => {
+  const signal = {
+    workflow: "deploy\u001b[31m",
+    key: "change-approved",
+    scope: "${{ self.name }}",
+    payload: { change: "${{ self.name }}", note: "a\u009b" },
+  };
+  const triggers = [
+    { on: { transition: { to: "done" } }, in: ["done"], signal },
+    {
+      on: { schedule: "0 9 * * 1" },
+      in: ["draft"],
+      signal: { workflow: "digest", key: "daily" },
+    },
+  ];
+  const data = {
+    ...lifecycleTypeData,
+    lifecycle: { ...lifecycleTypeData.lifecycle, triggers },
+  };
+  const raw = await renderedTypeDescribe("log", data);
+  assertEquals(raw.includes("deploy\u001b[31m"), false);
+  assertEquals(raw.includes("\u009b"), false);
+  const out = stripAnsiCode(raw);
+  for (
+    const text of [
+      "key change-approved on reaching done in done",
+      "scope ${{ self.name }}",
+      'payload {"change":"${{ self.name }}"',
+      "signal digest key daily on schedule 0 9 * * 1 in draft",
+    ]
+  ) {
+    assertStringIncludes(out, text);
+  }
+  const json = JSON.parse(await renderedTypeDescribe("json", data));
+  assertEquals(json.lifecycle.triggers, triggers);
+});
+
 Deno.test("LogTypeDescribeRenderer: a lifecycle without timers or triggers renders exactly as before", async () => {
   const out = await renderedTypeDescribe("log", lifecycleTypeData);
   assertEquals(out.includes("Timers:"), false);

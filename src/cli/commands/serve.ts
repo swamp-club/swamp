@@ -89,6 +89,12 @@ import {
   matchDelegationRoute,
 } from "../../serve/delegation_routes.ts";
 import { checkDelegationCapability } from "../../serve/delegation_capability_check.ts";
+import { checkPeerCapability } from "../../serve/peer_capability_check.ts";
+import {
+  createSignalFleetGuard,
+  LIFECYCLE_SIGNALS_CAPABILITY,
+} from "../../serve/signal_fleet_guard.ts";
+import { createSignalSender } from "../../serve/signal_sender.ts";
 import { createDelegationAuditor } from "../../serve/delegation_audit.ts";
 import { DelegationDirectory } from "../../domain/access/delegation_directory.ts";
 import {
@@ -6476,6 +6482,13 @@ export const serveCommand = new Command()
     lifecycleTimers?.start();
 
     if (!merged.lifecycleTriggers) logger.info("Lifecycle triggers are off");
+    const signalFleetGuard = createSignalFleetGuard({
+      check: () =>
+        checkPeerCapability(
+          hasRemoteControlPlane ? controlPlaneStore : undefined,
+          { staleTtlMs, capability: LIFECYCLE_SIGNALS_CAPABILITY },
+        ),
+    });
     const lifecycleTriggers = merged.lifecycleTriggers
       ? new LifecycleTriggerService({
         leads: () => leaderWorkStarted && leadsScheduledFires(),
@@ -6521,9 +6534,10 @@ export const serveCommand = new Command()
             LOCAL_SOURCE_IP,
             { trigger: triggerLabel(firing.trigger), event: firing.event },
           ),
-        // no sender, so no signal leaves serve
         fire: (firing, signal) =>
           fireTrigger(firing, signal, {
+            sender: createSignalSender(connectionCtx),
+            fleetGuard: signalFleetGuard,
             currentDefinition: (behavior) =>
               repoContext.definitionRepo.findById(
                 ModelType.create(behavior.type),

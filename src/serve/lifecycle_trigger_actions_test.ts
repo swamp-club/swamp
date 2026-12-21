@@ -60,6 +60,7 @@ function deps(options: {
   send?: () => Promise<SignalSendOutcome>;
   definition?: Definition | null;
   noSender?: boolean;
+  fleetGuard?: TriggerActionDeps["fleetGuard"];
   schema?: z.ZodTypeAny;
   unloaded?: boolean;
 } = {}) {
@@ -91,6 +92,7 @@ function deps(options: {
         options.unloaded ? undefined : { globalArguments: options.schema },
       ),
     ...(options.noSender ? {} : { sender }),
+    ...(options.fleetGuard ? { fleetGuard: options.fleetGuard } : {}),
   };
   return { deps: built, sent, runs };
 }
@@ -151,7 +153,7 @@ Deno.test("fireTrigger: a signal is sent as the trigger service with its derived
   }]);
 });
 
-Deno.test("fireTrigger: a refusal is final, but a cancelled or thrown send is tried again", async () => {
+Deno.test("fireTrigger: a refusal is final unless its cause may pass, and a cancelled send is offered again", async () => {
   const refusal = (code: string): SignalSendOutcome => ({
     outcome: "refused",
     code,
@@ -159,22 +161,70 @@ Deno.test("fireTrigger: a refusal is final, but a cancelled or thrown send is tr
   });
   const kind = async (send: () => Promise<SignalSendOutcome>) =>
     (await fireTrigger(firing(SIGNAL), live(), deps({ send }).deps)).kind;
-  assertEquals(
-    await kind(() => Promise.resolve(refusal("forbidden"))),
-    "signalled",
-  );
-  assertEquals(
-    await kind(() => Promise.resolve(refusal("failed"))),
-    "signalled",
-  );
+  for (const code of ["forbidden", "not_found", "start_denied", "closed"]) {
+    assertEquals(
+      await kind(() => Promise.resolve(refusal(code))),
+      "signalled",
+      code,
+    );
+  }
+  for (const code of ["failed", "busy", "already_pending"]) {
+    assertEquals(
+      await kind(() => Promise.resolve(refusal(code))),
+      "unsent",
+      code,
+    );
+  }
   assertEquals(await kind(() => Promise.resolve(refusal("aborted"))), "retry");
-  assertEquals(await kind(() => Promise.reject(new Error("lost"))), "retry");
+  assertEquals(await kind(() => Promise.reject(new Error("lost"))), "unsent");
   const { deps: d, sent } = deps();
   assertEquals(
     (await fireTrigger(firing(SIGNAL), AbortSignal.abort(), d)).kind,
     "retry",
   );
   assertEquals(sent, []);
+});
+
+Deno.test("fireTrigger: a definition, type or fleet that cannot be read leaves the signal unsent rather than throwing", async () => {
+  const lost = () => Promise.reject(new Error("store down"));
+  for (
+    const broken of [
+      { currentDefinition: lost },
+      { behaviorType: lost },
+      { fleetGuard: lost },
+    ]
+  ) {
+    const { deps: d, sent } = deps();
+    assertEquals(
+      await fireTrigger(firing(SIGNAL), live(), { ...d, ...broken }),
+      {
+        kind: "unsent",
+        workflow: "deploy",
+        key: "ready",
+        result: { outcome: "refused", code: "failed", message: "store down" },
+      },
+    );
+    assertEquals(sent, []);
+  }
+});
+
+Deno.test("fireTrigger: a signal the fleet guard holds is not sent, and a run trigger never asks it", async () => {
+  let asked = 0;
+  const { deps: d, sent, runs } = deps({
+    fleetGuard: () => {
+      asked++;
+      return Promise.resolve({ code: "instance_outdated", message: "old" });
+    },
+  });
+  assertEquals(await fireTrigger(firing(SIGNAL), live(), d), {
+    kind: "unsent",
+    workflow: "deploy",
+    key: "ready",
+    result: { outcome: "refused", code: "instance_outdated", message: "old" },
+  });
+  assertEquals([sent, asked], [[], 1]);
+  await fireTrigger(firing({ on: SIGNAL.on, run: "close" }), live(), d);
+  assertEquals([runs, asked], [["close"], 1]);
 });
 
 Deno.test("fireTrigger: no sender, a deleted behavior, an unloaded type and a failed expression are refusals that send nothing", async () => {

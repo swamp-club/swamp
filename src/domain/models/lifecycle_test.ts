@@ -225,8 +225,8 @@ Deno.test("unknownLifecycleFields: names an unknown key at each of the four leve
     }, "timers.0.every"],
     [{
       ...base,
-      triggers: [{ on: { schedule: "0 * * * *" }, run: "touch", signal: {} }],
-    }, "triggers.0.signal"],
+      triggers: [{ on: { schedule: "0 * * * *" }, run: "touch", when: {} }],
+    }, "triggers.0.when"],
   ];
   for (const [raw, path] of cases) {
     assertEquals(unknownPaths(raw), [path]);
@@ -744,6 +744,10 @@ Deno.test("lifecycleGraph: timers and triggers are listed when declared, each tr
           { on: { schedule: "0 9 * * 1" }, run: "reject" },
           { on: { schedule: "0 9 * * 2" }, in: ["in_review"], run: "touch" },
           { on: { transition: { to: "approved" } }, run: "reopen" },
+          {
+            on: { schedule: "0 9 * * 3" },
+            signal: { workflow: "digest", key: "daily", payload: { a: 1 } },
+          },
         ],
       },
     },
@@ -759,6 +763,11 @@ Deno.test("lifecycleGraph: timers and triggers are listed when declared, each tr
     { on: { schedule: "0 9 * * 1" }, in: ["in_review"], run: "reject" },
     { on: { schedule: "0 9 * * 2" }, in: ["in_review"], run: "touch" },
     { on: { transition: { to: "approved" } }, in: ["approved"], run: "reopen" },
+    {
+      on: { schedule: "0 9 * * 3" },
+      in: change().states.filter((s) => !change().final.includes(s)),
+      signal: { workflow: "digest", key: "daily", payload: { a: 1 } },
+    },
   ]);
 });
 

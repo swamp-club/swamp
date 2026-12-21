@@ -85,8 +85,7 @@ on a key at a time.
 `src/domain/models/signal_sender.ts`, owned by the lifecycle context that calls
 it (a port in workflows would make access and workflows depend on each other).
 Serve's implementation is `createSignalSender` in `src/serve/signal_sender.ts`.
-Nothing calls it yet: L4b builds it in `src/cli/commands/serve.ts` and hands it
-to the lifecycle trigger service. Before delivering, it refuses a sender that is
+`src/cli/commands/serve.ts` builds it for the lifecycle trigger service (L4b). Before delivering, it refuses a sender that is
 not a service principal, a `scope`, an idempotency key or chain out of form, and a cancelled send, and stores nothing for any of them.
 
 **The problem.** A lifecycle trigger (L4) needs to send a signal. There is no
@@ -201,7 +200,9 @@ next transition starts a new chain at depth 1
 the repeat limit, which is counted per chain, bounds a loop that passes through
 such a binary. Only a transition's own `limit`, which is counted on the
 behavior's record, still does. Upgrade every instance before any lifecycle
-declares a `signal` trigger (L4b).
+declares a `signal` trigger: serve holds a lifecycle's signals while an instance
+that does not advertise `lifecycle-signals-1` is live, but it cannot see an older
+CLI.
 
 Reading an out-of-limits chain as none, as `LifecycleRecordSchema` does, keeps
 the run, receipt or held signal readable, so a later release that widens the

@@ -38,6 +38,7 @@ import {
   requiresIssues,
   type RequiresOutcome,
 } from "./lifecycle_requires.ts";
+import { type SignalIssueCode, signalIssues } from "./lifecycle_signal.ts";
 
 export interface LifecycleTransitionLimit {
   /** how many times the method may move the item to its to */
@@ -81,7 +82,6 @@ export interface LifecycleTimer {
   maxLate?: string;
 }
 
-/** TriggerSchema does not accept one yet */
 export interface LifecycleSignal {
   /** a name or id in the same workspace */
   workflow: string;
@@ -147,7 +147,7 @@ const TimerSchema = z.object({
   maxLate: z.string().min(1).optional(),
 });
 
-const TriggerSchema = z.object({
+const TriggerShapeSchema = z.object({
   // strict, so an `on` that names both a schedule and a transition is refused
   on: z.union([
     z.object({ schedule: z.string().min(1) }).strict(),
@@ -160,8 +160,28 @@ const TriggerSchema = z.object({
     }).strict(),
   ]),
   in: z.array(StateNameSchema).min(1).optional(),
-  run: z.string().min(1),
+  run: z.string().min(1).optional(),
+  signal: z.object({
+    workflow: z.string().min(1),
+    key: z.string(),
+    scope: z.string().optional(),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }).strict().optional(),
 });
+
+const TriggerSchema = TriggerShapeSchema.transform(
+  ({ run, signal, ...event }, ctx): LifecycleTrigger => {
+    if (run !== undefined && signal === undefined) return { ...event, run };
+    if (signal !== undefined && run === undefined) return { ...event, signal };
+    ctx.addIssue({
+      code: "custom",
+      message: run === undefined
+        ? "a trigger needs run, a method, or signal, a workflow signal (trigger_action_missing)"
+        : "a trigger takes run or signal, not both (trigger_action_both)",
+    });
+    return z.NEVER;
+  },
+);
 
 const LifecycleShapeSchema = z.object({
   states: z.array(StateNameSchema).min(1),
@@ -179,7 +199,7 @@ const LifecycleShapeSchema = z.object({
 const StrictLifecycleShapeSchema = LifecycleShapeSchema.extend({
   transitions: z.record(z.string().min(1), TransitionSchema.strict()),
   timers: z.array(TimerSchema.strict()).optional(),
-  triggers: z.array(TriggerSchema.strict()).optional(),
+  triggers: z.array(TriggerShapeSchema.strict()).optional(),
 }).strict();
 
 /** shape only; graph rules live in validateLifecycle */
@@ -359,6 +379,8 @@ export type LifecycleIssueCode =
   | "trigger_target_invalid"
   | "trigger_target_unexpected"
   | "trigger_in_unexpected"
+  | "trigger_signal_cross_type"
+  | SignalIssueCode
   | "duplicate_trigger"
   | "unknown_field"
   | "limit_needs_to"
@@ -584,15 +606,17 @@ function triggerIssues(
   const seen = new Set<string>();
   for (const trigger of lifecycle.triggers ?? []) {
     const label = describeTrigger(trigger);
-    if (trigger.signal !== undefined) {
-      issues.push({
-        code: "trigger_method_unknown",
-        message: `${label}: a trigger must name a method to run.`,
-      });
-      continue;
+    const invalid = trigger.signal === undefined
+      ? []
+      : signalIssues(trigger.signal);
+    for (const { code, message } of invalid) {
+      issues.push({ code, message: `${label}: ${message}` });
     }
-    const transition = transitionFor(lifecycle, trigger.run);
-    if (transition === undefined) {
+    // undefined for a signal, which skips the checks on the method
+    const transition = trigger.run === undefined
+      ? undefined
+      : transitionFor(lifecycle, trigger.run);
+    if (trigger.run !== undefined && transition === undefined) {
       issues.push({
         code: "trigger_method_unknown",
         message: `${label}: "${trigger.run}" is not a transition.`,
@@ -645,6 +669,12 @@ function triggerIssues(
           });
         }
       }
+    } else if (trigger.signal !== undefined) {
+      issues.push({
+        code: "trigger_signal_cross_type",
+        message:
+          `${label}: a signal trigger fires on its own behavior's transition; declare it on ${trigger.on.transition.type} without type.`,
+      });
     } else {
       const { target } = trigger.on.transition;
       if (target === undefined) {
@@ -694,6 +724,8 @@ function triggerIssues(
         }
       }
     }
+    // a payload that is not plain data may have no key
+    if (invalid.length > 0) continue;
     const key = triggerKey(trigger);
     if (seen.has(key)) {
       issues.push({
@@ -1532,11 +1564,15 @@ export interface LifecycleGraphTransition {
 }
 
 /** a trigger as type describe shows it: `in` is where it actually fires */
-export interface LifecycleGraphTrigger {
-  on: LifecycleTrigger["on"];
-  in: string[];
-  run: string;
-}
+export type LifecycleGraphTrigger =
+  & {
+    on: LifecycleTrigger["on"];
+    in: string[];
+  }
+  & (
+    | { run: string; signal?: undefined }
+    | { signal: LifecycleSignal; run?: undefined }
+  );
 
 export interface LifecycleGraph {
   owner: string;
@@ -1651,13 +1687,15 @@ export function resolvedLifecycleGraph(
     ...(lifecycle.triggers === undefined || lifecycle.triggers.length === 0
       ? {}
       : {
-        triggers: lifecycle.triggers.flatMap((trigger) =>
-          trigger.run === undefined ? [] : [{
+        triggers: lifecycle.triggers.map((trigger) => {
+          const event = {
             on: trigger.on,
             in: triggerStates(lifecycle, trigger),
-            run: trigger.run,
-          }]
-        ),
+          };
+          return trigger.signal === undefined
+            ? { ...event, run: trigger.run }
+            : { ...event, signal: trigger.signal };
+        }),
       }),
   };
 }

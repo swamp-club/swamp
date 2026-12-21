@@ -495,7 +495,8 @@ workflow as the resource:
   `trigger`, `event`, `workflow`, `key`, `scope`, `outcome` (`accepted`, `held`,
   `started`, `duplicate` or `refused`) and `depth`, and for a refusal its
   `errorCode` and `message`. The payload is never recorded. Outcome `failure`
-  only for `refused`. No lifecycle can declare such a trigger yet.
+  only for `refused`. A signal that is sent again after a passing refusal is
+  audited here once, with its last outcome.
 - `behavior.lifecycle.trigger.versions_skipped`: a look found more new
   versions of a behavior's lifecycle record than it offers (the newest 50), so
   the older ones were never offered to its triggers. Outcome `failure`; detail

@@ -26,7 +26,14 @@ import {
 import { InputValidationService } from "../inputs/input_validation_service.ts";
 import { extractExpressions } from "../expressions/expression_parser.ts";
 import { quoteShellWord } from "../shell_word.ts";
+import { isWaitKey, SIGNAL_PAYLOAD_MAX_DEPTH } from "../signal_form.ts";
 import { isWaitScope, WAIT_SCOPE_FORM } from "./wait_scope.ts";
+
+export {
+  isWaitKey,
+  SIGNAL_PAYLOAD_MAX_DEPTH,
+  WAIT_KEY_PATTERN,
+} from "../signal_form.ts";
 
 /**
  * a deadline further out than a date or its stored form can hold would leave
@@ -42,30 +49,12 @@ export const SIGNAL_ACCEPT_EARLY_MAX_SECONDS = 60 * 60;
 
 export const SIGNAL_PAYLOAD_MAX_BYTES = 16 * 1024;
 
-export const SIGNAL_PAYLOAD_MAX_DEPTH = 16;
-
 /** the payload is read by guards, and these names are members of every object */
 export const RESERVED_PAYLOAD_KEYS: ReadonlyArray<string> = [
   "__proto__",
   "constructor",
   "prototype",
 ];
-
-/**
- * a key becomes one segment of a control-plane key, so it holds no separator or
- * dot and has one spelling on a case-insensitive filesystem
- */
-export const WAIT_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-
-/**
- * no file can have a Windows device name, so such a key could not be kept on a
- * filesystem datastore there
- */
-const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
-
-export function isWaitKey(key: string): boolean {
-  return WAIT_KEY_PATTERN.test(key) && !WINDOWS_DEVICE_NAME.test(key);
-}
 
 export const SIGNAL_KEY_MAX_LENGTH = 64;
 
