@@ -141,5 +141,7 @@ export const UNSHARED_SIGNAL_WAITS: SignalWaitStore = {
   findSignalStartRecord: () => Promise.resolve({ kind: "absent" }),
   listSignalStartHeads: () => Promise.resolve([]),
   countOpenSignalStarts: () => Promise.resolve(0),
+  listSignalStartGenerations: () => Promise.resolve([]),
+  removeSignalStartRecord: () => Promise.resolve(),
   removeSignalStartRecordsOfWorkflow: () => Promise.resolve(),
 };

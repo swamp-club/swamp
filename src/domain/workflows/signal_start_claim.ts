@@ -17,13 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * one run per item: a start record holds the item from the moment a signal
- * starts its run until an end record above it; records are created once with
- * putIfAbsent and the highest is never deleted, as wait-key claims are
- */
-
 import { z } from "zod";
+import { maxOf } from "../array_extrema.ts";
 import { generationFromKey } from "./continuation_claim.ts";
 import {
   isIdempotencyKey,
@@ -213,9 +208,13 @@ export interface SignalStartRecords {
     at: SignalStartAddress,
   ): Promise<StoredWaitRecord<SignalStartRecord>>;
 
-  /** the highest record of every item, for the sweep */
   /** every item's highest record, or only those of one workflow */
   listSignalStartHeads(workflowId?: string): Promise<SignalStartRecord[]>;
+
+  /** read from names alone */
+  listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]>;
+
+  removeSignalStartRecord(at: SignalStartAddress): Promise<void>;
 
   /** items of the workflow a run holds, counted from record names alone */
   countOpenSignalStarts(workflowId: string): Promise<number>;
@@ -336,7 +335,10 @@ export async function claimSignalStart(
 export async function endSignalStart(
   store: Pick<
     SignalStartRecords,
-    "highestSignalStartRecord" | "createSignalStartRecord"
+    | "highestSignalStartRecord"
+    | "createSignalStartRecord"
+    | "listSignalStartGenerations"
+    | "removeSignalStartRecord"
   >,
   start: SignalStart,
   now: Date,
@@ -362,9 +364,36 @@ export async function endSignalStart(
       ...(options.notStarted ? { notStarted: true as const } : {}),
     };
     const stored = await store.createSignalStartRecord(end);
-    if (stored.kind === "found") return "ended";
+    if (stored.kind === "found") {
+      await pruneSignalStarts(store, at);
+      return "ended";
+    }
   }
   return "unreadable";
+}
+
+/**
+ * keeps the records findSignalStart reads and never the highest, whose
+ * generation the next claim and end build on; best effort, as the next end of
+ * the item prunes again
+ */
+async function pruneSignalStarts(
+  store: Pick<
+    SignalStartRecords,
+    "listSignalStartGenerations" | "removeSignalStartRecord"
+  >,
+  at: ScopedWaitKey,
+): Promise<void> {
+  try {
+    const generations = await store.listSignalStartGenerations(at);
+    const floor = (maxOf(generations) ?? 0) - IDEMPOTENCY_GENERATIONS;
+    for (const generation of generations) {
+      if (generation > floor) continue;
+      await store.removeSignalStartRecord({ ...at, generation });
+    }
+  } catch {
+    return;
+  }
 }
 
 /**
@@ -402,15 +431,12 @@ export async function findSignalStart(
 }
 
 /**
- * a start is created only over an end or nothing and an end only over its
- * start, so an item whose highest generation is odd is held
- */
-/**
  * items of one workflow whose runs have not ended; a sender inventing scope
  * values past it is refused, as one is past the unclaimed pending scopes
  */
 export const MAX_OPEN_SIGNAL_STARTS = 1000;
 
+/** a start sits only over an end or nothing, so an odd highest is a start */
 export function countOpenItems(storeKeys: Iterable<string>): number {
   const heads = new Map<string, number>();
   for (const storeKey of storeKeys) {
@@ -442,6 +468,8 @@ export async function endSignalStartsOfRuns(
     | "listSignalStartHeads"
     | "highestSignalStartRecord"
     | "createSignalStartRecord"
+    | "listSignalStartGenerations"
+    | "removeSignalStartRecord"
   >,
   runIds: ReadonlySet<string>,
   now: Date,

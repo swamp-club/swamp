@@ -40,6 +40,7 @@ import { StepTask } from "../../domain/workflows/step_task.ts";
 import { InMemorySignalWaitStore } from "../../domain/workflows/signal_wait_store_test_helpers.ts";
 import {
   currentSignalStart,
+  endSignalStart,
   MAX_OPEN_SIGNAL_STARTS,
 } from "../../domain/workflows/signal_start_claim.ts";
 
@@ -90,7 +91,7 @@ interface Harness {
   waits: InMemorySignalWaitStore;
   started: SignalRunStart[];
   deps: WorkflowSignalDeps;
-  refuse: { message?: string };
+  refuse: { message?: string; denied?: true };
 }
 
 function harness(
@@ -99,12 +100,13 @@ function harness(
 ): Harness {
   const waits = new InMemorySignalWaitStore();
   const started: SignalRunStart[] = [];
-  const refuse: { message?: string } = {};
+  const refuse: { message?: string; denied?: true } = {};
   const startRun: SignalRunStarter = (request) => {
     if (refuse.message !== undefined) {
       return Promise.resolve<SignalRunStartResult>({
         kind: "refused",
         message: refuse.message,
+        ...(refuse.denied ? { denied: true as const } : {}),
       });
     }
     started.push(request);
@@ -356,4 +358,49 @@ Deno.test("workflowSignal: past the open starts of a workflow a new item is refu
   assertEquals(h.started.length, 0);
   h.waits.countOpenSignalStarts = count;
   assertEquals((await signal(h, { scope: "PR-9" })).kind, "started");
+});
+
+Deno.test("releaseSignalStart: a held signal whose next run an operator's grant refuses is dropped, not retried", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "pending");
+  const deps = {
+    store: h.waits,
+    findWorkflowById: () => Promise.resolve(h.workflow),
+    startRun: h.deps.startRun!,
+    now: () => NOW,
+  };
+  h.refuse.message = "denied.";
+  h.refuse.denied = true;
+  await releaseSignalStart(deps, h.started[0].start);
+  h.refuse.message = undefined;
+  h.refuse.denied = undefined;
+  assertEquals(await startHeldSignals(deps, h.started[0].start), 0);
+  assertEquals(h.started.length, 1);
+  assertEquals(
+    (await currentSignalStart(h.waits, h.started[0].start)).kind,
+    "free",
+  );
+});
+
+Deno.test("workflowSignal: a free item starts the signal held for its ended run before a newer one, which is held for that run", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals(
+    (await signal(h, { scope: "PR-7", payload: { title: "Older" } })).kind,
+    "pending",
+  );
+  // the run ended where nothing looked for signals held for it
+  await endSignalStart(h.waits, h.started[0].start, NOW);
+
+  const newer = await signal(h, {
+    scope: "PR-7",
+    payload: { title: "Newer" },
+  });
+  assertEquals(newer.kind, "pending");
+  assertEquals(h.started.length, 2);
+  assertEquals(h.started[1].inputs, { title: "Older", pr: "PR-7" });
+  const current = await currentSignalStart(h.waits, h.started[1].start);
+  assert(current.kind === "held");
+  assertEquals(current.start.runId, h.started[1].start.runId);
 });

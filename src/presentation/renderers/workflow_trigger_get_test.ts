@@ -257,3 +257,32 @@ Deno.test("renderWorkflowTriggerGet: log mode prints no catch-up line when no po
   assertEquals(messages(lines).includes("  effective:"), true);
   assertEquals(catchUpLines(lines), []);
 });
+
+Deno.test("renderWorkflowTriggerGet: a signal trigger is shown with its key, scope and input mapping, and carried in JSON", () => {
+  const data = {
+    workflowName: "on-pr",
+    builtIn: null,
+    override: null,
+    effective: { schedule: null, timezone: null, inputs: {}, catchUp: null },
+    signal: {
+      key: "pr-opened",
+      scope: "pr",
+      inputs: { title: "${{ signal.payload.title }}" },
+    },
+  };
+  const text = messages(captureLog(() => renderWorkflowTriggerGet("log", data)))
+    .join("\n");
+  assertMatch(text, /signal: key "pr-opened"/);
+  assertMatch(text, /scope: "pr"/);
+  assertMatch(text, /title/);
+
+  const output: string[] = [];
+  const origLog = console.log;
+  console.log = (msg: string) => output.push(msg);
+  try {
+    renderWorkflowTriggerGet("json", data);
+  } finally {
+    console.log = origLog;
+  }
+  assertEquals(JSON.parse(output[0]).signal, data.signal);
+});

@@ -200,6 +200,24 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve(found);
   }
 
+  listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]> {
+    const prefix = signalStartPrefix(at);
+    const generations: number[] = [];
+    for (const storeKey of this.signalStartRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const found = signalStartAddressFromKey(storeKey);
+      if (found !== undefined && found.scopeHash === at.scopeHash) {
+        generations.push(found.generation);
+      }
+    }
+    return Promise.resolve(generations);
+  }
+
+  removeSignalStartRecord(at: SignalStartAddress): Promise<void> {
+    this.signalStartRecords.delete(signalStartRecordKey(at));
+    return Promise.resolve();
+  }
+
   countOpenSignalStarts(workflowId: string): Promise<number> {
     const prefix = signalStartWorkflowPrefix(workflowId);
     return Promise.resolve(
@@ -338,11 +356,15 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve(this.#findPendingRecord(at));
   }
 
-  listPendingAddresses(): Promise<PendingAddress[]> {
+  listPendingAddresses(item?: ScopedWaitKey): Promise<PendingAddress[]> {
     const found: PendingAddress[] = [];
+    const prefix = item === undefined ? "" : pendingKeyPrefix(item);
     for (const storeKey of this.pendingRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
       const at = pendingAddressFromKey(storeKey);
-      if (at !== undefined) found.push(at);
+      if (at !== undefined && (!item || at.scopeHash === item.scopeHash)) {
+        found.push(at);
+      }
     }
     return Promise.resolve(found);
   }

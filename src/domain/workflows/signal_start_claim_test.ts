@@ -229,3 +229,43 @@ Deno.test("countOpenItems: an item whose highest record is a start is open, one 
     2,
   );
 });
+
+Deno.test("endSignalStart: an item keeps only the records a repeated idempotency key is looked for in, and never loses its highest", async () => {
+  const store = new InMemorySignalWaitStore();
+  const first = await acquire(store, request({ scope: "A" }));
+  const at = scopedWaitKey(first);
+  await endSignalStart(store, first, NOW);
+  let last = first;
+  for (let each = 0; each < 5; each++) {
+    last = await acquire(
+      store,
+      request({
+        workflowId: first.workflowId,
+        scope: "A",
+        idempotencyKey: `k-${each}`,
+      }),
+    );
+    await endSignalStart(store, last, NOW);
+  }
+  const generations = (await store.listSignalStartGenerations(at)).sort((
+    a,
+    b,
+  ) => a - b);
+  assertEquals(generations, [9, 10, 11, 12]);
+  assertEquals(
+    (await findSignalStart(
+      store,
+      last,
+      sentBy({
+        idempotencyKey: "k-4",
+        submittedBy: last.submittedBy,
+      }),
+    ))?.runId,
+    last.runId,
+  );
+  const next = await acquire(
+    store,
+    request({ workflowId: first.workflowId, scope: "A" }),
+  );
+  assertEquals(next.generation, 13);
+});

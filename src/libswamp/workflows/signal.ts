@@ -1239,10 +1239,8 @@ function triggerHoldWait(
 }
 
 /**
- * no run of the item waits on the key: the signal is held for the item's run
- * if one is in flight, or starts one. A signal is checked against the trigger's
- * inputs wherever it could start a run: before a start, and before a hold no
- * wait step can take, so it is never held only to be dropped
+ * checked against the trigger's inputs before a hold no wait step can take,
+ * so a held signal is never dropped later
  */
 async function deliverToTrigger(
   deps: WorkflowSignalDeps,
@@ -1296,6 +1294,12 @@ async function deliverToTrigger(
     };
   };
   const submittedBy = senderOf(input);
+  const heldStarts = {
+    store,
+    findWorkflowById: () => Promise.resolve(workflow),
+    startRun,
+    ...(deps.now ? { now: deps.now } : {}),
+  };
   // twice: a claim lost to another signal's start holds the item for that run
   for (let attempt = 0; attempt < 2; attempt++) {
     const current = await currentSignalStart(store, item);
@@ -1333,18 +1337,23 @@ async function deliverToTrigger(
         again.kind === "free" ||
         (again.kind === "held" && again.start.runId !== runId)
       ) {
-        await startHeldSignals(
-          {
-            store,
-            findWorkflowById: () => Promise.resolve(workflow),
-            startRun,
-            ...(deps.now ? { now: deps.now } : {}),
-          },
-          { ...current.start },
-        );
+        try {
+          await startHeldSignals(heldStarts, { ...current.start });
+        } catch {
+          // The signal is stored: the sweep starts from it.
+        }
       }
       return held;
     }
+    // An older signal held for an ended run goes first, or a newer one's run
+    // would keep it from every run after.
+    if (
+      attempt === 0 &&
+      await startHeldSignals(heldStarts, {
+          ...item,
+          workflowName: workflow.name,
+        }) > 0
+    ) continue;
     const mapped = await mapInputs();
     if ("error" in mapped) return mapped;
     if (

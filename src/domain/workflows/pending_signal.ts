@@ -241,7 +241,8 @@ export interface PendingSignalRecords {
     at: PendingAddress,
   ): Promise<StoredWaitRecord<PendingRecord>>;
 
-  listPendingAddresses(): Promise<PendingAddress[]>;
+  /** every pending record's address, or only those of one item */
+  listPendingAddresses(at?: ScopedWaitKey): Promise<PendingAddress[]>;
 
   /** read from names alone: the scope hashes of one key with a pending record */
   listPendingScopes(workflowId: string, key: string): Promise<Set<string>>;

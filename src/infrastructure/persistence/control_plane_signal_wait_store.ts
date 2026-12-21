@@ -324,6 +324,21 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
     return found;
   }
 
+  async listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]> {
+    const generations: number[] = [];
+    for (const storeKey of await this.#store.list(signalStartPrefix(at))) {
+      const found = signalStartAddressFromKey(storeKey);
+      if (found !== undefined && found.scopeHash === at.scopeHash) {
+        generations.push(found.generation);
+      }
+    }
+    return generations;
+  }
+
+  async removeSignalStartRecord(at: SignalStartAddress): Promise<void> {
+    await this.#store.delete(signalStartRecordKey(at));
+  }
+
   async countOpenSignalStarts(workflowId: string): Promise<number> {
     return countOpenItems(
       await this.#store.list(signalStartWorkflowPrefix(workflowId)),
@@ -382,11 +397,17 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
     );
   }
 
-  async listPendingAddresses(): Promise<PendingAddress[]> {
+  async listPendingAddresses(item?: ScopedWaitKey): Promise<PendingAddress[]> {
     const found: PendingAddress[] = [];
-    for (const storeKey of await this.#store.list(PENDING_SIGNAL_PREFIX)) {
+    const prefix = item === undefined
+      ? PENDING_SIGNAL_PREFIX
+      : pendingKeyPrefix(item);
+    for (const storeKey of await this.#store.list(prefix)) {
       const at = pendingAddressFromKey(storeKey);
-      if (at !== undefined) found.push(at);
+      // the prefix of an unscoped key also lists the key's scoped records
+      if (at !== undefined && (!item || at.scopeHash === item.scopeHash)) {
+        found.push(at);
+      }
     }
     return found;
   }

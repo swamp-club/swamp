@@ -334,7 +334,11 @@ about line 270); serve's `startRun` where it builds its signal deps
   trigger's item is the whole workflow. The claim is a generation record under
   `signal-starts/` (`src/domain/workflows/signal_start_claim.ts`): a `start`
   names the run, and an `end` releases it. Only runs a signal started hold an
-  item, so a run started by hand or a schedule never blocks one.
+  item, so a run started by hand or a schedule never blocks one. Each end prunes
+  the item to its last four records, the ones a repeated idempotency key is
+  looked for in; the highest is never removed, since the next claim builds on
+  its generation, so an item keeps a few records for as long as the workflow
+  exists, as a wait key does.
 - **Held for a run.** A signal for a busy item is a pending signal tagged with
   the run it waits for (`forRun`). A step that waits on the trigger key claims
   its key with `acceptEarly: 0` when it declares none, so its wait reads that
@@ -343,19 +347,23 @@ about line 270); serve's `startRun` where it builds its signal deps
   the run reaches an ended status (`closeWaitsOfEndedRun`), and deleting runs or
   the workflow releases or removes the records. A held signal the run never
   took starts the item's next run, once: the start records which hold it came
-  from (`src/libswamp/workflows/signal_trigger_start.ts`). The continuation
-  sweep repeats both, in case a hook was missed (`src/serve/signal_start.ts`).
+  from (`src/libswamp/workflows/signal_trigger_start.ts`). A signal for a free
+  item starts such a hold first and is held for its run, so held signals start
+  runs in the order they came. The continuation sweep repeats both, in case a
+  hook was missed (`src/serve/signal_start.ts`).
 - **Whose grants.** Serve decides the run, and its vault and step access, as
   the service principal `service:signal-trigger`, the way a webhook run is
   decided as `service:webhook`, and attributes the run to the sender. A service
   may run a workflow unless a grant denies it, so an operator stops signals
   starting a workflow with a deny on that principal. That refusal is
   `start_denied` (HTTP `403`), which no retry clears; a server that cannot start
-  a run now answers `busy` (`503`). Neither stores anything.
+  a run now answers `busy` (`503`). Neither stores anything. A held signal
+  whose run the deny refuses is dropped and logged, not retried.
 - **Bounded.** At most `--max-concurrent-signal-runs` (default 20) signal-started
-  runs execute at once on an instance, and at most 1000 items of one workflow
-  are held by runs that have not ended (`MAX_OPEN_SIGNAL_STARTS`), counted from
-  record names; past either a signal is refused `busy`.
+  runs execute at once on an instance, and about 1000 items of one workflow are
+  held by runs that have not ended (`MAX_OPEN_SIGNAL_STARTS`, counted from
+  record names before the claim, so signals for new scopes at one moment can
+  pass it by a few); past either a signal is refused `busy`.
 - **What a signal is checked against.** A signal that would start a run must
   map onto the inputs. One held for a busy run is checked against the waiting
   step's schema when a step waits on the key, and against the mapping when none
@@ -372,7 +380,11 @@ about line 270); serve's `startRun` where it builds its signal deps
   drop a signal released from a hold, and holds the item, with every signal for
   it held, until the sweep releases a start with no run record an hour on. A
   signal held for a run that ends elsewhere than its launch starts the next run
-  at the next sweep, not at once.
+  at the next sweep or the item's next signal, not at once. Instances sharing a
+  datastore see only their own runs in flight, so one whose run has written no
+  record an hour after its claim, still queued on locks, can have its item
+  released by another's sweep. A held signal starts its run under the grants in
+  force when it was held, as an early signal does.
 - A local `swamp workflow signal` for a declared trigger key with no waiting run
   starts nothing, and answers as it does today.
 

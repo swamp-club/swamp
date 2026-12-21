@@ -25,6 +25,7 @@ import {
 import type {
   WorkflowSignalAddress,
   WorkflowSignalData,
+  WorkflowSignalStartedData,
 } from "../../libswamp/workflows/signal.ts";
 import { UserError } from "../../domain/errors.ts";
 import type { CommandContext } from "../context.ts";
@@ -39,6 +40,7 @@ import {
   renderPendingSignalResult,
   renderRemoteSignalResult,
   renderSignalResult,
+  renderStartedSignalResult,
   signalUserError,
 } from "./workflow_signal.ts";
 import { SignalRefusedUserError } from "../../domain/workflows/signal_refused_user_error.ts";
@@ -799,4 +801,69 @@ Deno.test("remoteSignalUserError: serve's waits command placeholder becomes this
     (error as Error).message,
     `Wait ${WAIT_ID} was closed before a signal arrived: its run ended. Run "swamp workflow waits --repo-dir /tmp/repo" for the waits still open.`,
   );
+});
+
+const STARTED: WorkflowSignalStartedData = {
+  started: true,
+  key: "pr-opened",
+  scope: "PR-7",
+  workflowId: "wf-1",
+  workflowName: "on-pr",
+  runId: RUN_ID,
+  signal: {
+    id: WAIT_ID,
+    receivedAt: "2026-03-01T00:00:00.000Z",
+    submittedBy: "user:alice",
+  },
+};
+
+Deno.test("renderStartedSignalResult: log mode names the run, the scope and how to follow it with the server", () => {
+  const lines = captureStdout(() =>
+    renderStartedSignalResult(
+      hintTestContext(),
+      STARTED,
+      " --server https://serve.example",
+    )
+  );
+  assertEquals(lines.length, 2);
+  assertStringIncludes(lines[0], 'for scope "PR-7"');
+  assertStringIncludes(lines[0], `so the signal started run ${RUN_ID}`);
+  assertEquals(
+    lines[1],
+    `Follow it: swamp workflow history get ${RUN_ID} --server https://serve.example`,
+  );
+  assertEquals(
+    captureStdout(() =>
+      renderStartedSignalResult(
+        hintTestContext({ verbosity: "quiet" }),
+        STARTED,
+      )
+    ),
+    [],
+  );
+});
+
+Deno.test("renderStartedSignalResult: a duplicate says the earlier signal started the run and nothing more was done", () => {
+  const lines = captureStdout(() =>
+    renderStartedSignalResult(hintTestContext(), {
+      ...STARTED,
+      duplicate: true,
+    })
+  );
+  assertStringIncludes(
+    lines[0],
+    `already started run ${RUN_ID} of workflow on-pr`,
+  );
+  assertStringIncludes(lines[0], "Nothing more was done");
+});
+
+Deno.test("renderStartedSignalResult: json mode prints one document marked started", () => {
+  const lines = captureStdout(() =>
+    renderStartedSignalResult(hintTestContext({ outputMode: "json" }), {
+      ...STARTED,
+      duplicate: true,
+    })
+  );
+  assertEquals(lines.length, 1);
+  assertEquals(JSON.parse(lines[0]), { ...STARTED, duplicate: true });
 });

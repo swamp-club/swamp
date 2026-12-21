@@ -110,7 +110,7 @@ export async function startHeldSignals(
   const { store } = deps;
   const at = scopedWaitKey(ended);
   const slots = new Set<number>();
-  for (const address of await store.listPendingAddresses()) {
+  for (const address of await store.listPendingAddresses(at)) {
     if (sameScopedWaitKey(address, at)) slots.add(address.slot);
   }
   if (slots.size === 0) return 0;
@@ -209,6 +209,14 @@ async function startFromHold(
   });
   if (result.kind === "refused") {
     await endSignalStart(store, claim.start, now, { notStarted: true });
+    if (result.denied) {
+      logger.warn(
+        "A signal held for an ended run of workflow {workflow} was dropped: {reason}",
+        { workflow: workflow.name, reason: result.message },
+      );
+      await lapse(store, hold, now);
+      return false;
+    }
     logger.warn(
       "A signal held for an ended run of workflow {workflow} did not start the next run: {reason}. The sweep tries again.",
       { workflow: workflow.name, reason: result.message },
