@@ -4360,7 +4360,6 @@ Deno.test(
   },
 );
 
-/** the plan of the keyset page iterateFiltered issues for a WHERE */
 function keysetPagePlan(store: CatalogStore, where: string): string {
   const db = (store as unknown as { db: DatabaseSync }).db;
   const prepare = db.prepare.bind(db);
@@ -4394,7 +4393,6 @@ Deno.test("CatalogStore: a read by model identity pages through idx_catalog_mode
         "is_latest = ? AND model_id = ?",
         `${SPEC_LATEST_ROWS} AND +spec_name = ? AND type_normalized = ? AND model_id = ?`,
         `${SPEC_STEP_LATEST_ROWS} AND +spec_name = ? AND type_normalized = ? AND model_id = ?`,
-        // refreshFromLatestMarker's read of the versions above a marker
         "+namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ? AND is_pending = 0",
       ]
     ) {

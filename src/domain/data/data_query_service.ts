@@ -705,9 +705,6 @@ export class DataQueryService {
     // rows above the marker gone from disk would outrank its version in
     // upsertNewVersion; a higher promoted version still on disk means the
     // marker lags, so the row stands. Unpromoted deferred writes do not count
-    // +namespace keeps SQLite off idx_namespace, which walks the whole namespace
-    const higherWhere =
-      "+namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ?";
     const higherParams = [
       row.namespace,
       row.type_normalized,
@@ -715,6 +712,9 @@ export class DataQueryService {
       row.data_name,
       latest,
     ];
+    // +namespace keeps SQLite off idx_namespace, which walks the whole namespace
+    const higherWhere =
+      "+namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ?";
     // A pending row (an in-flight deferred write) may have no metadata on
     // disk yet; it is not stale.
     const gone = [
