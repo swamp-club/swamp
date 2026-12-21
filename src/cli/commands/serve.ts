@@ -114,6 +114,11 @@ import {
   serveDashboardRoute,
 } from "../../serve/dashboard_assets.ts";
 import {
+  hostedDashboardRedirect,
+  hostRootDashboardOff,
+  hostRootDashboardWarning,
+} from "../../serve/hosted_dashboard_route.ts";
+import {
   DashboardThemeStore,
   serveDashboardTheme,
 } from "../../serve/dashboard_theme.ts";
@@ -7426,6 +7431,15 @@ export const serveCommand = new Command()
     const dashboardEnabled = merged.dashboard;
     let dashboardDistDir = dashboardEnabled ? getDashboardDistDir() : null;
     const dashboardThemes = new DashboardThemeStore(resolvedRepoDir);
+    const warnHostRootDashboardOff = (enabled: boolean) => {
+      if (hostedWorkspaces === undefined || enabled) return;
+      logger.warn("{warning}", {
+        warning: hostRootDashboardWarning(
+          serveConfigPath ?? resolveServePath(repoDir, SERVE_CONFIG_PATH),
+        ),
+      });
+    };
+    warnHostRootDashboardOff(dashboardEnabled);
 
     if (dashboardEnabled && !isJson) {
       const scheme = tlsEnabled ? "https" : "http";
@@ -7724,6 +7738,7 @@ export const serveCommand = new Command()
       appliers: {
         dashboard: ({ merged }) => {
           dashboardDistDir = merged.dashboard ? getDashboardDistDir() : null;
+          warnHostRootDashboardOff(merged.dashboard);
         },
         enableInternalApi: ({ merged }) => {
           enableInternalApi = merged.enableInternalApi;
@@ -9555,6 +9570,17 @@ export const serveCommand = new Command()
               options.hostedWorkspace === true,
           });
           if (appResponse) return appResponse;
+        }
+
+        // the root serves a hosted workspace's pages, whatever its own setting
+        if (hostedAddress !== null) {
+          const redirect = hostedDashboardRedirect(req, hostedAddress);
+          if (redirect) return redirect;
+        } else if (
+          connectionCtx.hostedWorkspaces !== undefined && !dashboardDistDir
+        ) {
+          const off = hostRootDashboardOff(req);
+          if (off) return off;
         }
 
         if (dashboardDistDir) {
