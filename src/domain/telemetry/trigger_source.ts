@@ -22,12 +22,13 @@
  * undefined. Not named source: the telemetry backend already derives a field by
  * that name
  */
-export type WorkflowTriggerSource = "schedule" | "webhook" | "api";
+export type WorkflowTriggerSource = "schedule" | "webhook" | "api" | "signal";
 
 export const WORKFLOW_TRIGGER_SOURCES: readonly WorkflowTriggerSource[] = [
   "schedule",
   "webhook",
   "api",
+  "signal",
 ];
 
 /**

@@ -184,3 +184,43 @@ Deno.test("createSignalSender: a cancelled send is refused before delivery", asy
   controller.abort();
   assertEquals(await refusalCode({}, controller.signal), "aborted");
 });
+
+Deno.test("signalSendOutcome: a signal that started a run is started, whether the sender may read the workflow or not", () => {
+  const run = {
+    workflowId: "wf-id",
+    runId: "00000000-0000-4000-8000-000000000003",
+  };
+  const started: SignalDeliveryResult = {
+    status: "started",
+    workflow: WORKFLOW,
+    started: run,
+    data: {
+      signal: SIGNAL,
+      key: "pr-opened",
+      workflowId: "wf-id",
+      workflowName: "release",
+      runId: run.runId,
+    },
+  };
+  assertEquals(signalSendOutcome(started), { outcome: "started" });
+  assertEquals(
+    signalSendOutcome({
+      status: "accepted",
+      workflow: WORKFLOW,
+      started: run,
+      data: { signal: SIGNAL },
+    }),
+    { outcome: "started" },
+  );
+  assertEquals(
+    signalSendOutcome({
+      ...started,
+      data: { ...started.data, duplicate: true },
+    } as SignalDeliveryResult),
+    { outcome: "duplicate" },
+  );
+  assertEquals(
+    signalSendOutcome({ status: "busy", message: "busy" }).outcome,
+    "refused",
+  );
+});

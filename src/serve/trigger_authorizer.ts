@@ -127,6 +127,37 @@ export function createTriggerAuthorizer(
   };
 }
 
+/**
+ * for a workflow already resolved by id and authorized name, so the run reaches
+ * exactly the workflow decided
+ */
+export function authorizeServiceWorkflowRun(
+  deps: Pick<TriggerAuthorizerDeps, "authMode" | "policySnapshotLoader">,
+  principal: Principal,
+  workflow: Workflow,
+): TriggerAuthorization {
+  const resource: AccessResource = {
+    kind: "workflow",
+    name: workflow.name,
+    fields: workflowAccessFields({ name: workflow.name, tags: workflow.tags }),
+  };
+  const outcome = decideServiceRun(deps, principal, "run", resource, undefined);
+  if (outcome.failure?.stage === "decide") {
+    logger.error(
+      "Authorizing {workflow} failed, refusing the run: {error}",
+      { workflow: workflow.name, error: outcome.failure.message },
+    );
+  }
+  return {
+    allowed: outcome.allowed,
+    workflowIdOrName: workflow.id,
+    workflowId: workflow.id,
+    resource,
+    decision: outcome.decision,
+    ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+  };
+}
+
 interface ServiceRunOutcome {
   readonly allowed: boolean;
   readonly decision: AccessDecision | null;

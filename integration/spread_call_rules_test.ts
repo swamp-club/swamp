@@ -266,6 +266,7 @@ const PINNED: ReadonlyArray<
       "results.push(...this.validateAssertExprNotInterpolated(workflow))",
       "results.push(...this.validateNoStepCycles(workflow))",
       "results.push(...this.validateQueueTimeoutPlacement(workflow))",
+      "results.push(...this.validateSignalTrigger(workflow))",
       "results.push(...this.validateStepDependencyRefs(workflow))",
       "results.push(...this.validateUniqueStepNames(workflow))",
       "results.push(...this.validateWritesPlacement(workflow))",

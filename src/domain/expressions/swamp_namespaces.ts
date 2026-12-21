@@ -50,6 +50,7 @@ const SWAMP_ROOT_NAMESPACES: ReadonlySet<string> = new Set([
   "run",
   "steps",
   "webhook",
+  "signal",
 ]);
 
 /**

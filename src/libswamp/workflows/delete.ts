@@ -205,6 +205,9 @@ export function createWorkflowDeleteDeps(
             await signalWaits.store.removePendingRecordsOfWorkflow(
               workflowId,
             );
+            await signalWaits.store.removeSignalStartRecordsOfWorkflow(
+              workflowId,
+            );
           }
         }
         await removeClaimsOfRuns(

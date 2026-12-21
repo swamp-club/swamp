@@ -89,6 +89,9 @@ export const SERVE_CAPABILITY_RUN_GC_WORKFLOW = "run-gc-workflow";
 /** an older serve drops a signal's scope and delivers it to whichever run holds the key */
 export const SERVE_CAPABILITY_SIGNAL_SCOPE = "signal-scope";
 
+/** a signal for a workflow's signal trigger key can start a run, answered started */
+export const SERVE_CAPABILITY_SIGNAL_START = "signal-start";
+
 /**
  * an older serve drops modelType from data requests and acts on the first
  * behavior of the name, so a delete or rename could change another's data
@@ -864,6 +867,12 @@ export type WorkflowSignalPayload =
      * upgrade_required with nothing delivered or stored
      */
     acceptsReceipt?: boolean;
+    /**
+     * true from a client that reads a started reply; without it a signal that
+     * starts a run is answered with the receipt alone, or refused
+     * upgrade_required when the client cannot read that either
+     */
+    acceptsStarted?: boolean;
     idempotencyKey?: string;
   };
 
@@ -1179,6 +1188,12 @@ export interface WorkflowTriggerGetResult {
     readonly catchUp?: TriggerCatchUp;
   } | null;
   readonly effective: EffectiveTrigger;
+  /** the workflow's own signal trigger; serve.yaml cannot override one */
+  readonly signal?: {
+    readonly key: string;
+    readonly scope?: string;
+    readonly inputs: Record<string, unknown>;
+  };
 }
 
 export interface VaultCreatePayload {
@@ -2228,21 +2243,46 @@ export interface WorkflowSignalAcceptedResponseData {
   duplicate?: true;
 }
 
+/** a signal for a workflow's signal trigger key that started a run */
+export interface WorkflowSignalStartedResponseData {
+  signal: {
+    id: string;
+    receivedAt: string;
+    submittedBy: string;
+    idempotencyKey?: string;
+  };
+  key: string;
+  scope?: string;
+  workflowId: string;
+  workflowName: string;
+  runId: string;
+  duplicate?: true;
+}
+
 export type WorkflowSignalResponse =
   | {
     data: WorkflowSignalResponseData;
     pending?: undefined;
     accepted?: undefined;
+    started?: undefined;
   }
   | {
     data?: undefined;
     pending: WorkflowSignalPendingResponseData;
     accepted?: undefined;
+    started?: undefined;
   }
   | {
     data?: undefined;
     pending?: undefined;
     accepted: WorkflowSignalAcceptedResponseData;
+    started?: undefined;
+  }
+  | {
+    data?: undefined;
+    pending?: undefined;
+    accepted?: undefined;
+    started: WorkflowSignalStartedResponseData;
   };
 
 export interface WorkflowWaitsResponse {

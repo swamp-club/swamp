@@ -1,0 +1,429 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+/**
+ * one run per item: a start record holds the item from the moment a signal
+ * starts its run until an end record above it; records are created once with
+ * putIfAbsent and the highest is never deleted, as wait-key claims are
+ */
+
+import { z } from "zod";
+import { generationFromKey } from "./continuation_claim.ts";
+import {
+  isIdempotencyKey,
+  isWaitKey,
+  type SignalChain,
+  StoredSignalChainSchema,
+  WAIT_KEY_FORM,
+} from "./signal_wait.ts";
+import type { StoredWaitRecord } from "./signal_wait_records.ts";
+import {
+  isWaitScope,
+  parseScopedWaitKeyPath,
+  sameScopedWaitKey,
+  type ScopedWaitKey,
+  scopedWaitKey,
+  scopedWaitKeyPath,
+} from "./wait_scope.ts";
+
+export const SIGNAL_START_PREFIX = "signal-starts/";
+
+export const SIGNAL_START_RECORD_MAX_BYTES = 16 * 1024;
+
+/** a retry follows only a lost create, so more means heavy contention */
+export const SIGNAL_START_CLAIM_ATTEMPTS = 8;
+
+/**
+ * how many generations below the highest a repeated idempotency key is looked
+ * for: the item's last two starts and the ends above them
+ */
+const IDEMPOTENCY_GENERATIONS = 4;
+
+function isSinglePathSegment(id: string): boolean {
+  return id.length > 0 && !/[\\/]/.test(id) && id !== "." && id !== "..";
+}
+
+const address = {
+  workflowId: z.string().refine(
+    isSinglePathSegment,
+    "must be a single path segment",
+  ),
+  key: z.string().refine(isWaitKey),
+  scope: z.string().refine(isWaitScope).optional(),
+  generation: z.number().int().min(1),
+  recordedAt: z.string().datetime(),
+};
+
+export const SignalStartSchema = z.object({
+  kind: z.literal("start"),
+  ...address,
+  runId: z.string().uuid(),
+  /** the name the start was authorized for; ids are not unique */
+  workflowName: z.string().min(1),
+  receiptId: z.string().uuid(),
+  receivedAt: z.string().datetime(),
+  submittedBy: z.string().min(1),
+  idempotencyKey: z.string().refine(isIdempotencyKey).optional(),
+  chain: StoredSignalChainSchema,
+  /** the receipt of the held signal this start was made from */
+  fromHold: z.string().uuid().optional(),
+});
+
+export type SignalStart = z.infer<typeof SignalStartSchema>;
+
+export const SignalStartEndSchema = z.object({
+  kind: z.literal("end"),
+  ...address,
+  runId: z.string().uuid(),
+  workflowName: z.string().min(1),
+  /** the server refused the run: its start names no run that ever existed */
+  notStarted: z.literal(true).optional(),
+});
+
+export type SignalStartEnd = z.infer<typeof SignalStartEndSchema>;
+
+export const SignalStartRecordSchema = z.discriminatedUnion("kind", [
+  SignalStartSchema,
+  SignalStartEndSchema,
+]);
+
+export type SignalStartRecord = z.infer<typeof SignalStartRecordSchema>;
+
+export type SignalStartAddress = ScopedWaitKey & {
+  readonly generation: number;
+};
+
+export function signalStartAddressOf(
+  record: SignalStartRecord,
+): SignalStartAddress {
+  return { ...scopedWaitKey(record), generation: record.generation };
+}
+
+export function signalStartWorkflowPrefix(workflowId: string): string {
+  if (!isSinglePathSegment(workflowId)) {
+    throw new Error(
+      `Not a workflow id a signal start can be kept under: ${workflowId}`,
+    );
+  }
+  return `${SIGNAL_START_PREFIX}${workflowId}/`;
+}
+
+export function signalStartPrefix(at: ScopedWaitKey): string {
+  if (!isSinglePathSegment(at.workflowId)) {
+    throw new Error(
+      `Not a workflow id a signal start can be kept under: ${at.workflowId}`,
+    );
+  }
+  if (!isWaitKey(at.key)) {
+    throw new Error(`A signal key must be ${WAIT_KEY_FORM}, got ${at.key}.`);
+  }
+  return `${SIGNAL_START_PREFIX}${scopedWaitKeyPath(at)}`;
+}
+
+export function signalStartRecordKey(at: SignalStartAddress): string {
+  if (!Number.isSafeInteger(at.generation) || at.generation < 1) {
+    throw new Error(`Not a signal start generation: ${at.generation}`);
+  }
+  return `${signalStartPrefix(at)}${at.generation}`;
+}
+
+export function signalStartAddressFromKey(
+  storeKey: string,
+): SignalStartAddress | undefined {
+  if (!storeKey.startsWith(SIGNAL_START_PREFIX)) return undefined;
+  const parsed = parseScopedWaitKeyPath(
+    storeKey.slice(SIGNAL_START_PREFIX.length),
+    1,
+  );
+  if (!parsed) return undefined;
+  const generation = generationFromKey(storeKey);
+  if (
+    generation === undefined || !isSinglePathSegment(parsed.at.workflowId) ||
+    !isWaitKey(parsed.at.key)
+  ) return undefined;
+  return { ...parsed.at, generation };
+}
+
+export function encodeSignalStartRecord(record: SignalStartRecord): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(record));
+}
+
+/**
+ * a record that is too large, unparseable, or at another address than it is
+ * stored under is unreadable, never absent
+ */
+export function decodeSignalStartRecord(
+  bytes: Uint8Array | null,
+  expected: SignalStartAddress,
+): StoredWaitRecord<SignalStartRecord> {
+  if (bytes === null) return { kind: "absent" };
+  if (bytes.byteLength > SIGNAL_START_RECORD_MAX_BYTES) {
+    return { kind: "unreadable" };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return { kind: "unreadable" };
+  }
+  const parsed = SignalStartRecordSchema.safeParse(raw);
+  if (!parsed.success) return { kind: "unreadable" };
+  const record = parsed.data;
+  return sameScopedWaitKey(scopedWaitKey(record), expected) &&
+      record.generation === expected.generation
+    ? { kind: "found", record }
+    : { kind: "unreadable" };
+}
+
+export type HighestSignalStartRecord =
+  | { readonly kind: "none" }
+  | { readonly kind: "found"; readonly record: SignalStartRecord }
+  | { readonly kind: "unreadable"; readonly generation: number };
+
+export interface SignalStartRecords {
+  highestSignalStartRecord(
+    at: ScopedWaitKey,
+  ): Promise<HighestSignalStartRecord>;
+
+  /**
+   * learn whether you won by comparing the returned record with your own,
+   * never from the create itself
+   */
+  createSignalStartRecord(
+    record: SignalStartRecord,
+  ): Promise<StoredWaitRecord<SignalStartRecord>>;
+
+  findSignalStartRecord(
+    at: SignalStartAddress,
+  ): Promise<StoredWaitRecord<SignalStartRecord>>;
+
+  /** the highest record of every item, for the sweep */
+  listSignalStartHeads(): Promise<SignalStartRecord[]>;
+
+  removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void>;
+}
+
+export interface SignalStartRequest {
+  workflowId: string;
+  workflowName: string;
+  key: string;
+  scope?: string;
+  runId: string;
+  receiptId: string;
+  receivedAt: string;
+  submittedBy: string;
+  idempotencyKey?: string;
+  chain?: SignalChain;
+  fromHold?: string;
+}
+
+export type SignalStartClaim =
+  | { readonly kind: "acquired"; readonly start: SignalStart }
+  /** a run started for the item has not ended */
+  | { readonly kind: "held"; readonly start: SignalStart }
+  | { readonly kind: "unreadable" }
+  | { readonly kind: "contended" };
+
+/**
+ * a record whose scope differs from the one asked for shares only its hash, so
+ * it says nothing about this item and is unreadable to it
+ */
+function forItem(
+  highest: HighestSignalStartRecord,
+  scope: string | undefined,
+): HighestSignalStartRecord {
+  return highest.kind === "found" && highest.record.scope !== scope
+    ? { kind: "unreadable", generation: highest.record.generation }
+    : highest;
+}
+
+export async function currentSignalStart(
+  store: Pick<SignalStartRecords, "highestSignalStartRecord">,
+  item: { workflowId: string; key: string; scope?: string },
+): Promise<
+  | { readonly kind: "held"; readonly start: SignalStart }
+  | { readonly kind: "free" }
+  | { readonly kind: "unreadable" }
+> {
+  const highest = forItem(
+    await store.highestSignalStartRecord(scopedWaitKey(item)),
+    item.scope,
+  );
+  if (highest.kind === "unreadable") return { kind: "unreadable" };
+  if (highest.kind === "found" && highest.record.kind === "start") {
+    return { kind: "held", start: highest.record };
+  }
+  return { kind: "free" };
+}
+
+/**
+ * the item and the signal's idempotency key are taken in one create, so two
+ * signals for one item, or one signal twice, start one run
+ */
+export async function claimSignalStart(
+  store: Pick<
+    SignalStartRecords,
+    "highestSignalStartRecord" | "createSignalStartRecord"
+  >,
+  request: SignalStartRequest,
+  now: Date,
+): Promise<SignalStartClaim> {
+  const at = scopedWaitKey(request);
+  for (let attempt = 0; attempt < SIGNAL_START_CLAIM_ATTEMPTS; attempt++) {
+    const highest = forItem(
+      await store.highestSignalStartRecord(at),
+      request.scope,
+    );
+    if (highest.kind === "unreadable") return { kind: "unreadable" };
+    if (highest.kind === "found" && highest.record.kind === "start") {
+      return { kind: "held", start: highest.record };
+    }
+    const start: SignalStart = {
+      kind: "start",
+      workflowId: request.workflowId,
+      key: request.key,
+      ...(request.scope !== undefined ? { scope: request.scope } : {}),
+      generation: (highest.kind === "found" ? highest.record.generation : 0) +
+        1,
+      recordedAt: now.toISOString(),
+      runId: request.runId,
+      workflowName: request.workflowName,
+      receiptId: request.receiptId,
+      receivedAt: request.receivedAt,
+      submittedBy: request.submittedBy,
+      ...(request.idempotencyKey !== undefined
+        ? { idempotencyKey: request.idempotencyKey }
+        : {}),
+      ...(request.chain !== undefined ? { chain: { ...request.chain } } : {}),
+      ...(request.fromHold !== undefined ? { fromHold: request.fromHold } : {}),
+    };
+    const stored = await store.createSignalStartRecord(start);
+    if (
+      // the run id, not the receipt: two releases of one held signal share
+      // its receipt, and only one of them starts a run
+      stored.kind === "found" && stored.record.kind === "start" &&
+      stored.record.runId === start.runId
+    ) return { kind: "acquired", start: stored.record };
+    // another claimant or an end took the generation: read again
+  }
+  return { kind: "contended" };
+}
+
+/**
+ * answers ended also when a later generation already sits above the start,
+ * since then the item was released before
+ */
+export async function endSignalStart(
+  store: Pick<
+    SignalStartRecords,
+    "highestSignalStartRecord" | "createSignalStartRecord"
+  >,
+  start: SignalStart,
+  now: Date,
+  options: { notStarted?: boolean } = {},
+): Promise<"ended" | "unreadable"> {
+  const at = scopedWaitKey(start);
+  for (let attempt = 0; attempt < SIGNAL_START_CLAIM_ATTEMPTS; attempt++) {
+    const highest = await store.highestSignalStartRecord(at);
+    if (highest.kind === "unreadable") return "unreadable";
+    const generation = highest.kind === "found" ? highest.record.generation : 0;
+    if (generation !== start.generation) {
+      return generation > start.generation ? "ended" : "unreadable";
+    }
+    const end: SignalStartEnd = {
+      kind: "end",
+      workflowId: start.workflowId,
+      key: start.key,
+      ...(start.scope !== undefined ? { scope: start.scope } : {}),
+      generation: start.generation + 1,
+      recordedAt: now.toISOString(),
+      runId: start.runId,
+      workflowName: start.workflowName,
+      ...(options.notStarted ? { notStarted: true as const } : {}),
+    };
+    const stored = await store.createSignalStartRecord(end);
+    if (stored.kind === "found") return "ended";
+  }
+  return "unreadable";
+}
+
+/**
+ * a key names a start of its sender only, as it names a signal of theirs on a
+ * wait; looks only at the item's latest few records, and never at a start
+ * whose run the server refused
+ */
+export async function findSignalStart(
+  store: Pick<
+    SignalStartRecords,
+    "highestSignalStartRecord" | "findSignalStartRecord"
+  >,
+  item: { workflowId: string; key: string; scope?: string },
+  matches: (start: SignalStart) => boolean,
+): Promise<SignalStart | undefined> {
+  const at = scopedWaitKey(item);
+  const highest = await store.highestSignalStartRecord(at);
+  if (highest.kind !== "found") return undefined;
+  const top = highest.record.generation;
+  let above: SignalStartRecord | undefined;
+  for (let each = top; each > top - IDEMPOTENCY_GENERATIONS; each--) {
+    if (each < 1) break;
+    const stored = each === top
+      ? highest
+      : await store.findSignalStartRecord({ ...at, generation: each });
+    const record = stored.kind === "found" ? stored.record : undefined;
+    const refused = above?.kind === "end" && above.notStarted === true;
+    if (
+      record?.kind === "start" && !refused &&
+      record.scope === item.scope && matches(record)
+    ) return record;
+    above = record;
+  }
+  return undefined;
+}
+
+export function sentBy(
+  sent: { idempotencyKey: string; submittedBy: string },
+): (start: SignalStart) => boolean {
+  return (start) =>
+    start.idempotencyKey === sent.idempotencyKey &&
+    start.submittedBy === sent.submittedBy;
+}
+
+/**
+ * the items these runs hold are released; reads every item's highest record,
+ * so it is for a run's end and for deleting runs, not for each request
+ */
+export async function endSignalStartsOfRuns(
+  store: Pick<
+    SignalStartRecords,
+    | "listSignalStartHeads"
+    | "highestSignalStartRecord"
+    | "createSignalStartRecord"
+  >,
+  runIds: ReadonlySet<string>,
+  now: Date,
+): Promise<SignalStart[]> {
+  const ended: SignalStart[] = [];
+  if (runIds.size === 0) return ended;
+  for (const head of await store.listSignalStartHeads()) {
+    if (head.kind !== "start" || !runIds.has(head.runId)) continue;
+    if (await endSignalStart(store, head, now) === "ended") ended.push(head);
+  }
+  return ended;
+}

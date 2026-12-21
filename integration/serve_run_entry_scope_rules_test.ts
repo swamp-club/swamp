@@ -55,6 +55,8 @@ const PINNED: Readonly<Record<string, Classification>> = {
     "user-run",
   "src/serve/resume_launcher.ts: startDetachedResume: service.resume":
     "user-run",
+  "src/serve/signal_start.ts: startSignalRun: executeWorkflowWithLocks":
+    "user-run",
   "src/serve/federation/member_record_store.ts: runServeMethod: modelMethodRun":
     "control-plane",
   "src/serve/webhook.ts: WebhookService: execute": "user-run",

@@ -1,0 +1,311 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals } from "@std/assert";
+import { collect } from "../testing.ts";
+import { createLibSwampContext } from "../context.ts";
+import {
+  signalRefusalKind,
+  workflowSignal,
+  type WorkflowSignalDeps,
+  type WorkflowSignalEvent,
+} from "./signal.ts";
+import {
+  releaseSignalStart,
+  type SignalRunStart,
+  type SignalRunStarter,
+  type SignalRunStartResult,
+  startHeldSignals,
+} from "./signal_trigger_start.ts";
+import { Workflow } from "../../domain/workflows/workflow.ts";
+import { Job } from "../../domain/workflows/job.ts";
+import { Step } from "../../domain/workflows/step.ts";
+import { StepTask } from "../../domain/workflows/step_task.ts";
+import { InMemorySignalWaitStore } from "../../domain/workflows/signal_wait_store_test_helpers.ts";
+import { currentSignalStart } from "../../domain/workflows/signal_start_claim.ts";
+
+const NOW = new Date("2026-03-01T00:00:00.000Z");
+const KEY = "pr-opened";
+
+function triggered(
+  options: { scoped?: boolean; waits?: boolean } = {},
+): Workflow {
+  const scoped = options.scoped ?? true;
+  return Workflow.create({
+    name: "on-pr",
+    inputs: {
+      ...(scoped ? { required: ["pr"] } : {}),
+      properties: {
+        ...(scoped ? { pr: { type: "string" } } : {}),
+        title: { type: "string" },
+      },
+    },
+    trigger: {
+      signal: {
+        key: KEY,
+        ...(scoped ? { scope: "pr" } : {}),
+        inputs: { title: "${{ signal.payload.title }}" },
+      },
+    },
+    jobs: [Job.create({
+      name: "main",
+      steps: [
+        Step.create({ name: "build", task: StepTask.model("m", "run") }),
+        ...(options.waits === false ? [] : [Step.create({
+          name: "next",
+          task: StepTask.waitForSignal(
+            60,
+            { type: "object" },
+            KEY,
+            undefined,
+            scoped ? "pr" : undefined,
+          ),
+        })]),
+      ],
+    })],
+  });
+}
+
+interface Harness {
+  workflow: Workflow;
+  waits: InMemorySignalWaitStore;
+  started: SignalRunStart[];
+  deps: WorkflowSignalDeps;
+  refuse: { message?: string };
+}
+
+function harness(
+  workflow: Workflow,
+  options: { startRun?: false } = {},
+): Harness {
+  const waits = new InMemorySignalWaitStore();
+  const started: SignalRunStart[] = [];
+  const refuse: { message?: string } = {};
+  const startRun: SignalRunStarter = (request) => {
+    if (refuse.message !== undefined) {
+      return Promise.resolve<SignalRunStartResult>({
+        kind: "refused",
+        message: refuse.message,
+      });
+    }
+    started.push(request);
+    return Promise.resolve<SignalRunStartResult>({ kind: "started" });
+  };
+  return {
+    workflow,
+    waits,
+    started,
+    refuse,
+    deps: {
+      now: () => NOW,
+      findWorkflow: (idOrName) =>
+        Promise.resolve(
+          idOrName === workflow.name || idOrName === workflow.id
+            ? workflow
+            : null,
+        ),
+      signalWaits: { supported: true, store: waits },
+      runRepo: {
+        findById: () => Promise.resolve(null),
+        findGlobalByStatus: () => Promise.resolve([]),
+        findAllGlobal: () => Promise.resolve([]),
+      } as unknown as WorkflowSignalDeps["runRepo"],
+      ...(options.startRun === false ? {} : { startRun }),
+    },
+  };
+}
+
+async function signal(
+  h: Harness,
+  input: {
+    scope?: string;
+    payload?: unknown;
+    idempotencyKey?: string;
+    submittedBy?: string;
+    holdEarly?: boolean;
+  } = {},
+): Promise<WorkflowSignalEvent> {
+  const events = await collect<WorkflowSignalEvent>(
+    workflowSignal(createLibSwampContext(), h.deps, {
+      workflow: h.workflow.name,
+      key: KEY,
+      ...(input.scope !== undefined ? { scope: input.scope } : {}),
+      payload: input.payload ?? { title: "Add a thing" },
+      submittedBy: input.submittedBy ?? "user:alice",
+      ...(input.idempotencyKey !== undefined
+        ? { idempotencyKey: input.idempotencyKey }
+        : {}),
+      ...(input.holdEarly !== undefined ? { holdEarly: input.holdEarly } : {}),
+    }),
+  );
+  return events.at(-1)!;
+}
+
+function refusal(event: WorkflowSignalEvent): string | undefined {
+  assert(event.kind === "error", `expected a refusal, got ${event.kind}`);
+  return signalRefusalKind(event.error);
+}
+
+Deno.test("workflowSignal: a trigger key with no run for the item starts one with the mapped inputs and the scope input", async () => {
+  const h = harness(triggered());
+  const event = await signal(h, { scope: "PR-7" });
+  assert(event.kind === "started", `got ${event.kind}`);
+  assertEquals(event.data.workflowName, "on-pr");
+  assertEquals(event.data.scope, "PR-7");
+  assertEquals(h.started.length, 1);
+  assertEquals(h.started[0].inputs, { title: "Add a thing", pr: "PR-7" });
+  assertEquals(h.started[0].start.runId, event.data.runId);
+  assertEquals(h.started[0].start.submittedBy, "user:alice");
+});
+
+Deno.test("workflowSignal: a second signal for a busy item is held for its run and starts nothing", async () => {
+  const h = harness(triggered());
+  const first = await signal(h, { scope: "PR-7" });
+  assert(first.kind === "started");
+  const second = await signal(h, { scope: "PR-7" });
+  assertEquals(second.kind, "pending");
+  assertEquals(h.started.length, 1);
+});
+
+Deno.test("workflowSignal: another scope of the trigger key is another item and starts its own run", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals((await signal(h, { scope: "PR-8" })).kind, "started");
+  assertEquals(h.started.length, 2);
+});
+
+Deno.test("workflowSignal: the same idempotency key from the same sender answers the run it started, marked duplicate", async () => {
+  const h = harness(triggered());
+  const first = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
+  assert(first.kind === "started");
+  const again = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
+  assert(again.kind === "started", `got ${again.kind}`);
+  assertEquals(again.data.duplicate, true);
+  assertEquals(again.data.runId, first.data.runId);
+  assertEquals(h.started.length, 1);
+});
+
+Deno.test("workflowSignal: a payload the mapping cannot read is refused invalid_payload before any run or record exists", async () => {
+  const h = harness(triggered());
+  const event = await signal(h, { scope: "PR-7", payload: { other: 1 } });
+  assertEquals(refusal(event), "invalid_payload");
+  assertEquals(h.started.length, 0);
+  assertEquals(h.waits.signalStartRecords.size, 0);
+});
+
+Deno.test("workflowSignal: a payload that is not an object is refused invalid_payload", async () => {
+  const h = harness(triggered());
+  assertEquals(
+    refusal(await signal(h, { scope: "PR-7", payload: "text" })),
+    "invalid_payload",
+  );
+  assertEquals(h.started.length, 0);
+});
+
+Deno.test("workflowSignal: a run the server will not start is refused busy, and the item is free again", async () => {
+  const h = harness(triggered());
+  h.refuse.message = "too many runs";
+  assertEquals(refusal(await signal(h, { scope: "PR-7" })), "busy");
+  h.refuse.message = undefined;
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+});
+
+Deno.test("workflowSignal: without startRun, as from the local command, a trigger key starts nothing", async () => {
+  const h = harness(triggered(), { startRun: false });
+  const event = await signal(h, { scope: "PR-7" });
+  assert(event.kind !== "started", "the local command never starts a run");
+  assertEquals(h.waits.signalStartRecords.size, 0);
+});
+
+Deno.test("workflowSignal: a busy item refuses no_open_wait for a caller that cannot read a held answer", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals(
+    refusal(await signal(h, { scope: "PR-7", holdEarly: false })),
+    "no_open_wait",
+  );
+});
+
+Deno.test("workflowSignal: an unscoped trigger holds the whole workflow as one item", async () => {
+  const h = harness(triggered({ scoped: false }));
+  assertEquals((await signal(h)).kind, "started");
+  assertEquals((await signal(h)).kind, "pending");
+  assertEquals(h.started.length, 1);
+});
+
+Deno.test("releaseSignalStart: a signal held for a run that ended without taking it starts the item's next run, once", async () => {
+  const h = harness(triggered());
+  const first = await signal(h, { scope: "PR-7" });
+  assert(first.kind === "started");
+  assertEquals(
+    (await signal(h, { scope: "PR-7", payload: { title: "Second" } })).kind,
+    "pending",
+  );
+  const deps = {
+    store: h.waits,
+    findWorkflowById: (id: string) =>
+      Promise.resolve(id === h.workflow.id ? h.workflow : null),
+    startRun: h.deps.startRun!,
+    now: () => NOW,
+  };
+  await releaseSignalStart(deps, h.started[0].start);
+  assertEquals(h.started.length, 2);
+  assertEquals(h.started[1].inputs, { title: "Second", pr: "PR-7" });
+  assertEquals(h.started[1].start.fromHold !== undefined, true);
+
+  // a second release of the ended run, or a sweep, starts nothing more
+  await releaseSignalStart(deps, h.started[0].start);
+  assertEquals(await startHeldSignals(deps, h.started[0].start), 0);
+  assertEquals(h.started.length, 2);
+  const current = await currentSignalStart(h.waits, h.started[1].start);
+  assert(current.kind === "held");
+  assertEquals(current.start.runId, h.started[1].start.runId);
+});
+
+Deno.test("releaseSignalStart: a held signal whose next run is refused stays held for the sweep", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "pending");
+  const deps = {
+    store: h.waits,
+    findWorkflowById: () => Promise.resolve(h.workflow),
+    startRun: h.deps.startRun!,
+    now: () => NOW,
+  };
+  h.refuse.message = "draining";
+  await releaseSignalStart(deps, h.started[0].start);
+  assertEquals(h.started.length, 1);
+  h.refuse.message = undefined;
+  assertEquals(await startHeldSignals(deps, h.started[0].start), 1);
+  assertEquals(h.started.length, 2);
+});
+
+Deno.test("workflowSignal: a retry with the same idempotency key after a busy refusal starts the run", async () => {
+  const h = harness(triggered());
+  h.refuse.message = "too many runs";
+  assertEquals(
+    refusal(await signal(h, { scope: "PR-7", idempotencyKey: "r-1" })),
+    "busy",
+  );
+  h.refuse.message = undefined;
+  const retry = await signal(h, { scope: "PR-7", idempotencyKey: "r-1" });
+  assert(retry.kind === "started", `got ${retry.kind}`);
+  assertEquals(retry.data.duplicate, undefined);
+  assertEquals(h.started.length, 1);
+});

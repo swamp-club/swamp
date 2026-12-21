@@ -25,6 +25,7 @@ import {
   type WorkflowSignalAddress,
   type WorkflowSignalData,
   type WorkflowSignalPendingData,
+  type WorkflowSignalStartedData,
 } from "../../libswamp/workflows/signal.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import {
@@ -60,6 +61,7 @@ import type {
   WorkflowSignalPendingResponseData,
   WorkflowSignalResponse,
   WorkflowSignalResponseData,
+  WorkflowSignalStartedResponseData,
 } from "../../serve/protocol.ts";
 import { WorkflowSignalReplySchema } from "../../serve/reply_schemas.ts";
 import { SERVER_WAITS_COMMAND } from "../../serve/protocol.ts";
@@ -349,6 +351,8 @@ export function remoteSignalPayload(
     acceptsPending: true,
     // Nor does it answer one with the receipt alone.
     acceptsReceipt: true,
+    // Nor one that tells it the signal started a run.
+    acceptsStarted: true,
     ...keyed,
   };
 }
@@ -441,6 +445,40 @@ export function renderAcceptedSignalResult(
   }
   writeOutput(
     "The server does not tell this token whether a step was waiting. A step that waits on the key takes the signal; otherwise it is held for a step that opens its wait in time.",
+  );
+}
+
+/**
+ * a signal for a workflow's signal trigger key that started a run of its item;
+ * only serve starts one
+ */
+export function renderStartedSignalResult(
+  cliCtx: CommandContext,
+  data: WorkflowSignalStartedResponseData | WorkflowSignalStartedData,
+): void {
+  if (cliCtx.outputMode === "json") {
+    const { started: _started, ...rest } = data as
+      & WorkflowSignalStartedResponseData
+      & { started?: true };
+    console.log(JSON.stringify({ ...rest, started: true }));
+    return;
+  }
+  cliCtx.logger.info`Signal ${data.signal.id} started run ${data.runId}`;
+  if (cliCtx.verbosity === "quiet") return;
+  writeOutput(
+    data.duplicate
+      ? `A signal with this idempotency key already started run ${
+        escapeControlCharacters(data.runId)
+      } of workflow ${
+        escapeControlCharacters(data.workflowName)
+      }. Nothing more was done with this one.`
+      : `No run of workflow ${
+        escapeControlCharacters(data.workflowName)
+      } was waiting on key ${escapeControlCharacters(data.key)}${
+        data.scope !== undefined
+          ? ` for scope ${JSON.stringify(escapeControlCharacters(data.scope))}`
+          : ""
+      }, so the signal started run ${escapeControlCharacters(data.runId)}.`,
   );
 }
 
@@ -593,6 +631,10 @@ export const workflowSignalCommand = withRemoteOptions(
         renderAcceptedSignalResult(cliCtx, response.accepted);
         return;
       }
+      if (response.started !== undefined) {
+        renderStartedSignalResult(cliCtx, response.started);
+        return;
+      }
       // A reply of a kind added since this build has none of them.
       if (response.data === undefined) {
         throw new UserError(
@@ -632,6 +674,10 @@ export const workflowSignalCommand = withRemoteOptions(
         },
         pending: (e) => {
           renderPendingSignalResult(cliCtx, e.data);
+        },
+        // This command builds its deps without startRun, so none arrives.
+        started: (e) => {
+          renderStartedSignalResult(cliCtx, e.data);
         },
         error: (e) => {
           throw signalUserError(e.error);

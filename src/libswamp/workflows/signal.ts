@@ -24,15 +24,33 @@ import type {
   WorkflowRepository,
   WorkflowRunRepository,
 } from "../../domain/workflows/repositories.ts";
-import type { Workflow } from "../../domain/workflows/workflow.ts";
+import type {
+  SignalTrigger,
+  Workflow,
+} from "../../domain/workflows/workflow.ts";
 import {
   IDEMPOTENCY_KEY_FORM,
   isIdempotencyKey,
   isWaitKey,
   receiptForCaller,
+  SIGNAL_ACCEPT_EARLY_MAX_SECONDS,
   type SignalChain,
   type SignalReceipt,
 } from "../../domain/workflows/signal_wait.ts";
+import {
+  claimSignalStart,
+  currentSignalStart,
+  endSignalStart,
+  findSignalStart,
+  sentBy,
+  type SignalStart,
+} from "../../domain/workflows/signal_start_claim.ts";
+import { signalTriggerInputs } from "../../domain/workflows/signal_trigger_inputs.ts";
+import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
+import {
+  type SignalRunStarter,
+  startHeldSignals,
+} from "./signal_trigger_start.ts";
 import {
   decideSignal,
   normalizeWaitId,
@@ -159,10 +177,26 @@ export interface WorkflowSignalPendingData {
   duplicate?: true;
 }
 
+/**
+ * a signal for a workflow's signal trigger key that found no run of its item
+ * to wake or hold for, and started one
+ */
+export interface WorkflowSignalStartedData {
+  started: true;
+  key: string;
+  scope?: string;
+  workflowId: string;
+  workflowName: string;
+  runId: string;
+  signal: PendingSignalReceipt;
+  duplicate?: true;
+}
+
 export type WorkflowSignalEvent =
   | { kind: "resolving" }
   | { kind: "completed"; data: WorkflowSignalData }
   | { kind: "pending"; data: WorkflowSignalPendingData }
+  | { kind: "started"; data: WorkflowSignalStartedData }
   | { kind: "error"; error: SwampError };
 
 /**
@@ -265,7 +299,8 @@ export type SignalRefusalKind =
   | "too_many_pending"
   | "closed"
   | "unreadable"
-  | "unsupported";
+  | "unsupported"
+  | "busy";
 
 const SIGNAL_REFUSAL_KINDS: ReadonlySet<string> = new Set<SignalRefusalKind>([
   "unknown",
@@ -279,6 +314,7 @@ const SIGNAL_REFUSAL_KINDS: ReadonlySet<string> = new Set<SignalRefusalKind>([
   "closed",
   "unreadable",
   "unsupported",
+  "busy",
 ]);
 
 export function signalRefusalKind(
@@ -310,6 +346,12 @@ export interface WorkflowSignalDeps {
    * waits` registers it. Defaults to true.
    */
   scanRunRecords?: boolean;
+  /**
+   * serve's alone: with it, a signal for a workflow's signal trigger key that
+   * finds no run of its item to wake or hold for starts one. Without it, as for
+   * the local command, such a signal is answered as any other key's
+   */
+  startRun?: SignalRunStarter;
 }
 
 export function createWorkflowSignalDeps(
@@ -995,21 +1037,23 @@ async function deliverByKey(
   deps: WorkflowSignalDeps,
   store: SignalWaitStore,
   input: KeyedSignalInput,
-): Promise<
-  | { error: SwampError }
-  | { data: WorkflowSignalData }
-  | { pending: WorkflowSignalPendingData }
-> {
+): Promise<KeyedAnswer> {
   // An unknown workflow and a key it does not declare are answered alike.
   const named = namedByKey(input);
   const typedId = `holding ${named}`;
   const workflow = await deps.findWorkflow(input.workflow);
   const declared = workflow && declaredWaitKeyStep(workflow, input.key);
-  if (!workflow || !declared) {
+  const trigger = deps.startRun !== undefined &&
+      workflow?.signalTrigger?.key === input.key
+    ? workflow.signalTrigger
+    : undefined;
+  if (!workflow || (!declared && !trigger)) {
     return { error: unknownWait(namedByKey({ ...input, scope: undefined })) };
   }
-  if ((declared.scope === undefined) !== (input.scope === undefined)) {
-    return { error: scopeMismatch(input, declared.scope) };
+  // validation keeps a step on the trigger key to the trigger's scope
+  const declaredScope = declared ? declared.scope : trigger?.scope;
+  if ((declaredScope === undefined) !== (input.scope === undefined)) {
+    return { error: scopeMismatch(input, declaredScope) };
   }
   const at = scopedWaitKey({
     workflowId: workflow.id,
@@ -1019,6 +1063,21 @@ async function deliverByKey(
   // A retry of a signal that was received is answered with that signal,
   // before the key's holder is asked: the key may be free again, or held by
   // the next run's wait, and neither is to take the signal a second time.
+  if (input.idempotencyKey !== undefined && trigger) {
+    const start = await findSignalStart(
+      store,
+      { workflowId: workflow.id, key: input.key, scope: input.scope },
+      sentBy({
+        idempotencyKey: input.idempotencyKey,
+        submittedBy: senderOf(input),
+      }),
+    );
+    if (start) {
+      return {
+        started: { ...startedAnswer(workflow, start), duplicate: true },
+      };
+    }
+  }
   if (input.idempotencyKey !== undefined) {
     const earlier = await findSignalByIdempotencyKey(
       store,
@@ -1054,6 +1113,9 @@ async function deliverByKey(
   // next one, only for a caller that can be told so
   const declaredEarly = declaredEarlyWait(workflow, input.key);
   const early = input.holdEarly === false ? undefined : declaredEarly;
+  if (holder.kind === "free" && trigger) {
+    return await deliverToTrigger(deps, store, input, workflow, trigger);
+  }
   if (holder.kind === "free" && early) {
     return await arriveEarly(deps, store, input, workflow, early);
   }
@@ -1091,9 +1153,226 @@ async function deliverByKey(
   // The holder was past its deadline, or was closed in between: no open wait
   // holds the key, so the signal is early for the next one, not late.
   const refusal = signalRefusalKind(outcome.error);
+  if (trigger && (refusal === "expired" || refusal === "closed")) {
+    return await deliverToTrigger(deps, store, input, workflow, trigger);
+  }
   return early && (refusal === "expired" || refusal === "closed")
     ? await arriveEarly(deps, store, input, workflow, early)
     : outcome;
+}
+
+type KeyedAnswer =
+  | { error: SwampError }
+  | { data: WorkflowSignalData }
+  | { pending: WorkflowSignalPendingData }
+  | { started: WorkflowSignalStartedData };
+
+function startedAnswer(
+  workflow: Workflow,
+  start: SignalStart,
+): WorkflowSignalStartedData {
+  return {
+    started: true,
+    key: start.key,
+    ...(start.scope !== undefined ? { scope: start.scope } : {}),
+    workflowId: workflow.id,
+    workflowName: workflow.name,
+    runId: start.runId,
+    signal: {
+      id: start.receiptId,
+      receivedAt: start.receivedAt,
+      submittedBy: start.submittedBy,
+      ...(start.idempotencyKey !== undefined
+        ? { idempotencyKey: start.idempotencyKey }
+        : {}),
+    },
+  };
+}
+
+/**
+ * a held signal is taken by the item's run at its next wait on the key, if a
+ * step waits on it at all; it is checked against that step's schema as an
+ * early signal is
+ */
+function triggerHoldWait(workflow: Workflow, key: string): DeclaredEarlyWait {
+  for (const job of workflow.jobs) {
+    for (const step of job.steps) {
+      const task = step.task?.data;
+      if (task?.type === "wait_for_signal" && task.key === key) {
+        return {
+          jobName: job.name,
+          stepName: step.name,
+          acceptEarly: SIGNAL_ACCEPT_EARLY_MAX_SECONDS,
+          schema: task.schema,
+        };
+      }
+    }
+  }
+  return {
+    jobName: "",
+    stepName: "",
+    acceptEarly: SIGNAL_ACCEPT_EARLY_MAX_SECONDS,
+    schema: { type: "object", additionalProperties: true },
+  };
+}
+
+/**
+ * no run of the item waits on the key: the signal is held for the item's run
+ * if one is in flight, or starts one. Its inputs are checked first, so a
+ * signal that could not start a run is neither held nor starts one
+ */
+async function deliverToTrigger(
+  deps: WorkflowSignalDeps,
+  store: SignalWaitStore,
+  input: KeyedSignalInput,
+  workflow: Workflow,
+  trigger: SignalTrigger,
+): Promise<KeyedAnswer> {
+  const named = namedByKey(input);
+  const startRun = deps.startRun!;
+  const item = {
+    workflowId: workflow.id,
+    key: input.key,
+    ...(input.scope !== undefined ? { scope: input.scope } : {}),
+  };
+  const payload = input.payload;
+  if (
+    typeof payload !== "object" || payload === null || Array.isArray(payload)
+  ) {
+    return {
+      error: refused(
+        "invalid_payload",
+        `Payload refused for ${named}: a signal's payload is an object. Nothing was stored and no run was started.`,
+        { errors: ["the payload is not an object"], early: true },
+      ),
+    };
+  }
+  const mapped = await signalTriggerInputs(
+    workflow,
+    {
+      key: trigger.key,
+      ...(input.scope !== undefined ? { scope: input.scope } : {}),
+      payload: payload as Record<string, unknown>,
+    },
+    new CelEvaluator(),
+  );
+  if (!mapped.valid) {
+    const errors = mapped.errors.map((error) =>
+      error.path ? `${error.path}: ${error.message}` : error.message
+    );
+    return {
+      error: refused(
+        "invalid_payload",
+        `Payload refused for ${named}; nothing was stored and no run was started:\n` +
+          errors.map((error) => `  - ${error}`).join("\n"),
+        { errors, early: true },
+      ),
+    };
+  }
+  const submittedBy = senderOf(input);
+  // twice: a claim lost to another signal's start holds the item for that run
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const current = await currentSignalStart(store, item);
+    if (current.kind === "unreadable") {
+      return { error: unreadableRecord(`holding ${named}`) };
+    }
+    if (current.kind === "held") {
+      if (input.holdEarly === false) {
+        return {
+          error: refused(
+            "no_open_wait",
+            `No open wait holds ${named}, and the run for it is busy, so the signal was not delivered and nothing was stored. The signal would be held for that run, but only for a client that can read that answer: upgrade swamp where the signal is sent.`,
+          ),
+        };
+      }
+      const runId = current.start.runId;
+      const held = await arriveEarly(
+        deps,
+        store,
+        input,
+        workflow,
+        triggerHoldWait(workflow, input.key),
+        runId,
+      );
+      if (!("pending" in held)) return held;
+      // The run may have ended between the read and the hold, after its end
+      // looked for signals held for it: start from this one now.
+      const again = await currentSignalStart(store, item);
+      if (
+        again.kind === "free" ||
+        (again.kind === "held" && again.start.runId !== runId)
+      ) {
+        await startHeldSignals(
+          {
+            store,
+            findWorkflowById: () => Promise.resolve(workflow),
+            startRun,
+            ...(deps.now ? { now: deps.now } : {}),
+          },
+          { ...current.start },
+        );
+      }
+      return held;
+    }
+    const now = deps.now?.() ?? new Date();
+    const claim = await claimSignalStart(store, {
+      ...item,
+      workflowName: workflow.name,
+      runId: crypto.randomUUID(),
+      receiptId: crypto.randomUUID(),
+      receivedAt: now.toISOString(),
+      submittedBy,
+      ...(input.idempotencyKey !== undefined
+        ? { idempotencyKey: input.idempotencyKey }
+        : {}),
+      ...(input.chain !== undefined ? { chain: input.chain } : {}),
+    }, now);
+    if (claim.kind === "held") {
+      // the same signal, sent twice at the same moment: one started the run
+      if (
+        input.idempotencyKey !== undefined &&
+        claim.start.idempotencyKey === input.idempotencyKey &&
+        claim.start.submittedBy === submittedBy
+      ) {
+        return {
+          started: { ...startedAnswer(workflow, claim.start), duplicate: true },
+        };
+      }
+      continue;
+    }
+    if (claim.kind === "unreadable") {
+      return { error: unreadableRecord(`holding ${named}`) };
+    }
+    if (claim.kind === "contended") break;
+    const result = await startRun({
+      workflow,
+      start: claim.start,
+      inputs: mapped.inputs,
+      ...(input.chain !== undefined ? { chain: input.chain } : {}),
+    });
+    if (result.kind === "refused") {
+      try {
+        await endSignalStart(store, claim.start, deps.now?.() ?? new Date(), {
+          notStarted: true,
+        });
+      } catch {
+        // Left for the sweep, which ends a start whose run never existed.
+      }
+      return {
+        error: refused(
+          "busy",
+          `The signal for ${named} did not start a run: ${result.message} Nothing was stored. Send it again later.`,
+        ),
+      };
+    }
+    return { started: startedAnswer(workflow, claim.start) };
+  }
+  return {
+    error: refused(
+      "busy",
+      `The signal for ${named} did not start a run: other signals for it were arriving at the same moment. Nothing was stored. Send it again.`,
+    ),
+  };
 }
 
 /**
@@ -1246,6 +1525,7 @@ async function arriveEarly(
   input: KeyedSignalInput,
   workflow: Workflow,
   early: DeclaredEarlyWait,
+  forRun?: string,
 ): Promise<
   | { error: SwampError }
   | { data: WorkflowSignalData }
@@ -1280,6 +1560,7 @@ async function arriveEarly(
     // Only a wait whose run recorded the name the caller was authorized
     // under takes the signal. The local command authorizes nobody.
     ...(input.authorize ? { authorizedFor: workflow.name } : {}),
+    ...(forRun !== undefined ? { forRun } : {}),
   }, now);
   // The signal it was stored over is read by nothing now. A failure here
   // leaves that record for the sweep; the signal itself is stored.
@@ -1484,6 +1765,10 @@ export async function* workflowSignal(
       }
       if ("pending" in outcome) {
         yield { kind: "pending", data: outcome.pending };
+        return;
+      }
+      if ("started" in outcome) {
+        yield { kind: "started", data: outcome.started };
         return;
       }
       yield { kind: "completed", data: outcome.data };

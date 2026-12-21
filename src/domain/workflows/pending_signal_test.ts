@@ -579,3 +579,26 @@ Deno.test("pending records: a stored chain out of these limits reads as none, so
     );
   }
 });
+
+Deno.test("isReceivedForWait: a signal held for a run is taken by that run's wait in its slot, whenever it was received", () => {
+  const forRun = "44444444-4444-4444-8444-444444444444";
+  const claim = { early: ref().early, deadline: DEADLINE, runId: forRun };
+  const long = "2025-01-01T00:00:00.000Z";
+  assertEquals(
+    isReceivedForWait(pending({ receivedAt: long, forRun }), claim),
+    true,
+  );
+  assertEquals(
+    isReceivedForWait(pending({ forRun }), { ...claim, runId: RUN_ID }),
+    false,
+  );
+  assertEquals(isReceivedForWait(pending({ slot: 2, forRun }), claim), false);
+});
+
+Deno.test("isPendingHeld: a signal held for a run stays held past its age limit", () => {
+  const record = pending({ forRun: "44444444-4444-4444-8444-444444444444" });
+  assertEquals(
+    isPendingHeld(record, new Date("2027-01-01T00:00:00.000Z")),
+    true,
+  );
+});

@@ -352,6 +352,7 @@ Deno.test("remoteSignalPayload: a scope is sent beside the key", () => {
       payload: 7,
       acceptsPending: true,
       acceptsReceipt: true,
+      acceptsStarted: true,
     },
   );
 });
@@ -416,6 +417,7 @@ Deno.test("remoteSignalPayload: a wait ID, a workflow and a key are sent as type
       payload: 7,
       acceptsPending: true,
       acceptsReceipt: true,
+      acceptsStarted: true,
     },
   );
 });
@@ -773,6 +775,7 @@ Deno.test("remoteSignalPayload: an idempotency key is sent with either address, 
       payload: {},
       acceptsPending: true,
       acceptsReceipt: true,
+      acceptsStarted: true,
       idempotencyKey: "order-1",
     },
   );

@@ -52,7 +52,7 @@ import {
   type StepResourceRef,
 } from "../../domain/workflows/step_output_resolver.ts";
 import type { WebhookPayload } from "../../domain/expressions/model_resolver.ts";
-import { containsExpression } from "../../domain/expressions/expression_parser.ts";
+import { checkRunInputs } from "../../domain/workflows/run_input_check.ts";
 import type {
   ApprovalView,
   StepArtifactsData,
@@ -72,7 +72,6 @@ import {
 import {
   coerceInputTypes,
   type InputValidationError,
-  InputValidationService,
 } from "../../domain/inputs/mod.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
@@ -1185,23 +1184,7 @@ export async function* workflowRun(
           }
 
           if (workflow.inputs && !input.lastEvaluated) {
-            const coercedInputs = coerceInputTypes(
-              input.inputs ?? {},
-              workflow.inputs,
-            );
-            const validationService = new InputValidationService();
-            const inputsWithDefaults = validationService.applyDefaults(
-              coercedInputs,
-              workflow.inputs,
-            );
-            const result = validationService.validate(
-              validationService.defaultsForCheck(
-                coercedInputs,
-                workflow.inputs,
-                containsExpression,
-              ),
-              workflow.inputs,
-            );
+            const result = checkRunInputs(input.inputs ?? {}, workflow.inputs);
             if (!result.valid) {
               yield {
                 kind: "error",
@@ -1209,7 +1192,7 @@ export async function* workflowRun(
               };
               return;
             }
-            resolvedInput = { ...input, inputs: inputsWithDefaults };
+            resolvedInput = { ...input, inputs: result.inputs };
           } else if (workflow.inputs) {
             resolvedInput = {
               ...input,

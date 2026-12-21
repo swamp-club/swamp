@@ -197,6 +197,7 @@ export interface ServeConfigFile {
   "min-workers"?: number;
   "max-concurrent-scheduled-runs"?: number;
   "max-concurrent-webhook-runs"?: number;
+  "max-concurrent-signal-runs"?: number;
   "max-runs-per-principal"?: number;
   "max-run-duration"?: string;
   "hydration-timeout"?: string;
@@ -336,6 +337,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "min-workers",
   "max-concurrent-scheduled-runs",
   "max-concurrent-webhook-runs",
+  "max-concurrent-signal-runs",
   "max-runs-per-principal",
   "max-run-duration",
   "hydration-timeout",
@@ -1622,6 +1624,7 @@ export interface MergedServeOptions {
   minWorkers?: number;
   maxConcurrentScheduledRuns?: number;
   maxConcurrentWebhookRuns?: number;
+  maxConcurrentSignalRuns?: number;
   maxRunsPerPrincipal?: number;
   maxRunDuration?: string;
   hydrationTimeout?: string;
@@ -2076,6 +2079,12 @@ export function mergeServeOptions(
     config?.["max-concurrent-webhook-runs"],
   );
 
+  const maxConcurrentSignalRuns = resolveOptionalNumber(
+    "max-concurrent-signal-runs",
+    cliOptions.maxConcurrentSignalRuns as number | undefined,
+    config?.["max-concurrent-signal-runs"],
+  );
+
   const maxRunsPerPrincipal = resolveOptionalNumber(
     "max-runs-per-principal",
     cliOptions.maxRunsPerPrincipal as number | undefined,
@@ -2295,6 +2304,7 @@ export function mergeServeOptions(
     minWorkers,
     maxConcurrentScheduledRuns,
     maxConcurrentWebhookRuns,
+    maxConcurrentSignalRuns,
     maxRunsPerPrincipal,
     maxRunDuration,
     hydrationTimeout,

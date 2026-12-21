@@ -470,6 +470,8 @@ export interface ConnectionContext {
   authConfig: ServeAuthConfig;
   cancelRegistry?: RunCancelRegistry;
   activeRunRegistry?: import("../active_run_registry.ts").ActiveRunRegistry;
+  /** runs signals may start at once; a default applies when unset */
+  maxConcurrentSignalRuns?: number;
   handover?: import("../serve_handover.ts").ServeHandover;
   /** scheduled runs serve continued, which hold off their workflows' fires */
   continuedScheduledRuns?: ContinuedScheduledRuns;

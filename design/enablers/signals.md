@@ -6,7 +6,7 @@ last-verified: 2026-12-17 @ 171998d6b
 
 # Signals
 
-Proposed. S1 and S3 have landed; S2 has not. This document is the companion to
+S1, S3 and S2 have landed. This document is the companion to
 [lifecycle rules and events](./lifecycle-rules-and-events.md), whose L4 slice
 builds on it.
 
@@ -300,9 +300,8 @@ A signal for a key the trigger doesn't declare is handled as today.
   `no_open_wait` (decision 5). Through serve, a person's signal can start a run
   (decision 3).
 - **Who started it.** The run is initiated by and audited as the signal's
-  sender. Its steps run under the workflow's own grant, as every run's do:
-  stored steps are not checked again against whoever started the run
-  (`src/serve/handlers/workflow_step_authorization.ts`).
+  sender. Its steps and vaults are decided for the `service:signal-trigger`
+  principal, as a webhook run's are for `service:webhook`, never for the sender.
 - **Permission.** Starting needs only the `signal` permission on the workflow,
   not `run` (decision 1). Declaring a signal trigger is the author's consent, as
   a webhook route is. A sender holding only `signal` can reach exactly what the
@@ -328,6 +327,39 @@ about line 270); serve's `startRun` where it builds its signal deps
 - The same idempotency key twice starts one run and answers `duplicate`.
 - A sender with `signal` but no `run` on the workflow starts a run.
 - A workflow with no signal trigger behaves exactly as today.
+
+**As built.**
+
+- **The item.** A scoped trigger's item is one scope value; an unscoped
+  trigger's item is the whole workflow. The claim is a generation record under
+  `signal-starts/` (`src/domain/workflows/signal_start_claim.ts`): a `start`
+  names the run, and an `end` releases it. Only runs a signal started hold an
+  item, so a run started by hand or a schedule never blocks one.
+- **Held for a run.** A signal for a busy item is a pending signal tagged with
+  the run it waits for (`forRun`). A step that waits on the trigger key claims
+  its key with `acceptEarly: 0` when it declares none, so its wait reads that
+  slot; a signal held for a run is taken by that run whenever it arrived.
+- **When the run ends.** The run repository's save hook releases the item when
+  the run reaches an ended status (`closeWaitsOfEndedRun`), and deleting runs or
+  the workflow releases or removes the records. A held signal the run never
+  took starts the item's next run, once: the start records which hold it came
+  from (`src/libswamp/workflows/signal_trigger_start.ts`). The continuation
+  sweep repeats both, in case a hook was missed (`src/serve/signal_start.ts`).
+- **Whose grants.** Serve decides the run, and its vault and step access, as
+  the service principal `service:signal-trigger`, the way a webhook run is
+  decided as `service:webhook`, and attributes the run to the sender. A service
+  may run a workflow unless a grant denies it, so an operator stops signals
+  starting a workflow with a deny on that principal. A refused run answers
+  `busy` and stores nothing.
+- **Bounded.** At most `--max-concurrent-signal-runs` (default 20) signal-started
+  runs execute at once on an instance; past it a signal is refused `busy`.
+- **Who is told.** A caller who may not read the workflow, or a WebSocket client
+  that does not send `acceptsStarted`, gets the receipt alone (`accepted`). The
+  HTTP action route sends no `acceptsStarted`, so released integration clients
+  keep reading `accepted`. The HTTP signal route answers `202` with
+  `status: started`. Serve advertises the `signal-start` capability.
+- **Known limit.** A crash between claiming the item and starting the run can
+  drop a signal released from a hold.
 - A local `swamp workflow signal` for a declared trigger key with no waiting run
   starts nothing, and answers as it does today.
 
@@ -465,7 +497,7 @@ S2, confirm decisions 1 to 5 below.
 
 ## Decisions
 
-These are recommendations. Confirm them before S2 starts.
+Confirmed before S2 started.
 
 | # | Question                                                       | Recommended                                                         | Alternative                          |
 | - | -------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------ |
@@ -484,7 +516,7 @@ These are settled by this document:
 | S1     | Who may set a chain on a run                     | Only delivery, through a field the request bodies don't have             |
 | S1     | What the sender reuses                           | The whole transport sequence: deliver, audit the response, continue, in one function the HTTP route and WebSocket also call |
 | S2     | Where the start lives                            | A `startRun` dependency of `workflowSignal`, supplied by serve           |
-| S2     | Under whose grant a started run's steps run      | The workflow's own, as for every run. The run is attributed to the sender |
+| S2     | Under whose grant a started run's steps run      | The `service:signal-trigger` principal's, as a webhook run's are `service:webhook`'s. The run is attributed to the sender |
 | S2, S3 | A workflow with no signal trigger and no `scope` | Unchanged                                                                |
 
 ## Not in scope

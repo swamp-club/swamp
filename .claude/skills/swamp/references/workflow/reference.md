@@ -1296,6 +1296,19 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   Upgrade every host, server and sender before adding `scope`: an older swamp
   ignores it and can signal another item's run. `--scope` with `--server`
   refuses an older server; a plain HTTP request cannot.
+- `trigger.signal` starts a run when a signal by key finds none to wake, in
+  `swamp serve` only (the local `workflow signal` never starts one):
+  `trigger: { signal: { key: change-approved, scope: change, inputs: { approvedBy: "${{ signal.payload.approvedBy }}" } } }`.
+  `scope` names a string input that the started run takes from the signal's
+  scope, so `inputs` must not map it; a step waiting on the key declares the
+  same scope. The `signal` namespace (`signal.key`, `signal.scope`,
+  `signal.payload`) exists only in `trigger.signal.inputs`. One run per item
+  (scope value, or the workflow when unscoped): a signal wakes its waiting run,
+  is held while it is busy, and otherwise starts one, answered `started` with
+  its `runId`; a payload whose mapped inputs fail is `invalid_payload` and no
+  run exists. The sender needs only `signal`; the run is attributed to them and
+  decided as `service:signal-trigger` (deny it to stop starts). A refused start,
+  or one past `--max-concurrent-signal-runs` (default 20), is `busy`.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is

@@ -32,6 +32,7 @@ export const SERVICE_PRINCIPAL_IDS = [
   "webhook",
   "lifecycle-timer",
   "lifecycle-trigger",
+  "signal-trigger",
 ] as const;
 
 export function isServicePrincipalId(id: string): boolean {

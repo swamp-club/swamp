@@ -230,6 +230,8 @@ export interface EarlySignal {
   idempotencyKey?: string;
   authorizedFor?: string;
   chain?: SignalChain;
+  /** held for this run until it ends rather than for acceptEarly seconds */
+  forRun?: string;
 }
 
 export type EarlyArrival =
@@ -282,7 +284,7 @@ async function unclaimedPendingScopes(
  * record, since the key may have been claimed again; at most two records, so
  * other workflows' key records are never listed
  */
-async function findTakerOf(
+export async function findTakerOf(
   store: Pick<WaitKeyRecords, "findKeyRecord" | "findOutcome">,
   stored: PendingSignal,
 ): Promise<{ claim: WaitKeyClaim; outcome: AcceptedWaitOutcome } | undefined> {
@@ -406,6 +408,7 @@ export async function holdEarlySignal(
         ? { authorizedFor: signal.authorizedFor }
         : {}),
       ...(signal.chain !== undefined ? { chain: { ...signal.chain } } : {}),
+      ...(signal.forRun !== undefined ? { forRun: signal.forRun } : {}),
     };
     const created = await store.createPendingRecord(record);
     if (created.kind !== "found") return { kind: "unreadable" };

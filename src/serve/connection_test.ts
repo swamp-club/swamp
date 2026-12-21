@@ -5766,6 +5766,7 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
     "data-arguments",
     "run-gc-workflow",
     "signal-scope",
+    "signal-start",
     "data-model-type",
   ]);
 });

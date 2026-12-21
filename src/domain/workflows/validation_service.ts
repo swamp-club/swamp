@@ -63,6 +63,7 @@ import {
   containsExpression,
   extractExpressions,
   isAssertExprPath,
+  isSignalTriggerInputsPath,
   replaceExpressionsTracked,
   type SpliceOrigin,
 } from "../expressions/expression_parser.ts";
@@ -73,12 +74,17 @@ import { spliceOrigin } from "../expressions/splice_origin.ts";
 import type { SecretMisuseFinding } from "../models/validation_service.ts";
 import { freeRoots, literalCallTexts } from "../expressions/cel_grammar.ts";
 import {
+  expressionRoots,
   isForeignExpression,
   refusedOccurrenceLine,
   storedTextRefusal,
 } from "../expressions/swamp_namespaces.ts";
 
 const STORED_DATA_ROOTS = ["data", "model", "file"];
+
+function describeScope(scope: string | undefined): string {
+  return scope === undefined ? "none" : `'${scope}'`;
+}
 
 /** splices as a run does; data-range text is saved only as foreign text */
 function constantSpliceOccurrences(
@@ -396,6 +402,7 @@ export class DefaultWorkflowValidationService
     for (const result of this.validateWaitKeys(workflow)) {
       results.push(result);
     }
+    results.push(...this.validateSignalTrigger(workflow));
 
     results.push(...this.validateAffinityPlacement(workflow));
 
@@ -1164,12 +1171,82 @@ export class DefaultWorkflowValidationService
     return results;
   }
 
+  /**
+   * one delivery decides one item, so a step waiting on the trigger key shares
+   * its scope; the signal's own scope value fills the scope input, so the
+   * mapping may not set it as well
+   */
+  private validateSignalTrigger(
+    workflow: Workflow,
+  ): WorkflowValidationResult[] {
+    const results: WorkflowValidationResult[] = [];
+    const trigger = workflow.signalTrigger;
+    if (trigger?.scope !== undefined) {
+      const refusal = this.waitScopeIssue(
+        workflow,
+        trigger.scope,
+        "trigger.signal",
+        { name: "Signal trigger scope", warnUnset: false },
+      );
+      if (refusal) results.push(refusal);
+      if (trigger.inputs && Object.hasOwn(trigger.inputs, trigger.scope)) {
+        results.push(
+          WorkflowValidationResult.fail(
+            "Signal trigger inputs",
+            `trigger.signal.inputs maps '${trigger.scope}', the scope input. ` +
+              `A started run takes it from the signal's scope; remove it ` +
+              `from inputs`,
+          ),
+        );
+      }
+    }
+    if (trigger) {
+      for (const job of workflow.jobs) {
+        for (const step of job.steps) {
+          const taskData = step.task?.data;
+          if (taskData?.type !== "wait_for_signal") continue;
+          if (taskData.key !== trigger.key) continue;
+          if (taskData.scope === trigger.scope) continue;
+          results.push(
+            WorkflowValidationResult.fail(
+              `Signal trigger key '${trigger.key}'`,
+              `job '${job.name}' step '${step.name}' waits on the trigger ` +
+                `key with scope ${describeScope(taskData.scope)}, and the ` +
+                `trigger declares ${describeScope(trigger.scope)}. A signal ` +
+                `wakes or starts the run for one item, so both name the same ` +
+                `scope`,
+            ),
+          );
+        }
+      }
+    }
+    const data = workflow.toData() as Record<string, unknown>;
+    for (
+      const expr of extractExpressions(
+        data,
+        "",
+        (path) => isSignalTriggerInputsPath(path),
+      )
+    ) {
+      if (!expressionRoots(expr.celExpression)?.has("signal")) continue;
+      results.push(
+        WorkflowValidationResult.fail(
+          `Signal expression at ${expr.path}`,
+          `the signal namespace exists only inside trigger.signal.inputs, ` +
+            `where a signal that starts a run is mapped onto its inputs`,
+        ),
+      );
+    }
+    return results;
+  }
+
   private waitScopeIssue(
     workflow: Workflow,
     scope: string,
     place: string,
+    options: { name?: string; warnUnset?: boolean } = {},
   ): WorkflowValidationResult | undefined {
-    const name = `Wait scope in ${place}`;
+    const name = options.name ?? `Wait scope in ${place}`;
     const properties = workflow.inputs?.properties ?? {};
     const input = Object.hasOwn(properties, scope)
       ? properties[scope]
@@ -1188,6 +1265,7 @@ export class DefaultWorkflowValidationService
       );
     }
     if (
+      options.warnUnset !== false &&
       input.default === undefined &&
       !workflow.inputs?.required?.includes(scope)
     ) {

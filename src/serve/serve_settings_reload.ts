@@ -220,6 +220,10 @@ export const SETTING_CATALOGUE = {
     "max-concurrent-webhook-runs",
     "max-concurrent-webhook-runs",
   ),
+  maxConcurrentSignalRuns: applied(
+    "max-concurrent-signal-runs",
+    "max-concurrent-signal-runs",
+  ),
   remoteOnly: restart(
     "remote-only",
     "remote-only",

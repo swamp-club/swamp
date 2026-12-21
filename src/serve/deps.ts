@@ -708,6 +708,11 @@ export async function executeWorkflowWithLocks(
     runWriteFence?: RunWriteFence;
     /** handed the live run before its completed event reaches onEvent */
     onCompletedRun?: (run: WorkflowRun) => void;
+    /**
+     * a signal run's inputs, mapped from the signal's payload and checked
+     * before its item was claimed; never resolved again here
+     */
+    signalInputs?: Record<string, unknown>;
   },
 ): Promise<void> {
   // Pre-lookup workflow for trigger.inputs resolution — by the same rule the
@@ -762,11 +767,16 @@ export async function executeWorkflowWithLocks(
 
   // an api run or one with no source is manual and gets no trigger.inputs
   const triggerFired = options.triggerSource === "schedule" ||
-    options.triggerSource === "webhook";
+    options.triggerSource === "webhook" || options.triggerSource === "signal";
   // webhook trigger.inputs resolve before coercion and validation, so a
   // required input mapped from the payload satisfies the schema
   let resolvedTriggerInputs: Record<string, unknown> | undefined;
-  if (triggerFired && workflow && input.webhook && workflow.triggerInputs) {
+  if (options.triggerSource === "signal") {
+    // a signal run never layers trigger.inputs under its own
+    resolvedTriggerInputs = options.signalInputs ?? {};
+  } else if (
+    triggerFired && workflow && input.webhook && workflow.triggerInputs
+  ) {
     const resolver = new TriggerInputResolver(new CelEvaluator());
     resolvedTriggerInputs = await resolver.resolve(workflow.triggerInputs, {
       model: {},

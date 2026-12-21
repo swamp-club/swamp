@@ -59,7 +59,11 @@ export interface WorkflowGetData {
   guidance?: WorkflowGuidance;
   version: number;
   inputs?: InputsSchema;
-  trigger?: { schedule?: string; inputs?: Record<string, unknown> };
+  trigger?: {
+    schedule?: string;
+    inputs?: Record<string, unknown>;
+    signal?: { key: string; scope?: string; inputs?: Record<string, unknown> };
+  };
   tags: Record<string, string>;
   reports?: ReportSelection;
   jobs: {
