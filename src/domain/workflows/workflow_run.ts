@@ -948,6 +948,9 @@ export class StepRun {
 
 export class JobRun implements TriggerEvaluationContext {
   private _forEachMappings = new Map<string, readonly string[]>();
+  // only JobRun reshapes _steps, and each reshape drops or extends this index;
+  // the first record of a name wins, matching steps.find
+  private _stepIndex: Map<string, StepRun> | undefined;
 
   constructor(
     readonly jobName: string,
@@ -1131,6 +1134,7 @@ export class JobRun implements TriggerEvaluationContext {
       );
     }
     this._steps.splice(0, this._steps.length);
+    this._stepIndex = undefined;
     for (const name of gateStepNames) this._steps.push(StepRun.pending(name));
     for (const name of laneStepNames) this._steps.push(StepRun.pending(name));
   }
@@ -1247,7 +1251,7 @@ export class JobRun implements TriggerEvaluationContext {
    * in progress
    */
   getStatus(ref: string): RunStatus | undefined {
-    const direct = this._steps.find((s) => s.stepName === ref)?.status;
+    const direct = this.getStep(ref)?.status;
     if (direct !== undefined) return direct;
 
     const expandedNames = this._forEachMappings.get(ref);
@@ -1255,7 +1259,7 @@ export class JobRun implements TriggerEvaluationContext {
 
     const statuses: RunStatus[] = [];
     for (const name of expandedNames) {
-      const status = this._steps.find((s) => s.stepName === name)?.status;
+      const status = this.getStep(name)?.status;
       if (status === undefined) return undefined;
       statuses.push(status);
     }
@@ -1272,13 +1276,31 @@ export class JobRun implements TriggerEvaluationContext {
   }
 
   getStep(name: string): StepRun | undefined {
-    return this._steps.find((s) => s.stepName === name);
+    return this.stepIndex().get(name);
   }
 
   addExpandedStep(stepName: string): void {
-    if (!this._steps.find((s) => s.stepName === stepName)) {
-      this._steps.push(StepRun.pending(stepName));
+    if (!this.getStep(stepName)) {
+      this.appendStep(StepRun.pending(stepName));
     }
+  }
+
+  private stepIndex(): Map<string, StepRun> {
+    if (this._stepIndex === undefined) {
+      this._stepIndex = new Map();
+      for (const step of this._steps) {
+        if (!this._stepIndex.has(step.stepName)) {
+          this._stepIndex.set(step.stepName, step);
+        }
+      }
+    }
+    return this._stepIndex;
+  }
+
+  /** callers append only a name getStep missed, so it never displaces one */
+  private appendStep(step: StepRun): void {
+    this._steps.push(step);
+    this._stepIndex?.set(step.stepName, step);
   }
 
   /**
@@ -1307,6 +1329,7 @@ export class JobRun implements TriggerEvaluationContext {
     // insertions into splice: a forEach can expand to more steps than fit in a
     // spread call
     const after = this._steps.splice(templateIndex);
+    this._stepIndex = undefined;
     after.shift();
     for (const step of insertions) this._steps.push(step);
     for (const step of after) this._steps.push(step);
@@ -1325,7 +1348,7 @@ export class JobRun implements TriggerEvaluationContext {
         return false;
       }
       template = StepRun.pending(templateName);
-      this._steps.push(template);
+      this.appendStep(template);
     }
     if (template.status !== "pending") return false;
     template.skip();

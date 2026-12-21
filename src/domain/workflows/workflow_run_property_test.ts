@@ -904,3 +904,108 @@ Deno.test("WorkflowRun.park: a park leaves nothing unknown and keeps every outco
     }),
   );
 });
+
+Deno.test("JobRun: step lookups agree with the step list and with a freshly loaded copy after every reshape", () => {
+  const TEMPLATES = ["t", "u"];
+  const ITERATIONS = ["t-0", "t-1", "t-2", "u-0", "u-1", "u-2"];
+  const LANES = ["t[host-a]", "u[host-a]"];
+  const NAMES = [...TEMPLATES, "v", ...ITERATIONS, ...LANES, "absent"];
+  const arbName = fc.constantFrom(...NAMES);
+  const arbOp = fc.oneof(
+    fc.record({ kind: fc.constant("lookup" as const), name: arbName }),
+    fc.record({ kind: fc.constant("add" as const), name: arbName }),
+    fc.record({
+      kind: fc.constant("expand" as const),
+      template: fc.constantFrom(...TEMPLATES),
+      count: fc.nat({ max: 3 }),
+    }),
+    fc.record({
+      kind: fc.constant("transition" as const),
+      name: arbName,
+      transition: fc.nat({ max: TRANSITIONS.length - 1 }),
+    }),
+  );
+
+  const start = (kind: "pending" | "duplicates" | "lanes"): JobRun => {
+    if (kind === "pending") return JobRun.pending("j", ["t", "u", "v"]);
+    if (kind === "lanes") {
+      const job = JobRun.pending("j", ["t", "u"]);
+      job.recordFanOutPlan({
+        kind: "planned",
+        members: [{
+          worker: "host-a",
+          instanceUuid: "uuid-a",
+          disposition: "dispatch",
+        }],
+        plannedLanes: 1,
+        maxFailures: 0,
+      }, [["host-a"]]);
+      job.expandLanes(LANES);
+      return job;
+    }
+    const second = StepRun.pending("t");
+    second.skip({ kind: "dependency" });
+    return JobRun.fromData(
+      new JobRun("j", "pending", undefined, undefined, [
+        StepRun.pending("t"),
+        StepRun.pending("v"),
+        second,
+      ]).toData(),
+    );
+  };
+
+  fc.assert(
+    fc.property(
+      fc.constantFrom(
+        "pending" as const,
+        "duplicates" as const,
+        "lanes" as const,
+      ),
+      fc.array(arbOp, { maxLength: 25 }),
+      (startKind, ops) => {
+        const job = start(startKind);
+        const expansions = new Map<string, readonly string[]>();
+        for (const op of ops) {
+          if (op.kind === "lookup") {
+            job.getStep(op.name);
+          } else if (op.kind === "add") {
+            job.addExpandedStep(op.name);
+          } else if (op.kind === "expand") {
+            const names = ITERATIONS.filter((name) =>
+              name.startsWith(`${op.template}-`)
+            ).slice(0, op.count);
+            if (names.length === 0) {
+              job.skipEmptyExpansion(op.template);
+            } else {
+              job.replaceExpandedSteps(op.template, names);
+              job.registerForEachExpansion(op.template, names);
+              expansions.set(op.template, names);
+            }
+          } else {
+            const step = job.getStep(op.name);
+            if (step !== undefined) {
+              try {
+                TRANSITIONS[op.transition](step);
+              } catch (error) {
+                assert(error instanceof Error);
+              }
+            }
+          }
+
+          const cold = JobRun.fromData(job.toData());
+          for (const [template, names] of expansions) {
+            cold.registerForEachExpansion(template, names);
+          }
+          for (const name of NAMES) {
+            assert(
+              job.getStep(name) ===
+                job.steps.find((step) => step.stepName === name),
+              `getStep(${name}) disagrees with the step list`,
+            );
+            assertEquals(job.getStatus(name), cold.getStatus(name));
+          }
+        }
+      },
+    ),
+  );
+});

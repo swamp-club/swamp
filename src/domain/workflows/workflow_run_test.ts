@@ -313,6 +313,64 @@ Deno.test("JobRun.getStep finds step by name", () => {
   assertEquals(jobRun.getStep("nonexistent"), undefined);
 });
 
+Deno.test("JobRun.getStep: a record holding a name twice finds the first, and addExpandedStep adds no third", () => {
+  const second = StepRun.pending("deploy");
+  second.skip({ kind: "dependency" });
+  const data = new JobRun("main", "pending", undefined, undefined, [
+    StepRun.pending("deploy"),
+    StepRun.pending("verify"),
+    second,
+  ]).toData();
+  const jobRun = JobRun.fromData(data);
+
+  assertEquals(jobRun.getStep("deploy")!.status, "pending");
+  assert(jobRun.getStep("deploy") === jobRun.steps[0]);
+  assertEquals(jobRun.getStatus("deploy"), "pending");
+
+  jobRun.addExpandedStep("deploy");
+
+  assertEquals(jobRun.steps.map((s) => s.stepName), [
+    "deploy",
+    "verify",
+    "deploy",
+  ]);
+});
+
+Deno.test("JobRun.getStep: finds iterations and not the template once replaceExpandedSteps runs after a lookup", () => {
+  const jobRun = JobRun.pending("main", ["before", "deploy", "after"]);
+  assert(jobRun.getStep("deploy") !== undefined);
+
+  jobRun.replaceExpandedSteps("deploy", ["deploy-a", "deploy-b"]);
+
+  assertEquals(jobRun.getStep("deploy"), undefined);
+  assert(jobRun.getStep("deploy-a") === jobRun.steps[1]);
+  assert(jobRun.getStep("deploy-b") === jobRun.steps[2]);
+  assert(jobRun.getStep("after") === jobRun.steps[3]);
+});
+
+Deno.test("JobRun.getStep: finds lane records and not authored records once expandLanes runs after a lookup", () => {
+  const jobRun = JobRun.pending("patch", ["apply", "verify"]);
+  jobRun.recordFanOutPlan(plannedFanOut(), [["host-a"], ["host-b"]]);
+  assert(jobRun.getStep("apply") !== undefined);
+
+  jobRun.expandLanes(["apply[host-a]", "apply[host-b]"]);
+
+  assertEquals(jobRun.getStep("apply"), undefined);
+  assertEquals(jobRun.getStep("verify"), undefined);
+  assert(jobRun.getStep("apply[host-a]") === jobRun.steps[0]);
+  assert(jobRun.getStep("apply[host-b]") === jobRun.steps[1]);
+});
+
+Deno.test("JobRun.getStep: finds the template skipEmptyExpansion inserts after a lookup", () => {
+  const jobRun = JobRun.pending("main", ["fetch"]);
+  assertEquals(jobRun.getStep("fan"), undefined);
+
+  assertEquals(jobRun.skipEmptyExpansion("fan"), true);
+
+  assert(jobRun.getStep("fan") === jobRun.steps[1]);
+  assertEquals(jobRun.getStatus("fan"), "skipped");
+});
+
 Deno.test("JobRun.start marks job as running", () => {
   const jobRun = JobRun.pending("job1", ["step1"]);
   jobRun.start();
