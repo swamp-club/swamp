@@ -134,23 +134,83 @@ function normalizedType(type: string): string {
   }
 }
 
-// a node is a type and a state; an edge is a trigger that moves its targets
-// somewhere it can fire from again, since only such a chain never stops
-function triggerCycles(lifecycles: readonly LifecycleOfType[]): string[][] {
-  const node = (type: string, state: string) => `${type}\u0000${state}`;
-  const edges = new Map<string, Set<string>>();
+/** a trigger firing on the node `on` and moving a behavior of `type` to `to` */
+interface TriggerMove {
+  type: string;
+  on: string;
+  /** the states the trigger fires from */
+  fires: readonly string[];
+  to: string;
+  /** for a move a limit ends: the states that start its count again */
+  resetOn?: readonly string[];
+}
+
+function node(type: string, state: string): string {
+  return `${type}\u0000${state}`;
+}
+
+function triggerMoves(lifecycles: readonly LifecycleOfType[]): TriggerMove[] {
+  const moves: TriggerMove[] = [];
   for (const { type, lifecycle } of lifecycles) {
     for (const trigger of lifecycle.triggers ?? []) {
       if (!("transition" in trigger.on) || trigger.run === undefined) continue;
       const to = transitionTo(lifecycle, trigger.run);
       if (to === undefined) continue;
-      if (!triggerStates(lifecycle, trigger).includes(to)) continue;
+      const { limit } = lifecycle.transitions[trigger.run];
       const watched = normalizedType(trigger.on.transition.type ?? type);
-      const from = node(watched, trigger.on.transition.to);
-      const set = edges.get(from) ?? new Set();
-      set.add(node(type, to));
-      edges.set(from, set);
+      const move = {
+        type,
+        on: node(watched, trigger.on.transition.to),
+        fires: triggerStates(lifecycle, trigger),
+      };
+      if (limit === undefined) {
+        moves.push({ ...move, to });
+      } else {
+        moves.push({ ...move, to, resetOn: limit.resetOn ?? [] });
+        moves.push({ ...move, to: limit.then });
+      }
     }
+  }
+  return moves;
+}
+
+function canFireAgain(
+  move: TriggerMove,
+  moves: readonly TriggerMove[],
+): boolean {
+  const reached = new Set([move.to]);
+  // a Set visits what is added while it is walked
+  for (const state of reached) {
+    for (const other of moves) {
+      if (other.type === move.type && other.fires.includes(state)) {
+        reached.add(other.to);
+      }
+    }
+  }
+  return move.fires.some((state) => reached.has(state));
+}
+
+// drops moves the others cannot repeat until none drops; every endless loop is in the rest
+function endlessMoves(lifecycles: readonly LifecycleOfType[]): TriggerMove[] {
+  let moves = triggerMoves(lifecycles);
+  while (true) {
+    const kept = moves.filter((move) =>
+      moves.some((m) => node(m.type, m.to) === move.on) &&
+      canFireAgain(move, moves) &&
+      (move.resetOn === undefined ||
+        moves.some((m) => m.type === move.type && move.resetOn!.includes(m.to)))
+    );
+    if (kept.length === moves.length) return kept;
+    moves = kept;
+  }
+}
+
+function triggerCycles(lifecycles: readonly LifecycleOfType[]): string[][] {
+  const edges = new Map<string, Set<string>>();
+  for (const { type, on, to } of endlessMoves(lifecycles)) {
+    const set = edges.get(on) ?? new Set();
+    set.add(node(type, to));
+    edges.set(on, set);
   }
   const found = new Map<string, string[]>();
   const walk = (start: string, at: string, path: string[]): void => {

@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, serve]
-last-verified: 2026-12-21 @ 062da7302
+last-verified: 2026-12-21 @ cc46b0000
 ---
 
 # Lifecycle timers and triggers
@@ -371,10 +371,21 @@ that arrives meanwhile waits for the whole chain, which can be 100 methods deep,
 and of the slots one schedule passes meanwhile only the first fires. Keep the
 methods of a long chain short.
 
-`doctor extensions` also reports trigger cycles it can see among loaded types.
-It follows a trigger only when its method can run again from the state it moves
-to, so it misses a loop in which another method moves the behavior back first.
-A clean report does not mean there is no loop.
+`doctor extensions` also reports trigger cycles across the types it has loaded
+(`triggerCycles`, `src/domain/models/lifecycle_doctor.ts`). It starts from every
+move a trigger can make, and drops, until none is left to drop, each move the
+others cannot make happen again: nothing reaches the state that fires it,
+nothing brings the behavior back to a state it fires from, or its transition's
+`limit` is used up and nothing enters a `resetOn` state. A cycle among the moves
+left is reported; a chain that moves each behavior once and stops is not.
+
+It judges types, not behaviors. It ignores `requires` conditions and the order
+triggers fire in, so it can report a loop that stops. It follows only `run`
+triggers on a transition, so it misses a loop that needs a timer, a schedule, a
+signal or a person. The chain limits do not stop a loop through a timer either,
+because a timer's run starts a new chain; the one-minute minimum `after` only
+slows it. Loops within one type are left to load, which does not yet refuse one
+through a limit's `then`.
 
 ## Triggers
 
