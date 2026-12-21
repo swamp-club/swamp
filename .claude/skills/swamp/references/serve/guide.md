@@ -281,6 +281,33 @@ webhooks:
 - `--webhook` flags and route files have no `optional`; route files are already
   refused one file at a time.
 
+## Refusing Repeated Webhook Deliveries
+
+A signed GitHub, Jira, Linear or generic delivery carries no timestamp, so
+anyone who captures one can send it again and start the workflow again. Set
+`reject-repeats: true` on a route, in `serve.yaml` or a route file, to refuse a
+delivery whose signed body the route already accepted in the last 24 hours:
+
+```yaml
+webhooks:
+  - route: /hooks/deploy
+    workflow: deploy-prod
+    secret: "@vault=webhooks:deploy"
+    reject-repeats: true
+```
+
+- A repeat gets 200 with `status: "duplicate"` and the first run's
+  `X-Swamp-Run-Id`, and starts no run.
+- A delivery serve refused (401, 413, 503) is not remembered, so the sender's
+  retry runs.
+- Leave it off for a sender that posts the same body for different events, and
+  expect GitHub's Redeliver of an accepted delivery to be refused.
+- `--webhook` flags cannot set it.
+- A delivery that arrives while a team's leader hands over is not protected
+  against a later replay.
+- In a team, upgrade every node before adding the key: an older node refuses it
+  in a version 2 `serve.yaml`.
+
 ## Webhook Route Files
 
 A webhook route can come from a reviewed repo change instead of host config: one

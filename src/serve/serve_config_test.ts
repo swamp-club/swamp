@@ -4123,3 +4123,36 @@ for (
     });
   });
 }
+
+Deno.test("validateWebhookEntries: reject-repeats must be true or false", () => {
+  for (const value of ["yes", 1, null]) {
+    assertThrows(
+      () =>
+        validateWebhookEntries([
+          {
+            route: "/hooks/a",
+            workflow: "deploy",
+            secret: "s",
+            "reject-repeats": value,
+          },
+        ], "/repo/serve.yaml"),
+      Error,
+      "Invalid webhook at index 0 in /repo/serve.yaml: reject-repeats must be true or false",
+    );
+  }
+});
+
+Deno.test("parseWebhookConfig: reject-repeats true marks the endpoint, and false or absent leaves it unmarked", async () => {
+  const base = { route: "/hooks/ci", workflow: "deploy", secret: "s" };
+  assertEquals(
+    (await parseWebhookConfig({ ...base, "reject-repeats": true }))
+      .rejectRepeats,
+    true,
+  );
+  assertEquals(
+    "rejectRepeats" in
+      await parseWebhookConfig({ ...base, "reject-repeats": false }),
+    false,
+  );
+  assertEquals("rejectRepeats" in await parseWebhookConfig(base), false);
+});

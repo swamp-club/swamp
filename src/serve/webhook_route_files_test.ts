@@ -776,3 +776,22 @@ Deno.test("snapshotWebhookRoutesDir: a symlink leaving the directory counts by i
     assertStringIncludes(before, "a.yaml:outside:");
   });
 });
+
+Deno.test("loadWebhookRouteFiles: a route file can set reject-repeats", async () => {
+  await withTempDir(async (dir) => {
+    await Deno.writeTextFile(
+      join(dir, "push.yaml"),
+      VALID + "reject-repeats: true\n",
+    );
+    await Deno.writeTextFile(
+      join(dir, "bad.yaml"),
+      VALID.replace("/hooks/push", "/hooks/bad") + "reject-repeats: yes\n",
+    );
+    const load = await loadWebhookRouteFiles(dir);
+    assertEquals(load.files.map((f) => f.entry["reject-repeats"]), [true]);
+    assertStringIncludes(
+      load.refused[0].message,
+      "reject-repeats must be true or false",
+    );
+  });
+});

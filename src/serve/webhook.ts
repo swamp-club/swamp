@@ -263,6 +263,8 @@ export interface WebhookEndpoint {
   readonly routeFileEntry?: WebhookConfigEntry;
   /** the optional serve.yaml entry this endpoint came from; never output */
   readonly optionalEntry?: WebhookConfigEntry;
+  /** a delivery whose signed body this route already accepted is refused */
+  readonly rejectRepeats?: boolean;
 }
 
 /** never holds a secret, so it can be logged and audited */
@@ -309,7 +311,8 @@ export function diffWebhookEndpoints(
       old.secret !== ep.secret ||
       JSON.stringify(old.verifier) !== JSON.stringify(ep.verifier) ||
       (old.source ?? "config") !== (ep.source ?? "config") ||
-      old.file !== ep.file
+      old.file !== ep.file ||
+      (old.rejectRepeats === true) !== (ep.rejectRepeats === true)
     ) {
       changed.push(routeChange(ep));
     }
@@ -656,6 +659,11 @@ import { TEAM_PEER_HEADER } from "./peer_auth.ts";
 import { withDeadline } from "../infrastructure/persistence/datastore_format_marker_reader.ts";
 import { NOT_READY_RETRY_AFTER_SECONDS } from "./serve_admission.ts";
 import type { PendingRunOwner } from "../infrastructure/persistence/run_tracker_store.ts";
+import {
+  claimWebhookDelivery,
+  findWebhookDelivery,
+  releaseWebhookDelivery,
+} from "./webhook_delivery_claims.ts";
 
 interface QueuedWebhookRun {
   lastProgressAt: string;
@@ -784,6 +792,7 @@ export class WebhookService {
   private stopped = false;
   // never decremented on success: it bounds what one exiting process queues
   private queuedForNextLeader = 0;
+  private warnedNoClaimStore = false;
   private heldForLeader = 0;
   private heldBytesForLeader = 0;
   private endpoints: WebhookEndpoint[];
@@ -1085,6 +1094,7 @@ export class WebhookService {
         endpoint,
         receiptId,
         receipt,
+        body,
         payload: serializedPayload,
         traceparent,
         tracestate,
@@ -1146,6 +1156,192 @@ export class WebhookService {
       );
     }
 
+    // no await without reject-repeats: nothing can change between the checks above and the enqueue
+    const claim = endpoint.rejectRepeats === true
+      ? await this.claimDelivery(endpoint, body, receiptId, sourceIp)
+      : {};
+    if (claim instanceof Response) return claim;
+    // a drain, lost lead or full queue can arise while the claim is awaited, and
+    // a run queued then would be acknowledged and never run, or overfill the queue
+    if (claim.key !== undefined) {
+      const reason = this.shuttingDown() || this.deps.acceptsRuns?.() === false
+        ? "Server not taking runs"
+        : this.runQueue.length >= MAX_QUEUE_DEPTH
+        ? "Queue full"
+        : undefined;
+      if (reason !== undefined) {
+        await this.releaseClaim(endpoint, claim.key);
+        this.emit({
+          kind: "webhook_rejected",
+          route: endpoint.route,
+          workflowName: endpoint.workflowIdOrName,
+          reason,
+          sourceIp,
+        });
+        return Response.json(
+          { error: "Server is not taking runs now, try again shortly" },
+          {
+            status: 503,
+            headers: { "retry-after": String(NOT_READY_RETRY_AFTER_SECONDS) },
+          },
+        );
+      }
+    }
+    try {
+      this.enqueueRun(
+        endpoint,
+        receiptId,
+        receipt,
+        serializedPayload,
+        webhookPayload,
+        traceparent,
+        tracestate,
+        sourceIp,
+      );
+    } catch (error) {
+      if (claim.key !== undefined) await this.releaseClaim(endpoint, claim.key);
+      throw error;
+    }
+
+    this.emit({
+      kind: "webhook_queued",
+      route: endpoint.route,
+      workflowName: endpoint.workflowIdOrName,
+      runId: receiptId,
+    });
+
+    this.processQueue();
+
+    const response = httpResponse ?? Response.json({
+      status: "queued",
+      workflow: endpoint.workflowIdOrName,
+    });
+    response.headers.set(RUN_ID_HEADER, receiptId);
+    return response;
+  }
+
+  // a duplicate gets 200 so the sender stops; a failing store gets 503 so it retries
+  private async claimDelivery(
+    endpoint: WebhookEndpoint,
+    body: Uint8Array,
+    receiptId: string,
+    sourceIp: string | undefined,
+  ): Promise<{ key?: string } | Response> {
+    if (endpoint.rejectRepeats !== true) return {};
+    const store = this.deps.controlPlaneStore;
+    if (store === undefined) {
+      if (!this.warnedNoClaimStore) {
+        this.warnedNoClaimStore = true;
+        logger
+          .warn`Webhook route ${endpoint.route} sets reject-repeats, but this serve has no control-plane store to record deliveries in, so repeats are accepted`;
+      }
+      return {};
+    }
+    let result;
+    try {
+      result = await claimWebhookDelivery(
+        store,
+        endpoint.route,
+        body,
+        receiptId,
+        new Date(this.now()),
+      );
+    } catch (error) {
+      logger
+        .warn`Could not record a delivery on ${endpoint.route}, so it was refused for a retry: ${error}`;
+      this.emit({
+        kind: "webhook_rejected",
+        route: endpoint.route,
+        workflowName: endpoint.workflowIdOrName,
+        reason: "Delivery record unavailable",
+        sourceIp,
+      });
+      return Response.json(
+        { error: "Could not record the delivery, try again shortly" },
+        {
+          status: 503,
+          headers: { "retry-after": String(NOT_READY_RETRY_AFTER_SECONDS) },
+        },
+      );
+    }
+    if (result.kind === "claimed") return { key: result.key };
+    this.emit({
+      kind: "webhook_rejected",
+      route: endpoint.route,
+      workflowName: endpoint.workflowIdOrName,
+      reason: "Duplicate delivery",
+      sourceIp,
+    });
+    const response = Response.json({
+      status: "duplicate",
+      workflow: endpoint.workflowIdOrName,
+    });
+    if (result.runId !== undefined) {
+      response.headers.set(RUN_ID_HEADER, result.runId);
+    }
+    return response;
+  }
+
+  /** a lookup that fails lets the delivery through: the handover must not lose it */
+  private async duplicateDuring(
+    endpoint: WebhookEndpoint,
+    body: Uint8Array,
+    sourceIp: string | undefined,
+  ): Promise<Response | undefined> {
+    const store = this.deps.controlPlaneStore;
+    if (store === undefined) return undefined;
+    const found = await findWebhookDelivery(
+      store,
+      endpoint.route,
+      body,
+      new Date(this.now()),
+    ).catch(() => undefined);
+    if (found === undefined) return undefined;
+    this.emit({
+      kind: "webhook_rejected",
+      route: endpoint.route,
+      workflowName: endpoint.workflowIdOrName,
+      reason: "Duplicate delivery",
+      sourceIp,
+    });
+    const response = Response.json({
+      status: "duplicate",
+      workflow: endpoint.workflowIdOrName,
+    });
+    if (found.runId !== undefined) {
+      response.headers.set(RUN_ID_HEADER, found.runId);
+    }
+    return response;
+  }
+
+  /** serve reaps delivery claims only while this is true */
+  rejectsRepeats(): boolean {
+    return this.endpoints.some((e) => e.rejectRepeats === true);
+  }
+
+  /** a claim left behind would refuse the sender's retry for 24 hours */
+  private async releaseClaim(
+    endpoint: WebhookEndpoint,
+    key: string,
+  ): Promise<void> {
+    await releaseWebhookDelivery(this.deps.controlPlaneStore!, key).catch(
+      (cause: unknown) => {
+        logger
+          .warn`Could not release the delivery claim for ${endpoint.route}, so a retry within 24 hours is refused as a duplicate: ${cause}`;
+      },
+    );
+  }
+
+  private enqueueRun(
+    endpoint: WebhookEndpoint,
+    receiptId: string,
+    receipt: ExecutionObservation,
+    serializedPayload: string,
+    webhookPayload: ReturnType<typeof buildWebhookPayload>,
+    traceparent: string | undefined,
+    tracestate: string | undefined,
+    sourceIp: string | undefined,
+  ): void {
     let pendingRunId: string | undefined;
     let putPromise: Promise<boolean> | undefined;
     if (this.deps.runTracker) {
@@ -1200,22 +1396,6 @@ export class WebhookService {
       sourceIp,
       enqueuedAt: this.now(),
     });
-
-    this.emit({
-      kind: "webhook_queued",
-      route: endpoint.route,
-      workflowName: endpoint.workflowIdOrName,
-      runId: receiptId,
-    });
-
-    this.processQueue();
-
-    const response = httpResponse ?? Response.json({
-      status: "queued",
-      workflow: endpoint.workflowIdOrName,
-    });
-    response.headers.set(RUN_ID_HEADER, receiptId);
-    return response;
   }
 
   private resolveHandler(
@@ -1308,6 +1488,7 @@ export class WebhookService {
     endpoint: WebhookEndpoint;
     receiptId: string;
     receipt: ExecutionObservation;
+    body: Uint8Array;
     payload: string;
     traceparent?: string;
     tracestate?: string;
@@ -1330,6 +1511,16 @@ export class WebhookService {
           headers: { "retry-after": String(SHUTDOWN_RETRY_AFTER_SECONDS) },
         },
       );
+    }
+    // the next leader runs this delivery, and this node cannot know whether the
+    // put below lands, so it refuses a repeat but writes no claim of its own
+    if (endpoint.rejectRepeats === true) {
+      const duplicate = await this.duplicateDuring(
+        endpoint,
+        delivery.body,
+        sourceIp,
+      );
+      if (duplicate !== undefined) return duplicate;
     }
     const store = this.deps.controlPlaneStore!;
     const entry = {

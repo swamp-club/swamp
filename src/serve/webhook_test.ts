@@ -3266,3 +3266,303 @@ Deno.test("handleRequest: a held delivery is retried while its Retry-After lands
   assertEquals(delays, [3_000, 3_000]);
   await service.stop();
 });
+
+function claimStore(overrides: Partial<ControlPlaneStore> = {}) {
+  const records = new Map<string, Uint8Array>();
+  const store: ControlPlaneStore = {
+    put: (key, data) => {
+      records.set(key, data);
+      return Promise.resolve();
+    },
+    putIfAbsent: (key, data) => {
+      if (records.has(key)) return Promise.resolve(false);
+      records.set(key, data);
+      return Promise.resolve(true);
+    },
+    get: (key) => Promise.resolve(records.get(key) ?? null),
+    delete: (key) => {
+      records.delete(key);
+      return Promise.resolve();
+    },
+    list: (prefix) =>
+      Promise.resolve([...records.keys()].filter((k) => k.startsWith(prefix))),
+    ...overrides,
+  };
+  const claims = () =>
+    [...records.keys()].filter((k) => k.startsWith("webhook-deliveries/"));
+  return { store, records, claims };
+}
+
+async function rejectingRepeats(
+  overrides: Partial<ConstructorParameters<typeof WebhookService>[0]> = {},
+) {
+  const endpoint = await parseWebhookFlag("/hooks/gh:deploy:secret");
+  return await triggerService({
+    endpoints: [{ ...endpoint, rejectRepeats: true }],
+    ...overrides,
+  });
+}
+
+Deno.test("WebhookService: with reject-repeats a repeated delivery is answered as a duplicate naming the first run, and starts no run", async () => {
+  const { store } = claimStore();
+  const { service, calls, events } = await rejectingRepeats({
+    controlPlaneStore: store,
+  });
+  const first = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals(first?.status, 200);
+  const firstRun = first!.headers.get(RUN_ID_HEADER);
+  const repeat = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals(repeat?.status, 200);
+  assertEquals(await repeat!.json(), {
+    status: "duplicate",
+    workflow: "deploy",
+  });
+  assertEquals(repeat!.headers.get(RUN_ID_HEADER), firstRun);
+  const other = await service.handleRequest(await signedDelivery('{"n":2}'));
+  assertEquals((await other!.json()).status, "queued");
+  await waitFor(() => calls.length === 2, "two runs executed");
+  await service.stop();
+  assertEquals(calls.length, 2);
+  assertEquals(
+    events.some((e) =>
+      e.kind === "webhook_rejected" && e.reason === "Duplicate delivery"
+    ),
+    true,
+  );
+});
+
+Deno.test("WebhookService: without reject-repeats a repeated delivery runs again and nothing is recorded", async () => {
+  const { store, claims } = claimStore();
+  const { service, calls } = await triggerService({ controlPlaneStore: store });
+  for (let i = 0; i < 2; i++) {
+    const response = await service.handleRequest(
+      await signedDelivery('{"n":1}'),
+    );
+    assertEquals((await response!.json()).status, "queued");
+  }
+  await waitFor(() => calls.length === 2, "both runs executed");
+  await service.stop();
+  assertEquals(claims(), []);
+});
+
+Deno.test("WebhookService: a delivery refused before queueing records nothing, so the sender's retry runs", async () => {
+  const { store, claims } = claimStore();
+  let leads = false;
+  const { service, calls } = await rejectingRepeats({
+    controlPlaneStore: store,
+    acceptsRuns: () => leads,
+  });
+  const refused = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals(refused?.status, 503);
+  const forged = await service.handleRequest(
+    new Request("http://localhost/hooks/gh", {
+      method: "POST",
+      body: '{"n":1}',
+      headers: { "x-hub-signature-256": "sha256=00" },
+    }),
+  );
+  assertEquals(forged?.status, 401);
+  assertEquals(claims(), []);
+  leads = true;
+  const retry = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals((await retry!.json()).status, "queued");
+  await waitFor(() => calls.length === 1, "the retry ran");
+  await service.stop();
+});
+
+Deno.test("WebhookService: a claim is released when queueing the run throws, so the retry is not a duplicate", async () => {
+  const { store, claims } = claimStore();
+  let failEnqueue = true;
+  const { service, calls } = await rejectingRepeats({
+    controlPlaneStore: store,
+    runTracker: {
+      enqueuePendingRun: () => {
+        if (failEnqueue) throw new Error("disk full");
+      },
+      deletePendingRun: () => {},
+    } as unknown as RunTrackerStore,
+  });
+  await assertRejects(async () =>
+    await service.handleRequest(await signedDelivery('{"n":1}'))
+  );
+  assertEquals(claims(), []);
+  failEnqueue = false;
+  const retry = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals((await retry!.json()).status, "queued");
+  await waitFor(() => calls.length === 1, "the retry ran");
+  await service.stop();
+});
+
+Deno.test("WebhookService: two identical deliveries at once start one run", async () => {
+  const { store } = claimStore();
+  const { service, calls } = await rejectingRepeats({
+    controlPlaneStore: store,
+  });
+  const responses = await Promise.all(
+    [1, 2, 3].map(async () =>
+      await (await service.handleRequest(await signedDelivery('{"n":1}')))!
+        .json()
+    ),
+  );
+  assertEquals(
+    responses.map((r) => r.status).sort(),
+    ["duplicate", "duplicate", "queued"],
+  );
+  await waitFor(() => calls.length === 1, "one run executed");
+  await service.stop();
+  assertEquals(calls.length, 1);
+});
+
+Deno.test("WebhookService: a delivery that cannot be recorded is refused with 503 and starts no run", async () => {
+  const { store } = claimStore({
+    putIfAbsent: () => Promise.reject(new Error("bucket unreachable")),
+  });
+  const { service, calls } = await rejectingRepeats({
+    controlPlaneStore: store,
+  });
+  const response = await service.handleRequest(
+    await signedDelivery('{"n":1}'),
+  );
+  assertEquals(response?.status, 503);
+  await service.stop();
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("WebhookService: a lead lost while the claim is written releases it and asks for a retry", async () => {
+  let leads = true;
+  const { store, claims, records } = claimStore();
+  store.putIfAbsent = (key, data) => {
+    leads = false;
+    if (records.has(key)) return Promise.resolve(false);
+    records.set(key, data);
+    return Promise.resolve(true);
+  };
+  const { service, calls } = await rejectingRepeats({
+    controlPlaneStore: store,
+    acceptsRuns: () => leads,
+  });
+  const response = await service.handleRequest(
+    await signedDelivery('{"n":1}'),
+  );
+  assertEquals(response?.status, 503);
+  assertEquals(claims(), []);
+  await service.stop();
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("diffWebhookEndpoints: turning reject-repeats on or off counts as a change", async () => {
+  const endpoint = await parseWebhookFlag("/hooks/gh:deploy:secret");
+  const diff = diffWebhookEndpoints([endpoint], [{
+    ...endpoint,
+    rejectRepeats: true,
+  }]);
+  assertEquals(diff.changed.map((c) => c.route), ["/hooks/gh"]);
+});
+
+Deno.test("WebhookService: a release after losing the lead is audited as a refusal", async () => {
+  let leads = true;
+  const { store, records } = claimStore();
+  store.putIfAbsent = (key, data) => {
+    leads = false;
+    records.set(key, data);
+    return Promise.resolve(true);
+  };
+  const { service, events } = await rejectingRepeats({
+    controlPlaneStore: store,
+    acceptsRuns: () => leads,
+  });
+  await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals(
+    events.some((e) =>
+      e.kind === "webhook_rejected" && e.reason === "Server not taking runs"
+    ),
+    true,
+  );
+  await service.stop();
+});
+
+Deno.test("WebhookService: during a handover a repeat of an accepted delivery is refused, and a new delivery is queued without a claim", async () => {
+  const { store, records, claims } = claimStore();
+  let handingOver = false;
+  const { service, calls } = await rejectingRepeats({
+    controlPlaneStore: store,
+    shuttingDown: () => handingOver,
+    queuesForNextLeader: () => handingOver,
+  });
+  const accepted = await service.handleRequest(
+    await signedDelivery('{"n":1}'),
+  );
+  const firstRun = accepted!.headers.get(RUN_ID_HEADER);
+  await waitFor(() => calls.length === 1, "the first run executed");
+  assertEquals(claims().length, 1);
+  handingOver = true;
+  const repeat = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals((await repeat!.json()).status, "duplicate");
+  assertEquals(repeat!.headers.get(RUN_ID_HEADER), firstRun);
+  const fresh = await service.handleRequest(await signedDelivery('{"n":2}'));
+  assertEquals((await fresh!.json()).status, "queued");
+  const runId = fresh!.headers.get(RUN_ID_HEADER)!;
+  assertEquals(records.has(`pending-runs/${runId}`), true);
+  assertEquals(claims().length, 1);
+  await service.stop();
+});
+
+Deno.test("WebhookService: during a handover a failed pending-run write leaves nothing that refuses the retry", async () => {
+  const { store, claims } = claimStore();
+  const realPut = store.put;
+  let failPut = true;
+  store.put = (key, data) =>
+    failPut && key.startsWith("pending-runs/")
+      ? Promise.reject(new Error("access denied"))
+      : realPut(key, data);
+  const { service } = await rejectingRepeats({
+    controlPlaneStore: store,
+    shuttingDown: () => true,
+    queuesForNextLeader: () => true,
+  });
+  const refused = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals(refused?.status, 503);
+  assertEquals(claims(), []);
+  failPut = false;
+  const retry = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals((await retry!.json()).status, "queued");
+  await service.stop();
+});
+
+Deno.test("WebhookService: a queue that fills while the claim is written releases the claim and refuses with 503", async () => {
+  const { store, records, claims } = claimStore();
+  const { runs, executor } = gatedExecutor();
+  const held = Promise.withResolvers<void>();
+  let holdNext = false;
+  store.putIfAbsent = async (key, data) => {
+    if (holdNext) {
+      holdNext = false;
+      await held.promise;
+    }
+    if (records.has(key)) return false;
+    records.set(key, data);
+    return true;
+  };
+  const { service } = await rejectingRepeats({
+    controlPlaneStore: store,
+    executeWorkflow: executor,
+  });
+  // one run executes and 99 wait, one short of the queue's bound
+  for (let n = 0; n < 100; n++) {
+    await service.handleRequest(await signedDelivery(`{"fill":${n}}`));
+  }
+  await waitFor(() => runs.length === 1, "the first run started");
+  holdNext = true;
+  const pending = service.handleRequest(await signedDelivery('{"late":1}'));
+  await waitFor(() => !holdNext, "the late claim is being written");
+  await service.handleRequest(await signedDelivery('{"last":1}'));
+  held.resolve();
+  const late = await pending;
+  assertEquals(late?.status, 503);
+  assertEquals(
+    claims().length,
+    101,
+  );
+  for (const run of runs) run.release();
+  await service.stop();
+});

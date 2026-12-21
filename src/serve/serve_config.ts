@@ -113,6 +113,8 @@ export interface WebhookConfigEntry {
   readonly config?: Record<string, unknown>;
   /** a route whose secret or scheme fails is skipped instead of failing serve */
   readonly optional?: boolean;
+  /** refuse a delivery whose signed body this route already accepted */
+  readonly "reject-repeats"?: boolean;
 }
 
 export interface TriggerOverrideEntry {
@@ -1257,6 +1259,7 @@ const KNOWN_WEBHOOK_ENTRY_KEYS = new Set([
   "prefix",
   "config",
   "optional",
+  "reject-repeats",
 ]);
 
 /** version 1 does not check webhook entry keys, so the default ignores them */
@@ -1374,6 +1377,15 @@ export function validateWebhookEntry(
     throw configError(
       path,
       `Invalid ${label}: optional must be true or false`,
+    );
+  }
+  if (
+    obj["reject-repeats"] !== undefined &&
+    typeof obj["reject-repeats"] !== "boolean"
+  ) {
+    throw configError(
+      path,
+      `Invalid ${label}: reject-repeats must be true or false`,
     );
   }
 }
@@ -1521,6 +1533,7 @@ export async function parseWebhookConfig(
     workflowIdOrName: entry.workflow,
     secret,
     verifier,
+    ...(entry["reject-repeats"] === true ? { rejectRepeats: true } : {}),
   };
 }
 
