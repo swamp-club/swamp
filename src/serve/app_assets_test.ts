@@ -31,8 +31,10 @@ import {
 import { EphemeralAppLaunchKey } from "./app_launch_key.ts";
 import {
   APP_BASE_HEADER,
+  type AppPathDeps,
   cachedAppCatalog,
   isAppPath,
+  serveAppPaths,
   serveAppRoute,
 } from "./app_assets.ts";
 
@@ -513,5 +515,222 @@ Deno.test("serveAppRoute: a launch for another app never reaches this one", asyn
     const response = await get(`/app-files/${other}/index.html`);
     assertEquals(response?.status, 404);
     await response?.body?.cancel();
+  });
+});
+
+async function withBuiltApp(
+  fn: (ctx: {
+    deps: (overrides?: Partial<AppPathDeps>) => AppPathDeps;
+    launchId: string;
+    platformDir: string;
+  }) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(join(dir, "dist", "assets"), { recursive: true });
+    await Deno.writeTextFile(join(dir, "dist", "index.html"), "<html>app");
+    await Deno.writeTextFile(join(dir, "dist", "assets", "main.js"), "1");
+    const platformDir = join(dir, "platform");
+    await Deno.mkdir(join(platformDir, "1"), { recursive: true });
+    await Deno.writeTextFile(join(platformDir, "1", "react.js"), "export {}");
+    const launchKey = new EphemeralAppLaunchKey();
+    const launchId = await mint(launchKey);
+    const approval: AppApproval = {
+      name: descriptor.name,
+      capabilityKey: capabilityKey(descriptor, "local"),
+      approvedBy: "user:a",
+      approvedAt: firstApproval.approvedAt,
+    };
+    await fn({
+      launchId,
+      platformDir,
+      deps: (overrides = {}) => ({
+        launchKey,
+        now: () => new Date(NOW),
+        catalog: {
+          list: () =>
+            Promise.resolve({
+              apps: [{ descriptor, root: dir, origin: "local", built: true }],
+              problems: [],
+            }),
+        },
+        approvals: {
+          get: () => Promise.resolve(approval),
+          save: () => Promise.resolve(),
+          delete: () => Promise.resolve(true),
+        },
+        offered: true,
+        platformDistDir: platformDir,
+        ...overrides,
+      }),
+    });
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+async function policyOf(response: Response | null): Promise<string> {
+  await response?.body?.cancel();
+  return response?.headers.get("content-security-policy") ?? "";
+}
+
+function sourcesOf(policy: string, directive: string): string[] {
+  const entry = policy.split(";").map((part) => part.trim()).find((part) =>
+    part.startsWith(`${directive} `)
+  );
+  return entry === undefined ? [] : entry.split(" ").slice(1);
+}
+
+Deno.test("serveAppRoute: a trusted proxy's prefix is part of the app's own source", async () => {
+  await withBuiltApp(async ({ deps, launchId }) => {
+    const request = () =>
+      new Request(`http://internal:9090/app-files/${launchId}/index.html`, {
+        headers: {
+          "x-forwarded-host": "public.example",
+          "x-forwarded-prefix": "/w/team",
+        },
+      });
+    const trusted = await serveAppRoute(request(), deps({ trustProxy: true }));
+    assertEquals(trusted?.status, 200);
+    assertEquals(sourcesOf(await policyOf(trusted), "script-src"), [
+      `public.example/w/team/app-files/${launchId}/`,
+      "public.example/app-platform/",
+    ]);
+    const untrusted = await policyOf(
+      await serveAppRoute(request(), deps({ trustProxy: false })),
+    );
+    assert(!untrusted.includes("/w/team"));
+    assertStringIncludes(untrusted, `internal:9090/app-files/${launchId}/`);
+  });
+});
+
+Deno.test("serveAppRoute: a prefix that is not a plain path never reaches the policy", async () => {
+  await withBuiltApp(async ({ deps, launchId }) => {
+    for (
+      const prefix of [
+        "/w/team;script-src *",
+        "/w/team 'unsafe-eval'",
+        "/w/'team'",
+        "/w//team",
+        "/w/team/",
+        "/w/../team",
+        "/w/./team",
+        "/w/%2e%2E/team",
+        "w/team",
+        "/",
+        `/${"a".repeat(256)}`,
+      ]
+    ) {
+      const policy = await policyOf(
+        await serveAppRoute(
+          new Request(`http://serve.test/app-files/${launchId}/index.html`, {
+            headers: { "x-forwarded-prefix": prefix },
+          }),
+          deps({ trustProxy: true }),
+        ),
+      );
+      assertEquals(
+        sourcesOf(policy, "script-src")[0],
+        `serve.test/app-files/${launchId}/`,
+        prefix,
+      );
+    }
+  });
+});
+
+Deno.test("serveAppRoute: the first prefix entry is used, escapes and all", async () => {
+  await withBuiltApp(async ({ deps, launchId }) => {
+    const policy = await policyOf(
+      await serveAppRoute(
+        new Request(`http://serve.test/app-files/${launchId}/index.html`, {
+          headers: { "x-forwarded-prefix": "/outer/w/a%20b, /other" },
+        }),
+        deps({ trustProxy: true }),
+      ),
+    );
+    assertEquals(
+      sourcesOf(policy, "script-src")[0],
+      `serve.test/outer/w/a%20b/app-files/${launchId}/`,
+    );
+  });
+});
+
+Deno.test("serveAppRoute: the hub's base header outranks a forwarded prefix", async () => {
+  await withBuiltApp(async ({ deps, launchId }) => {
+    const policy = await policyOf(
+      await serveAppRoute(
+        new Request(`http://serve.test/app-files/${launchId}/index.html`, {
+          headers: {
+            "x-forwarded-prefix": "/w/team",
+            [APP_BASE_HEADER]: `hub.test/w/alpha/app-files/${launchId}/`,
+          },
+        }),
+        deps({ trustProxy: true, trustBaseHeader: true }),
+      ),
+    );
+    assertEquals(
+      sourcesOf(policy, "script-src")[0],
+      `hub.test/w/alpha/app-files/${launchId}/`,
+    );
+  });
+});
+
+Deno.test("serveAppRoute: a malformed token's refusal names the prefixed app files", async () => {
+  await withBuiltApp(async ({ deps }) => {
+    const response = await serveAppRoute(
+      new Request("http://serve.test/app-files/short/index.html", {
+        headers: { "x-forwarded-prefix": "/w/team" },
+      }),
+      deps({ trustProxy: true }),
+    );
+    assertEquals(response?.status, 404);
+    assertEquals(sourcesOf(await policyOf(response), "script-src"), [
+      "serve.test/w/team/app-files/",
+      "serve.test/app-platform/",
+    ]);
+  });
+});
+
+Deno.test("serveAppPaths: answers app files and the platform when offered", async () => {
+  await withBuiltApp(async ({ deps, launchId }) => {
+    const document = await serveAppPaths(
+      new Request(`http://serve.test/app-files/${launchId}/index.html`),
+      deps(),
+    );
+    assertEquals(document?.status, 200);
+    assertEquals(await document?.text(), "<html>app");
+    const platform = await serveAppPaths(
+      new Request("http://serve.test/app-platform/1/react.js"),
+      deps(),
+    );
+    assertEquals(platform?.status, 200);
+    assertEquals(await platform?.text(), "export {}");
+    assertEquals(
+      await serveAppPaths(new Request("http://serve.test/api/x"), deps()),
+      null,
+    );
+  });
+});
+
+Deno.test("serveAppPaths: answers nothing when the serve does not offer apps", async () => {
+  await withBuiltApp(async ({ deps, launchId }) => {
+    for (
+      const path of [
+        `/app-files/${launchId}/index.html`,
+        "/app-platform/1/react.js",
+      ]
+    ) {
+      assertEquals(
+        await serveAppPaths(
+          new Request(`http://serve.test${path}`),
+          deps({ offered: false }),
+        ),
+        null,
+      );
+    }
   });
 });
