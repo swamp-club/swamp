@@ -3927,3 +3927,16 @@ Deno.test("buildEnvContext: hides the swamp-club API key, in any case, and keeps
     assertEquals(env.SWAMP_API_KEY_FILE, "/run/secrets/swamp-api-key");
   });
 });
+
+Deno.test("buildEnvContext: hides the nested gate pass, in any case", () => {
+  withMockedEnv({
+    SWAMP_NESTED_GATE_PASS: "4242.proof.signature",
+    swamp_nested_gate_pass: "4242.proof.signature",
+    SWAMP_LOCK_HOLDER_PID: "4242",
+  }, () => {
+    const env = buildEnvContext();
+    assertEquals(env.SWAMP_NESTED_GATE_PASS, undefined);
+    assertEquals(env.swamp_nested_gate_pass, undefined);
+    assertEquals(env.SWAMP_LOCK_HOLDER_PID, "4242");
+  });
+});

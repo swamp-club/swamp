@@ -58,6 +58,18 @@ export function parseNestedGatePass(value: string): NestedGatePass | null {
 }
 
 /**
+ * the parts of a pass value no output may show; the proof and signature are
+ * masked apart so the two-part form cut from a nested pass is masked too, and
+ * a value that does not parse is masked whole
+ */
+export function nestedGatePassSecrets(value: string): string[] {
+  if (value === "") return [];
+  if (!parseNestedGatePass(value)) return [value];
+  const [, proofB64, signature] = value.split(".");
+  return [proofB64, signature];
+}
+
+/**
  * the issuer is a remote process, so there is no ancestry to check; the serve
  * admitting the worker stands in for it
  */

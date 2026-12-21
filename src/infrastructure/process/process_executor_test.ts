@@ -36,6 +36,7 @@ import { setProcessGroupIsolation } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
 import type { ProcessJob } from "./windows_job.ts";
 import { SecretRedactor } from "../../domain/secrets/mod.ts";
+import { OutputMask } from "../../domain/secrets/output_mask.ts";
 import { readLongText } from "../../domain/models/long_text_source.ts";
 import { DECODE_TOO_LONG_MESSAGE } from "./spooled_stdout.ts";
 
@@ -1585,6 +1586,59 @@ Deno.test({
         DECODE_TOO_LONG_MESSAGE,
       );
       assertEquals(await remaining(), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "executeProcess: masks output mask values in live lines and returned text, with and without a timeout",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    for (const timeoutMs of [undefined, 30_000]) {
+      const infoLines: string[] = [];
+      const warnLines: string[] = [];
+      const forwarded: string[] = [];
+      const logger = {
+        info: (line: string) => infoLines.push(line),
+        warn: (line: string) => warnLines.push(line),
+      } as unknown as import("@logtape/logtape").Logger;
+      const result = await executeProcess({
+        command: "sh",
+        args: ["-c", "echo P=1.proofpart.sigpart && echo sigpart >&2"],
+        logger,
+        onOutput: (line) => forwarded.push(line),
+        outputMask: OutputMask.of(["proofpart", "sigpart"]),
+        timeoutMs,
+      });
+      assertEquals(infoLines, ["P=1.***.***"]);
+      assertEquals(warnLines, ["***"]);
+      assertEquals(forwarded, ["P=1.***.***", "***"]);
+      assertEquals(result.stdout, "P=1.***.***");
+      assertEquals(result.stderr, "***");
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "executeProcess: a spooled stdout is flagged only when it holds an output mask value",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout) => {
+      const outputMask = OutputMask.of(["proofpart"]);
+      for (const [tail, flagged] of [["proofpart", true], ["other", false]]) {
+        const result = await executeProcess({
+          command: "sh",
+          args: ["-c", `head -c 70000 /dev/zero | tr '\\0' a; echo ${tail}`],
+          spoolStdout,
+          outputMask,
+        });
+        const spool = result.stdoutSpool!;
+        assertEquals(result.stdoutSpoolNeedsMask === true, flagged);
+        assertStringIncludes(readLongText(spool), tail as string);
+        await spool[Symbol.asyncDispose]();
+      }
     });
   },
 });

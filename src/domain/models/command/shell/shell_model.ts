@@ -54,6 +54,11 @@ import { processLockHolderMarker } from "../../../datastore/lock_holder_marker.t
 import { traceHeadersToEnv } from "../../execution_envelope.ts";
 import { selectShellStrategy } from "./shell_strategy.ts";
 import {
+  NESTED_GATE_PASS_ENV,
+  nestedGatePassSecrets,
+} from "../../../auth/nested_gate_pass.ts";
+import { OutputMask } from "../../../secrets/output_mask.ts";
+import {
   CONTENT_REF_KIND_SHELL_STDOUT,
   type ContentRef,
   ContentRefError,
@@ -279,14 +284,25 @@ async function executeCommand(
   let durationMs = 0;
   let stoppedByCancel = false;
 
-  const redact = (text: string) =>
-    context.redactor?.hasSecrets ? context.redactor.redact(text) : text;
+  let shellEnv = args.env ?? {};
+  // the step still gets the pass, for a swamp it starts, but nothing it prints
+  // may record it
+  const passValue = shellEnv[NESTED_GATE_PASS_ENV] ??
+    Deno.env.get(NESTED_GATE_PASS_ENV);
+  const outputMask = passValue === undefined
+    ? undefined
+    : OutputMask.of(nestedGatePassSecrets(passValue));
+  const redact = (text: string) => {
+    const redacted = context.redactor?.hasSecrets
+      ? context.redactor.redact(text)
+      : text;
+    return outputMask ? outputMask.mask(redacted) : redacted;
+  };
 
   // sentinels become env var references and raw values go via the process
   // environment, so the shell never parses secret content; done before the lock
   // hand-off so a refusal writes no result
   let shellCommand = args.run;
-  let shellEnv = args.env ?? {};
   let envNames: ReadonlyMap<string, string> = new Map();
   const secretBag = context.vaultSecrets;
   if (secretBag?.resolvesAny && context.unresolvedMethodArgs) {
@@ -380,6 +396,7 @@ async function executeCommand(
           signal: context.signal,
           logger: context.logger,
           redactor: context.redactor,
+          outputMask,
           terminateProcessTree: true,
           normalizeCrlf: shellStrategy.normalizesCrlfOutput,
           spoolStdout,
@@ -390,7 +407,7 @@ async function executeCommand(
     // a secret registered while the command ran is redacted from the whole string
     stdout = result.stdoutSpool === undefined
       ? redact(result.stdout)
-      : context.redactor?.hasSecrets
+      : context.redactor?.hasSecrets || result.stdoutSpoolNeedsMask
       ? redact(readLongText(result.stdoutSpool))
       : result.stdoutSpool;
     stderr = redact(result.stderr);
