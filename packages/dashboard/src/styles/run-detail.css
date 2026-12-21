@@ -468,8 +468,9 @@ a.rd-hop:focus-visible {
 /* .panel sets overflow: hidden and styles.css loads after this sheet */
 .panel.rd-job-panel {
   position: sticky;
-  top: 12px;
-  max-height: calc(100vh - 24px);
+  /* `top` counts from inside .main's 24px padding: a gap of 24px above and below. */
+  top: 0;
+  max-height: calc(100vh - 48px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
