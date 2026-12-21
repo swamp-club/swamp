@@ -19,8 +19,8 @@
 
 import { basename } from "@std/path";
 
-const DESCRIBE_TIMEOUT_MS = 30_000;
-const PULL_TIMEOUT_MS = 180_000;
+const DESCRIBE_TIMEOUT_MS = 15_000;
+const PULL_TIMEOUT_MS = 90_000;
 
 async function succeeds(
   execPath: string,

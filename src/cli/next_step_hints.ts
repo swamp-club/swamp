@@ -31,7 +31,7 @@ export const NEXT_STEP_LINES: Readonly<Record<Milestone, string>> = {
   workflow_run:
     "Next: keep any credentials it needs in a vault with `swamp vault put`, then ask your agent to run it on a schedule.",
   vault_put:
-    'Next: use it in a behavior with ${{ vault.get("<vault>", "<key>") }}, so the secret never sits in a file.',
+    "Next: use it in a behavior with ${{ vault.get(<vault>, <key>) }}, so the secret never sits in a file.",
 };
 
 const SHOWN_FILE = "next-steps-shown.json";
@@ -42,7 +42,7 @@ export interface NextStepContext {
   readonly quiet: boolean;
 }
 
-/** which milestones get a line now; each is shown once per user */
+/** each milestone's line is shown once per user */
 export function nextStepToShow(
   milestone: Milestone,
   context: NextStepContext,
@@ -53,7 +53,6 @@ export function nextStepToShow(
   return NEXT_STEP_LINES[milestone];
 }
 
-/** prints the milestone's one-time line; a failure here never fails the command */
 export async function showNextStepOnce(
   milestone: Milestone,
   context: NextStepContext,

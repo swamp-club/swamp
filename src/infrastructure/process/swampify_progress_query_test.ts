@@ -94,3 +94,24 @@ Deno.test("createWorkspaceActivityQuery: under deno run there is no swamp binary
   assertEquals(rows, []);
   assertEquals(calls, 0);
 });
+
+Deno.test("createWorkspaceActivityQuery: a query still running is shared, never started twice", async () => {
+  let calls = 0;
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => release = resolve);
+  const query = createWorkspaceActivityQuery(SWAMP);
+  await withMockedCommand(
+    async () => {
+      calls++;
+      await gate;
+      return { stdout: '{"results":[]}', stderr: "", code: 0 };
+    },
+    async () => {
+      const first = query("/ws/one");
+      const second = query("/ws/one");
+      release();
+      await Promise.all([first, second]);
+    },
+  );
+  assertEquals(calls, 1);
+});

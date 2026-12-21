@@ -18,8 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 // deno-lint-ignore verbatim-module-syntax
-import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import React from "react";
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { shellWord } from "./shell_word.ts";
 import { type ComponentType, useEffect, useRef, useState } from "react";
 import {
   ErrorBox,
@@ -550,9 +551,9 @@ export function FlowHomeScreen(
   const foundCommand = found && foundMethod
     ? {
       shown: `swamp behavior run ${found.name} ${foundMethod}`,
-      copied: `swamp behavior run ${found.name} ${foundMethod} --repo-dir ${
-        status.workspacePath ?? ""
-      }`,
+      copied: `swamp behavior run ${shellWord(found.name)} ${
+        shellWord(foundMethod)
+      } --repo-dir ${shellWord(status.workspacePath ?? "")}`,
     }
     : null;
   const comparisons = status.swampify?.comparisons ?? [];

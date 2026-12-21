@@ -70,6 +70,7 @@ import {
 import {
   bufferStartupWarnings,
   initializeLogging,
+  writeOutput,
 } from "../infrastructure/logging/logger.ts";
 import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import { createHelpCommand } from "./commands/help.ts";
@@ -2498,7 +2499,7 @@ async function runInvocation(
       Deno.stdout.isTerminal() && Deno.stdin.isTerminal(),
     )
   ) {
-    console.log(renderWelcome(colorEnabled));
+    writeOutput(renderWelcome(colorEnabled));
     return;
   }
 

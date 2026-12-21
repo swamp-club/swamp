@@ -704,6 +704,99 @@ Deno.test("startStartServer: /start/pty refuses a page reached through a trusted
   );
 });
 
+Deno.test("startStartServer: saving what you do for work is only for the new flow", async () => {
+  await withStartServer(async ({ handle }) => {
+    const client = await Client.open(handle.port);
+    try {
+      const refused = await client.requestError("start.profile.save", {
+        text: "platform engineer",
+      });
+      assertEquals(refused.code, "not_available");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+Deno.test("startStartServer: a kick-off says it is in the page only when the page has a terminal", async () => {
+  const cases = [
+    [{ newFlow: true, embeddedTerminals: new EmbeddedTerminals() }, true],
+    [{ newFlow: true }, false],
+    [{ embeddedTerminals: new EmbeddedTerminals() }, false],
+  ] as const;
+  for (const [serving, inPage] of cases) {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        const client = await Client.open(handle.port);
+        try {
+          const saved = await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+            inPage: true,
+          });
+          assertEquals(
+            saved.task?.text.includes(
+              "Run: in the swamp start page, with the user's consent",
+            ),
+            inPage,
+          );
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      serving,
+    );
+  }
+});
+
+Deno.test("startStartServer: a slow extension pull before an in-page kick-off holds up no other request", async () => {
+  await withStartServer(
+    async ({ handle, fakes }) => {
+      fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => release = resolve);
+      let prepared = 0;
+      // the server holds this deps object, so it is changed in place
+      Object.assign(fakes.deps, {
+        prepareExtension: async () => {
+          prepared++;
+          await gate;
+          return true;
+        },
+      });
+      const client = await Client.open(handle.port);
+      try {
+        const kickoff = client.request("start.swampify.kickoff", {
+          name: "looked",
+          windowDays: 30,
+          harness: "claude",
+          inPage: true,
+        });
+        await waitFor(() => prepared === 1, "the extension pull to start");
+        // answered while the pull is still running
+        const status = await client.request("start.status");
+        assertEquals(status.workspaceName, "looked");
+        release();
+        assertEquals((await kickoff).screen, "trust");
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+    },
+  );
+});
+
 Deno.test("startStartServer: serves the previous start pages unless asked for the new flow", async () => {
   for (
     const [serving, classic] of [[{}, true], [

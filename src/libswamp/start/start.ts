@@ -221,9 +221,7 @@ export interface StartStatus {
   readonly canPickFolder: boolean;
   readonly apiKeyFromEnv: boolean;
   readonly signals: StartSignals;
-  /** what the user said about their work, to fill the page's field */
   readonly workProfile?: string;
-  /** what a swampify run in this workspace has found and built so far */
   readonly swampify?: SwampifyProgress;
 }
 
@@ -237,7 +235,6 @@ export interface StartContents {
     readonly methods?: readonly string[];
     /** the workflow that runs it as a step, when one does */
     readonly stepOf?: string;
-    /** its latest run, from its method summary report */
     readonly lastRun?: {
       readonly method: string;
       readonly status: string;
@@ -305,6 +302,8 @@ export interface StartDeps {
    * makes an extension's type and skills available in a workspace before an
    * agent starts there; false when it could not, and the agent pulls instead
    */
+  /** the guided start flow's brief and features; off gives the earlier ones */
+  readonly guidedFlow?: boolean;
   readonly prepareExtension?: (
     workspacePath: string,
     extension: string,
@@ -1745,9 +1744,14 @@ async function* prepareBrief(
       swampifyPageUrl: input.page
         ? swampifyPageUrl(input.page.origin, input.page.workspaceName)
         : null,
-      ...(await loadWorkProfile(deps).then((p) =>
-        p.workProfile ? { aboutWork: p.workProfile } : {}
-      )),
+      ...(deps.guidedFlow
+        ? {
+          guided: true,
+          ...(await loadWorkProfile(deps).then((p) =>
+            p.workProfile ? { aboutWork: p.workProfile } : {}
+          )),
+        }
+        : {}),
     }),
   );
   yield {
@@ -2394,6 +2398,7 @@ export function createStartDeps(options: {
   remoteBrowser?: boolean;
   /** replaces the system terminal, e.g. with one embedded in the page */
   terminalLauncher?: TerminalLauncher;
+  guidedFlow?: boolean;
   prepareExtension?: (
     workspacePath: string,
     extension: string,
@@ -2459,6 +2464,7 @@ export function createStartDeps(options: {
     },
     lookup: options.lookup ?? lookupExecutable,
     ...(options.workspaceRows ? { workspaceRows: options.workspaceRows } : {}),
+    ...(options.guidedFlow ? { guidedFlow: true } : {}),
     ...(options.prepareExtension
       ? { prepareExtension: options.prepareExtension }
       : {}),

@@ -41,6 +41,8 @@ import {
 import { LAUNCHER_EXPORTED_VARS } from "./terminal_launcher.ts";
 
 const SCROLLBACK_BYTES = 512 * 1024;
+// a device path such as /dev/ttys004; anything longer is not one
+const TTY_PATH_MAX_BYTES = 256;
 const INITIAL_SIZE = { cols: 120, rows: 40 };
 
 // The outer terminal's identity would make the agent assume features of a
@@ -64,11 +66,6 @@ const OUTER_TERMINAL_VARS = [
   "STY",
 ];
 
-/**
- * the `script` invocation that runs the launcher in a pseudo-terminal: the
- * user's login shell loads their profile, and the outer terminal's identity
- * and swamp's own variables are left out
- */
 export function embeddedTerminalCommand(
   input: {
     scriptPath: string;
@@ -100,6 +97,24 @@ export function embeddedTerminalCommand(
   // is sh syntax and re-exports the user's shell itself.
   env.SHELL = "/bin/sh";
   return { args, env };
+}
+
+/**
+ * the device `tty` wrote, read only from a regular file and never past a
+ * device path's length; null until the session has written it
+ */
+export async function readTtyPath(file: string): Promise<string | null> {
+  try {
+    if (!(await Deno.lstat(file)).isFile) return null;
+    using handle = await Deno.open(file, { read: true });
+    const buffer = new Uint8Array(TTY_PATH_MAX_BYTES);
+    const read = await handle.read(buffer);
+    if (read === null) return null;
+    const path = new TextDecoder().decode(buffer.subarray(0, read)).trim();
+    return /^\/dev\/[A-Za-z0-9._/-]+$/.test(path) ? path : null;
+  } catch {
+    return null;
+  }
 }
 
 /** output kept for a page that attaches later, bounded by bytes */
@@ -137,6 +152,9 @@ export class EmbeddedTerminalSession {
   readonly #child: Deno.ChildProcess;
   readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
   readonly #viewers = new Set<EmbeddedTerminalViewer>();
+  // in a private temporary folder, never the workspace: an imported repo
+  // could plant a link there that `tty >` would follow
+  readonly #ttyDir: string;
   readonly #ttyFile: string;
   readonly #scrollback = new Scrollback();
   #exitCode: number | null = null;
@@ -148,7 +166,8 @@ export class EmbeddedTerminalSession {
     scriptPath: string,
     onExit: () => void,
   ) {
-    this.#ttyFile = join(startDir(workspacePath), "embedded.tty");
+    this.#ttyDir = Deno.makeTempDirSync({ prefix: "swamp-pty-" });
+    this.#ttyFile = join(this.#ttyDir, "tty");
     const { args, env } = embeddedTerminalCommand({
       scriptPath,
       ttyFile: this.#ttyFile,
@@ -170,19 +189,23 @@ export class EmbeddedTerminalSession {
     const pump = async (stream: ReadableStream<Uint8Array>) => {
       for await (const chunk of stream) this.#emit(chunk);
     };
-    this.done = Promise.all([
-      pump(this.#child.stdout),
-      pump(this.#child.stderr),
-      this.#child.status,
-    ]).then(([, , status]) => {
-      this.#exitCode = status.code;
-      for (const viewer of this.#viewers) viewer.exit(status.code);
+    // only the process's own exit ends the session: a failed output stream
+    // must not leave a running agent that kill() thinks is gone
+    const child = this.#child;
+    const ttyDir = this.#ttyDir;
+    this.done = (async () => {
+      await Promise.allSettled([pump(child.stdout), pump(child.stderr)]);
+      let code = 1;
+      try {
+        code = (await child.status).code;
+      } catch {
+        // no status to report: counted as a failure
+      }
+      this.#exitCode = code;
+      for (const viewer of this.#viewers) viewer.exit(code);
+      await Deno.remove(ttyDir, { recursive: true }).catch(() => {});
       onExit();
-    }, () => {
-      this.#exitCode = this.#exitCode ?? 1;
-      for (const viewer of this.#viewers) viewer.exit(this.#exitCode);
-      onExit();
-    });
+    })();
   }
 
   get live(): boolean {
@@ -208,14 +231,8 @@ export class EmbeddedTerminalSession {
 
   async resize(cols: number, rows: number): Promise<void> {
     if (!this.live) return;
-    if (this.#tty === null) {
-      try {
-        this.#tty = (await Deno.readTextFile(this.#ttyFile)).trim() || null;
-      } catch {
-        return;
-      }
-    }
-    if (this.#tty === null || !this.#tty.startsWith("/dev/")) return;
+    if (this.#tty === null) this.#tty = await readTtyPath(this.#ttyFile);
+    if (this.#tty === null) return;
     // Setting the size on the terminal signals the agent to redraw.
     await new Deno.Command("stty", {
       args: [
@@ -241,14 +258,22 @@ export class EmbeddedTerminalSession {
   }
 }
 
-/** the agent terminals one `swamp start` runs, one per workspace */
 export class EmbeddedTerminals {
   readonly #sessions = new Map<string, EmbeddedTerminalSession>();
+  // replaced sessions still exiting, so closeAll waits for them too
+  readonly #retiring = new Set<EmbeddedTerminalSession>();
   readonly #listeners = new Set<() => void>();
   #latest: string | null = null;
 
   start(workspacePath: string, scriptPath: string): EmbeddedTerminalSession {
-    this.#sessions.get(workspacePath)?.kill();
+    const replaced = this.#sessions.get(workspacePath);
+    for (const old of this.#retiring) {
+      if (!old.live) this.#retiring.delete(old);
+    }
+    if (replaced?.live) {
+      this.#retiring.add(replaced);
+      replaced.kill();
+    }
     const session = new EmbeddedTerminalSession(
       workspacePath,
       scriptPath,
@@ -277,7 +302,7 @@ export class EmbeddedTerminals {
   }
 
   async closeAll(): Promise<void> {
-    const sessions = [...this.#sessions.values()];
+    const sessions = [...this.#sessions.values(), ...this.#retiring];
     for (const session of sessions) session.kill();
     await Promise.allSettled(sessions.map((s) => s.done));
   }

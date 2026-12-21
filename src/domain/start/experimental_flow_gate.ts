@@ -17,11 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * Turns on the new onboarding experience while it is being tried: the welcome
- * screen for bare `swamp`, the guided `swamp start` flow with its in-page agent
- * terminal, and the CLI's next-step hints and empty states.
- */
+/** only the exact value 1 turns it on, so a stray value never does */
 export const EXPERIMENTAL_FLOW_GATE_VARIABLE = "SWAMP_EXPERIMENTAL_FLOW";
 
 export function isExperimentalFlowEnabled(

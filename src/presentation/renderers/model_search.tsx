@@ -18,8 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 // deno-lint-ignore verbatim-module-syntax
-import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import React from "react";
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import { Box, Text } from "ink";
 import { dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
@@ -263,7 +263,9 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
           renderModelScrollback,
           labels.itemLabel,
           {
-            ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
+            // a --state filter that matched nothing is not an empty repo
+            ...(isExperimentalFlowEnabled((name) => Deno.env.get(name)) &&
+                (e.data.state?.length ?? 0) === 0
               ? { noneYet: noneYetLines(labels.itemLabel) }
               : {}),
             fetchPreview: this.fetchPreview,

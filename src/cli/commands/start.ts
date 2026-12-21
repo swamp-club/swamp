@@ -133,6 +133,7 @@ async function buildDeps(
     // the extension, so today's start pages spawn nothing new
     ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
       ? {
+        guidedFlow: true,
         workspaceRows: createWorkspaceActivityQuery(),
         prepareExtension: createExtensionPreparer(),
       }
@@ -427,7 +428,6 @@ export async function runStart(
   // A terminal in the page is a shell with the user's credentials, so it is
   // only offered to a page served on this machine.
   let embeddedTerminals: EmbeddedTerminals | undefined;
-  // the new flow is opt-in while people try it; the previous pages stay default
   const newFlow = isExperimentalFlowEnabled((name) => Deno.env.get(name));
   if (
     newFlow && options.embeddedTerminal !== false &&
@@ -697,7 +697,6 @@ export const startCommand = new Command()
   .option("--path <dir:string>", PATH_OPTION_DESCRIPTION, {
     depends: ["workspace"],
   })
-  // hidden while the new flow is tried behind SWAMP_EXPERIMENTAL_FLOW
   .option(
     "--no-embedded-terminal",
     "With the new flow, open the agent in a new terminal window instead of in the page",

@@ -21,7 +21,6 @@ import { isAbsolute as isPosixAbsolute } from "@std/path/posix";
 import { isAbsolute as isWindowsAbsolute } from "@std/path/windows";
 import { markErrorPaths, UserError } from "../errors.ts";
 
-/** the extension a kick-off works through */
 export const SWAMPIFY_EXTENSION = "@swamp/agent-sessions";
 
 export const SWAMPIFY_KICKOFF_TITLE =

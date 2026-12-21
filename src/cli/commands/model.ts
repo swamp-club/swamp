@@ -37,7 +37,7 @@ export async function createModelCommand(
     )
     .error(unknownCommandErrorHandler)
     .action(groupCommandAction);
-  // still works everywhere; with the new onboarding, root help lists behavior only
+  // hidden from root help under SWAMP_EXPERIMENTAL_FLOW; still routable
   if (isExperimentalFlowEnabled((name) => Deno.env.get(name))) group.hidden();
   const loaded = await loadGroupRoutes("model", MODEL_ROUTES, rest);
   for (const { name, command } of loaded) group.command(name, command);

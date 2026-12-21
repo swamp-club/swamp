@@ -156,7 +156,6 @@ export interface StartServerOptions {
   readonly behaviorSearch?: () => CrossWorkspaceSearchDeps & Disposable;
   /** agents launched into the page itself, streamed over /start/pty */
   readonly embeddedTerminals?: EmbeddedTerminals;
-  /** serve the guided flow instead of the previous start pages, the default */
   readonly newFlow?: boolean;
 }
 
@@ -1004,50 +1003,59 @@ export function startStartServer(
         );
       case "start.workspace.leave":
         return respond(await leaveWorkspace());
-      case "start.swampify.kickoff":
-        return respond(
-          await signedIn(async () => {
-            const { name, parent, ...kickoff } = request.payload;
-            // Checked before the workspace opens, so a refusal creates none.
-            try {
-              await startCheckSwampifyKickoff(deps, kickoff);
-            } catch (error) {
-              if (error instanceof UserError) {
-                throw new StartServerError(
-                  error.code ?? "user_error",
-                  error.message,
-                  { cause: error },
-                );
-              }
-              throw error;
-            }
-            await openWorkspaceNow(
-              name,
-              parent !== undefined ? { parent } : {},
-            );
-            // the agent then finds the skill at startup; on failure it pulls
-            if (kickoff.inPage) {
-              await deps.prepareExtension?.(
-                requireWorkspace(),
-                SWAMPIFY_EXTENSION,
+      case "start.swampify.kickoff": {
+        const saved = await signedIn(async () => {
+          const { name, parent, inPage, ...rest } = request.payload;
+          // the agent is told the offer shows beside it, so only a page
+          // with its own terminal may say it is in the page
+          const kickoff = inPage && options.newFlow === true &&
+              options.embeddedTerminals !== undefined
+            ? { ...rest, inPage }
+            : rest;
+          // Checked before the workspace opens, so a refusal creates none.
+          try {
+            await startCheckSwampifyKickoff(deps, kickoff);
+          } catch (error) {
+            if (error instanceof UserError) {
+              throw new StartServerError(
+                error.code ?? "user_error",
+                error.message,
+                { cause: error },
               );
             }
-            const status = await lastStatus(
-              startSaveSwampifyKickoff(ctx, deps, {
-                workspacePath: requireWorkspace(),
-                ...kickoff,
-              }),
-            );
-            copyFallback = false;
-            launchedName = undefined;
-            reevaluate();
-            selectedTask = status.taskId ?? null;
-            if (selectedTask !== null) reachedFrom.set(selectedTask, "kickoff");
-            previousTask = null;
-            view = "flow";
-            return present(status);
-          }),
-        );
+            throw error;
+          }
+          await openWorkspaceNow(
+            name,
+            parent !== undefined ? { parent } : {},
+          );
+          const status = await lastStatus(
+            startSaveSwampifyKickoff(ctx, deps, {
+              workspacePath: requireWorkspace(),
+              ...kickoff,
+            }),
+          );
+          copyFallback = false;
+          launchedName = undefined;
+          reevaluate();
+          selectedTask = status.taskId ?? null;
+          if (selectedTask !== null) reachedFrom.set(selectedTask, "kickoff");
+          previousTask = null;
+          view = "flow";
+          return {
+            status: present(status),
+            path: requireWorkspace(),
+            inPage: "inPage" in kickoff,
+          };
+        });
+        // Outside the queue, since a pull can take minutes; the page waits for
+        // this reply before it launches, so the agent finds the skill at
+        // startup. On failure the agent pulls the extension itself.
+        if (saved.inPage) {
+          await deps.prepareExtension?.(saved.path, SWAMPIFY_EXTENSION);
+        }
+        return respond(saved.status);
+      }
       case "start.task.save":
         return respond(
           await inWorkspace(async (path) => {
@@ -1253,6 +1261,12 @@ export function startStartServer(
       case "start.ui":
         return respond({ classic: options.newFlow !== true });
       case "start.profile.save":
+        if (options.newFlow !== true) {
+          throw new StartServerError(
+            "not_available",
+            "Saving what you do for work is part of the guided flow.",
+          );
+        }
         await startSaveWorkProfile(deps, request.payload.text);
         return respond({ ok: true });
       case "start.copied":

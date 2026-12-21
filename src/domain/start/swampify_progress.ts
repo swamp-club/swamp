@@ -55,7 +55,6 @@ export interface LastRun {
   readonly at: string;
 }
 
-/** each behavior's latest run, from its method summary report */
 export function lastRunsByBehavior(
   rows: readonly SwampifyProgressRow[],
 ): ReadonlyMap<string, LastRun> {
@@ -104,7 +103,6 @@ export interface SwampifyProgressComparison {
   };
 }
 
-/** what the page shows of a swampify run in one workspace */
 export interface SwampifyProgress {
   readonly assessed:
     | { readonly candidates: number; readonly at: string }

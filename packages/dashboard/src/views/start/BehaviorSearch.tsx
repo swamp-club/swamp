@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { shellWord } from "./shell_word.ts";
 import {
   type FormEvent,
   useCallback,
@@ -187,7 +188,12 @@ export function rerunCommand(
   const method = result.methodOverrides[0] ?? result.methods?.[0];
   if (!method) return null;
   const shown = `swamp behavior run ${result.name} ${method}`;
-  return { shown, copied: `${shown} --repo-dir ${result.workspace.folder}` };
+  return {
+    shown,
+    copied: `swamp behavior run ${shellWord(result.name)} ${
+      shellWord(method)
+    } --repo-dir ${shellWord(result.workspace.folder)}`,
+  };
 }
 
 export function CopyCommand(

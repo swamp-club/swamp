@@ -431,15 +431,21 @@ function StartFrame({ children }: { children: ReactNode }) {
 /** The first-run steps, in order, and the screens that belong to each. */
 const RAIL_STEPS = [
   { label: "Workspace", screens: ["workspace"] },
+  { label: "Task", screens: ["task"] },
+  { label: "Launch", screens: ["agent", "trust", "launched", "handed_off"] },
+] as const;
+
+const GUIDED_RAIL_STEPS = [
+  { label: "Workspace", screens: ["workspace"] },
   { label: "Your task", screens: ["task", "agent", "trust"] },
   { label: "Agent builds it", screens: ["launched", "handed_off"] },
 ] as const;
 
+type RailSteps = typeof RAIL_STEPS | typeof GUIDED_RAIL_STEPS;
+
 /** The step a screen belongs to, or -1 for screens outside the steps. */
-function railStep(key: string): number {
-  return RAIL_STEPS.findIndex((s) =>
-    (s.screens as readonly string[]).includes(key)
-  );
+function railStep(key: string, steps: RailSteps = RAIL_STEPS): number {
+  return steps.findIndex((s) => (s.screens as readonly string[]).includes(key));
 }
 
 /** The step each rail entry leads back to, in rail order. */
@@ -450,7 +456,8 @@ const RAIL_TARGETS = ["workspace", "task", null] as const;
  * done step is a link when `linkFor` has somewhere to send it.
  */
 function StepRail(
-  { current, linkFor, disabled }: {
+  { current, linkFor, disabled, steps = RAIL_STEPS }: {
+    steps?: RailSteps;
     current: number;
     linkFor: (i: number) => (() => void) | null;
     disabled: boolean;
@@ -459,7 +466,7 @@ function StepRail(
   return (
     <nav className="start-rail" aria-label="Getting started">
       <ol>
-        {RAIL_STEPS.map((step, i) => {
+        {steps.map((step, i) => {
           const state = i < current
             ? "done"
             : i === current
@@ -784,7 +791,8 @@ function ScreenView(props: ScreenProps) {
     return request ? () => void nav.go(request) : null;
   };
 
-  const step = nav.launchStep ? RAIL_STEPS.length - 1 : railStep(key);
+  const railSteps = classic ? RAIL_STEPS : GUIDED_RAIL_STEPS;
+  const step = nav.launchStep ? railSteps.length - 1 : railStep(key, railSteps);
   // An agent running in the page needs the width more than the step rail.
   const terminalWide = key === "launched" &&
     props.status.launch?.method === "embedded_terminal";
@@ -800,6 +808,7 @@ function ScreenView(props: ScreenProps) {
         : (
           <div className="start-layout">
             <StepRail
+              steps={railSteps}
               current={step}
               linkFor={linkFor}
               disabled={nav.busy || pending !== null}
@@ -2252,13 +2261,8 @@ function WorkspaceRow(
   );
 }
 
-const SUGGEST_TASK =
-  "Suggest three things I could automate with swamp, based on what I said about my work. Start each one read-only.";
-
 function TaskScreen({ status, client, onStatus }: ScreenProps) {
   const [text, setText] = useState(status.task?.text ?? "");
-  const [about, setAbout] = useState(status.workProfile ?? "");
-  const aboutRef = useRef<HTMLTextAreaElement>(null);
   const { busy, error, run } = useAction(onStatus);
   const examples = orderExamples(START_EXAMPLES, status.signals);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -2274,12 +2278,7 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!text.trim()) return;
-    void run(async () => {
-      if (about.trim() !== (status.workProfile ?? "").trim()) {
-        await client.request("start.profile.save", { text: about });
-      }
-      return client.request<StartStatus>("start.task.save", { text });
-    });
+    void run(() => client.request<StartStatus>("start.task.save", { text }));
   };
 
   return (
@@ -2331,16 +2330,6 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
         Need an idea? Start from one of these.
       </div>
       <div className="start-examples">
-        <button
-          type="button"
-          className="start-example start-example-suggest"
-          onClick={() => {
-            setText(SUGGEST_TASK);
-            aboutRef.current?.focus();
-          }}
-        >
-          Not sure? Suggest what I could automate from my work
-        </button>
         {examples.map((example) => (
           <button
             key={example.id}
@@ -2355,24 +2344,6 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
           </button>
         ))}
       </div>
-      <label className="start-about-label" htmlFor="start-about">
-        About your work <span className="start-about-optional">optional</span>
-      </label>
-      <p className="start-hint">
-        What you do and the systems you work with. Swamp keeps it on this
-        machine and adds it to each task's brief, so your agent can suggest what
-        to automate. Your agent's model provider sees it with the brief.
-      </p>
-      <textarea
-        id="start-about"
-        ref={aboutRef}
-        className="start-textarea start-about"
-        value={about}
-        onChange={(e) => setAbout(e.target.value)}
-        rows={4}
-        maxLength={4000}
-        placeholder="e.g. I'm a platform engineer. We run Kubernetes on AWS, Terraform for infra, GitHub for code, and I'm on call every few weeks."
-      />
       <div className="start-actions">
         <AllTasksLink
           count={taskCount}

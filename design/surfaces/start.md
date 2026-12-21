@@ -333,10 +333,15 @@ root help; each reads the gate where it is shown.
   run) and Swampify items, cached for three seconds per workspace. Today's
   pages never run it.
 - **Swampify in the page.** The page's kick-off adds the line
-  `Run: in the swamp start page, with the user's consent`; see
-  [swampify](./swampify.md#the-kick-off). Before launch, start makes
+  `Run: in the swamp start page, with the user's consent`, kept only when the
+  page has a terminal of its own; see [swampify](./swampify.md#the-kick-off).
+  After saving the kick-off and before replying, start makes
   `@swamp/agent-sessions` available with this binary's `behavior type
-  describe`, pulling it only when the type does not load.
+  describe`, pulling it only when the type does not load. This runs outside the
+  request queue, since a pull can take a minute or more.
+- **What stays the same without the gate.** The previous pages, their rail and
+  briefs are unchanged; `start.profile.save` is refused, and the brief gains
+  `# About my work` and the guided first-run steps only in the guided flow.
 
 ## Where the code lives
 
@@ -474,6 +479,11 @@ is given; it answers 404 otherwise. It needs the start token, and accepts only
 a loopback Origin, never a trusted host's, since a proxy name would hand the
 shell to whoever reaches the proxy. On Windows the agent opens in a new window
 instead.
+
+The pseudo-terminal's device path is written to a private temporary folder per
+session, never the workspace, where an imported repo could plant a link for
+`tty >` to follow; it is read only from a regular file and only as far as a
+device path's length.
 
 ## Your own agent
 

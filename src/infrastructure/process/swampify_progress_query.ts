@@ -25,8 +25,8 @@ import {
 } from "../../domain/start/swampify_progress.ts";
 
 const QUERY_TIMEOUT_MS = 10_000;
-// the page polls every few seconds; one query per workspace serves them all
-const FRESH_FOR_MS = 3_000;
+// longer than the page's 4-second poll, counted from when the query ends
+const FRESH_FOR_MS = 5_000;
 
 function isRow(value: unknown): value is SwampifyProgressRow {
   return typeof value === "object" && value !== null && "name" in value &&
@@ -42,7 +42,7 @@ export function createWorkspaceActivityQuery(
 ): (workspacePath: string) => Promise<SwampifyProgressRow[]> {
   const cache = new Map<
     string,
-    { at: number; rows: Promise<SwampifyProgressRow[]> }
+    { done: number | null; rows: Promise<SwampifyProgressRow[]> }
   >();
   const run = async (workspacePath: string) => {
     if (basename(execPath).startsWith("deno")) return [];
@@ -71,12 +71,21 @@ export function createWorkspaceActivityQuery(
       : [];
     return results.filter(isRow);
   };
+  // a query still running is shared, so slow queries never pile up
   return (workspacePath) => {
-    const now = Date.now();
     const hit = cache.get(workspacePath);
-    if (hit && now - hit.at < FRESH_FOR_MS) return hit.rows;
-    const rows = run(workspacePath).catch(() => []);
-    cache.set(workspacePath, { at: now, rows });
-    return rows;
+    if (hit && (hit.done === null || Date.now() - hit.done < FRESH_FOR_MS)) {
+      return hit.rows;
+    }
+    const entry: {
+      done: number | null;
+      rows: Promise<SwampifyProgressRow[]>;
+    } = { done: null, rows: Promise.resolve([]) };
+    entry.rows = run(workspacePath).catch(() => []).then((rows) => {
+      entry.done = Date.now();
+      return rows;
+    });
+    cache.set(workspacePath, entry);
+    return entry.rows;
   };
 }

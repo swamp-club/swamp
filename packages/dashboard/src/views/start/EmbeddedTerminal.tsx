@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { shellWord } from "./shell_word.ts";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -468,7 +469,12 @@ function KeptPanel(
                     <span className="kept-label">
                       Run it again yourself, no agent needed:
                     </span>
-                    <CopyLine text={`${cmd} --repo-dir ${repo}`} shown={cmd} />
+                    <CopyLine
+                      text={`swamp behavior run ${shellWord(b.name)} ${
+                        shellWord(method!)
+                      } --repo-dir ${shellWord(repo)}`}
+                      shown={cmd}
+                    />
                   </>
                 )}
               </li>
@@ -489,9 +495,9 @@ function KeptPanel(
                 Run it again yourself, no agent needed:
               </span>
               <CopyLine
-                text={`swamp workflow run ${w}${
+                text={`swamp workflow run ${shellWord(w)}${
                   inputsOf(w)
-                } --repo-dir ${repo}`}
+                } --repo-dir ${shellWord(repo)}`}
                 shown={`swamp workflow run ${w}${inputsOf(w)}`}
               />
             </li>
