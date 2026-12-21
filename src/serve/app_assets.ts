@@ -36,6 +36,7 @@ import type {
 } from "../domain/apps/app_catalog.ts";
 import { capabilityKey } from "../domain/apps/app_descriptor.ts";
 import { realAppBuildDir } from "../domain/apps/app_build_dir.ts";
+import { serveAppPlatformRoute } from "./app_platform_assets.ts";
 import {
   APP_FILES_PATH,
   APP_LAUNCH_TOKEN_PATTERN,
@@ -84,6 +85,10 @@ const HOST_PATTERN =
   /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$/;
 // a source no browser reaches, so a bad host stops the app instead of widening it
 const UNUSABLE_HOST = "host.invalid";
+// the prefix lands in the CSP too: plain path segments only, never `.` or `..`
+const PREFIX_SEGMENT = /^(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+$/;
+const DOT_SEGMENT = /^(?:\.|%2[Ee]){1,2}$/;
+const MAX_PREFIX_LENGTH = 256;
 
 /** a listing walks every pulled extension, too much for each file of a page */
 export function cachedAppCatalog(catalog: AppCatalog): AppCatalog {
@@ -102,6 +107,22 @@ export function cachedAppCatalog(catalog: AppCatalog): AppCatalog {
       return cached.listing;
     },
   };
+}
+
+/** the path a trusted proxy removed, or "" when it named none this can use */
+function forwardedPrefix(req: Request, trustProxy: boolean): string {
+  if (!trustProxy) return "";
+  const prefix = req.headers.get("x-forwarded-prefix")?.split(",")[0]?.trim();
+  if (
+    prefix === undefined || prefix.length > MAX_PREFIX_LENGTH ||
+    !prefix.startsWith("/")
+  ) {
+    return "";
+  }
+  const usable = prefix.slice(1).split("/").every((segment) =>
+    PREFIX_SEGMENT.test(segment) && !DOT_SEGMENT.test(segment)
+  );
+  return usable ? prefix : "";
 }
 
 export function isAppPath(pathname: string): boolean {
@@ -137,13 +158,16 @@ export async function serveAppRoute(
   const host = [forwarded, req.headers.get("host"), url.host].find((
     candidate,
   ) => candidate && HOST_PATTERN.test(candidate)) ?? UNUSABLE_HOST;
+  const files = `${host}${
+    forwardedPrefix(req, deps.trustProxy === true)
+  }${APP_FILES_PATH}/`;
   // checked before the token reaches a header or any work
   if (!APP_LAUNCH_TOKEN_PATTERN.test(launchToken)) {
-    return refusal(404, "Not found", `${host}${APP_FILES_PATH}/`);
+    return refusal(404, "Not found", files);
   }
   const appBase =
     (deps.trustBaseHeader ? req.headers.get(APP_BASE_HEADER) : null) ??
-      `${host}${APP_FILES_PATH}/${launchToken}/`;
+      `${files}${launchToken}/`;
 
   if (req.method !== "GET" && req.method !== "HEAD") {
     return refusal(405, "Method not allowed", appBase);
@@ -153,6 +177,22 @@ export async function serveAppRoute(
   } catch {
     return refusal(500, "Could not read the app", appBase);
   }
+}
+
+export interface AppPathDeps extends AppRouteDeps {
+  /** a serve answers app paths when its dashboard is on or a host runs it as a workspace */
+  readonly offered: boolean;
+  readonly platformDistDir?: string;
+}
+
+/** a serve's `/app-platform/` and `/app-files/` paths, or null for any other */
+export async function serveAppPaths(
+  req: Request,
+  deps: AppPathDeps,
+): Promise<Response | null> {
+  if (!deps.offered) return null;
+  return await serveAppPlatformRoute(req, deps.platformDistDir) ??
+    await serveAppRoute(req, deps);
 }
 
 async function answer(

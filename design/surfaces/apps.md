@@ -149,6 +149,16 @@ An iframe load cannot send the hub's token, so the hub forwards
 `/w/<workspace>/app-files/<launch-token>/…` without one, to a child that is
 already running, and the launch token is the credential.
 
+`serveAppPaths` answers `/app-platform/` and `/app-files/` in a serve whose
+dashboard is on, or that a [host](serve-workspaces.md) runs as a workspace,
+whose pages come from the root. A serve with neither answers both with 404.
+The policy names the app's files at the path the browser loads them from: the
+hub sends it in `x-swamp-app-base`, and a serve behind `--trust-proxy` (a
+host's workspaces always are) adds the first `X-Forwarded-Prefix` entry to
+`/app-files/`. A prefix that is not plain `/segment` parts, or is over 256
+characters, is left out. The platform source stays at the host's root, where a
+frame's absolute `/app-platform/` imports go.
+
 ## Direct access to serve
 
 `connect-src` lets an app try to reach serve itself over TLS. A sandboxed frame

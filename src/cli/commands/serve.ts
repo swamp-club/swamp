@@ -99,11 +99,8 @@ import {
   INTEGRATION_DATA_NAME,
   INTEGRATION_MODEL_TYPE,
 } from "../../domain/models/access/integration_model.ts";
-import { cachedAppCatalog, serveAppRoute } from "../../serve/app_assets.ts";
-import {
-  readHeldPlatforms,
-  serveAppPlatformRoute,
-} from "../../serve/app_platform_assets.ts";
+import { cachedAppCatalog, serveAppPaths } from "../../serve/app_assets.ts";
+import { readHeldPlatforms } from "../../serve/app_platform_assets.ts";
 import { ControlPlaneAppApprovalRepository } from "../../infrastructure/persistence/control_plane_app_store.ts";
 import { VaultAppLaunchKey } from "../../serve/app_launch_key.ts";
 import { FilesystemAppCatalog } from "../../infrastructure/persistence/filesystem_app_catalog.ts";
@@ -9548,13 +9545,14 @@ export const serveCommand = new Command()
           }
         }
 
-        if (dashboardDistDir && connectionCtx.appDeps) {
-          const platformResponse = await serveAppPlatformRoute(req);
-          if (platformResponse) return platformResponse;
-          const appResponse = await serveAppRoute(req, {
+        if (connectionCtx.appDeps) {
+          const appResponse = await serveAppPaths(req, {
             ...connectionCtx.appDeps,
             catalog: appRouteCatalog,
             trustProxy,
+            // a hosted workspace's pages come from the root, its app files from here
+            offered: dashboardDistDir !== null ||
+              options.hostedWorkspace === true,
           });
           if (appResponse) return appResponse;
         }

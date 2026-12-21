@@ -1327,8 +1327,11 @@ that and a hosted workspace:
 - The root serves the pages: `/dashboard/w/<name>/…` reaches the root
   unchanged and the bundle's assets load from `/dashboard/`, so a hosted
   workspace's pages need the root's own `dashboard` setting on. The page's
-  `/apps/w/<name>/…` area passes the same check but is not verified under a
-  host.
+  `/apps/w/<name>/…` area passes the same check. Its app frames load
+  `/w/<name>/app-files/…` from the workspace's own serve, which answers them
+  without its own `dashboard` setting and names that prefixed path in the
+  frame's policy from the router's `X-Forwarded-Prefix`. The frames'
+  `/app-platform/` imports reach the root (see [Apps](apps.md#serving)).
 - With one cookie name at `Path=/`, the root's and every workspace's sessions
   would overwrite each other. A workspace a host runs names its cookie for its
   address path and scopes it to that path
