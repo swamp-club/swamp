@@ -97,7 +97,7 @@ class LogDataVersionsRenderer implements Renderer<DataVersionsEvent> {
         writeOutput(formatDataVersions(e.data));
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }
@@ -111,7 +111,7 @@ class JsonDataVersionsRenderer implements Renderer<DataVersionsEvent> {
         console.log(JSON.stringify(e.data, null, 2));
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }

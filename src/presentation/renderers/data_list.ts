@@ -56,7 +56,7 @@ class LogDataListRenderer implements Renderer<DataListEvent> {
         }
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }
@@ -146,7 +146,7 @@ class JsonDataListRenderer implements Renderer<DataListEvent> {
         }
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }

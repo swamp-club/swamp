@@ -40,7 +40,10 @@ export async function findOwnerToLock(
     try {
       type = ModelType.create(behaviorType);
     } catch {
-      throw new UserError(`Not a behavior type: ${behaviorType}`);
+      throw new UserError(
+        `Not a behavior type: ${behaviorType}`,
+        "validation_failed",
+      );
     }
     found = await findTypedDefinitionByIdOrName(definitionRepo, type, idOrName);
   }
@@ -49,6 +52,7 @@ export async function findOwnerToLock(
       behaviorType === undefined
         ? `Behavior not found: ${idOrName}`
         : `Behavior not found: ${idOrName} of type ${behaviorType}`,
+      "not_found",
     );
   }
   return found;

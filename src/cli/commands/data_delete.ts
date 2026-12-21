@@ -68,9 +68,11 @@ export const dataDeleteCommand = withRemoteOptions(
     .description(
       `Delete data artifacts: one by name, many by prefix, or all for a behavior
 
-Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports (match on "code", not the message):
+Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports when deleting one artifact by name (match on "code", not the message):
 
-    lifecycle_reserved  The data is a behavior's lifecycle record, which swamp keeps`,
+    lifecycle_reserved  The data is a behavior's lifecycle record, which swamp keeps
+    validation_failed   Behaviors of several types share the name (pass --behavior-type), or --behavior-type is not a type
+    not_found           No behavior of that name (and type) exists`,
     )
     .example(
       "Delete an artifact (prompts for confirmation)",

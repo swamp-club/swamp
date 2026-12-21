@@ -214,12 +214,28 @@ export function forbidden(message: string): SwampError {
   };
 }
 
+// non-enumerable, so JSON output and serve replies never see it
+const DATA_SERVICE_FALLBACK = Symbol("swamp.dataServiceFallback");
+
 /** a data service's refusal; only the lifecycle reservation keeps its own code */
 export function dataServiceError(error: unknown): SwampError {
   const message = error instanceof Error ? error.message : String(error);
-  return error instanceof UserError && error.code === "lifecycle_reserved"
-    ? { code: error.code, message }
-    : validationFailed(message);
+  if (error instanceof UserError && error.code === "lifecycle_reserved") {
+    return { code: error.code, message };
+  }
+  return Object.defineProperty(
+    validationFailed(message),
+    DATA_SERVICE_FALLBACK,
+    {
+      value: true,
+      enumerable: false,
+    },
+  );
+}
+
+/** a dataServiceError code that names no stable cause, so the CLI prints none */
+export function isDataServiceFallback(error: SwampError): boolean {
+  return Object.hasOwn(error, DATA_SERVICE_FALLBACK);
 }
 
 export function validationFailed(

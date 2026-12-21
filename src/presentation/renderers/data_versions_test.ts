@@ -173,3 +173,18 @@ Deno.test("DataVersionsRenderer - error throws UserError", () => {
     "Model not found: x",
   );
 });
+
+Deno.test("DataVersionsRenderer: an error keeps its code in log and json mode", () => {
+  for (const mode of ["log", "json"] as const) {
+    for (const code of ["validation_failed", "not_found"]) {
+      const handlers = createDataVersionsRenderer(mode).handlers();
+      const error = assertThrows(
+        () =>
+          handlers.error({ kind: "error", error: { code, message: "boom" } }),
+        UserError,
+        "boom",
+      );
+      assertEquals(error.code, code);
+    }
+  }
+});
