@@ -589,7 +589,7 @@ async function loop(
 
 Deno.test({
   name:
-    "lifecycle signal trigger: a loop through a workflow back to the signalling state stops at the chain limit",
+    "lifecycle signal trigger: a loop through a workflow back to the signalling state stops at the repeat limit",
   ...opts,
   fn: async () => {
     const { signals, skips } = await loop(
@@ -597,7 +597,7 @@ Deno.test({
       (serve) => Promise.resolve(serve.skips().length > 0),
     );
     assertEquals(signals, 10);
-    assertEquals(skips, ["trigger_chain_too_deep"]);
+    assertEquals(skips, ["trigger_chain_repeated"]);
   },
 });
 

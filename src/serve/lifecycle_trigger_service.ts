@@ -143,8 +143,6 @@ export interface LifecycleTriggerServiceDeps {
   lookbackMs?: number;
   /** absent, a chain's repeats are not counted */
   countRepeat?(firing: TriggerFiring): Promise<ChainRepeat>;
-  /** MAX_TRIGGER_DEPTH by default */
-  maxDepth?: number;
 }
 
 export type ChainRepeat = "allowed" | "repeated";
@@ -190,11 +188,9 @@ export class LifecycleTriggerService {
   // behavior id to the version seen when this serve recorded its transition
   #marked = new Map<string, number | undefined>();
   readonly #lookbackMs: number;
-  readonly #maxDepth: number;
 
   constructor(private readonly deps: LifecycleTriggerServiceDeps) {
     this.#lookbackMs = deps.lookbackMs ?? LIFECYCLE_TRIGGER_LOOKBACK_MS;
-    this.#maxDepth = deps.maxDepth ?? MAX_TRIGGER_DEPTH;
     // a claim reaped inside the lookback would let a lead fire its event again
     if (this.#lookbackMs >= FIRE_CLAIM_TTL_MS) {
       throw new Error(
@@ -757,7 +753,7 @@ export class LifecycleTriggerService {
       trigger: triggerLabel(firing.trigger),
       event: firing.event,
     };
-    if (firing.depth > this.#maxDepth) {
+    if (firing.depth > MAX_TRIGGER_DEPTH) {
       this.deps.audit({
         kind: "trigger_skipped",
         ...base,

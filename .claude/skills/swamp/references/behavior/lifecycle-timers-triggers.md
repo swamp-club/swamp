@@ -139,13 +139,15 @@ listing every issue:
 - Signal triggers: `trigger_action_missing`, `trigger_action_both`,
   `trigger_signal_cross_type`, `trigger_signal_key_invalid`,
   `trigger_signal_scope_invalid`, `trigger_signal_payload_invalid`.
-- A run started by a trigger chain more than 10 deep is refused with
+- A run started by a trigger chain more than 100 deep is refused with
   `trigger_chain_too_deep`. The chain's depth is kept on the lifecycle record,
   so it carries on across a serve restart or a new leader; a person's run starts
   a new chain. A trigger that would fire on one behavior at more than 10
   distinct depths in one chain is skipped as `trigger_chain_repeated`.
   `swamp doctor extensions` reports timer and trigger cycles and timers no
-  transition can arm.
+  transition can arm. It misses a trigger loop in which another method moves the
+  behavior back before the trigger fires again, so give a transition that can
+  loop a `limit`.
 
 `swamp behavior type describe <type>` shows a type's timers and triggers.
 
@@ -198,6 +200,12 @@ listing every issue:
   one the previous leader already fired is not fired again. Each version of the
   record fires its triggers, newest 50 per look; a same-type trigger for a
   version the behavior already moved past is skipped as `stale`.
+- A trigger's run that was denied, or a firing refused as
+  `trigger_chain_too_deep`, is not tried again when the deny is lifted. Only a
+  new leader within those 15 minutes picks it up; after that, run the trigger's
+  method, or send its signal, by hand to move the behavior on. While a serve
+  from before the limit was 100 leads, it refuses past depth 10, so upgrade
+  every instance.
 - A timer firing that fails before its method executes is tried at most three
   times (then after one and two minutes), each attempt audited; after that it is
   a failed firing to repair with `swamp behavior lifecycle set`.

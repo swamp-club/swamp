@@ -1,15 +1,16 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, workflows, serve]
-last-verified: 2026-12-17 @ 171998d6b
+last-verified: 2026-12-21 @ 062da7302
 ---
 
 # Lifecycle rules and events
 
 Proposed; slice 0a (`unknown_field` as a warning), L1 (reliable triggers), L2
 (transition limits), L3 (transition conditions), the chain (bounding a chain,
-points 1 to 4), L4a and L4b (a trigger sends a signal), L5a (the graph on
-`behavior get`) and L5b (history) have landed. The push guard landed and was then removed by the user's decision (see
+points 1 to 4, with the depth backstop raised to 100), L4a and L4b (a trigger
+sends a signal), L5a (the graph on `behavior get`) and L5b (history) have
+landed. The push guard landed and was then removed by the user's decision (see
 slice 0). L4c, the `doctor extensions` warnings, has not. This document extends
 [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
@@ -139,7 +140,7 @@ skip-check flags don't bypass it. In order, it:
   (`FIRE_CLAIM_TTL_MS`, `src/serve/fire_claim_ttl.ts`).
 - Permission is checked as `service:lifecycle-trigger`
   (`createBehaviorRunAuthorizer`). Firings are audited
-  (`auditLifecycleTriggerEvent`), and a chain stops at depth 10
+  (`auditLifecycleTriggerEvent`), and a chain stops at depth 100
   (`MAX_TRIGGER_DEPTH`, `src/domain/models/lifecycle_trigger_firing.ts`).
 - The only action is "run a method": `fire` calls `fireAsRegisteredRun`, then
   `executeMethodRunWithLock`.
@@ -693,9 +694,9 @@ rule. Only the action changes:
 
 ### Bounding a chain
 
-**The problem today.** A chain of trigger firings stops at depth 10
-(`MAX_TRIGGER_DEPTH`). Two things are wrong with that for a process with nobody
-driving:
+**The problem.** Before this work, a chain of trigger firings stopped at depth
+10 (`MAX_TRIGGER_DEPTH`). Two things were wrong with that for a process with
+nobody driving:
 
 1. **Depth is lost.** The run tag `swamp.lifecycle.trigger.depth` is written
    onto a trigger's run and never read. Depth lives only in `#depthByRun`, in
@@ -727,17 +728,14 @@ driving:
    same trigger on one behavior at one depth, counts once and is never refused
    for fanning in. The depths are kept in the control-plane store under
    `trigger-chains/<chainId>/<behaviorId>/<triggerId>`, with the claim TTL, and
-   are only written by the leader inside its tick, after the claim. While
-   `MAX_TRIGGER_DEPTH` is 10 there cannot be 11 distinct depths, so the limit
-   changes nothing until the depth is raised.
-4. **Keep length as a backstop.** The repeat limit lands with
-   `MAX_TRIGGER_DEPTH` still 10, so both apply and no chain runs further than
-   it does today. Raising it to 100 is a separate pull request at least one
-   release later, with explicit sign-off, because it lets a loop that stops
-   today run longer. `trigger_chain_too_deep` stays, for a chain that never
-   repeats but never ends. A control-plane store that fails while counting
-   follows the existing claim policy and fires anyway, so an outage never stops
-   triggers.
+   are only written by the leader inside its tick, after the claim.
+4. **Keep length as a backstop.** `MAX_TRIGGER_DEPTH` is 100, and
+   `trigger_chain_too_deep` stays, for a chain that never repeats but never
+   ends. The repeat limit landed first with the depth still 10; the raise
+   followed as its own pull request, with explicit sign-off, because it lets a
+   loop that stopped at depth 10 run up to 10 laps. A control-plane store that
+   fails while counting follows the existing claim policy and fires anyway, so
+   an outage never stops triggers.
 5. **Carry it through a workflow.** A signal carries the chain id and depth on
    its receipt. Every method step the run it starts or wakes executes after
    that carries them onto its own method run, so a transition recorded inside
@@ -754,10 +752,11 @@ request before L4 (see [Delivery](#delivery)). Point 5 is L4's.
 
 **Done when.**
 
-- With the depth limit raised, a chain of 15 firings with no repeat runs to
-  the end.
-- With the depth limit raised, a loop stops when the same trigger would fire
-  at an 11th distinct depth, audited as `trigger_chain_repeated`.
+- A chain of 15 firings with no repeat runs to the end.
+- A loop stops when the same trigger would fire at an 11th distinct depth,
+  audited as `trigger_chain_repeated`.
+- A chain of more than 100 firings with no repeat is refused as
+  `trigger_chain_too_deep`.
 - Fan-in of more than 10 firings of one trigger on one behavior at one depth
   all fire.
 - A new leader continues a chain's depth and repeat counts.
@@ -938,7 +937,7 @@ verification workflows. The order respects the dependencies:
 | 10 | L4b: the definition. `signal` accepted on a trigger, its load checks, holding signals while an instance that would drop the chain is in the fleet, the bounded retry, `type describe`, the real `SignalSender` (`createSignalSender`) built in `src/cli/commands/serve.ts` and wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
 | 11 | L4c: the `doctor extensions` warnings for a `signal` trigger | L4b | small | operators finding a missing grant |
 | later | 0b: `unknown_field` refused | 0a, a release, a clean registry check, sign-off | small | full protection |
-| later | Depth backstop 10 → 100 | chain, a release, sign-off | small | processes longer than 10 steps |
+| landed | Depth backstop 10 → 100 | chain, a release, sign-off | small | processes longer than 10 steps |
 
 **Every pull request lands on main without breaking anything.** Each is either
 additive or inert until a later one turns it on. The two that change existing
@@ -1022,7 +1021,7 @@ These were open and are now settled. Each is reflected in the slices above.
 | L4b | `in` for a scheduled signal | Defaults to every non-final state |
 | L4a | Idempotency key | Derived as `lt:<behaviorId>:<triggerId>:<event>`, or `lt:` and a sha256 when it doesn't fit |
 | L4a, L4b | Loops through a workflow | Accepted; bounded by L2 limits and the chain's repeat limit, which needs the `SignalSender` and every instance in the fleet to carry the chain |
-| Chain | What bounds a chain | A (behavior, trigger) fires at no more than 10 distinct depths per chain, so fan-in is never refused; total depth stays 10 until a later, signed-off raise to 100 |
+| Chain | What bounds a chain | A (behavior, trigger) fires at no more than 10 distinct depths per chain, so fan-in is never refused; total depth stops at 100, raised from 10 with sign-off |
 | L3 | Where the new refusal codes appear | The run's `errorCode` only; never `ModelSearchItem.lifecycle.reason`, a closed enum older clients enforce |
 | Chain | Where depth lives | On the lifecycle record (`chain`), not in serve's memory |
 | L4a | Permission when `workflow` is an id | Checked by the delivery path on the resolved canonical name; the wiring makes no check of its own |

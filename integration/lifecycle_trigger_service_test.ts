@@ -648,6 +648,75 @@ Deno.test("lifecycle trigger service: a trigger run records its chain, a person'
   });
 });
 
+Deno.test("lifecycle trigger service: a chain of 15 different triggers runs to the end on a real repo, each run recording the chain one deeper", async () => {
+  await withTriggeredRepo(async (ctx) => {
+    const type = ModelType.create(
+      `@test/steps-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    const states = Array.from({ length: 17 }, (_, i) => `s${i}`);
+    const moves = states.slice(1).map((to, i) => ({
+      method: `to${i + 1}`,
+      from: states[i],
+      to,
+    }));
+    modelRegistry.register({
+      type,
+      version: "2026.12.21.1",
+      methods: Object.fromEntries(moves.map(({ method }) => [method, {
+        description: "m",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({} as MethodResult),
+      }])),
+      lifecycle: LifecycleDefinitionSchema.parse({
+        states,
+        transitions: Object.fromEntries(
+          moves.map(({ method, from, to }) => [method, { from: [from], to }]),
+        ),
+        triggers: moves.slice(1).map(({ method, from }) => ({
+          on: { transition: { to: from } },
+          run: method,
+        })),
+      }),
+    } as ModelDefinition);
+    try {
+      const definition = Definition.create({
+        name: "steps",
+        globalArguments: {},
+      });
+      await ctx.repoContext.definitionRepo.save(type, definition);
+      const fired: TriggerFiring[] = [];
+      const audits: LifecycleTriggerAuditEvent[] = [];
+      const service = triggers(ctx, type, audits, fired, undefined, {
+        store: new FileSystemControlPlaneStore(swampPath(ctx.repoDir)),
+        countsChains: true,
+      });
+      await service.atLead();
+      assertEquals((await run(ctx, type, definition.id, "to1")).kind, "ran");
+      for (let i = 0; i < 10; i++) await service.tick();
+      const chainId = `${definition.id}:v1`;
+      assertEquals(
+        fired.map((f) => [f.trigger.run, f.chainId, f.depth]),
+        moves.slice(1).map(({ method }, i) => [method, chainId, i + 1]),
+      );
+      assertEquals(
+        audits.map((a) => a.kind),
+        moves.slice(1).map(() => "trigger_fired"),
+      );
+      const read = await readLifecycleRecordVersioned({
+        repo: ctx.repoContext.unifiedDataRepo,
+        type,
+        modelId: definition.id,
+      });
+      assertEquals(
+        read.kind === "read" ? [read.value.state, read.value.chain] : read.kind,
+        ["s16", { id: chainId, depth: 15 }],
+      );
+    } finally {
+      modelRegistry.invalidateType(type);
+    }
+  });
+});
+
 Deno.test("lifecycle trigger service: a person's run carrying forged chain tags records no chain, so its triggers start a chain of their own", async () => {
   await withTriggeredRepo(async (ctx, type, definition) => {
     const forged = triggerRunTags(
