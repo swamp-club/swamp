@@ -18,7 +18,6 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
-  type LastRun,
   lastRunsByBehavior,
   summariseSwampifyProgress,
   type SwampifyProgress,
