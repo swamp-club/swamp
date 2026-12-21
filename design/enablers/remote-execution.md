@@ -525,8 +525,34 @@ HTTP/2 requests. The pool addresses a worker by its token name (the positional
 step may target either (see
 [Scheduling](#scheduling-fan-out-and-provisioning)).
 
-Enrollments are recorded one at a time on the gateway's transition tail, so a
-worker's control socket can close while its enrollment waits or is being
+An enrollment has two parts (swamp-club#5747). Its **turn** on the gateway's
+shared transition chain redeems the token: `EnrollmentTokenLedger`
+(`src/serve/enrollment_token_ledger.ts`) reads the token record, checks it and
+writes the binding, applying `redeemedToken`, the function the `redeem` method
+also uses. A turn redeems every enrollment then waiting for its token, in the order
+they came, in one write: each is accepted or refused on its own, and a burst does
+not wait for a commit per worker. Before the turn ends it queues each worker's
+**admission** on that worker's own key: the worker's record is written and the worker joins the pool. So a burst
+waits in line only for token redeems, and one worker's admissions keep redeem
+order. At most `MAX_CONCURRENT_ADMISSIONS` admissions write at once.
+
+A shared turn that reads the pool first waits for the admissions redeemed before
+it (`#admissionsLanded`): `revokeToken`, `rotateToken`, its re-stamp and
+`deliverCurrentMint` for their token's, `serializeWorkerWrites` for all. A
+revoke therefore still cuts off an enrollment in progress. An admission never
+queues a shared turn, or the turn waiting for it would never end.
+
+A worker that declares `enroll.busy` in `capabilities` is refused with the
+retryable `enroll_busy` when it is still waiting for its turn, or for its
+admission, after `DEFAULT_ENROLLMENT_WAIT_MS`, half its enroll timeout. One
+refused after its redeem keeps its binding, so its retry spends no enrollment. The refusal carries
+`retryAfterMs`; the worker waits that long plus as much again at random, and
+does not count it towards the failures that make it exit, only towards its
+five-minute retry budget. A part that has started is never refused, so exactly
+one answer wins. A worker that does not declare it waits as before, since it
+would count each refusal as a failure.
+
+A worker's control socket can close while its enrollment waits or is being
 recorded: its enroll call times out and it gives up on that socket. One that
 closed before its turn is skipped without being recorded, and so is one whose
 socket closed or whose call was cancelled while its token was being redeemed:
@@ -548,13 +574,13 @@ outcome is the exception: it applies when its write runs, so a drain or
 disconnect that landed while it was queued keeps its record, and a passed probe
 promotes the worker only once its idle record is written. A write that is part
 of a shared-chain turn (a revoke's disconnects, a rotation's re-stamp) queues on
-the worker's key from inside that turn. An enrollment holds its worker's key
+the worker's key from inside that turn. An admission holds its worker's key
 from its `already_connected` check until the channel's handlers are registered,
 so a dispatch to a worker being admitted or reconnecting sends nothing until
 the worker is wired. A dispatch still records busy before it sends the work,
 and is refused unsent if that write fails.
 
-Serve's control-plane runs (token redeem, worker enroll and status) look up
+Serve's control-plane writes (token redeem, worker enroll and status) look up
 their definitions by type, in `models/<type>` and then the auto-definitions
 directory, so enrollment does not slow down as a repository gains definitions
 of other types (swamp-club#3405). A worker name already stored is read

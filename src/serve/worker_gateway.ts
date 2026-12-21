@@ -40,6 +40,7 @@ import {
   type DispatchParams,
   type DispatchResult,
   DispatchResultSchema,
+  ENROLL_BUSY,
   EnrollParamsSchema,
   type EnrollResult,
   GATE_PASS_UNAVAILABLE,
@@ -55,11 +56,9 @@ import {
   WorkerMethod,
 } from "../domain/remote/protocol.ts";
 import { SessionCredentialService } from "../domain/remote/session_credential.ts";
-import {
-  type SetStatusArgs,
-  WORKER_MODEL_TYPE,
-  workerDefinitionName,
-  type WorkerEnrollment,
+import type {
+  SetStatusArgs,
+  WorkerEnrollment,
 } from "../domain/models/worker/worker_model.ts";
 import type { OrchestratorOwner } from "../domain/models/worker/orchestrator_owner.ts";
 import {
@@ -76,6 +75,7 @@ import {
   LABEL_RESERVED_PHRASE,
   type MaxEnrollments,
   presentedTokenMint,
+  type RedeemArgs,
   tokenSuppliedLabels,
   workerLabelRefusal,
 } from "../domain/models/worker/enrollment_token_model.ts";
@@ -92,6 +92,12 @@ import {
 } from "../domain/diagnostics/diagnostic_phase.ts";
 import { isUnreadableContentError } from "../domain/datastore/unreadable_content.ts";
 import { TransitionTail } from "./transition_tail.ts";
+import {
+  EnrollmentTokenLedger,
+  type EnrollmentTokenRedeemer,
+  type RedeemResult,
+} from "./enrollment_token_ledger.ts";
+import { Semaphore } from "../infrastructure/stream/semaphore.ts";
 import {
   methodRunnerWorkerStatusStore,
   WorkerStatusLedger,
@@ -159,6 +165,14 @@ export const DEFAULT_ROTATION_DELIVERY_TIMEOUT_MS = 10_000;
 
 /** enrollment pre-checks run before the caller is authenticated, so only this many at once */
 export const MAX_ENROLLMENT_PRECHECKS = 4;
+
+/** worker records written at once, so a burst cannot bunch its synchronous writes */
+export const MAX_CONCURRENT_ADMISSIONS = 4;
+
+/** half the worker's 30 s enroll timeout, so a refusal always arrives before it */
+export const DEFAULT_ENROLLMENT_WAIT_MS = 15_000;
+
+const ENROLL_BUSY_RETRY_AFTER_MS = 5_000;
 
 const ROTATION_REFUSALS: Record<string, string> = {
   invalid_token: "refused a malformed token",
@@ -339,7 +353,7 @@ export class WorkerNotDispatchableError extends Error {
   }
 }
 
-export type TokenSecretPurpose = "deliver" | "verify";
+export type TokenSecretPurpose = "deliver" | "verify" | "redeem";
 
 export interface WorkerGatewayOptions {
   /**
@@ -384,6 +398,8 @@ export interface WorkerGatewayOptions {
     purpose: TokenSecretPurpose,
   ) => Promise<string>;
   rotationDeliveryTimeoutMs?: number;
+  /** how long an enrollment may wait to start before a worker that understands it is told to come back */
+  enrollmentWaitMs?: number;
   runModelMethod?: ModelMethodRunner;
   /** absent with an injected runModelMethod, which then creates definitions itself */
   ensureWorkerDefinition?: (workerName: string) => Promise<void>;
@@ -421,6 +437,69 @@ function stoppingRefusal(): RpcError {
   });
 }
 
+interface WaitingRedeem {
+  readonly args: RedeemArgs;
+  readonly begin: () => void;
+  readonly redeemed: (record: EnrollmentToken) => Promise<void>;
+  readonly reject: (error: unknown) => void;
+}
+
+/**
+ * refuses an enrollment still waiting when its time is up; one whose turn or
+ * admission has started is never refused, so exactly one answer wins
+ */
+class EnrollmentWait {
+  readonly refused: Promise<never>;
+  #waiting = true;
+  #late = false;
+  #over = false;
+  readonly #refuse: (error: RpcError) => void;
+  readonly #timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(waitMs: number | undefined) {
+    const { promise, reject } = Promise.withResolvers<never>();
+    this.refused = promise;
+    this.#refuse = reject;
+    promise.catch(() => {});
+    if (waitMs === undefined) return;
+    this.#timer = setTimeout(() => {
+      this.#late = true;
+      this.#refuseIfLate();
+    }, waitMs);
+  }
+
+  #refuseIfLate(): void {
+    if (!this.#late || !this.#waiting) return;
+    this.#over = true;
+    this.#refuse(
+      new RpcError({
+        code: ENROLL_BUSY,
+        message:
+          "This serve has too many enrollments waiting to take this one in time; the worker retries",
+        details: { retryAfterMs: ENROLL_BUSY_RETRY_AFTER_MS },
+      }),
+    );
+  }
+
+  /** throws when the worker was already told to come back */
+  start(): void {
+    if (this.#over) {
+      throw new ChannelClosedError("the enrollment was refused as busy");
+    }
+    this.#waiting = false;
+  }
+
+  /** waiting again; refused at once if its time ran out while its turn ran */
+  queued(): void {
+    this.#waiting = true;
+    this.#refuseIfLate();
+  }
+
+  dispose(): void {
+    clearTimeout(this.#timer);
+  }
+}
+
 // fails the definition name pattern, so it is never a worker's key
 const WORKER_RECORDS_PUSH_KEY = "push:worker-records";
 
@@ -434,6 +513,12 @@ export class WorkerGateway {
     | ((workerName: string) => Promise<void>)
     | undefined;
   #prechecksInFlight = 0;
+  readonly #tokenRedeemer: EnrollmentTokenRedeemer;
+  readonly #waitingRedeems = new Map<string, WaitingRedeem[]>();
+  readonly #admissionSlots = new Semaphore(MAX_CONCURRENT_ADMISSIONS);
+  readonly #admissions = new Set<
+    { readonly tokenName: string; readonly landed: Promise<void> }
+  >();
   readonly #workerStatus: WorkerStatusStore;
   readonly #findTokenDefinitionId: (
     tokenName: string,
@@ -492,6 +577,8 @@ export class WorkerGateway {
     const reassert = workerStatus.reassert?.bind(workerStatus);
     // a removed worker's disconnect passes the enrollment it captured before removal
     this.#workerStatus = {
+      recordEnrollment: (workerName, enrollment) =>
+        workerStatus.recordEnrollment(workerName, enrollment),
       recordStatus: async (workerName, args, live) => {
         // after shutdown wrote the departures, nothing may mark a worker live again
         if (this.#departuresRecorded && args.status !== "disconnected") return;
@@ -524,6 +611,37 @@ export class WorkerGateway {
       ((_tokenName, record) => Promise.resolve(record.maxEnrollments));
     this.#readTokenRecord = options.readTokenRecord ??
       ((tokenName) => this.#findTokenRecord(tokenName));
+    const readTokenSecret = options.readTokenSecret;
+    this.#tokenRedeemer =
+      options.runModelMethod === undefined && readTokenSecret !== undefined
+        ? new EnrollmentTokenLedger(
+          options.repoContext,
+          (vaultName, secretKey) =>
+            readTokenSecret(vaultName, secretKey, "redeem"),
+        )
+        : {
+          redeem: async (tokenName, definitionId, redeems) => {
+            const results: RedeemResult[] = [];
+            for (const args of redeems) {
+              try {
+                await this.#runModelMethod({
+                  typeArg: ENROLLMENT_TOKEN_MODEL_TYPE.normalized,
+                  definitionName: tokenName,
+                  methodName: "redeem",
+                  inputs: { ...args },
+                  // Pinned so a token this repo lacks is never auto-created.
+                  expectedDefinitionId: definitionId,
+                });
+                results.push({
+                  token: await this.#readEnrolledRecord(tokenName),
+                });
+              } catch (refused) {
+                results.push({ refused });
+              }
+            }
+            return results;
+          },
+        };
   }
 
   get sessions(): SessionCredentialService {
@@ -751,7 +869,10 @@ export class WorkerGateway {
 
   /** runs fn in order with token and pool-admission turns, so no enrollment interleaves */
   serializeWorkerWrites<T>(fn: () => Promise<T>): Promise<T> {
-    return this.#recordTransition("settle_left_workers", fn);
+    return this.#recordTransition("settle_left_workers", async () => {
+      await this.#admissionsLanded();
+      return await fn();
+    });
   }
 
   /**
@@ -838,6 +959,7 @@ export class WorkerGateway {
     options?: { mint: string },
   ): Promise<string[]> {
     return await this.#recordTransition("revoke_token", async () => {
+      await this.#admissionsLanded(tokenName);
       const removed: string[] = [];
       for (const entry of [...this.#workers.values()]) {
         if (entry.tokenName !== tokenName) continue;
@@ -879,6 +1001,7 @@ export class WorkerGateway {
     const { definitionId, record, targets } = await this.#recordTransition(
       "rotate_token",
       async () => {
+        await this.#admissionsLanded(tokenName);
         const definitionId = await this.#requireTokenDefinition(tokenName);
         await this.#runModelMethod({
           typeArg: ENROLLMENT_TOKEN_MODEL_TYPE.normalized,
@@ -942,6 +1065,7 @@ export class WorkerGateway {
     const prepared = await this.#recordTransition(
       "deliver_rotation",
       async () => {
+        await this.#admissionsLanded(tokenName);
         const definitionId = await this.#findTokenDefinitionId(tokenName);
         if (definitionId === null) return null;
         const record = await this.#readTokenRecord(tokenName);
@@ -1126,6 +1250,7 @@ export class WorkerGateway {
     const rotated = await this.#recordTransition(
       "restamp_rotated_workers",
       async () => {
+        await this.#admissionsLanded(tokenName);
         const restamped: { worker: string; persisted: boolean }[] = [];
         for (const ack of acknowledged) {
           const entry = this.#workers.get(ack.name);
@@ -1536,306 +1661,309 @@ export class WorkerGateway {
     // transition arms timers and starts work that must not carry it.
     const preparing = <T>(fn: () => Promise<T>) =>
       withDiagnosticArea("enrollment", fn, signal);
-    const runPreparing = (input: Parameters<ModelMethodRunner>[0]) =>
-      preparing(() => this.#runModelMethod(input));
-    await preparing(() =>
-      this.#prepareWorkerDefinition(
-        state,
-        name,
-        secret,
-        params.machineId,
-        { offered: params.labels, reserved: reservedLabelKeys },
-        signal,
-      )
+    const wait = new EnrollmentWait(
+      params.capabilities?.includes(WorkerCapability.enrollBusy)
+        ? this.#options.enrollmentWaitMs ?? DEFAULT_ENROLLMENT_WAIT_MS
+        : undefined,
     );
-    const enrolled = await this.#recordTransition<EnrollResult>(
-      "enroll",
-      async () => {
-        // the worker gave up while waiting its turn (enroll call timed out): skip
-        // rather than delay live enrollments queued behind; the channel aborts
-        // the signal on cancel and close
-        if (state.channel.closed || signal.aborted) {
-          throw new ChannelClosedError(
-            "control socket closed before enrollment began",
-          );
-        }
-        // redeem validates state, expiry, secret and allowance and binds the
-        // machine; it must precede the already-connected check because the worker
-        // name depends on maxEnrollments
-        const definitionId = await preparing(() =>
-          this.#requireTokenDefinition(name)
-        );
-        try {
-          await runPreparing({
-            typeArg: ENROLLMENT_TOKEN_MODEL_TYPE.normalized,
-            definitionName: name,
-            methodName: "redeem",
-            inputs: {
-              presentedToken: secret,
-              machineId: params.machineId,
-              offeredLabels: params.labels,
-              reservedLabelKeys,
-            },
-            // Pinned so a token this repo lacks is never auto-created.
-            expectedDefinitionId: definitionId,
-          });
-        } catch (error) {
-          throw codedRedeemFailure(error);
-        }
-
-        // One read of the record redeem just validated supplies the mint the
-        // worker is bound to, its lifetime, and fleet naming.
-        const record = await preparing(() => this.#readEnrolledRecord(name));
-        // a machine that redeemed the predecessor of a rotation is bound to that
-        // mint and keeps its deadline
-        const mint = enrollmentMintFor(record, params.machineId);
-        const tokenCreatedAt = mint.createdAt;
-        const onPredecessor = tokenCreatedAt !== record.createdAt;
-        const maxEnrollments =
-          await preparing(() => this.#readTokenMaxEnrollments(name, record)) ??
-            1;
-        const workerName = await workerNameFor(
+    const enroll = async () => {
+      await preparing(() =>
+        this.#prepareWorkerDefinition(
+          state,
           name,
+          secret,
           params.machineId,
-          maxEnrollments,
-        );
-
-        // the worker gave up during redeem: stop before the pool or definition
-        // changes; redeem bound its machine, which re-authenticates next attempt
-        // without spending another enrollment
-        if (state.channel.closed || signal.aborted) {
-          throw new ChannelClosedError(
-            "control socket closed before enrollment was recorded",
+          { offered: params.labels, reserved: reservedLabelKeys },
+          signal,
+        )
+      );
+      const { admitted } = await this.#redeemInTurn(name, {
+        args: {
+          presentedToken: secret,
+          machineId: params.machineId,
+          offeredLabels: params.labels,
+          reservedLabelKeys,
+        },
+        begin: () => {
+          wait.start();
+          // the worker gave up while waiting its turn (enroll call timed out): skip
+          // rather than delay live enrollments queued behind; the channel aborts
+          // the signal on cancel and close
+          if (state.channel.closed || signal.aborted) {
+            throw new ChannelClosedError(
+              "control socket closed before enrollment began",
+            );
+          }
+        },
+        redeemed: async (record: EnrollmentToken) => {
+          // a machine that redeemed the predecessor of a rotation is bound to that
+          // mint and keeps its deadline
+          const mint = enrollmentMintFor(record, params.machineId);
+          const tokenCreatedAt = mint.createdAt;
+          const onPredecessor = tokenCreatedAt !== record.createdAt;
+          const maxEnrollments = await preparing(() =>
+            this.#readTokenMaxEnrollments(name, record)
+          ) ??
+            1;
+          const workerName = await workerNameFor(
+            name,
+            params.machineId,
+            maxEnrollments,
           );
-        }
 
-        // held on the worker's key until it is wired, so a dispatch's busy write
-        // and the work it sends wait for the channel's handlers
-        return await this.#recordWorkerWrite<EnrollResult>(
-          "worker_enroll",
-          workerName,
-          async () => {
-            // an enrollment that began before shutdown would record no departure
-            if (this.#departuresRecorded) throw stoppingRefusal();
-            const existing = this.#workers.get(workerName);
-            if (
-              existing && existing.channel !== null &&
-              !existing.channel.closed &&
-              existing.instanceUuid !== params.instanceUuid
-            ) {
-              throw new RpcError({
-                code: "already_connected",
-                message: `Worker '${workerName}' is already connected`,
-              });
-            }
-
-            const reconnecting = existing !== undefined &&
-              existing.instanceUuid === params.instanceUuid;
-
-            // Pending timers on the prior entry would fire against this
-            // enrollment — cancel them whether the same process reconnects or a
-            // restarted process takes over. Expiry is re-armed below.
-            if (existing?.graceTimer !== undefined) {
-              clearTimeout(existing.graceTimer);
-              existing.graceTimer = undefined;
-            }
-            if (existing?.expiryTimer !== undefined) {
-              clearTimeout(existing.expiryTimer);
-              existing.expiryTimer = undefined;
-            }
-
-            const labelSource = {
-              name,
-              maxEnrollments,
-              labels: record.labels,
-            };
-            const labels = effectiveWorkerLabels(labelSource, params.labels);
-            const automaticFleet = tokenSuppliedLabels({
-              ...labelSource,
-              labels: undefined,
-            }).fleet;
-            if (
-              automaticFleet !== undefined &&
-              !Object.hasOwn(record.labels ?? {}, "fleet") &&
-              Object.hasOwn(params.labels, "fleet") &&
-              params.labels.fleet !== automaticFleet
-            ) {
-              logger.warn(
-                "Worker {worker} supplies its own fleet label {fleet}; keeping it instead of auto-injecting {tokenName}",
-                {
-                  worker: workerName,
-                  fleet: params.labels.fleet,
-                  tokenName: name,
-                },
-              );
-            }
-
-            const capacity = (params.resourceLimits?.capacity as number) ?? 1;
-            // under verify-on-enroll the worker is unverified until its probe passes,
-            // and the durable record says so too so `swamp worker list` matches the
-            // pool
-            const initialStatus = verifyOnEnroll ? "unverified" : "idle";
-
-            if (reconnecting) {
-              existing.channel = state.channel;
-              existing.capacity = capacity;
-              existing.protocolVersion = params.protocolVersion;
-              existing.capabilities = params.capabilities ?? [];
-              existing.machineId = params.machineId;
-              await preparing(() =>
-                this.#workerStatus.recordStatus(
-                  workerName,
-                  {
-                    ...(initialStatus === "unverified"
-                      ? {
-                        status: "unverified",
-                        activeDispatchIds: [...existing.activeDispatchIds],
-                      }
-                      : existing.activeDispatchIds.length > 0
-                      ? {
-                        status: "busy",
-                        activeDispatchIds: [...existing.activeDispatchIds],
-                      }
-                      : { status: "idle" }),
-                    tokenCreatedAt,
-                  },
-                )
-              );
-            } else {
-              await runPreparing({
-                typeArg: WORKER_MODEL_TYPE.normalized,
-                definitionName: workerDefinitionName(workerName),
-                methodName: "enroll",
-                inputs: {
-                  instanceUuid: params.instanceUuid,
-                  tokenName: name,
-                  workerName,
-                  labels,
-                  platform: params.platform,
-                  arch: params.arch,
-                  swampVersion: params.swampVersion,
-                  protocolVersion: params.protocolVersion,
-                  capacity,
-                  status: initialStatus,
-                  tokenCreatedAt,
-                  ...(this.#options.owner
-                    ? { owner: this.#options.owner }
-                    : {}),
-                },
-              });
-            }
-
-            // All durable transitions succeeded — only now mutate the pool, wire
-            // the capability handlers, and issue the credential, so a failed
-            // enrollment leaves no orphaned state behind.
-            const entry: WorkerEntry = reconnecting ? existing : {
-              name: workerName,
-              tokenName: name,
-              tokenCreatedAt,
-              instanceUuid: params.instanceUuid,
-              labels,
-              platform: params.platform,
-              arch: params.arch,
-              swampVersion: params.swampVersion,
-              protocolVersion: params.protocolVersion,
-              capabilities: params.capabilities ?? [],
-              machineId: params.machineId,
-              channel: state.channel,
-              closeSocket: state.closeSocket,
-              status: initialStatus,
-              capacity,
-              activeDispatchIds: [],
-            };
-            if (reconnecting && verifyOnEnroll) {
-              entry.status = "unverified";
-              // A refusal or failure from before the reconnect is answered by the
-              // probe this enrollment starts.
-              entry.probeRefusedForCapacity = false;
-              entry.verifyFailureReason = undefined;
-            }
-            entry.probeOwed = verifyOnEnroll &&
-              this.#options.verifyWorker !== undefined;
-            entry.channel = state.channel;
-            entry.closeSocket = state.closeSocket;
-            entry.tokenCreatedAt = tokenCreatedAt;
-            this.#workers.set(workerName, entry);
-            state.workerName = workerName;
-
-            // the socket closed during recording and its close handler found no
-            // worker to disconnect: disconnect now so it gets the usual grace window
-            // instead of staying a live worker on a dead socket
-            if (state.channel.closed) {
-              logger.info(
-                "Worker {worker} closed its socket before enrollment finished",
-                { worker: workerName },
-              );
-              this.#handleSocketClosed(state);
-              throw new ChannelClosedError(
-                "control socket closed during enrollment",
-              );
-            }
-
-            // The token lifetime is a hard deadline: when it elapses, disconnect
-            // the worker. Re-enrollment is then rejected as expired, so the
-            // worker cannot return on this token.
-            const expiresAt = onPredecessor
-              ? mint.expiresAt
-              : await this.#readTokenExpiresAt(name, record);
-            if (expiresAt !== null) {
-              this.#scheduleTokenExpiry(entry, Date.parse(expiresAt));
-            }
-
-            this.#options.capabilityService.registerHandlers(
-              state.channel,
-              workerName,
+          // the worker gave up during redeem: stop before the pool or definition
+          // changes; redeem bound its machine, which re-authenticates next attempt
+          // without spending another enrollment
+          if (state.channel.closed || signal.aborted) {
+            throw new ChannelClosedError(
+              "control socket closed before enrollment was recorded",
             );
-            state.channel.register(
-              RemoteMethod.sessionRefresh,
-              () => this.#handleSessionRefresh(workerName),
-            );
-            state.channel.register(
-              RemoteMethod.drain,
-              () => this.#handleDrain(workerName),
-            );
+          }
 
-            const session = this.#sessions.issue(workerName);
-            logger.info("Worker {worker} enrolled ({mode})", {
-              worker: workerName,
-              mode: reconnecting ? "reconnect" : "first-connect",
-            });
-
-            if (verifyOnEnroll && this.#options.verifyWorker) {
-              this.#startEnrollmentVerify(workerName);
-            } else {
-              const snap = this.#snapshot(entry);
-              this.#options.onWorkerEnrolled?.(snap);
-              if (entry.status === "idle") {
-                this.#options.onWorkerIdle?.(snap);
+          // held on the worker's key until it is wired, so a dispatch's busy write
+          // and the work it sends wait for the channel's handlers
+          wait.queued();
+          const admitted = this.#admit<EnrollResult>(
+            name,
+            workerName,
+            async () => {
+              wait.start();
+              if (state.channel.closed || signal.aborted) {
+                throw new ChannelClosedError(
+                  "control socket closed before enrollment was recorded",
+                );
               }
-            }
+              // an enrollment that began before shutdown would record no departure
+              if (this.#departuresRecorded) {
+                throw stoppingRefusal();
+              }
+              const existing = this.#workers.get(workerName);
+              if (
+                existing && existing.channel !== null &&
+                !existing.channel.closed &&
+                existing.instanceUuid !== params.instanceUuid
+              ) {
+                throw new RpcError({
+                  code: "already_connected",
+                  message: `Worker '${workerName}' is already connected`,
+                });
+              }
 
-            return {
-              workerId: workerName,
-              sessionCredential: session.credential,
-              sessionExpiresAtMs: session.expiresAtMs,
-              protocolVersion: params.protocolVersion,
-              ...(gatePass === undefined ? {} : { gatePass }),
-              ...(state.forwardedPrefix === undefined
-                ? {}
-                : { forwardedPrefix: state.forwardedPrefix }),
-              capabilities: [DataPlaneCapability.contentRef],
-            };
-          },
-        ).catch((error: unknown) => {
-          // an enrollment that failed before its probe started owes none
-          const entry = this.#workers.get(workerName);
-          if (entry) entry.probeOwed = false;
-          throw error;
-        });
-      },
-    );
-    this.#publishWorkerRecords();
-    return enrolled;
+              const reconnecting = existing !== undefined &&
+                existing.instanceUuid === params.instanceUuid;
+
+              // Pending timers on the prior entry would fire against this
+              // enrollment — cancel them whether the same process reconnects or a
+              // restarted process takes over. Expiry is re-armed below.
+              if (existing?.graceTimer !== undefined) {
+                clearTimeout(existing.graceTimer);
+                existing.graceTimer = undefined;
+              }
+              if (existing?.expiryTimer !== undefined) {
+                clearTimeout(existing.expiryTimer);
+                existing.expiryTimer = undefined;
+              }
+
+              const labelSource = {
+                name,
+                maxEnrollments,
+                labels: record.labels,
+              };
+              const labels = effectiveWorkerLabels(labelSource, params.labels);
+              const automaticFleet = tokenSuppliedLabels({
+                ...labelSource,
+                labels: undefined,
+              }).fleet;
+              if (
+                automaticFleet !== undefined &&
+                !Object.hasOwn(record.labels ?? {}, "fleet") &&
+                Object.hasOwn(params.labels, "fleet") &&
+                params.labels.fleet !== automaticFleet
+              ) {
+                logger.warn(
+                  "Worker {worker} supplies its own fleet label {fleet}; keeping it instead of auto-injecting {tokenName}",
+                  {
+                    worker: workerName,
+                    fleet: params.labels.fleet,
+                    tokenName: name,
+                  },
+                );
+              }
+
+              const capacity = (params.resourceLimits?.capacity as number) ?? 1;
+              // under verify-on-enroll the worker is unverified until its probe passes,
+              // and the durable record says so too so `swamp worker list` matches the
+              // pool
+              const initialStatus = verifyOnEnroll ? "unverified" : "idle";
+
+              if (reconnecting) {
+                existing.channel = state.channel;
+                existing.capacity = capacity;
+                existing.protocolVersion = params.protocolVersion;
+                existing.capabilities = params.capabilities ?? [];
+                existing.machineId = params.machineId;
+                await preparing(() =>
+                  this.#workerStatus.recordStatus(
+                    workerName,
+                    {
+                      ...(initialStatus === "unverified"
+                        ? {
+                          status: "unverified",
+                          activeDispatchIds: [...existing.activeDispatchIds],
+                        }
+                        : existing.activeDispatchIds.length > 0
+                        ? {
+                          status: "busy",
+                          activeDispatchIds: [...existing.activeDispatchIds],
+                        }
+                        : { status: "idle" }),
+                      tokenCreatedAt,
+                    },
+                  )
+                );
+              } else {
+                await preparing(() =>
+                  this.#workerStatus.recordEnrollment(workerName, {
+                    instanceUuid: params.instanceUuid,
+                    tokenName: name,
+                    workerName,
+                    labels,
+                    platform: params.platform,
+                    arch: params.arch,
+                    swampVersion: params.swampVersion,
+                    protocolVersion: params.protocolVersion,
+                    capacity,
+                    status: initialStatus,
+                    tokenCreatedAt,
+                    ...(this.#options.owner
+                      ? { owner: this.#options.owner }
+                      : {}),
+                  })
+                );
+              }
+
+              // All durable transitions succeeded — only now mutate the pool, wire
+              // the capability handlers, and issue the credential, so a failed
+              // enrollment leaves no orphaned state behind.
+              const entry: WorkerEntry = reconnecting ? existing : {
+                name: workerName,
+                tokenName: name,
+                tokenCreatedAt,
+                instanceUuid: params.instanceUuid,
+                labels,
+                platform: params.platform,
+                arch: params.arch,
+                swampVersion: params.swampVersion,
+                protocolVersion: params.protocolVersion,
+                capabilities: params.capabilities ?? [],
+                machineId: params.machineId,
+                channel: state.channel,
+                closeSocket: state.closeSocket,
+                status: initialStatus,
+                capacity,
+                activeDispatchIds: [],
+              };
+              if (reconnecting && verifyOnEnroll) {
+                entry.status = "unverified";
+                // A refusal or failure from before the reconnect is answered by the
+                // probe this enrollment starts.
+                entry.probeRefusedForCapacity = false;
+                entry.verifyFailureReason = undefined;
+              }
+              entry.probeOwed = verifyOnEnroll &&
+                this.#options.verifyWorker !== undefined;
+              entry.channel = state.channel;
+              entry.closeSocket = state.closeSocket;
+              entry.tokenCreatedAt = tokenCreatedAt;
+              this.#workers.set(workerName, entry);
+              state.workerName = workerName;
+
+              // the socket closed during recording and its close handler found no
+              // worker to disconnect: disconnect now so it gets the usual grace window
+              // instead of staying a live worker on a dead socket
+              if (state.channel.closed) {
+                logger.info(
+                  "Worker {worker} closed its socket before enrollment finished",
+                  { worker: workerName },
+                );
+                this.#handleSocketClosed(state);
+                throw new ChannelClosedError(
+                  "control socket closed during enrollment",
+                );
+              }
+
+              // The token lifetime is a hard deadline: when it elapses, disconnect
+              // the worker. Re-enrollment is then rejected as expired, so the
+              // worker cannot return on this token.
+              const expiresAt = onPredecessor
+                ? mint.expiresAt
+                : await this.#readTokenExpiresAt(name, record);
+              if (expiresAt !== null) {
+                this.#scheduleTokenExpiry(entry, Date.parse(expiresAt));
+              }
+
+              this.#options.capabilityService.registerHandlers(
+                state.channel,
+                workerName,
+              );
+              state.channel.register(
+                RemoteMethod.sessionRefresh,
+                () =>
+                  this.#handleSessionRefresh(workerName),
+              );
+              state.channel.register(
+                RemoteMethod.drain,
+                () => this.#handleDrain(workerName),
+              );
+
+              const session = this.#sessions.issue(workerName);
+              logger.info("Worker {worker} enrolled ({mode})", {
+                worker: workerName,
+                mode: reconnecting ? "reconnect" : "first-connect",
+              });
+
+              if (verifyOnEnroll && this.#options.verifyWorker) {
+                this.#startEnrollmentVerify(workerName);
+              } else {
+                const snap = this.#snapshot(entry);
+                this.#options.onWorkerEnrolled?.(snap);
+                if (entry.status === "idle") {
+                  this.#options.onWorkerIdle?.(snap);
+                }
+              }
+
+              return {
+                workerId: workerName,
+                sessionCredential: session.credential,
+                sessionExpiresAtMs: session.expiresAtMs,
+                protocolVersion: params.protocolVersion,
+                ...(gatePass === undefined ? {} : { gatePass }),
+                ...(state.forwardedPrefix === undefined
+                  ? {}
+                  : { forwardedPrefix: state.forwardedPrefix }),
+                capabilities: [DataPlaneCapability.contentRef],
+              };
+            },
+          ).catch((error: unknown) => {
+            // an enrollment that failed before its probe started owes none
+            const entry = this.#workers.get(workerName);
+            if (entry) entry.probeOwed = false;
+            throw error;
+          });
+          admitted.catch(() => {});
+          // wrapped, so the turn ends without waiting for the admission
+          return { admitted };
+        },
+      }, signal);
+      return await admitted;
+    };
+    try {
+      const enrolled = await Promise.race([enroll(), wait.refused]);
+      this.#publishWorkerRecords();
+      return enrolled;
+    } finally {
+      wait.dispose();
+    }
   }
 
   /**
@@ -2357,6 +2485,130 @@ export class WorkerGateway {
         running.settled = true;
       }
     });
+  }
+
+  /**
+   * redeems every enrollment waiting for one token in a single turn and a single
+   * write, so a burst's wait does not grow by a commit per worker; the turn is
+   * queued by the first to wait and takes all that joined before it started
+   */
+  async #redeemInTurn<T>(
+    tokenName: string,
+    enrollment: {
+      args: RedeemArgs;
+      /** throws when the worker is no longer waiting */
+      begin: () => void;
+      /** runs in the turn, once the redeem is recorded */
+      redeemed: (record: EnrollmentToken) => Promise<T>;
+    },
+    signal: AbortSignal,
+  ): Promise<T> {
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
+    // a batch runs in its first enrollment's context; each admission needs its own
+    const inOwnContext = AsyncLocalStorage.snapshot();
+    const joining: WaitingRedeem = {
+      args: enrollment.args,
+      begin: enrollment.begin,
+      redeemed: async (record) => {
+        try {
+          resolve(await inOwnContext(() => enrollment.redeemed(record)));
+        } catch (error) {
+          reject(error);
+        }
+      },
+      reject,
+    };
+    const waiting = this.#waitingRedeems.get(tokenName);
+    if (waiting !== undefined) {
+      waiting.push(joining);
+      return await promise;
+    }
+    const batch = [joining];
+    this.#waitingRedeems.set(tokenName, batch);
+    this.#recordTransition("enroll", async () => {
+      this.#waitingRedeems.delete(tokenName);
+      const live = batch.filter((redeem) => {
+        try {
+          redeem.begin();
+          return true;
+        } catch (error) {
+          redeem.reject(error);
+          return false;
+        }
+      });
+      if (live.length === 0) return;
+      try {
+        const results = await withDiagnosticArea(
+          "enrollment",
+          async () =>
+            await this.#tokenRedeemer.redeem(
+              tokenName,
+              await this.#requireTokenDefinition(tokenName),
+              live.map((redeem) => redeem.args),
+            ),
+          signal,
+        );
+        if (results.length !== live.length) {
+          throw new Error("A token redeem did not answer every enrollment");
+        }
+        for (const [i, result] of results.entries()) {
+          if ("refused" in result) {
+            live[i].reject(codedRedeemFailure(result.refused));
+          } else {
+            await live[i].redeemed(result.token);
+          }
+        }
+      } catch (error) {
+        for (const redeem of live) redeem.reject(codedRedeemFailure(error));
+      }
+    }).catch((error: unknown) => {
+      for (const redeem of batch) redeem.reject(error);
+    });
+    return await promise;
+  }
+
+  /**
+   * admits a worker on its own key, queued from inside the redeem's turn so one
+   * worker's admissions keep redeem order; fn never queues a shared turn, since
+   * a turn may be waiting for it in #admissionsLanded
+   */
+  #admit<T>(
+    tokenName: string,
+    workerName: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const admitted = this.#recordWorkerWrite(
+      "worker_enroll",
+      workerName,
+      async () => {
+        await this.#admissionSlots.acquire();
+        try {
+          return await fn();
+        } finally {
+          this.#admissionSlots.release();
+        }
+      },
+    );
+    const pending = {
+      tokenName,
+      landed: admitted.then(() => {}, () => {}).then(() => {
+        this.#admissions.delete(pending);
+      }),
+    };
+    this.#admissions.add(pending);
+    return admitted;
+  }
+
+  /**
+   * called first in a shared turn that reads the pool: every enrollment redeemed
+   * before it is then in the pool or has failed, and none starts meanwhile
+   */
+  async #admissionsLanded(tokenName?: string): Promise<void> {
+    await Promise.all(
+      [...this.#admissions]
+        .filter((a) => tokenName === undefined || a.tokenName === tokenName)
+        .map((a) => a.landed),
+    );
   }
 
   /**

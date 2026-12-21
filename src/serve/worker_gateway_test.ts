@@ -42,6 +42,7 @@ import { UNREADABLE_CONTENT_CODE } from "../domain/datastore/unreadable_content.
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import {
   fleetMemberSuffix,
+  MAX_CONCURRENT_ADMISSIONS,
   MAX_ENROLLMENT_PRECHECKS,
   splitEnrollmentToken,
   WorkerGateway,
@@ -64,6 +65,7 @@ import { createInMemoryWorkerContext } from "../domain/models/worker/worker_test
 import {
   DataPlaneCapability,
   type DispatchParams,
+  ENROLL_BUSY,
   type EnrollResult,
   GATE_PASS_UNAVAILABLE,
   PERMANENT_ENROLLMENT_ERROR_CODES,
@@ -251,7 +253,7 @@ Deno.test("WorkerGateway: enrollment runs in a gateway-tail span (swamp-club#375
     const write = byOperation.get("worker_enroll");
     assertEquals(turn?.attributes["swamp.transition.tail"], "gateway");
     assertEquals(write?.attributes["swamp.transition.tail"], "gateway");
-    assertEquals(isChildOf(write!, turn!), true);
+    assertEquals(isChildOf(write!, turn!), false);
   });
 });
 
@@ -4326,8 +4328,11 @@ function createGatedHarness(
 ): Harness & {
   hold: (match: (input: RecordedInput) => boolean) => void;
   release: () => void;
+  /** opens every hold made so far, including replaced ones */
+  releaseAll: () => void;
   reached: () => number;
 } {
+  const opens: (() => void)[] = [];
   let gate:
     | { match: (input: RecordedInput) => boolean; promise: Promise<void> }
     | null = null;
@@ -4352,10 +4357,12 @@ function createGatedHarness(
           gate = null;
           resolve();
         };
+        opens.push(open);
       });
       gate = { match, promise };
     },
     release: () => open(),
+    releaseAll: () => opens.forEach((release) => release()),
     reached: () => reached,
   };
 }
@@ -5146,4 +5153,375 @@ Deno.test("WorkerGateway: enrollment tells the worker its data plane stamps log 
   const { workerChannel } = connectWorkerSocket(h.gateway);
   const result = await enroll(workerChannel);
   assertEquals(result.capabilities, [DataPlaneCapability.contentRef]);
+});
+
+const isEnrollRun = (input: RecordedInput) => input.methodName === "enroll";
+
+async function heldAdmission() {
+  const h = createGatedHarness();
+  h.hold(isEnrollRun);
+  const worker = connectWorkerSocket(h.gateway);
+  const enrolling = enroll(worker.workerChannel).catch((error: unknown) =>
+    error
+  );
+  await waitFor(() => h.reached() === 1, "the admission held");
+  return { h, worker, enrolling };
+}
+
+Deno.test("WorkerGateway: a held admission does not hold another worker's enrollment (swamp-club#5747)", async () => {
+  const { h, enrolling } = await heldAdmission();
+  h.hold(() => false);
+  const other = connectWorkerSocket(h.gateway);
+  assertEquals(
+    (await enroll(other.workerChannel, otherRunner)).workerId,
+    "other-runner",
+  );
+  assertEquals(h.gateway.worker("ci-runner-3"), null);
+  h.releaseAll();
+  await enrolling;
+  await h.gateway.settled();
+  assertEquals(h.gateway.workers().length, 2);
+});
+
+Deno.test("WorkerGateway: revokeToken waits for an admission redeemed before it and cuts the worker off", async () => {
+  const { h, worker, enrolling } = await heldAdmission();
+  const revoking = h.gateway.revokeToken("ci-runner-3", "revoked");
+  await macrotaskBoundary();
+  h.releaseAll();
+  assertEquals(await revoking, ["ci-runner-3"]);
+  assertEquals(h.gateway.workers(), []);
+  worker.workerChannel.close("control socket closed");
+  await enrolling;
+  await h.gateway.settled();
+  assertEquals(workerStatuses(h, "ci-runner-3"), ["disconnected"]);
+});
+
+Deno.test("WorkerGateway: revokeToken does not wait for another token's admission", async () => {
+  const { h, enrolling } = await heldAdmission();
+  assertEquals(await h.gateway.revokeToken("other-runner", "revoked"), []);
+  h.releaseAll();
+  await enrolling;
+});
+
+Deno.test("WorkerGateway: serializeWorkerWrites waits for a pending admission, which then is in the pool", async () => {
+  const { h, enrolling } = await heldAdmission();
+  let held: boolean | undefined;
+  const settling = h.gateway.serializeWorkerWrites(() => {
+    held = h.gateway.worker("ci-runner-3") !== null;
+    return Promise.resolve();
+  });
+  await macrotaskBoundary();
+  assertEquals(held, undefined);
+  h.releaseAll();
+  await settling;
+  assertEquals(held, true);
+  await enrolling;
+});
+
+Deno.test("WorkerGateway: rotateToken targets a worker whose admission was pending when it began", async () => {
+  let record: EnrollmentToken = mintRecord("ci-runner-3", BASE_MINT);
+  const h = createGatedHarness({
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("next"),
+  });
+  h.hold(isEnrollRun);
+  const worker = connectWorkerSocket(h.gateway);
+  worker.workerChannel.register(
+    WorkerMethod.rotateToken,
+    () => Promise.resolve({ persisted: true }),
+  );
+  const enrolling = enroll(worker.workerChannel, {
+    ...enrollParams,
+    capabilities: [WorkerCapability.tokenRotate],
+  });
+  await waitFor(() => h.reached() === 1, "the admission held");
+  record = {
+    ...record,
+    createdAt: "2026-01-01T00:05:00.000Z",
+    secretKey: "next-key",
+    predecessor: {
+      createdAt: BASE_MINT,
+      expiresAt: record.expiresAt,
+      secretKey: record.secretKey,
+    },
+  };
+  const rotating = h.gateway.rotateToken("ci-runner-3");
+  await macrotaskBoundary();
+  h.releaseAll();
+  await enrolling;
+  assertEquals((await rotating).rotated, [{
+    worker: "ci-runner-3",
+    persisted: true,
+  }]);
+});
+
+const NEXT_MINT = "2026-01-01T00:05:00.000Z";
+
+function rotatedRecord(
+  name: string,
+  machineIds: string[],
+  maxEnrollments: number,
+): EnrollmentToken {
+  const record = mintRecord(name, NEXT_MINT);
+  return {
+    ...record,
+    secretKey: "next-key",
+    maxEnrollments,
+    predecessor: {
+      createdAt: BASE_MINT,
+      expiresAt: record.expiresAt,
+      secretKey: record.secretKey,
+    },
+    bindings: machineIds.map((machineId) => ({
+      machineId,
+      enrolledAt: BASE_MINT,
+      mint: BASE_MINT,
+    })),
+  };
+}
+
+Deno.test("WorkerGateway: deliverCurrentMint reaches a worker whose admission was pending when it began", async () => {
+  const record = rotatedRecord("ci-runner-3", ["machine-1", "machine-2"], 5);
+  const h = createGatedHarness({
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("next"),
+  });
+  const join = (n: number) => {
+    const { workerChannel } = connectWorkerSocket(h.gateway);
+    workerChannel.register(
+      WorkerMethod.rotateToken,
+      () => Promise.resolve({ persisted: true }),
+    );
+    return enroll(workerChannel, {
+      ...enrollParams,
+      instanceUuid: `uuid-${n}`,
+      machineId: `machine-${n}`,
+      capabilities: [WorkerCapability.tokenRotate],
+    });
+  };
+  await join(1);
+  h.hold(isEnrollRun);
+  const joining = join(2);
+  await waitFor(() => h.reached() === 1, "the second admission held");
+  const delivering = h.gateway.deliverCurrentMint("ci-runner-3", record);
+  await macrotaskBoundary();
+  h.releaseAll();
+  await joining;
+  assertEquals((await delivering)?.rotated.length, 2);
+});
+
+Deno.test("WorkerGateway: a worker that reconnects while its rotation is acknowledged keeps the successor's mint", async () => {
+  const record = rotatedRecord("ci-runner-3", ["machine-1"], 1);
+  const h = createGatedHarness({
+    readTokenRecord: () => Promise.resolve(record),
+    readTokenSecret: () => Promise.resolve("next"),
+  });
+  const params = {
+    ...enrollParams,
+    capabilities: [WorkerCapability.tokenRotate],
+  };
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  let reconnecting: Promise<EnrollResult> | undefined;
+  workerChannel.register(WorkerMethod.rotateToken, async () => {
+    h.hold(heldStatus("ci-runner-3", "idle"));
+    reconnecting = enroll(
+      connectWorkerSocket(h.gateway).workerChannel,
+      params,
+    );
+    await waitFor(() => h.reached() === 1, "the reconnect's record held");
+    return { persisted: true };
+  });
+  await enroll(workerChannel, params);
+  assertEquals(h.gateway.boundTokens()[0].tokenCreatedAt, BASE_MINT);
+
+  const delivering = h.gateway.deliverCurrentMint("ci-runner-3", record);
+  await waitFor(() => h.reached() === 1, "the reconnect's record held");
+  await macrotaskBoundary();
+  h.releaseAll();
+  await delivering;
+  await reconnecting;
+  assertEquals(h.gateway.boundTokens()[0].tokenCreatedAt, NEXT_MINT);
+});
+
+Deno.test("WorkerGateway: an admission still pending at shutdown is refused and joins no pool", async () => {
+  const h = createGatedHarness();
+  h.hold(isEnrollRun);
+  const sockets = Array.from(
+    { length: MAX_CONCURRENT_ADMISSIONS + 1 },
+    () => connectWorkerSocket(h.gateway),
+  );
+  const enrolling = sockets.map((socket, i) =>
+    enroll(socket.workerChannel, {
+      ...enrollParams,
+      token: `runner-${i}.s3cret`,
+      instanceUuid: `uuid-${i}`,
+    }).then(() => "enrolled", (error: unknown) => (error as RpcError).code)
+  );
+  await waitFor(
+    () => h.reached() === MAX_CONCURRENT_ADMISSIONS,
+    "every slot taken",
+  );
+  await macrotaskBoundary();
+  assertEquals(h.reached(), MAX_CONCURRENT_ADMISSIONS);
+  const departing = h.gateway.recordShutdownDepartures();
+  h.releaseAll();
+  await departing;
+  const answers = await Promise.all(enrolling);
+  assertEquals(answers.at(-1), "serve_stopping");
+  assertEquals(h.gateway.worker(`runner-${MAX_CONCURRENT_ADMISSIONS}`), null);
+});
+
+Deno.test("WorkerGateway: two instances of one worker are admitted in redeem order, and the second is refused", async () => {
+  const { h, enrolling } = await heldAdmission();
+  const second = connectWorkerSocket(h.gateway);
+  const refused = enroll(second.workerChannel, {
+    ...enrollParams,
+    instanceUuid: "uuid-2",
+  }).then(() => null, (error: unknown) => error as RpcError);
+  await macrotaskBoundary();
+  h.releaseAll();
+  assertEquals((await enrolling as EnrollResult).workerId, "ci-runner-3");
+  assertEquals((await refused)?.code, "already_connected");
+  assertEquals(h.gateway.worker("ci-runner-3")?.instanceUuid, "uuid-1");
+});
+
+const busyAware = {
+  ...otherRunner,
+  capabilities: [WorkerCapability.enrollBusy],
+};
+
+Deno.test("WorkerGateway: an enrollment not started in time is refused as busy, spends nothing, and its retry enrolls (swamp-club#5747)", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 5 });
+  h.hold((input) => input.methodName === "redeem");
+  const first = connectWorkerSocket(h.gateway);
+  const holding = enroll(first.workerChannel);
+  await waitFor(() => h.reached() === 1, "the first redeem held");
+
+  const waiting = connectWorkerSocket(h.gateway);
+  const error = await assertRejects(
+    () => enroll(waiting.workerChannel, busyAware),
+    RpcError,
+  );
+  assertEquals(error.code, ENROLL_BUSY);
+  assertEquals(PERMANENT_ENROLLMENT_ERROR_CODES.has(error.code), false);
+  assertEquals(
+    ((error.details as { retryAfterMs: number }).retryAfterMs) > 0,
+    true,
+  );
+
+  h.releaseAll();
+  await holding;
+  await h.gateway.settled();
+  assertEquals(
+    h.transitions.filter((t) => t.definitionName === "other-runner"),
+    [],
+  );
+  const retry = connectWorkerSocket(h.gateway);
+  assertEquals(
+    (await enroll(retry.workerChannel, busyAware)).workerId,
+    "other-runner",
+  );
+});
+
+Deno.test("WorkerGateway: a worker that does not declare enroll.busy keeps waiting past the limit", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 1 });
+  h.hold((input) => input.methodName === "redeem");
+  const first = connectWorkerSocket(h.gateway);
+  const holding = enroll(first.workerChannel);
+  await waitFor(() => h.reached() === 1, "the first redeem held");
+  const aware = connectWorkerSocket(h.gateway);
+  const old = connectWorkerSocket(h.gateway);
+  const oldEnroll = enroll(old.workerChannel, {
+    ...otherRunner,
+    token: "old-runner.s3cret",
+  });
+  // the old worker began waiting first, so its limit has passed once this one is refused
+  await assertRejects(() => enroll(aware.workerChannel, busyAware), RpcError);
+  h.releaseAll();
+  await holding;
+  assertEquals((await oldEnroll).workerId, "old-runner");
+});
+
+Deno.test("WorkerGateway: an enrollment whose admission has started is never refused as busy", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 50 });
+  h.hold(isEnrollRun);
+  const busyAwareRunner = {
+    ...enrollParams,
+    capabilities: [WorkerCapability.enrollBusy],
+  };
+  const started = connectWorkerSocket(h.gateway);
+  const enrolling = enroll(started.workerChannel, busyAwareRunner);
+  await waitFor(() => h.reached() === 1, "the admission held");
+  // waits on the same worker's key and began later, so the first's limit has passed too
+  const second = connectWorkerSocket(h.gateway);
+  const error = await assertRejects(
+    () =>
+      enroll(second.workerChannel, {
+        ...busyAwareRunner,
+        instanceUuid: "uuid-2",
+      }),
+    RpcError,
+  );
+  assertEquals(error.code, ENROLL_BUSY);
+  h.releaseAll();
+  assertEquals((await enrolling).workerId, "ci-runner-3");
+});
+
+Deno.test("WorkerGateway: a wait limit that passes during the redeem refuses the enrollment once it queues for admission", async () => {
+  const h = createGatedHarness({ enrollmentWaitMs: 50 });
+  h.hold((input) => input.methodName === "redeem");
+  const redeeming = connectWorkerSocket(h.gateway);
+  const refused = enroll(redeeming.workerChannel, busyAware).then(
+    () => null,
+    (error: unknown) => error as RpcError,
+  );
+  await waitFor(() => h.reached() === 1, "the redeem held");
+  const later = connectWorkerSocket(h.gateway);
+  await assertRejects(
+    () => enroll(later.workerChannel, { ...busyAware, token: "later.s3cret" }),
+    RpcError,
+  );
+  h.releaseAll();
+  assertEquals((await refused)?.code, ENROLL_BUSY);
+  await h.gateway.settled();
+  assertEquals(h.transitions.filter(isEnrollRun), []);
+  assertEquals(h.gateway.workers(), []);
+
+  const retry = connectWorkerSocket(h.gateway);
+  assertEquals(
+    (await enroll(retry.workerChannel, busyAware)).workerId,
+    "other-runner",
+  );
+});
+
+Deno.test("WorkerGateway: a revoke queued behind enrollments that wait together cuts all of them off (swamp-club#5747)", async () => {
+  const h = createGatedHarness({
+    readTokenRecord: (name) =>
+      Promise.resolve({
+        ...mintRecord(name, BASE_MINT),
+        maxEnrollments: name === "fleet" ? "unlimited" : 1,
+      }),
+  });
+  h.hold((input) => input.methodName === "redeem");
+  const fleet = (n: number) => ({
+    ...enrollParams,
+    token: "fleet.s3cret",
+    machineId: `machine-${n}`,
+    instanceUuid: `uuid-${n}`,
+  });
+  const blocker = connectWorkerSocket(h.gateway);
+  const holding = enroll(blocker.workerChannel, otherRunner);
+  await waitFor(() => h.reached() === 1, "another token's redeem held");
+  const joining = [1, 2, 3].map((n) =>
+    enroll(connectWorkerSocket(h.gateway).workerChannel, fleet(n)).catch(
+      (error: unknown) => error,
+    )
+  );
+  await macrotaskBoundary();
+  const revoking = h.gateway.revokeToken("fleet", "revoked");
+  h.releaseAll();
+  await holding;
+  assertEquals((await revoking).length, 3);
+  await Promise.all(joining);
+  assertEquals(h.gateway.workers().map((w) => w.name), ["other-runner"]);
 });

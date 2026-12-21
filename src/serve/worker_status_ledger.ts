@@ -22,6 +22,7 @@ import {
   createResourceWriter,
 } from "../domain/models/data_writer.ts";
 import {
+  enrolledWorkerState,
   nextWorkerState,
   type ReassertDecision,
   reassertDecision,
@@ -41,6 +42,11 @@ import { withSpan } from "../infrastructure/tracing/mod.ts";
 import type { ModelMethodRunner } from "./worker_gateway.ts";
 
 export interface WorkerStatusStore {
+  /** the first record of an enrollment, replacing whatever the name held */
+  recordEnrollment(
+    workerName: string,
+    enrollment: WorkerEnrollment,
+  ): Promise<void>;
   /** `live` is the enrollment of the connection this serve holds, when it holds one */
   recordStatus(
     workerName: string,
@@ -58,6 +64,13 @@ export function methodRunnerWorkerStatusStore(
   runModelMethod: ModelMethodRunner,
 ): WorkerStatusStore {
   return {
+    recordEnrollment: (workerName, enrollment) =>
+      runModelMethod({
+        typeArg: WORKER_MODEL_TYPE.normalized,
+        definitionName: workerDefinitionName(workerName),
+        methodName: "enroll",
+        inputs: { ...enrollment },
+      }),
     recordStatus: (workerName, args) =>
       runModelMethod({
         typeArg: WORKER_MODEL_TYPE.normalized,
@@ -91,6 +104,51 @@ export class WorkerStatusLedger implements WorkerStatusStore {
     this.#fallback = fallback;
     this.#ensureDefinition = ensureDefinition;
     this.#ownerAlive = ownerAlive;
+  }
+
+  recordEnrollment(
+    workerName: string,
+    enrollment: WorkerEnrollment,
+  ): Promise<void> {
+    return withSpan(
+      "swamp.serve.worker_enrollment.write",
+      {},
+      async () => {
+        // most of a burst's workers are new, so create first, then read by name
+        await this.#ensureDefinition?.(workerName);
+        const definition = await this.#repoContext.definitionRepo.findByName(
+          WORKER_MODEL_TYPE,
+          workerDefinitionName(workerName),
+        );
+        if (definition === null) {
+          await this.#fallback.recordEnrollment(workerName, enrollment);
+          return;
+        }
+        const found = definition;
+        await runInRootUnitOfWork(
+          this.#repoContext,
+          { flush: undefined },
+          async () => {
+            const { writeResource } = createResourceWriter(
+              this.#repoContext.unifiedDataRepo,
+              WORKER_MODEL_TYPE,
+              found.id,
+              workerModel.resources!,
+              undefined,
+              undefined,
+              found.tags,
+              undefined,
+              found.name,
+            );
+            await writeResource(
+              "state",
+              WORKER_STATE_DATA_NAME,
+              enrolledWorkerState(enrollment, new Date()),
+            );
+          },
+        );
+      },
+    );
   }
 
   // read-then-write with no compare-and-swap: the gateway orders a worker's changes

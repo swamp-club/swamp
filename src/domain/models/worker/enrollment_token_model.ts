@@ -209,7 +209,10 @@ export const EnrollmentTokenSchema = z.object({
 
 export type EnrollmentToken = z.output<typeof EnrollmentTokenSchema>;
 
-const TOKEN_DATA_NAME = "token-main";
+export const TOKEN_DATA_NAME = "token-main";
+
+/** the audited purpose of the secret read that decides an enrollment */
+export const ENROLLMENT_TOKEN_REDEEM_PURPOSE = "model:enrollment-token-verify";
 
 export const WORKER_TOKEN_SECRET_KEY_PREFIX = "worker-token-";
 
@@ -230,14 +233,23 @@ export function rotatedTokenSecretKey(
   return `${WORKER_ROTATED_TOKEN_SECRET_KEY_PREFIX}${tokenName}-${createdAtMs}`;
 }
 
-async function readToken(context: MethodContext): Promise<EnrollmentToken> {
-  const raw = await context.readResource!(TOKEN_DATA_NAME);
+export function parseStoredToken(
+  name: string,
+  raw: Record<string, unknown> | null,
+): EnrollmentToken {
   if (raw === null) {
     throw new Error(
-      `Enrollment token '${context.definition.name}' does not exist — mint it first`,
+      `Enrollment token '${name}' does not exist — mint it first`,
     );
   }
   return EnrollmentTokenSchema.parse(raw);
+}
+
+async function readToken(context: MethodContext): Promise<EnrollmentToken> {
+  return parseStoredToken(
+    context.definition.name,
+    await context.readResource!(TOKEN_DATA_NAME),
+  );
 }
 
 function isExpired(token: EnrollmentToken, nowMs: number): boolean {
@@ -493,22 +505,20 @@ const RedeemArgsSchema = z.object({
   ),
 });
 
-/**
- * redeems at enrollment or re-authenticates a bound machine; a re-auth writes
- * only when the machine moves between a rotation's mints, and past expiresAt
- * every machine is rejected (hard deadline). Every failure throws.
- */
-async function redeem(
-  args: z.infer<typeof RedeemArgsSchema>,
-  context: MethodContext,
-): Promise<MethodResult> {
-  if (!context.vaultService) {
-    throw new Error("Redeeming an enrollment token requires a vault service");
-  }
-  const token = await readToken(context);
-  const name = context.definition.name;
+export type RedeemArgs = z.output<typeof RedeemArgsSchema>;
 
-  const closed = enrollmentTokenClosed(token, Date.now());
+/**
+ * null when a re-authentication changes nothing; every refusal throws, with
+ * the text the gateway's codes match
+ */
+export async function redeemedToken(
+  name: string,
+  token: EnrollmentToken,
+  args: RedeemArgs,
+  now: Date,
+  readSecret: (secretKey: string) => Promise<string>,
+): Promise<EnrollmentToken | null> {
+  const closed = enrollmentTokenClosed(token, now.getTime());
   if (closed === "revoked") {
     throw new Error(`Enrollment token '${name}' has been revoked`);
   }
@@ -516,17 +526,11 @@ async function redeem(
     throw new Error(`Enrollment token '${name}' has expired`);
   }
 
-  const vaultService = context.vaultService;
   const opened = await presentedTokenMint(
     token,
     args.presentedToken,
-    Date.now(),
-    (secretKey) =>
-      vaultService.get(
-        token.vaultName,
-        secretKey,
-        "model:enrollment-token-verify",
-      ),
+    now.getTime(),
+    readSecret,
   );
   if (opened === null) {
     throw new Error(`Enrollment token '${name}' does not match`);
@@ -549,20 +553,14 @@ async function redeem(
   );
   if (existingBinding) {
     if (sameInstant(existingBinding.mint ?? token.createdAt, mint)) {
-      return { dataHandles: [] };
+      return null;
     }
-    const rebound = {
+    return {
       ...token,
       bindings: token.bindings.map((b) =>
         b.machineId === args.machineId ? { ...b, mint } : b
       ),
     };
-    const handle = await context.writeResource!(
-      "token",
-      TOKEN_DATA_NAME,
-      rebound,
-    );
-    return { dataHandles: [handle] };
   }
 
   if (!admitsMachine(token, args.machineId)) {
@@ -571,23 +569,43 @@ async function redeem(
     );
   }
 
-  const updated = {
+  return {
     ...token,
-    state: "enrolled" as const,
+    state: "enrolled",
     bindings: [
       ...token.bindings,
       {
         machineId: args.machineId,
-        enrolledAt: new Date().toISOString(),
+        enrolledAt: now.toISOString(),
         ...(matchesCurrent ? {} : { mint }),
       },
     ],
   };
-  const handle = await context.writeResource!(
-    "token",
-    TOKEN_DATA_NAME,
-    updated,
+}
+
+async function redeem(
+  args: z.infer<typeof RedeemArgsSchema>,
+  context: MethodContext,
+): Promise<MethodResult> {
+  const vaultService = context.vaultService;
+  if (!vaultService) {
+    throw new Error("Redeeming an enrollment token requires a vault service");
+  }
+  const token = await readToken(context);
+  const next = await redeemedToken(
+    context.definition.name,
+    token,
+    args,
+    new Date(),
+    (secretKey) =>
+      vaultService.get(
+        token.vaultName,
+        secretKey,
+        ENROLLMENT_TOKEN_REDEEM_PURPOSE,
+      ),
   );
+  if (next === null) return { dataHandles: [] };
+  const handle = await context.writeResource!("token", TOKEN_DATA_NAME, next);
   return { dataHandles: [handle] };
 }
 
