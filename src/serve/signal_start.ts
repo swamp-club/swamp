@@ -286,9 +286,19 @@ function startSignalRun(
       }
       resolveCompletion();
     }
-    if (await launchEnded(ctx, start)) {
-      const deps = signalTriggerStartDeps(ctx, self);
-      if (deps) await releaseSignalStart(deps, start);
+    try {
+      if (await launchEnded(ctx, start)) {
+        const deps = signalTriggerStartDeps(ctx, self);
+        if (deps) await releaseSignalStart(deps, start);
+      }
+    } catch (error) {
+      logger.warn(
+        "Could not release the item of run {runId}, which a signal started: {error}. The sweep releases it.",
+        {
+          runId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
     }
   };
   runDetached(() => withoutVaultAccess(launch)).catch((error) => {

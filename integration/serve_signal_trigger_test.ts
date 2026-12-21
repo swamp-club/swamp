@@ -110,14 +110,18 @@ function signalByKey(
   workflow: string,
   scope: string,
   payload: unknown,
-  options: { acceptsStarted?: boolean; idempotencyKey?: string } = {},
+  options: {
+    acceptsStarted?: boolean;
+    idempotencyKey?: string;
+    key?: string;
+  } = {},
 ): Promise<Frame[]> {
   return sendRequest(ctx, {
     type: "workflow.signal",
     id: `signal-${crypto.randomUUID()}`,
     payload: {
       workflow,
-      key: KEY,
+      key: options.key ?? KEY,
       scope,
       payload,
       acceptsPending: true,
@@ -404,7 +408,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "serve signal trigger: a run suspended at another wait keeps its item, so the next signal is held for it and starts nothing",
+    "serve signal trigger: a run suspended at another wait keeps its item, so the next signal is held for it, starts nothing, and is taken when the run waits on the key",
   ...opts,
   fn: async () => {
     await withServeRepo(async (repo) => {
@@ -453,12 +457,13 @@ Deno.test({
       });
       await repo.repoContext.workflowRepo.save(workflow);
       const ctx = serveCtx(repo, [
-        workflowGrant(["signal", "read"], workflow.name),
+        workflowGrant(["signal", "read", "run"], workflow.name),
         SERVICE_RUN,
       ]);
       const first = replyOf(
         await signalByKey(ctx, workflow.name, "PR-5", { title: "One" }),
       ).started as Record<string, unknown>;
+      const runId = first.runId as string;
       await suspendedRun(repo, workflow, first.runId as string);
       await settled(ctx);
       assertEquals(
@@ -474,6 +479,32 @@ Deno.test({
         await signalByKey(ctx, workflow.name, "PR-5", { verdict: "ship" }),
       );
       assert(second.pending, JSON.stringify(second));
+      assertEquals(
+        (second.pending as Record<string, unknown>).heldForRun,
+        true,
+      );
+      assertEquals((await runsOf(repo, workflow)).length, 1);
+
+      const reviewed = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-5", { verdict: "ok" }, {
+          key: "reviewed",
+        }),
+      );
+      assertEquals((reviewed.data as Record<string, unknown>).runId, runId);
+      const resumed = await sendRequest(ctx, {
+        type: "workflow.resume",
+        id: `resume-${crypto.randomUUID()}`,
+        payload: { workflowIdOrName: workflow.name, runId },
+      });
+      assertEquals(errorFrame(resumed), undefined, JSON.stringify(resumed));
+      // the merge step takes the held signal without a new one, so the run ends
+      await waitFor(
+        async () =>
+          (await runsOf(repo, workflow)).some((run) =>
+            run.id === runId && run.status === "succeeded"
+          ),
+        "the run takes the held signal at its wait on the key and succeeds",
+      );
       assertEquals((await runsOf(repo, workflow)).length, 1);
     });
   },
