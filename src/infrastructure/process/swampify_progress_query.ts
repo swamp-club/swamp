@@ -25,7 +25,7 @@ import {
 } from "../../domain/start/swampify_progress.ts";
 
 const QUERY_TIMEOUT_MS = 10_000;
-// longer than the page's 4-second poll, counted from when the query ends
+// longer than the page's poll, counted from when the query ends
 const FRESH_FOR_MS = 5_000;
 
 function isRow(value: unknown): value is SwampifyProgressRow {
