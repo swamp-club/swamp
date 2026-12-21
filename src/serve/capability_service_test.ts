@@ -39,6 +39,8 @@ import {
 import { RpcChannel, RpcError } from "../domain/remote/rpc_channel.ts";
 import { SECRET_NOT_FOUND_CODE } from "../domain/vaults/secret_not_found_error.ts";
 import { RemoteMethod } from "../domain/remote/protocol.ts";
+import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
+import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 
 interface StubQueryOptions {
   limit?: number;
@@ -1134,17 +1136,19 @@ Deno.test("resolveModel: a control-plane record alone resolves as not found", as
   );
 });
 
-Deno.test("readDefinition: an ambiguous dispatch hides control-plane types instead of failing", async () => {
+Deno.test("readDefinition: an ambiguous dispatch is refused until the read names its dispatch", async () => {
   const dispatches = new DispatchRegistry();
   withTypedDispatch(dispatches, "swamp/fleet-probe", "d-1");
   withTypedDispatch(dispatches, "swamp/fleet-probe", "d-2");
   const service = recordingService(recordingRepoContext(), dispatches);
-  assertEquals(
-    await service.readDefinition("worker-1", {
-      definitionType: "swamp/fleet-probe",
-      idOrName: "probe",
-    }),
-    { found: false, definition: null },
+  await assertRejects(
+    () =>
+      service.readDefinition("worker-1", {
+        definitionType: "swamp/fleet-probe",
+        idOrName: "probe",
+      }),
+    Error,
+    "dispatchId is required",
   );
   const scoped = await service.readDefinition("worker-1", {
     definitionType: "swamp/fleet-probe",
@@ -1152,6 +1156,152 @@ Deno.test("readDefinition: an ambiguous dispatch hides control-plane types inste
     dispatchId: "d-2",
   }) as { found: boolean };
   assertEquals(scoped.found, true);
+});
+
+function auditedService(
+  recorded: RecordingContext,
+  dispatches: DispatchRegistry,
+): { service: CapabilityService; events: AuditEvent[] } {
+  const events: AuditEvent[] = [];
+  const service = new CapabilityService({
+    repoDir: "/tmp/test",
+    repoContext: recorded.context,
+    dispatches,
+    createVaultService: () => Promise.reject(new Error("no vault")),
+    audit: () => ({
+      emitter: {
+        emit: (e: AuditEvent) => events.push(e),
+      } as unknown as AuditEmitter,
+      instanceId: "serve-1",
+    }),
+  });
+  return { service, events };
+}
+
+const IDLE_READS: Array<
+  [
+    string,
+    (service: CapabilityService, dispatchId?: string) => Promise<unknown>,
+  ]
+> = [
+  [
+    "readDefinition",
+    (service, dispatchId) =>
+      service.readDefinition("worker-1", {
+        definitionType: "@acme/invoices",
+        idOrName: "my-invoice",
+        dispatchId,
+      }),
+  ],
+  [
+    "resolveModel",
+    (service, dispatchId) =>
+      service.resolveModel("worker-1", { modelIdOrName: "u-1", dispatchId }),
+  ],
+  ["readOutput", (service, dispatchId) =>
+    service.readOutput("worker-1", {
+      modelType: "@acme/invoices",
+      methodName: "run",
+      outputId: crypto.randomUUID(),
+      dispatchId,
+    })],
+  ["readOutput", (service, dispatchId) =>
+    service.readOutput("worker-1", {
+      modelType: "@acme/invoices",
+      definitionId: crypto.randomUUID(),
+      latestOnly: true,
+      dispatchId,
+    })],
+  ["readOutput", (service, dispatchId) =>
+    service.readOutput("worker-1", {
+      modelType: "@acme/invoices",
+      dispatchId,
+    })],
+  ["listVersions", (service, dispatchId) =>
+    service.listVersions("worker-1", {
+      modelType: "@acme/invoices",
+      modelId: "m-1",
+      dataName: "result",
+      dispatchId,
+    })],
+];
+
+function userModelRepo(): RecordingContext {
+  const userModel = {
+    definition: { id: "u-1", name: "my-invoice" },
+    type: ModelType.create("@acme/invoices"),
+  };
+  return recordingRepoContext({
+    byNameGlobal: userModel,
+    allDefinitions: [userModel],
+  });
+}
+
+Deno.test("worker reads: a worker with no active dispatch is refused, reads nothing and is audited", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    const recorded = userModelRepo();
+    const { service, events } = auditedService(
+      recorded,
+      new DispatchRegistry(),
+    );
+    await assertRejects(
+      () => read(service),
+      Error,
+      `${verb}: worker 'worker-1' has no active dispatch`,
+    );
+    assertEquals(recorded.definitionReads, [], verb);
+    assertEquals(recorded.outputReads, [], verb);
+    assertEquals(events.length, 1, verb);
+    assertEquals(events[0].outcome, "denied");
+    assertEquals(events[0].action, "worker.capability.refused");
+    assertEquals(events[0].principalKind, "worker");
+    assertEquals(events[0].principalId, "worker-1");
+    assertEquals(events[0].detail, `${verb}; no active dispatch`);
+  }
+});
+
+Deno.test("worker reads: a dispatch released before the read is refused", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    const dispatches = new DispatchRegistry();
+    withDispatch(dispatches);
+    dispatches.unregister("worker-1", "d-1");
+    const { service } = auditedService(userModelRepo(), dispatches);
+    await assertRejects(
+      () => read(service, "d-1"),
+      Error,
+      "no active dispatch",
+      verb,
+    );
+  }
+});
+
+Deno.test("worker reads: a worker running a step reads as before and is not audited", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    for (const dispatchId of [undefined, "d-1"]) {
+      const dispatches = new DispatchRegistry();
+      withDispatch(dispatches);
+      const { service, events } = auditedService(userModelRepo(), dispatches);
+      await read(service, dispatchId);
+      assertEquals(events, [], verb);
+    }
+  }
+});
+
+Deno.test("worker reads: several dispatches without an id are refused and audited", async () => {
+  for (const [verb, read] of IDLE_READS) {
+    const dispatches = new DispatchRegistry();
+    withTypedDispatch(dispatches, "acme/invoices", "d-1");
+    withTypedDispatch(dispatches, "acme/invoices", "d-2");
+    const { service, events } = auditedService(userModelRepo(), dispatches);
+    await assertRejects(() => read(service), Error, "dispatchId is required");
+    assertEquals(events.map((e) => e.detail), [`${verb}; ambiguous dispatch`]);
+  }
+});
+
+Deno.test("worker reads: without a dispatch registry every read is answered", async () => {
+  for (const [, read] of IDLE_READS) {
+    await read(recordingService(userModelRepo()));
+  }
 });
 
 function scopeCheckingVault(): CapabilityService {

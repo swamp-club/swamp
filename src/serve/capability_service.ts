@@ -82,6 +82,8 @@ import {
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { jsonSafeClone } from "./serializer.ts";
 import type { ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
+import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
+import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import {
   isHiddenFromWorker,
   workerHiddenStoredTypes,
@@ -144,12 +146,21 @@ export function dataContentPath(
   }/${version}`;
 }
 
+export const WORKER_READ_REFUSED_AUDIT_ACTION = "worker.capability.refused";
+
+export interface CapabilityServiceAudit {
+  emitter: AuditEmitter;
+  instanceId: string;
+}
+
 export interface CapabilityServiceOptions {
   repoDir: string;
   repoContext: RepositoryContext;
   dispatches?: DispatchRegistry;
   createVaultService?: () => Promise<VaultService>;
   readPageSize?: number;
+  /** read per refusal, since serve creates its emitter after this service */
+  audit?: () => CapabilityServiceAudit | undefined;
 }
 
 /**
@@ -163,6 +174,7 @@ export class CapabilityService {
   readonly #createVaultService: () => Promise<VaultService>;
   #vaultService: Promise<VaultService> | null = null;
   readonly #readPageSize: number;
+  #audit: (() => CapabilityServiceAudit | undefined) | undefined;
 
   constructor(options: CapabilityServiceOptions) {
     this.#repoDir = options.repoDir;
@@ -174,6 +186,55 @@ export class CapabilityService {
     this.#dispatches = options.dispatches;
     this.#createVaultService = options.createVaultService ??
       (() => VaultService.fromRepository(this.#repoDir));
+    this.#audit = options.audit;
+  }
+
+  setAudit(audit: () => CapabilityServiceAudit | undefined): void {
+    this.#audit = audit;
+  }
+
+  /**
+   * a worker read outside a dispatch is refused and audited, as an enrolled
+   * worker that has no step must not read definitions or run records
+   */
+  #readableDispatch(
+    workerName: string,
+    dispatchId: string | undefined,
+    verb: string,
+  ): ActiveDispatch | null {
+    if (!this.#dispatches) return null;
+    let dispatch: ActiveDispatch | null;
+    try {
+      dispatch = this.#resolveDispatch(workerName, dispatchId, verb);
+    } catch (error) {
+      this.#auditRefusal(workerName, verb, "ambiguous dispatch");
+      throw error;
+    }
+    if (!dispatch) {
+      this.#auditRefusal(workerName, verb, "no active dispatch");
+      throw new Error(`${verb}: worker '${workerName}' has no active dispatch`);
+    }
+    return dispatch;
+  }
+
+  #auditRefusal(workerName: string, verb: string, reason: string): void {
+    const audit = this.#audit?.();
+    if (audit === undefined) return;
+    audit.emitter.emit(buildAuditEvent({
+      instanceId: audit.instanceId,
+      category: "access",
+      stage: "response",
+      outcome: "denied",
+      action: WORKER_READ_REFUSED_AUDIT_ACTION,
+      resourceKind: "worker",
+      resourceName: workerName,
+      principalKind: "worker",
+      principalId: workerName,
+      initiatedBy: `worker:${workerName}`,
+      sourceIp: "unknown",
+      requestId: crypto.randomUUID(),
+      detail: `${verb}; ${reason}`,
+    }));
   }
 
   #vault(): Promise<VaultService> {
@@ -220,21 +281,6 @@ export class CapabilityService {
     throw new Error(
       `${verb}: worker '${workerName}' has ${dispatches.length} active dispatches — dispatchId is required`,
     );
-  }
-
-  /**
-   * never throws: a worker with no dispatch, or several and no dispatchId, gets
-   * null and every control-plane type is hidden
-   */
-  #visibleDispatch(
-    workerName: string,
-    dispatchId: string | undefined,
-  ): ActiveDispatch | null {
-    try {
-      return this.#resolveDispatch(workerName, dispatchId, "read");
-    } catch {
-      return null;
-    }
   }
 
   /**
@@ -457,12 +503,17 @@ export class CapabilityService {
     workerName: string,
     params: ListVersionsParams & { dispatchId?: string },
   ): Promise<number[]> {
-    if (
-      isHiddenFromWorker(
-        params.modelType,
-        this.#visibleDispatch(workerName, params.dispatchId),
-      )
-    ) {
+    let dispatch: ActiveDispatch | null;
+    try {
+      dispatch = this.#readableDispatch(
+        workerName,
+        params.dispatchId,
+        "listVersions",
+      );
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (isHiddenFromWorker(params.modelType, dispatch)) {
       return Promise.resolve([]);
     }
     const repo = this.#repoForWorker(workerName, params.dispatchId);
@@ -642,7 +693,7 @@ export class CapabilityService {
     if (
       isHiddenFromWorker(
         params.definitionType,
-        this.#visibleDispatch(workerName, params.dispatchId),
+        this.#readableDispatch(workerName, params.dispatchId, "readDefinition"),
       )
     ) {
       return { found: false, definition: null };
@@ -690,7 +741,11 @@ export class CapabilityService {
     workerName: string,
     params: ReadOutputParams & { dispatchId?: string },
   ): AsyncGenerator<unknown[]> {
-    const dispatch = this.#visibleDispatch(workerName, params.dispatchId);
+    const dispatch = this.#readableDispatch(
+      workerName,
+      params.dispatchId,
+      "readOutput",
+    );
     if (isHiddenFromWorker(params.modelType, dispatch)) return;
     const pages = this.#repoContext.outputRepo.findPages(
       ModelType.create(params.modelType),
@@ -719,7 +774,7 @@ export class CapabilityService {
   ): boolean {
     return isHiddenFromWorker(
       params.modelType,
-      this.#visibleDispatch(workerName, params.dispatchId),
+      this.#readableDispatch(workerName, params.dispatchId, "readOutput"),
     );
   }
 
@@ -729,7 +784,7 @@ export class CapabilityService {
   ): Promise<unknown> {
     const resolved = await this.#findVisibleDefinition(
       params.modelIdOrName,
-      this.#visibleDispatch(workerName, params.dispatchId),
+      this.#readableDispatch(workerName, params.dispatchId, "resolveModel"),
     );
     if (!resolved) {
       return { found: false };

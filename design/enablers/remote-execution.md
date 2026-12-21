@@ -1176,7 +1176,7 @@ verbs (`RemoteMethod.capability.*` in `src/domain/remote/protocol.ts`, served by
 | ---------------- | ------------------------------------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------- |
 | `getData`        | repo reads (`findByName`/`findById`/`getContent`/`stream`), `context.readResource`    | ws + h2   | ws resolves `latest`→version; `GET /data/{type}/{modelId}/{dataName}/{version}` streams bytes (dispatch-scoped)   |
 | `queryData`      | `dataQueryService` / `context.queryData` / `context.readModelData` / `context.findResource`, attribute loading | h2 (v7)   | `POST /data/query`, streamed; ws for v6. Control-plane records excluded (below). `select` projection rejected  |
-| `listVersions`   | `repo.listVersions`                                                                   | ws        | Version history for one item. No dispatch-scope assertion; control-plane types list nothing                       |
+| `listVersions`   | `repo.listVersions`                                                                   | ws        | Version history for one item. Needs an active dispatch but no type scope; control-plane types list nothing        |
 | `deleteData`     | `repo.delete`, `repo.removeLatestMarker`                                              | ws        | Used by lifecycle/GC-aware methods                                                                                |
 | `resolveSecret`  | `vaultService.get` / `getAnnotation`                                                  | ws        | Direct reads use the denylist and allowlist. Resource claims use the protected load route.                                   |
 | `putSecret`      | `vaultService.put` / `putAnnotation` / `deleteAnnotation`                             | ws        | Denylist only (below)                                                                                             |
@@ -1835,8 +1835,11 @@ semantics and needs almost no new code:
   (`#readArtifact` in `src/serve/data_plane.ts`); a worker with no resolvable
   dispatch is refused there too. `queryData` caps predicate length and
   post-filters results, rejecting outright any query that touches access-control
-  or infrastructure behavior data. `listVersions` is the one verb with no scope
-  assertion, and `readOutput` applies only the control-plane exclusion.
+  or infrastructure behavior data. `listVersions`, `readDefinition`,
+  `readOutput` and `resolveModel` assert no type scope, only the control-plane
+  exclusion. Every capability read, like every data-plane route, is refused for
+  a worker with no active dispatch, or with several and no `dispatchId`, and
+  that refusal is audited (see [serve-audit](serve-audit.md#worker-secret-loads)).
   `POST /data/query` and `POST /data/outputs` apply the same checks as those
   methods, run the control-plane post-filter on
   every page before it is sent, re-check before each later page that the
