@@ -1360,6 +1360,11 @@ Deno.test("collectServeExtraArgs: leaves out --max-concurrent-scheduled-runs whe
   assertEquals(collectServeExtraArgs({}), []);
 });
 
+Deno.test("collectServeExtraArgs: forwards --max-concurrent-signal-runs", () => {
+  const args = collectServeExtraArgs({ maxConcurrentSignalRuns: 6 });
+  assertEquals(args, ["--max-concurrent-signal-runs", "6"]);
+});
+
 Deno.test("collectServeExtraArgs: forwards --max-concurrent-webhook-runs", () => {
   const args = collectServeExtraArgs({ maxConcurrentWebhookRuns: 8 });
   assertEquals(args, ["--max-concurrent-webhook-runs", "8"]);

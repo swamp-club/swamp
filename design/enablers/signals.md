@@ -327,6 +327,8 @@ about line 270); serve's `startRun` where it builds its signal deps
 - The same idempotency key twice starts one run and answers `duplicate`.
 - A sender with `signal` but no `run` on the workflow starts a run.
 - A workflow with no signal trigger behaves exactly as today.
+- A local `swamp workflow signal` for a declared trigger key with no waiting run
+  starts nothing, and answers as it does today.
 
 **As built.**
 
@@ -345,29 +347,29 @@ about line 270); serve's `startRun` where it builds its signal deps
   slot; a signal held for a run is taken by that run whenever it arrived.
 - **When the run ends.** The run repository's save hook releases the item when
   the run reaches an ended status (`closeWaitsOfEndedRun`), and deleting runs or
-  the workflow releases or removes the records. A held signal the run never
-  took starts the item's next run, once: the start records which hold it came
-  from (`src/libswamp/workflows/signal_trigger_start.ts`). A signal for a free
-  item starts such a hold first and is held for its run, so held signals start
-  runs in the order they came. The continuation sweep repeats both, in case a
-  hook was missed (`src/serve/signal_start.ts`).
-- **Whose grants.** Serve decides the run, and its vault and step access, as
-  the service principal `service:signal-trigger`, the way a webhook run is
-  decided as `service:webhook`, and attributes the run to the sender. A service
-  may run a workflow unless a grant denies it, so an operator stops signals
-  starting a workflow with a deny on that principal. That refusal is
-  `start_denied` (HTTP `403`), which no retry clears; a server that cannot start
-  a run now answers `busy` (`503`). Neither stores anything. A held signal
-  whose run the deny refuses is dropped and logged, not retried.
-- **Bounded.** At most `--max-concurrent-signal-runs` (default 20) signal-started
-  runs execute at once on an instance, and about 1000 items of one workflow are
-  held by runs that have not ended (`MAX_OPEN_SIGNAL_STARTS`, counted from
-  record names before the claim, so signals for new scopes at one moment can
-  pass it by a few); past either a signal is refused `busy`.
-- **What a signal is checked against.** A signal that would start a run must
-  map onto the inputs. One held for a busy run is checked against the waiting
-  step's schema when a step waits on the key, and against the mapping when none
-  does; a held signal that cannot map when its run ends is dropped and logged.
+  the workflow releases or removes the records. A held signal the run never took
+  starts the item's next run, once: the start records which hold it came from
+  (`src/libswamp/workflows/signal_trigger_start.ts`). A signal for a free item
+  starts such a hold first and is held for its run, so held signals start runs
+  in the order they came. The continuation sweep repeats both, in case a hook
+  was missed (`src/serve/signal_start.ts`).
+- **Whose grants.** Serve decides the run, and its vault and step access, as the
+  service principal `service:signal-trigger`, the way a webhook run is decided
+  as `service:webhook`, and attributes the run to the sender. A service may run
+  a workflow unless a grant denies it, so an operator stops signals starting a
+  workflow with a deny on that principal. That refusal is `start_denied` (HTTP
+  `403`), which no retry clears; a server that cannot start a run now answers
+  `busy` (`503`). Neither stores anything. A held signal whose run the deny
+  refuses is dropped and logged, not retried.
+- **Bounded.** At most `--max-concurrent-signal-runs` (default 20)
+  signal-started runs execute at once on an instance, and about 1000 items of
+  one workflow are held by runs that have not ended (`MAX_OPEN_SIGNAL_STARTS`,
+  counted from record names before the claim, so signals for new scopes at one
+  moment can pass it by a few); past either a signal is refused `busy`.
+- **What a signal is checked against.** A signal that would start a run must map
+  onto the inputs. One held for a busy run is checked against the waiting step's
+  schema when a step waits on the key, and against the mapping when none does; a
+  held signal that cannot map when its run ends is dropped and logged.
 - **The launch keeps a suspended run's item.** After the launch returns, serve
   reads the run record and releases the item only when the run ended or never
   got a record; a suspended or parked run keeps it.
@@ -384,26 +386,24 @@ about line 270); serve's `startRun` where it builds its signal deps
   datastore see only their own runs in flight, so one whose run has written no
   record an hour after its claim, still queued on locks, can have its item
   released by another's sweep. A held signal starts its run under the grants in
-  force when it was held, as an early signal does. An item holds one signal while its run is busy
-  (`pending` with `heldForRun: true`); another is refused `already_pending`
-  until that run ends. A caller who may only signal gets the receipt alone, but
-  the refusals it can get (`busy`, `start_denied`, `invalid_payload` against
-  the mapping, `already_pending`) still tell whether the item's run is busy or
-  absent. A WebSocket client too old to read `started` is refused
-  `upgrade_required` for any signal on a trigger key, an open wait's included.
-  A run interrupted by a crash that serve refuses to continue for a cause only
-  an operator lifts (a cut-off step with no guard) gives up its item at the next
-  sweep, audited as `workflow.signal.start_released`, and a held signal starts
-  the next run; recovering and resuming the old run later runs it outside the
-  item, beside the new one. An older swamp ignores `trigger.signal`: it
-  validates the workflow, shows `trigger: {}`, and `workflow edit` saves the
+  force when it was held, as an early signal does. An item holds one signal
+  while its run is busy (`pending` with `heldForRun: true`); another is refused
+  `already_pending` until that run ends. A caller who may only signal gets the
+  receipt alone, but the refusals it can get (`busy`, `start_denied`,
+  `invalid_payload` against the mapping, `already_pending`) still tell whether
+  the item's run is busy or absent. A WebSocket client too old to read `started`
+  is refused `upgrade_required` for any signal on a trigger key, an open wait's
+  included. A run interrupted by a crash that serve refuses to continue for a
+  cause only an operator lifts (a cut-off step with no guard) gives up its item
+  at the next sweep, audited as `workflow.signal.start_released`, and a held
+  signal starts the next run; recovering and resuming the old run later runs it
+  outside the item, beside the new one. An older swamp ignores `trigger.signal`:
+  it validates the workflow, shows `trigger: {}`, and `workflow edit` saves the
   file without it, and an older serve sharing the datastore reads a signal held
   for a run as an early signal held for an hour, so every host and instance is
-  upgraded before a workflow declares one. With `signal` a swamp root, `${{ signal.* }}` text outside
-  `trigger.signal.inputs` no longer passes validation as foreign text, as with
-  `webhook`.
-- A local `swamp workflow signal` for a declared trigger key with no waiting run
-  starts nothing, and answers as it does today.
+  upgraded before a workflow declares one. With `signal` a swamp root,
+  `${{ signal.* }}` text outside `trigger.signal.inputs` no longer passes
+  validation as foreign text, as with `webhook`.
 
 **Size.** Medium.
 

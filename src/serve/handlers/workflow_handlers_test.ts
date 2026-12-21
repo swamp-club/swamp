@@ -4931,3 +4931,43 @@ Deno.test("handleWorkflowSearch: with the definition index, a uses: search reads
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("handleWorkflowTriggerGet: a workflow's signal trigger is returned with its key, scope and input mapping", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = Workflow.create({
+      name: "on-pr",
+      inputs: {
+        required: ["pr"],
+        properties: { pr: { type: "string" }, title: { type: "string" } },
+      },
+      trigger: {
+        signal: {
+          key: "pr-opened",
+          scope: "pr",
+          inputs: { title: "${{ signal.payload.title }}" },
+        },
+      },
+      jobs: [
+        Job.create({
+          name: "main",
+          steps: [
+            Step.create({
+              name: "write",
+              task: StepTask.model("writer", "execute"),
+            }),
+          ],
+        }),
+      ],
+    });
+    await repo.save(workflow);
+
+    const [frame] = await triggerGet(workflowEditCtx(dir, repo), "on-pr");
+
+    assertEquals(frame.type, "workflow.trigger.get");
+    assertEquals(frame.payload.data.signal, {
+      key: "pr-opened",
+      scope: "pr",
+      inputs: { title: "${{ signal.payload.title }}" },
+    });
+  });
+});
