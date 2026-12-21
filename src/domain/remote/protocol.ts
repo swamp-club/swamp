@@ -196,7 +196,16 @@ export const WorkerMethod = {
  */
 export const WorkerCapability = {
   tokenRotate: "token.rotate",
+  /** not a verb: the worker waits out an ENROLL_BUSY refusal instead of counting it as a failure */
+  enrollBusy: "enroll.busy",
 } as const;
+
+/** retryable: details match EnrollBusyDetailsSchema; sent only to a worker that declares enroll.busy */
+export const ENROLL_BUSY = "enroll_busy";
+
+export const EnrollBusyDetailsSchema = z.object({
+  retryAfterMs: z.number().positive(),
+});
 
 /** what a serve's data plane offers beyond its protocol version */
 export const DataPlaneCapability = {

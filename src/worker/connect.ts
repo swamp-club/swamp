@@ -20,6 +20,8 @@
 import { join } from "@std/path";
 import { RpcChannel, RpcError } from "../domain/remote/rpc_channel.ts";
 import {
+  ENROLL_BUSY,
+  EnrollBusyDetailsSchema,
   type EnrollResult,
   GATE_PASS_UNAVAILABLE,
   PERMANENT_ENROLLMENT_ERROR_CODES,
@@ -65,6 +67,9 @@ const RECONNECT_MAX_DELAY_MS = 30_000;
 const PRE_ENROLL_RETRY_BUDGET_MS = 5 * 60_000;
 
 const MAX_PRE_ENROLL_FAILURES = 3;
+
+const ENROLL_BUSY_MIN_DELAY_MS = 1_000;
+const ENROLL_BUSY_MAX_DELAY_MS = 30_000;
 
 export type WorkerStatusEvent =
   | { kind: "connecting"; url: string; attempt: number }
@@ -123,6 +128,7 @@ export interface RunWorkerOptions {
   preEnrollRetryBudgetMs?: number;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  random?: () => number;
   isServeRestarting?: (failure: string) => Promise<boolean>;
 }
 
@@ -264,6 +270,8 @@ async function runWorkerFrom(
   let failureStreakStartMs: number | null = null;
   let otherFailures = 0;
   let lastFailureRestarting = false;
+  let busyDelayMs: number | undefined;
+  const random = options.random ?? Math.random;
   const isServeRestarting = options.isServeRestarting ??
     ((failure: string) =>
       serveRestartingFromFailure(
@@ -322,6 +330,7 @@ async function runWorkerFrom(
       failureStreakStartMs = null;
       otherFailures = 0;
       lastFailureRestarting = false;
+      busyDelayMs = undefined;
       options.onStatus?.({ kind: "disconnected", reason: outcome });
       delayMs = RECONNECT_BASE_DELAY_MS;
     } catch (error) {
@@ -337,7 +346,10 @@ async function runWorkerFrom(
         throw error;
       }
       const message = diagnoseTlsMessage(raw) ?? raw;
-      lastFailureRestarting = await isServeRestarting(raw);
+      busyDelayMs = enrollBusyDelayMs(error, delayMs, random);
+      // a busy serve is waited out on the same budget as a restarting one
+      lastFailureRestarting = busyDelayMs !== undefined ||
+        await isServeRestarting(raw);
       let giveUp: string | undefined;
       if (lastFailureRestarting) {
         otherFailures = 0;
@@ -369,14 +381,19 @@ async function runWorkerFrom(
     }
     // the last sleep is cut short so one final attempt lands at the budget
     const sleepMs = lastFailureRestarting && failureStreakStartMs !== null
-      ? Math.min(delayMs, budgetMs - (now() - failureStreakStartMs))
+      ? Math.min(
+        busyDelayMs ?? delayMs,
+        budgetMs - (now() - failureStreakStartMs),
+      )
       : delayMs;
     options.onStatus?.({ kind: "retrying", delayMs: sleepMs });
     await observeExecutionWork("enrollment.retry", {
       "swamp.enrollment.attempt": attempt,
       "swamp.retry.delay_ms": sleepMs,
     }, () => sleep(sleepMs, options.signal));
-    delayMs = Math.min(delayMs * 2, RECONNECT_MAX_DELAY_MS);
+    if (busyDelayMs === undefined) {
+      delayMs = Math.min(delayMs * 2, RECONNECT_MAX_DELAY_MS);
+    }
   }
 
   clearIdleTimer();
@@ -430,6 +447,30 @@ function isPermanentEnrollmentFailure(error: unknown): boolean {
     message.includes("protocol version") ||
     message.includes("does not exist") ||
     message.includes("allowance exhausted");
+}
+
+/**
+ * how long to wait out an ENROLL_BUSY refusal, spread over up to twice what
+ * serve asked for so a refused burst does not return at once; undefined for any
+ * other failure
+ */
+function enrollBusyDelayMs(
+  error: unknown,
+  fallbackMs: number,
+  random: () => number,
+): number | undefined {
+  if (!(error instanceof RpcError) || error.code !== ENROLL_BUSY) {
+    return undefined;
+  }
+  const details = EnrollBusyDetailsSchema.safeParse(error.details);
+  const askedMs = Math.min(
+    ENROLL_BUSY_MAX_DELAY_MS,
+    Math.max(
+      ENROLL_BUSY_MIN_DELAY_MS,
+      details.success ? details.data.retryAfterMs : fallbackMs,
+    ),
+  );
+  return Math.round(askedMs * (1 + random()));
 }
 
 // a status the upgrade carried decides; without one only the probe can tell a
@@ -642,7 +683,10 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
             arch: Deno.build.arch,
             labels: options.labels ?? {},
             resourceLimits: { capacity: args.concurrency },
-            capabilities: [WorkerCapability.tokenRotate],
+            capabilities: [
+              WorkerCapability.tokenRotate,
+              WorkerCapability.enrollBusy,
+            ],
             ...(gate.admitted ? {} : { needsGatePass: true }),
           }),
         lifecycleTrace,

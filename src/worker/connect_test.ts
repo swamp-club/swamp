@@ -39,6 +39,7 @@ import {
 } from "../domain/remote/rpc_channel.ts";
 import { AuthGateBlockedError } from "../domain/auth/auth_gate_blocked_error.ts";
 import {
+  ENROLL_BUSY,
   type EnrollParams,
   GATE_PASS_UNAVAILABLE,
   REMOTE_PROTOCOL_VERSION,
@@ -331,7 +332,10 @@ Deno.test("runWorker: a reconnect after a rotation presents the successor token"
 
   await done;
   assertEquals(enrollments.map((e) => e.token), ["ci.old", "ci.new"]);
-  assertEquals(enrollments[0].capabilities, [WorkerCapability.tokenRotate]);
+  assertEquals(enrollments[0].capabilities, [
+    WorkerCapability.tokenRotate,
+    WorkerCapability.enrollBusy,
+  ]);
 });
 
 Deno.test("runWorker: a stable cache directory keeps the machine id across restarts", async () => {
@@ -1251,4 +1255,95 @@ Deno.test("enrolledDataPlaneCapabilities: an orchestrator that sends none, or no
     }),
     ["data.contentRef"],
   );
+});
+
+function busySocket(details: unknown): WebSocket {
+  return new FakeSocket((channel) => {
+    channel.register(
+      RemoteMethod.enroll,
+      () =>
+        Promise.reject(
+          new RpcError({ code: ENROLL_BUSY, message: "busy", details }),
+        ),
+    );
+  }) as unknown as WebSocket;
+}
+
+Deno.test("runWorker: a busy serve is waited out for as long as it asks plus jitter, and never counts as a failure", async () => {
+  const clock = fakeClock();
+  const controller = new AbortController();
+  let sockets = 0;
+  const jitter = [0, 0.5, 1, 0, 0];
+  await runWorker({
+    url: "ws://test:1",
+    token: "ci.s",
+    swampVersion: "1.2.3",
+    signal: controller.signal,
+    now: clock.now,
+    sleep: clock.sleep,
+    random: () => jitter.shift()!,
+    isServeRestarting: () => Promise.resolve(false),
+    onStatus: (event) => {
+      if (event.kind === "enrolled") controller.abort();
+    },
+    createSocket: () => {
+      if (++sockets <= 5) return busySocket({ retryAfterMs: 5_000 });
+      return new FakeSocket((channel) => {
+        channel.register(
+          RemoteMethod.enroll,
+          () => Promise.resolve(enrollResult("ci")),
+        );
+      }) as unknown as WebSocket;
+    },
+  });
+  assertEquals(sockets, 6);
+  assertEquals(clock.sleeps, [5_000, 7_500, 10_000, 5_000, 5_000]);
+});
+
+Deno.test("runWorker: a serve that stays busy is given up on when the retry budget is spent", async () => {
+  const clock = fakeClock();
+  const error = await assertRejects(
+    () =>
+      runWorker({
+        url: "ws://test:1",
+        token: "ci.s",
+        swampVersion: "1.2.3",
+        preEnrollRetryBudgetMs: 12_000,
+        now: clock.now,
+        sleep: clock.sleep,
+        random: () => 0,
+        isServeRestarting: () => Promise.resolve(false),
+        createSocket: () => busySocket({ retryAfterMs: 5_000 }),
+      }),
+    Error,
+  );
+  assertStringIncludes(error.message, "for 12s — giving up");
+  assertEquals(clock.sleeps, [5_000, 5_000, 2_000]);
+});
+
+Deno.test("runWorker: a busy delay is bounded, and a malformed one falls back to the backoff", async () => {
+  for (
+    const [details, expected] of [
+      [{ retryAfterMs: 1 }, 1_000],
+      [{ retryAfterMs: 9e9 }, 30_000],
+      [{ retryAfterMs: "soon" }, 1_000],
+      [undefined, 1_000],
+    ] as const
+  ) {
+    const clock = fakeClock();
+    await assertRejects(() =>
+      runWorker({
+        url: "ws://test:1",
+        token: "ci.s",
+        swampVersion: "1.2.3",
+        preEnrollRetryBudgetMs: 60_000,
+        now: clock.now,
+        sleep: clock.sleep,
+        random: () => 0,
+        isServeRestarting: () => Promise.resolve(false),
+        createSocket: () => busySocket(details),
+      })
+    );
+    assertEquals(clock.sleeps[0], expected);
+  }
 });

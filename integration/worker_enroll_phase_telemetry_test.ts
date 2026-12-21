@@ -47,7 +47,10 @@ import {
   REMOTE_PROTOCOL_VERSION,
   RemoteMethod,
 } from "../src/domain/remote/protocol.ts";
-import { workerDefinitionName } from "../src/domain/models/worker/worker_model.ts";
+import {
+  WORKER_MODEL_TYPE,
+  workerDefinitionName,
+} from "../src/domain/models/worker/worker_model.ts";
 import { handleWorkerTokenCreate } from "../src/serve/handlers/admin_handlers.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import {
@@ -198,6 +201,11 @@ async function withEnrollmentFixture(
       repoContext,
       capabilityService: { registerHandlers: () => {} },
       graceWindowMs: 60_000,
+      readTokenSecret: async (vaultName, secretKey) =>
+        await (await VaultService.fromRepository(repoDir)).get(
+          vaultName,
+          secretKey,
+        ),
     });
     gateway = live;
     const tokenName = `fleet-${crypto.randomUUID().slice(0, 8)}`;
@@ -311,30 +319,37 @@ function phases(t: EnrollmentTrace, phase: string): OtlpSpan[] {
   return t.spans.filter((s) => s.name === `swamp.diagnostic.${phase}`);
 }
 
-function workerRun(t: EnrollmentTrace): OtlpSpan[] {
-  const run = t.spans.find((s) =>
-    s.name === "swamp.model.method.run" &&
-    str(s, "model.type") === "swamp/worker"
-  ) ?? t.spans.find((s) =>
-    s.name === "swamp.model.method.run" &&
-    str(s, "method.name") === "enroll"
-  );
-  assert(run, "a worker enroll method run");
-  const under = new Set([run.spanId]);
+function under(t: EnrollmentTrace, root: OtlpSpan): Set<string> {
+  const ids = new Set([root.spanId]);
   let grew = true;
   while (grew) {
     grew = false;
     for (const span of t.spans) {
       if (
-        span.parentSpanId && under.has(span.parentSpanId) &&
-        !under.has(span.spanId)
+        span.parentSpanId && ids.has(span.parentSpanId) && !ids.has(span.spanId)
       ) {
-        under.add(span.spanId);
+        ids.add(span.spanId);
         grew = true;
       }
     }
   }
-  return t.spans.filter((s) => under.has(s.spanId) && s.spanId !== run.spanId);
+  return ids;
+}
+
+function workerWrite(t: EnrollmentTrace): OtlpSpan[] {
+  const write = t.spans.find((s) =>
+    s.name === "swamp.serve.worker_enrollment.write"
+  );
+  assert(write, "a worker enrollment write");
+  const ids = under(t, write);
+  return t.spans.filter((s) => ids.has(s.spanId) && s !== write);
+}
+
+/** the pre-check, which creates a new worker's definition before any turn */
+function preCheck(t: EnrollmentTrace): OtlpSpan[] {
+  const turns = t.spans.filter((s) => s.name === "swamp.serve.transition")
+    .map((s) => under(t, s));
+  return t.spans.filter((s) => !turns.some((ids) => ids.has(s.spanId)));
 }
 
 function named(spans: OtlpSpan[], phase: string): OtlpSpan[] {
@@ -397,11 +412,11 @@ Deno.test("enrollment phases: new and existing workers export their lookups, loc
   const [created, reused] = enrollmentTraces(spans);
   assert(created && reused, "two enrollment traces");
 
-  const run = workerRun(created);
-  const prepare = named(run, "prepare");
-  assertEquals(prepare.length, 1);
+  const run = preCheck(created);
   const lookups = sortedBy(
-    named(run, "definition_lookup"),
+    named(run, "definition_lookup").filter((s) =>
+      str(s, "swamp.diagnostic.lookup_attempt") !== undefined
+    ),
     "swamp.diagnostic.lookup_attempt",
   );
   assertEquals(
@@ -425,8 +440,7 @@ Deno.test("enrollment phases: new and existing workers export their lookups, loc
   assertEquals(str(save, "swamp.diagnostic.definition_outcome"), "created");
   assertEquals(save.parentSpanId, held.spanId);
   assertEquals(byId(run, lookups[1].parentSpanId)?.spanId, held.spanId);
-  assertEquals(wait.parentSpanId, prepare[0].spanId);
-  assertEquals(held.parentSpanId, prepare[0].spanId);
+  assertEquals(wait.parentSpanId, held.parentSpanId);
   for (const lookup of lookups) {
     const scans = sortedBy(
       run.filter((s) =>
@@ -446,18 +460,29 @@ Deno.test("enrollment phases: new and existing workers export their lookups, loc
       ],
     );
   }
-  assertEquals(named(run, "type_resolution").length, 1);
   const transition = created.spans.find((s) =>
-    s.name === "swamp.serve.transition"
+    s.name === "swamp.serve.transition" &&
+    str(s, "swamp.transition.operation") === "enroll"
   )!;
+  const admission = created.spans.find((s) =>
+    s.name === "swamp.serve.transition" &&
+    str(s, "swamp.transition.operation") === "worker_enroll"
+  )!;
+  assert(admission, "the admission runs as a transition on the worker's key");
   assertEquals(
     typeof num(transition, "swamp.transition.queue_wait_ms"),
     "number",
   );
   assertEquals(
-    named(created.spans, "registry_load").length,
-    2,
-    "one per method run: redeem and enroll",
+    created.spans.filter((s) => s.name === "swamp.model.method.run").length,
+    0,
+    "an enrollment runs no method",
+  );
+  assertEquals(
+    created.spans.filter((s) =>
+      s.name === "swamp.serve.enrollment_token.redeem"
+    ).length,
+    1,
   );
   assertEquals(
     attribute(created.request, "swamp.rpc.cancel_observed")?.boolValue,
@@ -466,7 +491,7 @@ Deno.test("enrollment phases: new and existing workers export their lookups, loc
   const [tokens] = named(created.spans, "token_record_scan");
   assertEquals(num(tokens, "swamp.diagnostic.tokens"), 1);
 
-  const again = workerRun(reused);
+  const again = workerWrite(reused);
   const [hit] = named(again, "definition_lookup");
   assertEquals(attribute(hit, "swamp.diagnostic.hit")?.boolValue, true);
   assertEquals(str(hit, "swamp.diagnostic.source"), "auto");
@@ -530,7 +555,7 @@ Deno.test("enrollment phases: a held auto-definition lock shows as lock_wait ret
     })
   );
   const [contended] = enrollmentTraces(spans);
-  const run = workerRun(contended);
+  const run = preCheck(contended);
   const [wait] = named(run, "lock_wait");
   const [held] = named(run, "lock_held");
   assertEquals(attribute(wait, "swamp.diagnostic.acquired")?.boolValue, true);
@@ -560,6 +585,16 @@ Deno.test("enrollment phases: a worker that cancels before the server finishes i
       } finally {
         await holder.release();
       }
+      // settled() does not cover the pre-check, whose save must finish before cleanup
+      await waitFor(
+        async () =>
+          await f.repoContext.definitionRepo.findByName(
+            WORKER_MODEL_TYPE,
+            workerDefinitionName(workerName),
+          ) !== null,
+        "the cancelled worker's definition saved",
+      );
+      await f.enroll("machine-after").call;
     })
   );
   const [cancelled] = enrollmentTraces(spans);
@@ -572,7 +607,7 @@ Deno.test("enrollment phases: a worker that cancels before the server finishes i
     "cancel_frame",
   );
   assert((num(cancelled.request, "swamp.rpc.cancel_observed_ms") ?? -1) >= 0);
-  const run = workerRun(cancelled);
+  const run = preCheck(cancelled);
   // Observed only: the server went on to finish the work it had started.
   const [save] = named(run, "definition_save");
   assertEquals(str(save, "swamp.outcome"), "ok");
@@ -612,7 +647,6 @@ Deno.test("enrollment phases: an unknown token keeps the failed request and its 
   );
   assertEquals(attribute(lookup, "swamp.diagnostic.hit")?.boolValue, false);
   assertEquals(phases(failed, "token_record_scan").length, 1);
-  assertEquals(phases(failed, "prepare").length, 0);
 });
 
 Deno.test("enrollment phases: the span count of an enrollment does not grow with the worker catalog", async () => {
@@ -636,7 +670,7 @@ Deno.test("enrollment phases: the span count of an enrollment does not grow with
   // may read files written within the index's racy window again.)
   const initialRead = (t: EnrollmentTrace) =>
     num(
-      named(workerRun(t), "definition_scan").find((s) =>
+      named(preCheck(t), "definition_scan").find((s) =>
         str(s, "swamp.diagnostic.scan_strategy") === "name_index" &&
         str(s, "swamp.diagnostic.lookup_attempt") === "initial"
       )!,
@@ -644,4 +678,36 @@ Deno.test("enrollment phases: the span count of an enrollment does not grow with
     ) ?? 0;
   assertEquals(initialRead(small), 1);
   assertEquals(initialRead(large), 301);
+});
+
+Deno.test("enrollment phases: enrollments redeemed in one turn each keep their own admission trace", async () => {
+  const spans = await withExportedSpans(() =>
+    withEnrollmentFixture(async (f) => {
+      await Promise.all(
+        [1, 2, 3, 4, 5, 6].map((n) => f.enroll(`machine-${n}`).call),
+      );
+    })
+  );
+  const traces = enrollmentTraces(spans);
+  assertEquals(traces.length, 6);
+  for (const trace of traces) {
+    assertEquals(
+      trace.spans.filter((s) =>
+        s.name === "swamp.serve.worker_enrollment.write"
+      )
+        .length,
+      1,
+    );
+  }
+  const redeems = spans.filter((s) =>
+    s.name === "swamp.serve.enrollment_token.redeem"
+  );
+  assert(redeems.length < 6, "some shared a turn");
+  assertEquals(
+    redeems.reduce(
+      (sum, s) => sum + (num(s, "swamp.enrollment.redeems") ?? 0),
+      0,
+    ),
+    6,
+  );
 });

@@ -524,6 +524,7 @@ import {
   setRemoteStepDispatcher,
 } from "../../domain/remote/remote_dispatch.ts";
 import { setWorkerPoolReader } from "../../domain/remote/worker_pool.ts";
+import { ENROLLMENT_TOKEN_REDEEM_PURPOSE } from "../../domain/models/worker/enrollment_token_model.ts";
 import { setEnrollmentTokenWriteOrdering } from "../../domain/models/worker/enrollment_token_write_ordering.ts";
 import { createServeWorkerPoolReader } from "../../serve/worker_pool_reader.ts";
 import { isDeniedEnvVar } from "../../domain/remote/environment_snapshot.ts";
@@ -3110,6 +3111,8 @@ export const serveCommand = new Command()
             secretKey,
             purpose === "verify"
               ? "serve:worker-token-verify"
+              : purpose === "redeem"
+              ? ENROLLMENT_TOKEN_REDEEM_PURPOSE
               : "serve:worker-token-rotate",
           ),
       verifyWorker: async (workerName) => {
