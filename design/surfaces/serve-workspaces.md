@@ -1327,7 +1327,21 @@ that and a hosted workspace:
 - The root serves the pages: `/dashboard/w/<name>/…` reaches the root
   unchanged and the bundle's assets load from `/dashboard/`, so a hosted
   workspace's pages need the root's own `dashboard` setting on. The page's
-  `/apps/w/<name>/…` area passes the same check. Its app frames load
+  `/apps/w/<name>/…` area passes the same check. A hosted workspace's serve
+  answers its own `/dashboard…` and `/apps…` with a 302 to the root's
+  `/dashboard/w/<name>/…` and `/apps/w/<name>/…`, whatever its own `dashboard`
+  setting: its bundle would load its assets from the root's `/dashboard/` and
+  find no workspace segment. The Location is a path, the address's own path
+  first, so the browser stays on the origin it used
+  (`src/serve/hosted_dashboard_route.ts`). A path that already has the `/w/`
+  segment reached the workspace's own port, not the router, so it is answered
+  with a 404 naming the root's page instead of a redirect that would loop, and
+  a hosted workspace with `dashboard` on logs that page's address, not its own
+  port's. A root that hosts workspaces with
+  its `dashboard` setting off answers those pages with a 404 naming the
+  setting. It logs a warning naming its `serve.yaml` the first time it refuses
+  one, and again after a reload changes the setting, never at startup: most
+  roots are never browsed. Its app frames load
   `/w/<name>/app-files/…` from the workspace's own serve, which answers them
   without its own `dashboard` setting and names that prefixed path in the
   frame's policy from the router's `X-Forwarded-Prefix`. The frames'

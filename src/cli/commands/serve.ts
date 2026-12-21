@@ -114,6 +114,12 @@ import {
   serveDashboardRoute,
 } from "../../serve/dashboard_assets.ts";
 import {
+  hostedDashboardRedirect,
+  hostedPageUrl,
+  hostRootDashboardWarning,
+  rootDashboardOffResponder,
+} from "../../serve/hosted_dashboard_route.ts";
+import {
   DashboardThemeStore,
   serveDashboardTheme,
 } from "../../serve/dashboard_theme.ts";
@@ -7437,12 +7443,29 @@ export const serveCommand = new Command()
     const dashboardEnabled = merged.dashboard;
     let dashboardDistDir = dashboardEnabled ? getDashboardDistDir() : null;
     const dashboardThemes = new DashboardThemeStore(resolvedRepoDir);
+    const rootDashboardOff = rootDashboardOffResponder(() =>
+      logger.warn("{warning}", {
+        warning: hostRootDashboardWarning(
+          serveConfigPath ?? resolveServePath(repoDir, SERVE_CONFIG_PATH),
+        ),
+      })
+    );
 
+    const hostedAddress = options.hostedWorkspace === true &&
+        ownerAddress !== undefined
+      ? splitWorkspaceAddress(ownerAddress)
+      : null;
     if (dashboardEnabled && !isJson) {
-      const scheme = tlsEnabled ? "https" : "http";
-      logger.info("Dashboard enabled at {url}", {
-        url: `${scheme}://${host}:${port}/dashboard`,
-      });
+      if (hostedAddress !== null) {
+        logger.info("Dashboard served by the host's root at {url}", {
+          url: hostedPageUrl(hostedAddress),
+        });
+      } else {
+        const scheme = tlsEnabled ? "https" : "http";
+        logger.info("Dashboard enabled at {url}", {
+          url: `${scheme}://${host}:${port}/dashboard`,
+        });
+      }
     }
     if (mcpEnabled && !isJson) {
       logger.info("MCP endpoint enabled at {url}", {
@@ -7735,6 +7758,7 @@ export const serveCommand = new Command()
       appliers: {
         dashboard: ({ merged }) => {
           dashboardDistDir = merged.dashboard ? getDashboardDistDir() : null;
+          rootDashboardOff.rearm();
         },
         enableInternalApi: ({ merged }) => {
           enableInternalApi = merged.enableInternalApi;
@@ -8092,10 +8116,6 @@ export const serveCommand = new Command()
       ownerAddress,
       options.hostedWorkspace === true,
     );
-    const hostedAddress = options.hostedWorkspace === true &&
-        ownerAddress !== undefined
-      ? splitWorkspaceAddress(ownerAddress)
-      : null;
     // both reload appliers pass the same merged settings; warn once per reload
     let warnedFor: object | undefined;
     warnMcpOAuthClients = (settings) => {
@@ -9570,6 +9590,17 @@ export const serveCommand = new Command()
               options.hostedWorkspace === true,
           });
           if (appResponse) return appResponse;
+        }
+
+        // a host's root serves its workspaces' pages, whatever their own setting
+        if (hostedAddress !== null) {
+          const redirect = hostedDashboardRedirect(req, hostedAddress);
+          if (redirect) return redirect;
+        } else if (
+          connectionCtx.hostedWorkspaces !== undefined && !dashboardDistDir
+        ) {
+          const off = rootDashboardOff.respond(req);
+          if (off) return off;
         }
 
         if (dashboardDistDir) {
