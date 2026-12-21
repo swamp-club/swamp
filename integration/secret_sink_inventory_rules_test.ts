@@ -370,6 +370,17 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/process/process_kill.ts: runPs": TOOLING,
     "src/infrastructure/process/resolve_command.ts: defaultLookupRunner":
       TOOLING,
+    // the agent terminal of swamp start, as the system terminal launcher: no
+    // expression value reaches it, and its environment is SWAMP_*-stripped
+    "src/infrastructure/process/terminal/embedded_terminal.ts: EmbeddedTerminalSession":
+      TOOLING,
+    // swamp start reads a workspace's swampify items and run summaries with
+    // this binary's own data query; no expression value or secret reaches it
+    "src/infrastructure/process/swampify_progress_query.ts: createWorkspaceActivityQuery":
+      TOOLING,
+    // swamp start makes the swampify extension available with this binary's
+    // own describe and pull; no expression value or secret reaches it
+    "src/infrastructure/process/extension_preparer.ts: succeeds": TOOLING,
     "src/infrastructure/process/terminal/process_list.ts: readMacProcesses":
       TOOLING,
     "src/infrastructure/process/terminal/terminal_launcher.ts: createSystemTerminalLauncher":

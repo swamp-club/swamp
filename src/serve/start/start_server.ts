@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WORK_PROFILE_MAX } from "../../domain/start/work_profile.ts";
+import type { EmbeddedTerminals } from "../../infrastructure/process/terminal/embedded_terminal.ts";
 import { z } from "zod";
 import {
   misdirectedResponse,
@@ -48,6 +50,7 @@ import {
   startResume,
   startSaveSwampifyKickoff,
   startSaveTask,
+  startSaveWorkProfile,
   startSignIn,
   type StartSignInEvent,
   type StartStatus,
@@ -60,6 +63,7 @@ import { MAX_WORKSPACE_PARENT_LENGTH } from "../../libswamp/workspace/workspace_
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { findHarness } from "../../domain/start/harness.ts";
 import {
+  SWAMPIFY_EXTENSION,
   SWAMPIFY_KICKOFF_ALL_HISTORY,
   SWAMPIFY_KICKOFF_EXCLUDE_MAX,
   SWAMPIFY_KICKOFF_PATH_MAX,
@@ -150,6 +154,10 @@ export interface StartServerOptions {
   readonly idleStop?: boolean;
   /** called once per search and disposed after it, so the behavior index is never held open while idle */
   readonly behaviorSearch?: () => CrossWorkspaceSearchDeps & Disposable;
+  /** agents launched into the page itself, streamed over /start/pty */
+  readonly embeddedTerminals?: EmbeddedTerminals;
+  /** serve the guided flow instead of the previous start pages, the default */
+  readonly newFlow?: boolean;
 }
 
 export interface StartServerHandle {
@@ -246,6 +254,8 @@ const RequestSchema = z.discriminatedUnion("type", [
         .max(SWAMPIFY_KICKOFF_EXCLUDE_MAX).optional(),
       harness: z.string().max(32),
       ownAgent: z.literal(true).optional(),
+      // set by the new flow, whose page shows the offer beside its terminal
+      inPage: z.literal(true).optional(),
     }),
   }),
   z.object({
@@ -292,9 +302,24 @@ const RequestSchema = z.discriminatedUnion("type", [
     id: z.string(),
     payload: z.object({ id: z.string() }),
   }),
+  z.object({ type: z.literal("start.ui"), id: z.string() }),
+  z.object({
+    type: z.literal("start.profile.save"),
+    id: z.string(),
+    payload: z.object({ text: z.string().max(WORK_PROFILE_MAX * 2) }),
+  }),
 ]);
 
 type StartRequest = z.infer<typeof RequestSchema>;
+
+const PtyFrameSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("input"), data: z.string().max(65_536) }),
+  z.object({
+    type: z.literal("resize"),
+    cols: z.number().int().min(2).max(1000),
+    rows: z.number().int().min(2).max(500),
+  }),
+]);
 
 const SUBPROTOCOL_PREFIX = "bearer.";
 
@@ -480,6 +505,8 @@ export function startStartServer(
   const reevaluate = () => {
     clearTimeout(timer);
     if (finished || !idleStop) return;
+    // Stopping would end an agent still running in the page.
+    if (options.embeddedTerminals?.hasLive()) return;
     if (opened.size === 0) {
       // A copy-command launch opened no window, so it ends as a plain stop.
       timer = launchedName !== undefined
@@ -525,7 +552,15 @@ export function startStartServer(
     if (named.screen === "blocked" || named.screen === "sign_in") return named;
     // A closed task can only be reopened, which happens on home.
     if (named.task?.closedAt !== undefined) return { ...named, screen: "home" };
-    if (view === "home" && (named.tasks?.length ?? 0) > 0) {
+    // the guided flow also lists what a workspace has built, so a workspace
+    // with something built and no task yet still has a home to show
+    const built = (named.contents?.models ?? 0) +
+      (named.contents?.workflows ?? 0);
+    if (
+      view === "home" &&
+      ((named.tasks?.length ?? 0) > 0 ||
+        (options.newFlow === true && built > 0))
+    ) {
       return { ...named, screen: "home" };
     }
     const from = named.taskId !== undefined
@@ -990,6 +1025,13 @@ export function startStartServer(
               name,
               parent !== undefined ? { parent } : {},
             );
+            // the agent then finds the skill at startup; on failure it pulls
+            if (kickoff.inPage) {
+              await deps.prepareExtension?.(
+                requireWorkspace(),
+                SWAMPIFY_EXTENSION,
+              );
+            }
             const status = await lastStatus(
               startSaveSwampifyKickoff(ctx, deps, {
                 workspacePath: requireWorkspace(),
@@ -1194,11 +1236,25 @@ export function startStartServer(
             copyFallback = !status.launch.opened;
             reevaluate();
           }
+          // An agent reopened in the page is only visible on the launched
+          // screen; one in its own window leaves the page on home.
+          if (
+            status.launch?.method === "embedded_terminal" &&
+            status.taskId !== undefined
+          ) {
+            launchedHere.add(status.taskId);
+            view = "flow";
+          }
           return present(status);
         }, { sameTask: true });
         respond(status);
         return send({ type: "done", id: request.id });
       }
+      case "start.ui":
+        return respond({ classic: options.newFlow !== true });
+      case "start.profile.save":
+        await startSaveWorkProfile(deps, request.payload.text);
+        return respond({ ok: true });
       case "start.copied":
         // Queued, so a launch already in flight can't set the fallback
         // again after the user has copied its command.
@@ -1427,6 +1483,9 @@ export function startStartServer(
         onSocket(upgraded.socket, pageOrigin);
         return upgraded.response;
       }
+      if (url.pathname === "/start/pty") {
+        return embeddedTerminalUpgrade(req, host);
+      }
       const hubAnswer = await options.hub?.handle(req, trackDashboardSocket);
       if (hubAnswer) return hubAnswer;
       const platform = await serveAppPlatformRoute(req);
@@ -1437,7 +1496,87 @@ export function startStartServer(
     },
   );
   port = server.addr.port;
+  options.embeddedTerminals?.onChange(() => reevaluate());
   reevaluate();
+
+  function embeddedTerminalUpgrade(
+    req: Request,
+    host: string | null,
+  ): Response {
+    const terminals = options.embeddedTerminals;
+    // A terminal in the page is a shell as this user: never served off
+    // this machine.
+    if (terminals === undefined || listenHost.exposed || !startPage) {
+      return new Response("Not found", { status: 404 });
+    }
+    if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return new Response("Expected a WebSocket", { status: 426 });
+    }
+    // only a page opened on this machine gets a shell: a trusted proxy name
+    // would hand it to whoever reaches that proxy
+    const origin = validateWebSocketOrigin(
+      req.headers.get("origin"),
+      host,
+      "127.0.0.1",
+      false,
+      [],
+    );
+    if (!origin.allowed) {
+      return new Response("Forbidden origin", { status: 403 });
+    }
+    const offered = offeredToken(req);
+    if (offered === null || !timingSafeEqual(offered, token)) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    let upgraded: { socket: WebSocket; response: Response };
+    try {
+      upgraded = Deno.upgradeWebSocket(req, {
+        protocol: SUBPROTOCOL_PREFIX + token,
+      });
+    } catch {
+      return new Response("Malformed WebSocket upgrade", { status: 400 });
+    }
+    const socket = upgraded.socket;
+    trackDashboardSocket(socket);
+    let detach = () => {};
+    const encoder = new TextEncoder();
+    socket.addEventListener("open", () => {
+      const session = terminals.get(bound?.path ?? null);
+      if (session === undefined) {
+        socket.close(4404, "No agent is running in this page.");
+        return;
+      }
+      detach = session.attach({
+        data: (bytes) => {
+          if (socket.readyState === WebSocket.OPEN) socket.send(bytes);
+        },
+        exit: (code) => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "exit", code }));
+          }
+        },
+      });
+      socket.addEventListener("message", (message) => {
+        let frame: unknown;
+        try {
+          frame = JSON.parse(String(message.data));
+        } catch {
+          return;
+        }
+        const parsed = PtyFrameSchema.safeParse(frame);
+        if (!parsed.success) return;
+        const f = parsed.data;
+        const done = f.type === "input"
+          ? session.write(encoder.encode(f.data))
+          : session.resize(f.cols, f.rows);
+        done.catch((error) => {
+          ctx.logger.warn`embedded terminal ${f.type} failed: ${error}`;
+        });
+      });
+    });
+    socket.addEventListener("close", () => detach());
+    return upgraded.response;
+  }
 
   function trackDashboardSocket(socket: WebSocket): void {
     sockets.add(socket);
@@ -1463,6 +1602,7 @@ export function startStartServer(
       finish({ kind: "paused" });
       searchesStopped.abort();
       for (const socket of sockets) socket.close(1001, "swamp start stopped");
+      await options.embeddedTerminals?.closeAll();
       await drainQueue();
       await Promise.allSettled(runningSearches);
       // The hub first: it ends the dashboard streams it forwards, which

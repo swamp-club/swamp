@@ -59,6 +59,7 @@ function result(
     name,
     type: "@swamp/aws/s3",
     tags: {},
+    methodOverrides: [],
     ...extra,
   };
 }

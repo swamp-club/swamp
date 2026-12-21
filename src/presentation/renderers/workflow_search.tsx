@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 // deno-lint-ignore verbatim-module-syntax
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import React from "react";
 import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
@@ -64,7 +65,7 @@ import type {
 } from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
 import type { UnsearchedWorkflowFolder } from "../../domain/workflows/workspace_workflow_source.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
-import { yellow } from "@std/fmt/colors";
+import { dim, yellow } from "@std/fmt/colors";
 import {
   crossWorkspaceSearchFooter,
   writeCrossWorkspacePlainList,
@@ -216,6 +217,16 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
           renderWorkflowScrollback,
           "workflows",
           {
+            ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
+              ? {
+                noneYet: [
+                  yellow("No workflows in this repo yet."),
+                  dim(
+                    "Ask your agent to chain two behaviors into a workflow, or run `swamp workflow create`.",
+                  ),
+                ],
+              }
+              : {}),
             fetchPreview: this.fetchPreview,
             previewKeyFn: (item) => item.id,
             match: matchWorkflowPickerItems,

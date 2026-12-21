@@ -20,6 +20,7 @@
 // deno-lint-ignore verbatim-module-syntax
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useInput } from "ink";
+import { writeOutput } from "../../../infrastructure/logging/logger.ts";
 import { Fzf, type FzfResultItem } from "fzf";
 import { runInkPrompt } from "../../output/ink_lifecycle.ts";
 import { fitSimilarDivider, type PickerMatch } from "./picker_match.ts";
@@ -470,8 +471,14 @@ export async function renderInteractivePicker<T, D = T>(
     initialIndex?: number;
     match?: (items: T[], query: string) => PickerMatch<T>;
     legend?: string;
+    /** printed instead of opening an empty picker when nothing was searched */
+    noneYet?: readonly string[];
   },
 ): Promise<PickerResult<T> | undefined> {
+  if (items.length === 0 && !initialQuery && options?.noneYet) {
+    for (const line of options.noneYet) writeOutput(line);
+    return undefined;
+  }
   let pendingScrollback: string | undefined;
   const isTTY = Deno.stdout.isTerminal();
 

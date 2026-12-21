@@ -311,6 +311,33 @@ workspace it cannot find, Open is offered only for a workspace the screen still
 lists; a group for one removed since the search reads "No longer registered".
 Nothing on the panel runs a behavior.
 
+## The guided flow (experimental)
+
+`SWAMP_EXPERIMENTAL_FLOW=1` turns on a second set of start pages, and only the
+value `1` does (`src/domain/start/experimental_flow_gate.ts`). Without it,
+`swamp start` and the rest of the CLI behave as described above. The same
+variable also turns on the welcome screen for a bare `swamp`, the CLI's
+one-time next-step hints and empty-picker messages, and hides `model` from
+root help; each reads the gate where it is shown.
+
+- **Pages.** A workspace picker with search across workspaces; a problem
+  screen where you describe a problem, see behaviors you may already have, or
+  find what you keep asking your agent to do (Swampify, below); and a
+  workspace home listing what is built and its tasks. The server sends
+  `start.ui` `classic: false` only when started with the gate on, and the page
+  keeps the previous pages for any other answer.
+- **The agent in the page.** The launch runs in a pseudo-terminal made by the
+  system `script` tool and streams over `/start/pty`; see Security.
+- **What the server reads.** For a workspace with behaviors, each status runs
+  this binary's own `swamp data query` for method-summary reports (the last
+  run) and Swampify items, cached for three seconds per workspace. Today's
+  pages never run it.
+- **Swampify in the page.** The page's kick-off adds the line
+  `Run: in the swamp start page, with the user's consent`; see
+  [swampify](./swampify.md#the-kick-off). Before launch, start makes
+  `@swamp/agent-sessions` available with this binary's `behavior type
+  describe`, pulling it only when the type does not load.
+
 ## Where the code lives
 
 | Layer          | Path                                                              |
@@ -437,6 +464,16 @@ Nothing on the panel runs a behavior.
   Windows sandbox guards `.agents` the same way is unchecked; the extra
   folder is harmless either way. Claude Code needs none of this: its sandbox
   is off by default and `swamp repo init` does not turn it on.
+
+### The terminal in the page
+
+`/start/pty` hands the page a shell running as this user, so it is narrower
+than the start socket: it is offered only when the guided flow is on, the
+server listens on loopback, no `--trusted-hosts` are set and no landing repo
+is given; it answers 404 otherwise. It needs the start token, and accepts only
+a loopback Origin, never a trusted host's, since a proxy name would hand the
+shell to whoever reaches the proxy. On Windows the agent opens in a new window
+instead.
 
 ## Your own agent
 

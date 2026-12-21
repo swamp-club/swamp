@@ -1,0 +1,323 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { dirname, join } from "@std/path";
+import { ensureDir } from "@std/fs";
+import { atomicWriteTextFile } from "../../persistence/atomic_write.ts";
+import {
+  refuseSymlinks,
+  startDir,
+} from "../../persistence/start_session_file_repository.ts";
+import type { HarnessLaunchSpec } from "../../../domain/start/harness.ts";
+import {
+  copyCommand,
+  posixQuote,
+  renderPosixLauncher,
+} from "../../../domain/start/launcher_script.ts";
+import type {
+  LaunchOutcome,
+  TerminalLauncher,
+} from "../../../domain/start/terminal_launcher.ts";
+import {
+  createSafeMethodEnv,
+  NESTED_SWAMP_ENV_VARS,
+} from "../../../domain/remote/environment_snapshot.ts";
+import { LAUNCHER_EXPORTED_VARS } from "./terminal_launcher.ts";
+
+const SCROLLBACK_BYTES = 512 * 1024;
+const INITIAL_SIZE = { cols: 120, rows: 40 };
+
+// The outer terminal's identity would make the agent assume features of a
+// terminal it is not drawing into.
+const OUTER_TERMINAL_VARS = [
+  "TERM_PROGRAM",
+  "TERM_PROGRAM_VERSION",
+  "TERM_SESSION_ID",
+  "ITERM_SESSION_ID",
+  "ITERM_PROFILE",
+  "KITTY_WINDOW_ID",
+  "KITTY_PID",
+  "GHOSTTY_RESOURCES_DIR",
+  "GHOSTTY_BIN_DIR",
+  "WEZTERM_PANE",
+  "WEZTERM_EXECUTABLE",
+  "VTE_VERSION",
+  "COLORFGBG",
+  "TMUX",
+  "TMUX_PANE",
+  "STY",
+];
+
+/**
+ * the `script` invocation that runs the launcher in a pseudo-terminal: the
+ * user's login shell loads their profile, and the outer terminal's identity
+ * and swamp's own variables are left out
+ */
+export function embeddedTerminalCommand(
+  input: {
+    scriptPath: string;
+    ttyFile: string;
+    userShell: string;
+    env: Record<string, string>;
+  },
+  os: string = Deno.build.os,
+): { args: string[]; env: Record<string, string> } {
+  const inner = [
+    `tty > ${posixQuote(input.ttyFile)}`,
+    `stty rows ${INITIAL_SIZE.rows} cols ${INITIAL_SIZE.cols} 2>/dev/null`,
+    `export SHELL=${posixQuote(input.userShell)}`,
+    // A login, interactive shell loads the user's profile, as a new
+    // Terminal.app window does, before the launcher runs.
+    `exec ${posixQuote(input.userShell)} -l -i -c ${
+      posixQuote(`exec /bin/sh ${posixQuote(input.scriptPath)}`)
+    }`,
+  ].join("; ");
+  const args = os === "darwin"
+    ? ["-q", "/dev/null", "/bin/sh", "-c", inner]
+    : ["-q", "-f", "-e", "-c", inner, "/dev/null"];
+  const env = createSafeMethodEnv(input.env, LAUNCHER_EXPORTED_VARS);
+  for (const name of OUTER_TERMINAL_VARS) delete env[name];
+  env.TERM = "xterm-256color";
+  env.COLORTERM = "truecolor";
+  env.LANG = env.LANG || "en_US.UTF-8";
+  // util-linux script runs its -c command with $SHELL; the inner command
+  // is sh syntax and re-exports the user's shell itself.
+  env.SHELL = "/bin/sh";
+  return { args, env };
+}
+
+/** output kept for a page that attaches later, bounded by bytes */
+export class Scrollback {
+  #chunks: Uint8Array[] = [];
+  #size = 0;
+
+  constructor(private readonly limit: number = SCROLLBACK_BYTES) {}
+
+  push(chunk: Uint8Array): void {
+    this.#chunks.push(chunk);
+    this.#size += chunk.byteLength;
+    // the newest chunk stays even when it alone is over the limit
+    while (this.#size > this.limit && this.#chunks.length > 1) {
+      this.#size -= this.#chunks.shift()!.byteLength;
+    }
+  }
+
+  get chunks(): readonly Uint8Array[] {
+    return this.#chunks;
+  }
+}
+
+export interface EmbeddedTerminalViewer {
+  data(bytes: Uint8Array): void;
+  exit(code: number): void;
+}
+
+/**
+ * one agent process in a pseudo-terminal, made by the system `script` tool
+ * so no native code is needed; output is kept so a page that attaches later
+ * sees the screen so far
+ */
+export class EmbeddedTerminalSession {
+  readonly #child: Deno.ChildProcess;
+  readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
+  readonly #viewers = new Set<EmbeddedTerminalViewer>();
+  readonly #ttyFile: string;
+  readonly #scrollback = new Scrollback();
+  #exitCode: number | null = null;
+  #tty: string | null = null;
+  readonly done: Promise<void>;
+
+  constructor(
+    readonly workspacePath: string,
+    scriptPath: string,
+    onExit: () => void,
+  ) {
+    this.#ttyFile = join(startDir(workspacePath), "embedded.tty");
+    const { args, env } = embeddedTerminalCommand({
+      scriptPath,
+      ttyFile: this.#ttyFile,
+      userShell: Deno.env.get("SHELL") || "/bin/sh",
+      env: Deno.env.toObject(),
+    });
+
+    this.#child = new Deno.Command("script", {
+      args,
+      cwd: workspacePath,
+      env,
+      clearEnv: true,
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    this.#writer = this.#child.stdin.getWriter();
+
+    const pump = async (stream: ReadableStream<Uint8Array>) => {
+      for await (const chunk of stream) this.#emit(chunk);
+    };
+    this.done = Promise.all([
+      pump(this.#child.stdout),
+      pump(this.#child.stderr),
+      this.#child.status,
+    ]).then(([, , status]) => {
+      this.#exitCode = status.code;
+      for (const viewer of this.#viewers) viewer.exit(status.code);
+      onExit();
+    }, () => {
+      this.#exitCode = this.#exitCode ?? 1;
+      for (const viewer of this.#viewers) viewer.exit(this.#exitCode);
+      onExit();
+    });
+  }
+
+  get live(): boolean {
+    return this.#exitCode === null;
+  }
+
+  #emit(chunk: Uint8Array): void {
+    this.#scrollback.push(chunk);
+    for (const viewer of this.#viewers) viewer.data(chunk);
+  }
+
+  attach(viewer: EmbeddedTerminalViewer): () => void {
+    for (const chunk of this.#scrollback.chunks) viewer.data(chunk);
+    if (this.#exitCode !== null) viewer.exit(this.#exitCode);
+    this.#viewers.add(viewer);
+    return () => this.#viewers.delete(viewer);
+  }
+
+  async write(bytes: Uint8Array): Promise<void> {
+    if (!this.live) return;
+    await this.#writer.write(bytes);
+  }
+
+  async resize(cols: number, rows: number): Promise<void> {
+    if (!this.live) return;
+    if (this.#tty === null) {
+      try {
+        this.#tty = (await Deno.readTextFile(this.#ttyFile)).trim() || null;
+      } catch {
+        return;
+      }
+    }
+    if (this.#tty === null || !this.#tty.startsWith("/dev/")) return;
+    // Setting the size on the terminal signals the agent to redraw.
+    await new Deno.Command("stty", {
+      args: [
+        Deno.build.os === "darwin" ? "-f" : "-F",
+        this.#tty,
+        "rows",
+        String(rows),
+        "cols",
+        String(cols),
+      ],
+      stdout: "null",
+      stderr: "null",
+    }).output();
+  }
+
+  kill(): void {
+    if (!this.live) return;
+    try {
+      this.#child.kill("SIGTERM");
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** the agent terminals one `swamp start` runs, one per workspace */
+export class EmbeddedTerminals {
+  readonly #sessions = new Map<string, EmbeddedTerminalSession>();
+  readonly #listeners = new Set<() => void>();
+  #latest: string | null = null;
+
+  start(workspacePath: string, scriptPath: string): EmbeddedTerminalSession {
+    this.#sessions.get(workspacePath)?.kill();
+    const session = new EmbeddedTerminalSession(
+      workspacePath,
+      scriptPath,
+      () => this.#changed(),
+    );
+    this.#sessions.set(workspacePath, session);
+    this.#latest = workspacePath;
+    this.#changed();
+    return session;
+  }
+
+  get(workspacePath: string | null): EmbeddedTerminalSession | undefined {
+    const path = workspacePath ?? this.#latest;
+    return path === null ? undefined : this.#sessions.get(path);
+  }
+
+  hasLive(): boolean {
+    for (const session of this.#sessions.values()) {
+      if (session.live) return true;
+    }
+    return false;
+  }
+
+  onChange(listener: () => void): void {
+    this.#listeners.add(listener);
+  }
+
+  async closeAll(): Promise<void> {
+    const sessions = [...this.#sessions.values()];
+    for (const session of sessions) session.kill();
+    await Promise.allSettled(sessions.map((s) => s.done));
+  }
+
+  #changed(): void {
+    for (const listener of this.#listeners) listener();
+  }
+}
+
+export class EmbeddedTerminalLauncher implements TerminalLauncher {
+  constructor(
+    private readonly terminals: EmbeddedTerminals,
+    private readonly execPath: string = Deno.execPath(),
+  ) {}
+
+  async open(
+    spec: HarnessLaunchSpec,
+    workspacePath: string,
+  ): Promise<LaunchOutcome> {
+    const command = copyCommand(spec, workspacePath, Deno.build.os);
+    const exports: Record<string, string> = {};
+    for (const name of LAUNCHER_EXPORTED_VARS) {
+      const value = Deno.env.get(name);
+      if (value) exports[name] = value;
+    }
+    const scriptPath = join(startDir(workspacePath), "launch.command");
+    await refuseSymlinks([dirname(dirname(scriptPath)), dirname(scriptPath)]);
+    await ensureDir(dirname(scriptPath));
+    await atomicWriteTextFile(
+      scriptPath,
+      renderPosixLauncher(spec, {
+        workspacePath,
+        swampBinDir: dirname(this.execPath),
+        exports,
+        unset: NESTED_SWAMP_ENV_VARS,
+      }),
+      { mode: 0o700 },
+    );
+    await Deno.chmod(scriptPath, 0o700);
+    this.terminals.start(workspacePath, scriptPath);
+    return { method: "embedded_terminal", opened: true, command };
+  }
+}

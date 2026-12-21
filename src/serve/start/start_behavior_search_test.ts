@@ -49,7 +49,7 @@ function data(
   return { query: "web", results, scanned: [], skipped: [], warnings: [] };
 }
 
-Deno.test("toStartBehaviorSearchReply: maps each field the page shows and drops method overrides", () => {
+Deno.test("toStartBehaviorSearchReply: maps each field the page shows, method overrides by name only", () => {
   const reply = toStartBehaviorSearchReply({
     query: "type:command/shell web",
     results: [
@@ -86,6 +86,7 @@ Deno.test("toStartBehaviorSearchReply: maps each field the page shows and drops 
       description: "<b>serves</b>",
       tags: { env: "prod" },
       methods: ["execute"],
+      methodOverrides: ["execute"],
     }],
     total: 1,
     scanned: [{ workspace: "infra", brokenFiles: 2, matched: 1 }],
@@ -104,6 +105,7 @@ Deno.test("toStartBehaviorSearchReply: leaves out optional fields a result does 
   const [mapped] = toStartBehaviorSearchReply(data([result("web")])).results;
   assertEquals(Object.keys(mapped).sort(), [
     "id",
+    "methodOverrides",
     "name",
     "tags",
     "trusted",

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 // deno-lint-ignore verbatim-module-syntax
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import React from "react";
 import { Box, Text } from "ink";
 import { dim, yellow } from "@std/fmt/colors";
@@ -262,6 +263,9 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
           renderModelScrollback,
           labels.itemLabel,
           {
+            ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
+              ? { noneYet: noneYetLines(labels.itemLabel) }
+              : {}),
             fetchPreview: this.fetchPreview,
             previewKeyFn: (item) => item.id,
             commandName: labels.commandName,
@@ -1007,3 +1011,13 @@ export function createCrossWorkspaceSearchRenderer(
 }
 
 export type { PickerResult };
+
+/** what to try when a repo has nothing to list yet */
+export function noneYetLines(itemLabel: string): string[] {
+  return [
+    yellow(`No ${itemLabel} in this repo yet.`),
+    dim(
+      "Run `swamp start` and tell your agent what you want automated; it builds them here.",
+    ),
+  ];
+}

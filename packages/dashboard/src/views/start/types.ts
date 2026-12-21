@@ -25,7 +25,8 @@ export type LaunchMethod =
   | "macos_terminal"
   | "windows_terminal"
   | "linux_terminal"
-  | "copy_command";
+  | "copy_command"
+  | "embedded_terminal";
 
 /** The screens the start server can put the page on. */
 export type StartScreen =
@@ -90,6 +91,10 @@ export interface StartStatus {
   ownAgentPrompt?: string;
   /** Where Back from a launch step returns, when not the task's own editor. */
   reachedFrom?: "kickoff" | "home";
+  /** What the user said about their work, kept for every workspace. */
+  workProfile?: string;
+  /** What a swampify run in this workspace has found and built so far. */
+  swampify?: SwampifyProgress;
   launch?: {
     method: LaunchMethod;
     command: string;
@@ -105,8 +110,18 @@ export interface StartStatus {
   contents?: {
     models: number;
     workflows: number;
-    modelList?: { name: string; type: string }[];
+    modelList?: {
+      name: string;
+      type: string;
+      methods?: string[];
+      /** The workflow that runs it as a step, when one does. */
+      stepOf?: string;
+      /** Its latest run. */
+      lastRun?: { method: string; status: string; at: string };
+    }[];
     workflowList?: string[];
+    /** Each workflow's required inputs, by name. */
+    workflowInputs?: Record<string, string[]>;
   };
   apiKeyFromEnv: boolean;
   signals: StartSignals;
@@ -249,4 +264,32 @@ export interface ExamplePrompt {
   /** The local signal that makes this example more relevant, if any. */
   signal?: keyof StartSignals;
   text: string;
+}
+
+export interface SwampifyProgressOption {
+  id: string;
+  name: string;
+  why: string;
+  becomes: "behavior" | "workflow";
+  occurrences: number;
+  sessions: number;
+  tokensEach: number | null;
+  excerpts: string[];
+}
+
+export interface SwampifyProgress {
+  assessed: { candidates: number; at: string } | null;
+  offer: {
+    state: "offered" | "picked" | "built" | "declined";
+    pickedOptionId?: string;
+    options: SwampifyProgressOption[];
+  } | null;
+  comparisons: {
+    optionId: string;
+    target: { kind: string; name: string };
+    occurrences: number;
+    rawTokensEach: number | null;
+    swampTokens: number;
+    breakEven: { low: number | null; high: number | null };
+  }[];
 }

@@ -17,6 +17,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  type LastRun,
+  lastRunsByBehavior,
+  summariseSwampifyProgress,
+  type SwampifyProgress,
+  type SwampifyProgressRow,
+} from "../../domain/start/swampify_progress.ts";
+import {
+  normalizeWorkProfile,
+  WORK_PROFILE_FILE,
+} from "../../domain/start/work_profile.ts";
 import { getLogger } from "@logtape/logtape";
 import type { FolderPicker } from "../../domain/start/folder_picker.ts";
 import { createSystemFolderPicker } from "../../infrastructure/process/folder_picker.ts";
@@ -210,6 +221,10 @@ export interface StartStatus {
   readonly canPickFolder: boolean;
   readonly apiKeyFromEnv: boolean;
   readonly signals: StartSignals;
+  /** what the user said about their work, to fill the page's field */
+  readonly workProfile?: string;
+  /** what a swampify run in this workspace has found and built so far */
+  readonly swampify?: SwampifyProgress;
 }
 
 export interface StartContents {
@@ -218,11 +233,24 @@ export interface StartContents {
   readonly modelList: readonly {
     readonly name: string;
     readonly type: string;
+    /** methods the definition configures; empty when it sets none */
+    readonly methods?: readonly string[];
+    /** the workflow that runs it as a step, when one does */
+    readonly stepOf?: string;
+    /** its latest run, from its method summary report */
+    readonly lastRun?: {
+      readonly method: string;
+      readonly status: string;
+      readonly at: string;
+    };
   }[];
   readonly workflowList: readonly string[];
+  /** each listed workflow's required inputs, by workflow name */
+  readonly workflowInputs?: Readonly<Record<string, readonly string[]>>;
 }
 
 const CONTENTS_LIMIT = 8;
+const SWAMPIFY_EXTENSION_TYPE_PREFIX = "@swamp/agent-sessions";
 
 export interface StartHarnessInfo {
   readonly id: string;
@@ -273,6 +301,18 @@ export interface StartDeps {
     content: string,
   ) => Promise<void>;
   readonly signals: () => Promise<StartSignals>;
+  /**
+   * makes an extension's type and skills available in a workspace before an
+   * agent starts there; false when it could not, and the agent pulls instead
+   */
+  readonly prepareExtension?: (
+    workspacePath: string,
+    extension: string,
+  ) => Promise<boolean>;
+  /** swampify items and last-run summaries; without it neither is shown */
+  readonly workspaceRows?: (
+    workspacePath: string,
+  ) => Promise<readonly SwampifyProgressRow[]>;
   readonly signIn: (ctx: LibSwampContext) => AsyncIterable<AuthLoginEvent>;
   readonly now: () => Date;
   readonly randomUUID: () => string;
@@ -288,6 +328,11 @@ export interface StartDeps {
   readonly folderPicker?: FolderPicker;
   /** finds the conversation a launch started, for agents that pick its id */
   readonly agentSessions?: AgentSessionFinder;
+  /** the user's description of their work, shared by every workspace */
+  readonly workProfile?: {
+    load(): Promise<string | null>;
+    save(text: string): Promise<void>;
+  };
 }
 
 /**
@@ -535,38 +580,68 @@ async function listTasks(
     );
 }
 
-async function listContents(workspacePath: string): Promise<StartContents> {
-  let models: { name: string; type: string }[] = [];
+async function listContents(
+  workspacePath: string,
+  lastRuns: ReadonlyMap<string, LastRun>,
+): Promise<StartContents> {
+  let models: StartContents["modelList"][number][] = [];
+  let modelCount = 0;
   let workflows: string[] = [];
+  const workflowInputs: Record<string, string[]> = {};
+  const stepOf = new Map<string, string>();
+  try {
+    const found = (await new YamlWorkflowRepository(workspacePath).findAll())
+      .sort((a, b) => a.name.localeCompare(b.name));
+    workflows = found.map((w) => w.name);
+    for (const w of found.slice(0, CONTENTS_LIMIT)) {
+      workflowInputs[w.name] = [...(w.inputs?.required ?? [])];
+      for (const job of w.toData().jobs) {
+        for (const step of job.steps) {
+          const task = step.task as {
+            modelIdOrName?: string;
+            modelName?: string;
+          };
+          const behavior = task.modelIdOrName ?? task.modelName;
+          if (behavior && !stepOf.has(behavior)) stepOf.set(behavior, w.name);
+        }
+      }
+    }
+  } catch {
+    workflows = [];
+  }
   try {
     // Only the workspace's own definitions are listed, so no auto-definition
     // directory (which is datastore-tier) is read.
-    models = (await new YamlDefinitionRepository(
+    const found = (await new YamlDefinitionRepository(
       workspacePath,
       undefined,
       undefined,
       false,
     ).findAllGlobal())
-      .map(({ definition, type }) => ({
+      .sort((a, b) => a.definition.name.localeCompare(b.definition.name));
+    modelCount = found.length;
+    found.splice(CONTENTS_LIMIT);
+    models = found.map(({ definition, type }) => {
+      const last = lastRuns.get(definition.name);
+      return {
         name: definition.name,
         type: type.toString(),
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
+        methods: Object.keys(definition.methodData),
+        ...(stepOf.has(definition.name)
+          ? { stepOf: stepOf.get(definition.name) }
+          : {}),
+        ...(last ? { lastRun: last } : {}),
+      };
+    });
   } catch {
     models = [];
   }
-  try {
-    workflows = (await new YamlWorkflowRepository(workspacePath).findAll())
-      .map((w) => w.name)
-      .sort((a, b) => a.localeCompare(b));
-  } catch {
-    workflows = [];
-  }
   return {
-    models: models.length,
+    models: modelCount,
     workflows: workflows.length,
     modelList: models.slice(0, CONTENTS_LIMIT),
     workflowList: workflows.slice(0, CONTENTS_LIMIT),
+    ...(Object.keys(workflowInputs).length > 0 ? { workflowInputs } : {}),
   };
 }
 
@@ -576,6 +651,14 @@ async function statusOf(
   session: StartSession | null,
   signedIn?: SignedInState,
 ): Promise<StartStatus> {
+  let contents = await listContents(workspacePath, new Map());
+  // an empty workspace has no runs or swampify items, so no query runs for it
+  const rows = deps.workspaceRows && contents.models > 0
+    ? await deps.workspaceRows(workspacePath)
+    : [];
+  if (rows.length > 0) {
+    contents = await listContents(workspacePath, lastRunsByBehavior(rows));
+  }
   const status = buildStartStatus(
     workspacePath,
     session,
@@ -583,9 +666,16 @@ async function statusOf(
     deps.apiKeyFromEnv(),
     await deps.signals(),
     deps.os,
-    await listContents(workspacePath),
+    contents,
     await deps.repo.enrolledTools(workspacePath),
   );
+  // only once the agent has made the swampify behavior is there anything to read
+  const swampify =
+    contents.modelList.some((m) =>
+        m.type.startsWith(SWAMPIFY_EXTENSION_TYPE_PREFIX)
+      )
+      ? summariseSwampifyProgress(rows)
+      : null;
   const registry = await deps.registry.load();
   const lastAgent = registry?.lastAgent();
   return {
@@ -595,7 +685,24 @@ async function statusOf(
     trusted: registry?.isTrusted(workspacePath) ?? false,
     ...(lastAgent !== undefined ? { lastAgent } : {}),
     canPickFolder: await canPickFolder(deps),
+    ...(await loadWorkProfile(deps)),
+    ...(swampify ? { swampify } : {}),
   };
+}
+
+async function loadWorkProfile(
+  deps: StartDeps,
+): Promise<{ workProfile?: string }> {
+  const text = await deps.workProfile?.load().catch(() => null);
+  return text ? { workProfile: text } : {};
+}
+
+/** saves what the user said about their work; empty text removes it */
+export async function startSaveWorkProfile(
+  deps: StartDeps,
+  text: string,
+): Promise<void> {
+  await deps.workProfile?.save(normalizeWorkProfile(text));
 }
 
 /**
@@ -800,6 +907,8 @@ export interface StartSwampifyKickoffInput {
   readonly harness: string;
   /** handed to the user's own agent, so the harness need not be on PATH */
   readonly ownAgent?: boolean;
+  /** run beside the start page's own terminal, after consent given there */
+  readonly inPage?: boolean;
 }
 
 export interface CheckedSwampifyKickoff {
@@ -816,7 +925,11 @@ export async function startCheckSwampifyKickoff(
   // Built here so an oversized text is refused before a workspace opens.
   const task = StartTask.create(
     SwampifyKickoff.create(
-      { windowDays: input.windowDays, exclude: input.exclude ?? [] },
+      {
+        windowDays: input.windowDays,
+        exclude: input.exclude ?? [],
+        inPage: input.inPage === true,
+      },
       deps.os,
     ).render(),
     "swampify",
@@ -1632,6 +1745,9 @@ async function* prepareBrief(
       swampifyPageUrl: input.page
         ? swampifyPageUrl(input.page.origin, input.page.workspaceName)
         : null,
+      ...(await loadWorkProfile(deps).then((p) =>
+        p.workProfile ? { aboutWork: p.workProfile } : {}
+      )),
     }),
   );
   yield {
@@ -2276,6 +2392,15 @@ export function createStartDeps(options: {
   isRunning: (workspacePath: string) => Promise<boolean>;
   /** the page is served to other machines, so nothing opens on this screen */
   remoteBrowser?: boolean;
+  /** replaces the system terminal, e.g. with one embedded in the page */
+  terminalLauncher?: TerminalLauncher;
+  prepareExtension?: (
+    workspacePath: string,
+    extension: string,
+  ) => Promise<boolean>;
+  workspaceRows?: (
+    workspacePath: string,
+  ) => Promise<readonly SwampifyProgressRow[]>;
 }): StartDeps {
   const service = new RepoService(options.version);
   const markers = new RepoMarkerRepository();
@@ -2309,10 +2434,38 @@ export function createStartDeps(options: {
       },
     },
     sessions: new StartSessionFileRepository(),
+    workProfile: {
+      load: async () => {
+        try {
+          return normalizeWorkProfile(
+            await Deno.readTextFile(
+              join(getSwampConfigDir(), WORK_PROFILE_FILE),
+            ),
+          ) || null;
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return null;
+          throw error;
+        }
+      },
+      save: async (text) => {
+        const path = join(getSwampConfigDir(), WORK_PROFILE_FILE);
+        if (text === "") {
+          await Deno.remove(path).catch(() => {});
+          return;
+        }
+        await ensureDir(getSwampConfigDir());
+        await atomicWriteTextFile(path, text + "\n", { mode: 0o600 });
+      },
+    },
     lookup: options.lookup ?? lookupExecutable,
-    terminalLauncher: createSystemTerminalLauncher({
-      remoteBrowser: options.remoteBrowser,
-    }),
+    ...(options.workspaceRows ? { workspaceRows: options.workspaceRows } : {}),
+    ...(options.prepareExtension
+      ? { prepareExtension: options.prepareExtension }
+      : {}),
+    terminalLauncher: options.terminalLauncher ??
+      createSystemTerminalLauncher({
+        remoteBrowser: options.remoteBrowser,
+      }),
     folderPicker: memoizedAvailability(
       createSystemFolderPicker({ remoteBrowser: options.remoteBrowser }),
     ),

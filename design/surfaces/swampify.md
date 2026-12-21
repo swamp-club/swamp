@@ -58,6 +58,15 @@ these lines, pinned by a test on both sides:
 - `Excluded paths: none`, or `Excluded paths:` followed by a `json` code fence
   holding one JSON array of paths.
 
+A kick-off from the guided start page also carries, after its excluded
+paths, the line `Run: in the swamp start page, with the user's consent`,
+pinned on both sides like the lines above. It says the user agreed on the
+page, whose panel shows the offer beside the agent's terminal: the skill asks
+nothing again, reads with a cheaper default model, offers in the session and
+never points to the Swampify page. Its step 1 pulls the extension only when
+the type does not already load. A skill older than this line reads the
+kick-off as before.
+
 Every swampify brief, the kick-off and the build, ends its `# Context` with
 `- Swampify page: <url>` when start knows the page's address, pinned on both
 sides with the lines above; the skill names the page instead when the line is

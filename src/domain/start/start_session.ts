@@ -29,7 +29,8 @@ export type LaunchMethod =
   | "macos_terminal"
   | "windows_terminal"
   | "linux_terminal"
-  | "copy_command";
+  | "copy_command"
+  | "embedded_terminal";
 
 /** a task id names its record file, so it never carries a path separator */
 export const START_TASK_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;

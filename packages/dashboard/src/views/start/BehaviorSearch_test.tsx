@@ -25,6 +25,7 @@ import type { SearchReply, SearchResult } from "./behavior_search.ts";
 import {
   BehaviorSearchPanel,
   BehaviorSearchResults,
+  rerunCommand,
 } from "./BehaviorSearch.tsx";
 import type { StartClient } from "./client.ts";
 
@@ -43,6 +44,7 @@ function result(
     type: "@swamp/aws/s3",
     typeVersion: "2026.11.3",
     tags: {},
+    methodOverrides: [],
     ...extra,
   };
 }
@@ -220,4 +222,61 @@ Deno.test("BehaviorSearchPanel: starts idle with the query box, the workspace pi
   assertStringIncludes(html, '<option value="billing">billing</option>');
   assertStringIncludes(html, "<code>workspace:</code> filters.");
   assertStringIncludes(html, "Results show up here, grouped by workspace.");
+});
+
+Deno.test("BehaviorSearchResults: plain mode drops folders and trust badges, and offers copy and see", () => {
+  const html = renderToStaticMarkup(
+    <BehaviorSearchResults
+      reply={reply({
+        results: [
+          result("billing", "certs", {
+            trusted: false,
+            methods: ["list"],
+            description: "Lists TLS certificates",
+          }),
+        ],
+      })}
+      registered={["billing"]}
+      disabled={false}
+      onOpen={() => {}}
+      plain
+    />,
+  );
+  assert(!html.includes("/ws/billing"), "no folder");
+  assert(!html.includes(">untrusted<"), "no trust badge");
+  assertStringIncludes(html, "swamp behavior run certs list");
+  assertStringIncludes(html, ">Copy<");
+  assertStringIncludes(html, "See it in its workspace");
+  assertStringIncludes(html, "Open workspace");
+});
+
+Deno.test("BehaviorSearchResults: plain mode shows no command for a behavior with no method", () => {
+  const html = renderToStaticMarkup(
+    <BehaviorSearchResults
+      reply={reply({ results: [result("billing", "certs")] })}
+      registered={["billing"]}
+      disabled={false}
+      onOpen={() => {}}
+      plain
+    />,
+  );
+  assert(!html.includes("swamp behavior run"));
+});
+
+Deno.test("rerunCommand: prefers the method the definition configures, and copies with its repo", () => {
+  assertEquals(
+    rerunCommand(result("billing", "certs", {
+      methods: ["list", "execute"],
+      methodOverrides: ["execute"],
+    })),
+    {
+      shown: "swamp behavior run certs execute",
+      copied: "swamp behavior run certs execute --repo-dir /ws/billing",
+    },
+  );
+  assertEquals(
+    rerunCommand(result("billing", "certs", { methods: ["list"] }))?.shown,
+    "swamp behavior run certs list",
+  );
+  assertEquals(rerunCommand(result("billing", "certs")), null);
 });

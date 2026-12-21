@@ -17,6 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
+import {
+  EmbeddedTerminalLauncher,
+  EmbeddedTerminals,
+} from "../../infrastructure/process/terminal/embedded_terminal.ts";
+import type { TerminalLauncher } from "../../domain/start/terminal_launcher.ts";
 import { Command } from "@cliffy/command";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
@@ -69,6 +75,8 @@ import {
 } from "../../serve/local/workspace_hub.ts";
 import { resolveFixedRepo } from "../../serve/local/fixed_repo.ts";
 import { TrustedHosts } from "../../serve/local/trusted_hosts.ts";
+import { createWorkspaceActivityQuery } from "../../infrastructure/process/swampify_progress_query.ts";
+import { createExtensionPreparer } from "../../infrastructure/process/extension_preparer.ts";
 import {
   ListenHost,
   type MachineAddress,
@@ -113,9 +121,22 @@ async function checkSignedIn(live: boolean): Promise<SignedInState> {
   return { kind: "signed_in", source, ...(username ? { username } : {}) };
 }
 
-async function buildDeps(prune: boolean, remoteBrowser = false) {
+async function buildDeps(
+  prune: boolean,
+  remoteBrowser = false,
+  terminalLauncher?: TerminalLauncher,
+) {
   return createStartDeps({
     remoteBrowser,
+    ...(terminalLauncher ? { terminalLauncher } : {}),
+    // only the new flow reads run summaries and swampify items or pulls
+    // the extension, so today's start pages spawn nothing new
+    ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
+      ? {
+        workspaceRows: createWorkspaceActivityQuery(),
+        prepareExtension: createExtensionPreparer(),
+      }
+      : {}),
     version: VERSION,
     checkSignedIn,
     serverUrl: Deno.env.get("SWAMP_CLUB_URL") ?? DEFAULT_SWAMP_CLUB_URL,
@@ -403,7 +424,26 @@ export async function runStart(
   const { listenHost, trustedHosts: proxyHosts } = served;
   const networkNames = machineNetworkHosts(listenHost);
   const trustedHosts = proxyHosts.including(networkNames);
-  const deps = await buildDeps(true, listenHost.exposed);
+  // A terminal in the page is a shell with the user's credentials, so it is
+  // only offered to a page served on this machine.
+  let embeddedTerminals: EmbeddedTerminals | undefined;
+  // the new flow is opt-in while people try it; the previous pages stay default
+  const newFlow = isExperimentalFlowEnabled((name) => Deno.env.get(name));
+  if (
+    newFlow && options.embeddedTerminal !== false &&
+    Deno.build.os !== "windows" &&
+    !listenHost.exposed && proxyHosts.entries.length === 0 &&
+    landingRepoDir === undefined
+  ) {
+    embeddedTerminals = new EmbeddedTerminals();
+  }
+  const deps = await buildDeps(
+    true,
+    listenHost.exposed,
+    embeddedTerminals
+      ? new EmbeddedTerminalLauncher(embeddedTerminals)
+      : undefined,
+  );
   const openBrowserEnabled = options.browser !== false;
 
   if (!await dashboardBundleExists(getDashboardDistDir())) {
@@ -459,6 +499,8 @@ export async function runStart(
     port: served.port,
     listenHost,
     trustedHosts,
+    ...(embeddedTerminals ? { embeddedTerminals } : {}),
+    ...(newFlow ? { newFlow } : {}),
     hub: createWorkspaceHub({
       token,
       resolveWorkspace: async (name) => {
@@ -655,6 +697,12 @@ export const startCommand = new Command()
   .option("--path <dir:string>", PATH_OPTION_DESCRIPTION, {
     depends: ["workspace"],
   })
+  // hidden while the new flow is tried behind SWAMP_EXPERIMENTAL_FLOW
+  .option(
+    "--no-embedded-terminal",
+    "With the new flow, open the agent in a new terminal window instead of in the page",
+    { hidden: true },
+  )
   .action(async function (options: AnyOptions) {
     await runStart(options, ["start"]);
   })

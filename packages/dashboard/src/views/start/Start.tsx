@@ -66,6 +66,12 @@ import {
   takePastSessionsReopen,
 } from "./PastSessions.tsx";
 import { StartClient } from "./client.ts";
+import { EmbeddedLaunched } from "./EmbeddedTerminal.tsx";
+import {
+  FlowHomeScreen,
+  FlowTaskScreen,
+  FlowWorkspaceScreen,
+} from "./Flow.tsx";
 import {
   dashboardBaseFor,
   forgetLocalToken,
@@ -241,6 +247,7 @@ function StartSession({ token }: { token: string }) {
   const [phase, setPhase] = useState<Phase>("connecting");
   const [status, setStatus] = useState<StartStatus | null>(null);
   const [client, setClient] = useState<StartClient | null>(null);
+  const [classic, setClassic] = useState(true);
 
   useEffect(() => {
     let active = true;
@@ -275,9 +282,17 @@ function StartSession({ token }: { token: string }) {
         if (active) forgetLocalToken(token);
         throw err;
       })
-      .then(() => c.request<StartStatus>("start.status"))
-      .then((s) => {
+      .then(() =>
+        Promise.all([
+          c.request<StartStatus>("start.status"),
+          // no answer keeps the previous pages, the default; only an explicit
+          // `classic: false` (SWAMP_EXPERIMENTAL_FLOW=1) shows the guided flow
+          c.request<{ classic?: boolean }>("start.ui").catch(() => null),
+        ])
+      )
+      .then(([s, ui]) => {
         if (!active) return;
+        setClassic(ui?.classic !== false);
         setStatus(s);
         setClient(c);
         setPhase("ready");
@@ -345,7 +360,9 @@ function StartSession({ token }: { token: string }) {
 
   return (
     <StartFrame>
-      <ScreenView status={status} client={client} onStatus={setStatus} />
+      <ClassicFlow.Provider value={classic}>
+        <ScreenView status={status} client={client} onStatus={setStatus} />
+      </ClassicFlow.Provider>
     </StartFrame>
   );
 }
@@ -414,8 +431,8 @@ function StartFrame({ children }: { children: ReactNode }) {
 /** The first-run steps, in order, and the screens that belong to each. */
 const RAIL_STEPS = [
   { label: "Workspace", screens: ["workspace"] },
-  { label: "Task", screens: ["task"] },
-  { label: "Launch", screens: ["agent", "trust", "launched", "handed_off"] },
+  { label: "Your task", screens: ["task", "agent", "trust"] },
+  { label: "Agent builds it", screens: ["launched", "handed_off"] },
 ] as const;
 
 /** The step a screen belongs to, or -1 for screens outside the steps. */
@@ -703,6 +720,7 @@ function useStartNav(
 }
 
 function ScreenView(props: ScreenProps) {
+  const classic = useContext(ClassicFlow);
   const key = screenComponentKey(props.status.screen);
   const root = useRef<HTMLDivElement>(null);
   const shown = useRef<string | null>(null);
@@ -767,13 +785,16 @@ function ScreenView(props: ScreenProps) {
   };
 
   const step = nav.launchStep ? RAIL_STEPS.length - 1 : railStep(key);
+  // An agent running in the page needs the width more than the step rail.
+  const terminalWide = key === "launched" &&
+    props.status.launch?.method === "embedded_terminal";
   return (
     <NavReportContext.Provider value={nav.setReport}>
-      {step < 0
+      {step < 0 || terminalWide
         ? (
           <div ref={root} className="start-content start-content-wide">
             {navNotice}
-            {renderScreen(key, props)}
+            {renderScreen(key, props, classic)}
           </div>
         )
         : (
@@ -785,7 +806,7 @@ function ScreenView(props: ScreenProps) {
             />
             <div ref={root} className="start-content">
               {navNotice}
-              {renderScreen(key, props)}
+              {renderScreen(key, props, classic)}
             </div>
           </div>
         )}
@@ -793,7 +814,8 @@ function ScreenView(props: ScreenProps) {
   );
 }
 
-function renderScreen(
+/** The previous start pages, unchanged: the default until the guided flow is. */
+function renderClassicScreen(
   key: ReturnType<typeof screenComponentKey>,
   props: ScreenProps,
 ): ReactNode {
@@ -806,8 +828,6 @@ function renderScreen(
       return <SignInScreen {...props} />;
     case "blocked":
       return <BlockedScreen {...props} />;
-    // One element for both, so a choose that moves agent to trust keeps the
-    // screen's state mid-launch.
     case "agent":
     case "trust":
       return <AgentScreen {...props} />;
@@ -817,6 +837,59 @@ function renderScreen(
       return <HandedOffScreen {...props} />;
     case "home":
       return <HomeScreen {...props} />;
+    case "unknown":
+      return renderScreen(key, props);
+  }
+}
+
+/** True unless SWAMP_EXPERIMENTAL_FLOW=1: the previous pages, unchanged. */
+const ClassicFlow = createContext(false);
+
+function renderScreen(
+  key: ReturnType<typeof screenComponentKey>,
+  props: ScreenProps,
+  classic = false,
+): ReactNode {
+  if (classic) return renderClassicScreen(key, props);
+  switch (key) {
+    case "workspace":
+      return <FlowWorkspaceScreen {...props} Chips={StatusChips} />;
+    // keyed by workspace, so another workspace starts with an empty problem
+    case "task":
+      return (
+        <FlowTaskScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
+    case "sign_in":
+      return <SignInScreen {...props} />;
+    case "blocked":
+      return <BlockedScreen {...props} />;
+    // One element for both, so a choose that moves agent to trust keeps the
+    // screen's state mid-launch.
+    case "agent":
+    case "trust":
+      return (
+        <FlowTaskScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
+    case "launched":
+      return <LaunchedScreen {...props} />;
+    case "handed_off":
+      return <HandedOffScreen {...props} />;
+    case "home":
+      return (
+        <FlowHomeScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
     case "unknown":
       return (
         <div className="login-card start-card">
@@ -2179,8 +2252,13 @@ function WorkspaceRow(
   );
 }
 
+const SUGGEST_TASK =
+  "Suggest three things I could automate with swamp, based on what I said about my work. Start each one read-only.";
+
 function TaskScreen({ status, client, onStatus }: ScreenProps) {
   const [text, setText] = useState(status.task?.text ?? "");
+  const [about, setAbout] = useState(status.workProfile ?? "");
+  const aboutRef = useRef<HTMLTextAreaElement>(null);
   const { busy, error, run } = useAction(onStatus);
   const examples = orderExamples(START_EXAMPLES, status.signals);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -2196,7 +2274,12 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!text.trim()) return;
-    void run(() => client.request<StartStatus>("start.task.save", { text }));
+    void run(async () => {
+      if (about.trim() !== (status.workProfile ?? "").trim()) {
+        await client.request("start.profile.save", { text: about });
+      }
+      return client.request<StartStatus>("start.task.save", { text });
+    });
   };
 
   return (
@@ -2248,6 +2331,16 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
         Need an idea? Start from one of these.
       </div>
       <div className="start-examples">
+        <button
+          type="button"
+          className="start-example start-example-suggest"
+          onClick={() => {
+            setText(SUGGEST_TASK);
+            aboutRef.current?.focus();
+          }}
+        >
+          Not sure? Suggest what I could automate from my work
+        </button>
         {examples.map((example) => (
           <button
             key={example.id}
@@ -2262,6 +2355,24 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
           </button>
         ))}
       </div>
+      <label className="start-about-label" htmlFor="start-about">
+        About your work <span className="start-about-optional">optional</span>
+      </label>
+      <p className="start-hint">
+        What you do and the systems you work with. Swamp keeps it on this
+        machine and adds it to each task's brief, so your agent can suggest what
+        to automate. Your agent's model provider sees it with the brief.
+      </p>
+      <textarea
+        id="start-about"
+        ref={aboutRef}
+        className="start-textarea start-about"
+        value={about}
+        onChange={(e) => setAbout(e.target.value)}
+        rows={4}
+        maxLength={4000}
+        placeholder="e.g. I'm a platform engineer. We run Kubernetes on AWS, Terraform for infra, GitHub for code, and I'm on call every few weeks."
+      />
       <div className="start-actions">
         <AllTasksLink
           count={taskCount}
@@ -3197,6 +3308,24 @@ function LaunchedScreen({ status, client, onStatus }: ScreenProps) {
     !opened,
   );
   const [showCommand, setShowCommand] = useState(false);
+  const embedded = status.launch?.method === "embedded_terminal";
+  if (embedded) {
+    return (
+      <EmbeddedLaunched
+        status={status}
+        client={client}
+        onStatus={onStatus}
+        chips={
+          <StatusChips status={status} client={client} onStatus={onStatus} />
+        }
+        name={name}
+        dashboardHref={taskDashboardHref(status)}
+        dashboardName={taskDashboardName(status)}
+        relaunch={() => launch()}
+        running={running}
+      />
+    );
+  }
   const failure = !opened && status.launch
     ? launchFailureLine(status.launch, repeated)
     : undefined;

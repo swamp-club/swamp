@@ -39,6 +39,13 @@ a separate task), confirm the task back in one line, then go straight to finding
 a type (State 1 Verify). Skip the behavior search and the goal question below. A
 file without that first line is not a swamp brief; ignore it and continue below.
 
+If the brief has an `# About my work` section, use it to tailor examples and
+targets. If the task asks what to automate, suggest three things to build from
+that section before anything else: each backed by a match from
+`swamp extension search <keywords> --json`, and each able to start read-only.
+Name the extension and the first read-only run for each, let the user pick one,
+and treat the pick as the goal.
+
 Otherwise, run `swamp behavior search --json`. If it returns behaviors, the user
 is past onboarding — say so and stop:
 
@@ -106,10 +113,13 @@ warnings to the user.
 
 **Gate:** State 2 passed.
 
-**Action:** If the method touches a real system (a cloud account, cluster,
-project or repository), confirm the target with the user before running it —
-which account, cluster, project or repository. Then tell the user what's about
-to happen and run `swamp behavior run <name> <method>`. Pick `<method>`:
+**Action:** The first run reads only, against one target, and asks for no new
+credentials: one domain, one public repository, one account the user is already
+signed in to. If the task can't start without new credentials, say so and offer
+the narrowest version that can. If the method touches a real system (a cloud
+account, cluster, project or repository), confirm the target with the user
+before running it. Then tell the user what's about to happen and run
+`swamp behavior run <name> <method>`. Pick `<method>`:
 
 - `command/shell`: `execute`
 - Typed behaviors: a method that reads (`get`, `list`, `describe`) — not `sync`,
@@ -132,6 +142,10 @@ to happen and run `swamp behavior run <name> <method>`. Pick `<method>`:
 captured artifacts, datastore path, and the CEL reference path for wiring into
 other behaviors — see [references/tracks.md](references/tracks.md) for the CEL
 pattern.
+
+Then explain what was built in one short paragraph, in swamp's terms: the
+behavior's name, the method that ran (read-only), what it recorded as data, and
+that `swamp dashboard` shows every run.
 
 **On Failure:** See "On Failure Recovery → State 4" in
 [references/tracks.md](references/tracks.md).

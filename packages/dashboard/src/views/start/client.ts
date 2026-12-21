@@ -81,6 +81,14 @@ export class StartClient {
     return `${proto}//${location.host}/start/ws`;
   }
 
+  /** The agent terminal running in this page, on the page's own host. */
+  openTerminalSocket(): WebSocket {
+    return new WebSocket(
+      this.#url.replace(/\/start\/ws$/, "/start/pty"),
+      [`bearer.${this.#token}`],
+    );
+  }
+
   /** Opens the socket. Rejects if it doesn't open. */
   connect(): Promise<void> {
     return this.#open(false);
