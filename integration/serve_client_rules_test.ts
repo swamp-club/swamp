@@ -52,6 +52,7 @@ function callBody(source: string, open: number): string {
 // scheduler, webhook, worker.
 const NO_CALLER_CREDENTIAL = [
   "src/serve/auth_exchange_handler.ts#1",
+  "src/serve/capability_service.ts#1",
   "src/serve/device_auth_handler.ts#1",
   "src/serve/dispatch_secret_loads.ts#1",
   "src/serve/handlers/shared.ts#4",

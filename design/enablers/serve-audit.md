@@ -553,6 +553,15 @@ body, response body or value reaches it, whatever the policy picks, and a
 `src/serve/dispatch_secret_loads.ts`; serve hands the route its emitter through
 `DataPlane.setAudit`.
 
+A capability read a worker makes outside a dispatch (`readDefinition`,
+`resolveModel`, `readOutput` or `listVersions` with no active dispatch, or with
+several and no `dispatchId`) is refused and writes one event: category `access`,
+action `worker.capability.refused`, outcome `denied`, principal kind `worker`
+and `resourceKind` `worker`, both naming the worker. The channel carries no
+address, so `sourceIp` is `unknown`. Its `detail` holds the verb and the reason.
+Implementation: `#auditRefusal` in `src/serve/capability_service.ts`; serve hands
+it the emitter through `CapabilityService.setAudit`.
+
 ## System events
 
 The `system` audit category records infrastructure lifecycle events with

@@ -5488,6 +5488,13 @@ export const serveCommand = new Command()
           : {}),
       };
     auditTakenSignals(connectionCtx);
+    capabilityService.setAudit(() => {
+      const emitter = connectionCtx.auditEmitter;
+      if (emitter === undefined || connectionCtx.instanceId === undefined) {
+        return undefined;
+      }
+      return { emitter, instanceId: connectionCtx.instanceId };
+    });
     dataPlane.setAudit(() => {
       const emitter = connectionCtx.auditEmitter;
       if (emitter === undefined || connectionCtx.instanceId === undefined) {
