@@ -26,12 +26,15 @@ import {
   completionOwnersUnder,
   completionValuesUnder,
 } from "./command_completion_helpers.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { LOADED } from "./graph_worker.ts";
 
 export interface RouteWorkerRequest {
   /** undefined builds the full tree */
   args?: string[];
   path: string[];
+  /** a Worker never sees the main isolate's withMockedEnv, so the test sends it */
+  env?: Record<string, string | undefined>;
 }
 
 export type RouteWorkerResponse =
@@ -103,8 +106,13 @@ function errorHandlers(
 }
 
 self.onmessage = async (event: MessageEvent<RouteWorkerRequest>) => {
-  const { args, path } = event.data;
-  let response: RouteWorkerResponse;
+  const { env = {} } = event.data;
+  self.postMessage(await withMockedEnv(env, () => answer(event.data)));
+};
+
+async function answer(
+  { args, path }: RouteWorkerRequest,
+): Promise<RouteWorkerResponse> {
   try {
     const { buildCommandTree, unknownCommandErrorHandler } = await cli;
     // the handler runInvocation gives its root; buildCommandTree's has none
@@ -113,7 +121,7 @@ self.onmessage = async (event: MessageEvent<RouteWorkerRequest>) => {
       unknownCommandErrorHandler,
     );
     const node = resolvePath(tree, path);
-    response = {
+    return {
       ok: true,
       errorHandlers: node === undefined ? {} : errorHandlers(node, path),
       completionOwners: node === undefined
@@ -132,12 +140,11 @@ self.onmessage = async (event: MessageEvent<RouteWorkerRequest>) => {
       ),
     };
   } catch (error) {
-    response = {
+    return {
       ok: false,
       error: error instanceof Error
         ? (error.stack ?? error.message)
         : String(error),
     };
   }
-  self.postMessage(response);
-};
+}
