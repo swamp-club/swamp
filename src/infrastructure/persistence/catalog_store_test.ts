@@ -4360,6 +4360,119 @@ Deno.test(
   },
 );
 
+/** the plan of the keyset page iterateFiltered issues for a WHERE */
+function keysetPagePlan(store: CatalogStore, where: string): string {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  const prepare = db.prepare.bind(db);
+  let pageSql = "";
+  db.prepare = (sql: string) => {
+    pageSql = sql;
+    return prepare(sql);
+  };
+  try {
+    const params = Array((where.match(/\?/g) ?? []).length).fill("x");
+    [...store.iterateFiltered(where, params)];
+  } finally {
+    db.prepare = prepare;
+  }
+  const params = Array((pageSql.match(/\?/g) ?? []).length).fill("x");
+  return (prepare(`EXPLAIN QUERY PLAN ${pageSql}`).all(...params) as {
+    detail: string;
+  }[]).map((row) => row.detail).join(" | ");
+}
+
+Deno.test("CatalogStore: a read by model identity pages through idx_catalog_model_id in rowid order, never walking the catalog", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (
+      const where of [
+        "is_latest = ? AND type_normalized = ? AND model_id = ?",
+        "is_step_latest = ? AND type_normalized = ? AND model_id = ?",
+        "type_normalized = ? AND model_id = ?",
+        "type_normalized = ? AND model_id = ? AND data_name = ? AND version = ?",
+        "is_latest = ? AND model_id = ?",
+        `${SPEC_LATEST_ROWS} AND +spec_name = ? AND type_normalized = ? AND model_id = ?`,
+        `${SPEC_STEP_LATEST_ROWS} AND +spec_name = ? AND type_normalized = ? AND model_id = ?`,
+        // refreshFromLatestMarker's read of the versions above a marker
+        "+namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND version > ? AND is_pending = 0",
+      ]
+    ) {
+      const plan = keysetPagePlan(store, where);
+      assertStringIncludes(
+        plan,
+        "SEARCH catalog USING INDEX idx_catalog_model_id (model_id=? AND rowid>?)",
+        where,
+      );
+      assertEquals(plan.includes("TEMP B-TREE"), false, plan);
+    }
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: a read by behavior name and +spec_name searches the behavior name index, not the spec name index", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    const plan = keysetPagePlan(
+      store,
+      `${SPEC_LATEST_ROWS} AND model_name = ? AND +spec_name = ?`,
+    );
+    assertStringIncludes(
+      plan,
+      "SEARCH catalog USING INDEX idx_catalog_model_name (model_name=? AND rowid>?)",
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: a read by model type alone keeps the rowid scan, so no page re-sorts the type's rows", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (
+      const where of [
+        "is_latest = ? AND type_normalized = ?",
+        "is_step_latest = ? AND type_normalized = ?",
+        "type_normalized = ? AND data_name = ?",
+      ]
+    ) {
+      const plan = keysetPagePlan(store, where);
+      assertStringIncludes(
+        plan,
+        "SEARCH catalog USING INTEGER PRIMARY KEY (rowid>?)",
+        where,
+      );
+    }
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: a catalog written before idx_catalog_model_id gains it on open, keeping its rows", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.upsert(makeRow());
+  store.close();
+  const db = new DatabaseSync(tempDb.path);
+  db.exec("DROP INDEX idx_catalog_model_id");
+  db.close();
+
+  const reopened = new CatalogStore(tempDb.path);
+  try {
+    assertEquals(reopened.count(), 1);
+    const raw = (reopened as unknown as { db: DatabaseSync }).db;
+    const index = raw.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_catalog_model_id'",
+    ).get() as { sql: string } | undefined;
+    assertStringIncludes(index?.sql ?? "", "ON catalog(model_id)");
+  } finally {
+    reopened.close();
+  }
+});
+
 Deno.test("CatalogStore.hasSettledVersion: true only for a settled row of that version (swamp-club#6027)", () => {
   using tempDb = makeTempDb();
   const store = new CatalogStore(tempDb.path);

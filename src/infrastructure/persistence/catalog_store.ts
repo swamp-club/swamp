@@ -456,6 +456,10 @@ const GROUP_STEP_INDEX = "idx_catalog_group_step_version";
 // replaying a name's history costs the square of its versions.
 const STEP_LATEST_FLAG_INDEX = "idx_catalog_group_step_latest_version";
 
+// Led by model_id alone so every identity read pages in rowid order; an index
+// led by type_normalized would make type-only reads re-sort on every page.
+const MODEL_ID_INDEX = "idx_catalog_model_id";
+
 /**
  * is_latest goes on the highest version; a model-method row (empty step_name)
  * is step-latest only as the highest; a step row is step-latest as its step's
@@ -1090,6 +1094,7 @@ export class CatalogStore {
       CREATE INDEX IF NOT EXISTS ${STEP_LATEST_FLAG_INDEX} ON catalog(namespace, type_normalized, model_id, data_name, is_step_latest, version);
       CREATE INDEX IF NOT EXISTS idx_catalog_latest_lookup ON catalog(model_name, data_name, is_latest, namespace);
       CREATE INDEX IF NOT EXISTS idx_catalog_pending ON catalog(namespace, type_normalized, model_id, data_name, version) WHERE is_pending = 1;
+      CREATE INDEX IF NOT EXISTS ${MODEL_ID_INDEX} ON catalog(model_id);
 
       CREATE TABLE IF NOT EXISTS catalog_renames (
         namespace       TEXT NOT NULL DEFAULT '',
