@@ -28,6 +28,7 @@ import {
   TOKEN_SECRETS_VAULT_NAME,
 } from "../src/domain/vaults/control_plane_vault_provider.ts";
 import { VaultService } from "../src/domain/vaults/vault_service.ts";
+import { hostLitestreamProcesses } from "../src/infrastructure/datastore_v3/litestream/litestream_processes.ts";
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
 import type { V3CopyRefresh } from "../src/infrastructure/datastore_v3/litestream/v3_copy.ts";
 import { setV3ReplicationForTesting } from "../src/infrastructure/datastore_v3/litestream/v3_replication.ts";
@@ -69,6 +70,10 @@ import {
   ServeAdmission,
 } from "../src/serve/serve_admission.ts";
 import { authenticateServerToken } from "../src/serve/token_auth.ts";
+import {
+  runThenTearDown,
+  stopSidecarsAtTeardown,
+} from "./datastore_v3_litestream_helpers.ts";
 import type { RowRepos } from "./usecase_sync_fixtures.ts";
 import { withV3RowRepos } from "./usecase_v3_fixtures.ts";
 
@@ -160,7 +165,29 @@ async function withFollower(
   );
   const commits = steerableCommits();
   setV3DatastoreFaultsForTesting({ wrapReadModelCommits: commits.wrap });
-  setV3ReplicationForTesting({ privateRoot: join(scratch, "priv") });
+  const sidecars = new Set<number>();
+  setV3ReplicationForTesting({
+    privateRoot: join(scratch, "priv"),
+    processes: {
+      ...hostLitestreamProcesses,
+      launch: (launch) => {
+        const pid = hostLitestreamProcesses.launch(launch);
+        sidecars.add(pid);
+        return pid;
+      },
+    },
+  });
+  // a sidecar outlives the close and writes into the repo dir the fixture is
+  // about to remove
+  const withRepos = (body: Parameters<typeof withV3RowRepos>[1]) =>
+    withV3RowRepos(
+      {},
+      (repos, datastorePath) =>
+        runThenTearDown(() => body(repos, datastorePath), async () => {
+          await closeV3Datastores();
+          await stopSidecarsAtTeardown(sidecars);
+        }),
+    );
   try {
     await withMockedEnv({
       [V3_REPLICA_ENV]: JSON.stringify({
@@ -168,7 +195,7 @@ async function withFollower(
         path: join(scratch, "replica"),
       }),
     }, async () => {
-      await withV3RowRepos({}, async (repos, datastorePath) => {
+      await withRepos(async (repos, datastorePath) => {
         const ctx = repos.a.repoContext;
         const provider = new ControlPlaneVaultProvider(
           new FileSystemControlPlaneStore(swampPath(repos.repoA)),
