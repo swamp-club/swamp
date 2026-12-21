@@ -167,6 +167,11 @@ const GATED_GROUP_TABLES: readonly (GroupTable & {
   },
 ];
 
+// the tables without a gate hold with every gate off, whatever the shell exports
+const GATE_OFF_ENV: Record<string, string | undefined> = {
+  [SERVE_VIA_HOST_GATE_VARIABLE]: undefined,
+};
+
 function childrenOf(node: AnyCommand) {
   const visible = new Set(node.getCommands(false));
   return node.getCommands(true).map((command) => ({
@@ -261,8 +266,18 @@ Deno.test("command routes: each group row's module is the file its load imports"
   }
 });
 
+// a module first imported inside withMockedEnv carries the mocked env into
+// later tests, so every gated route is loaded once outside it
+async function warmGatedModules(): Promise<void> {
+  await buildCommandTree();
+  for (const { routes } of GATED_GROUP_TABLES) {
+    for (const route of routes) await route.load([]);
+  }
+}
+
 Deno.test("command routes: each group's children in the full tree equal its table", async () => {
-  const tree = await buildCommandTree();
+  await warmGatedModules();
+  const tree = await withMockedEnv(GATE_OFF_ENV, () => buildCommandTree());
   for (const { path, file, routes } of GROUP_TABLES) {
     assertEquals(
       childrenOf(resolvePath(tree, [...path])!),
@@ -273,15 +288,6 @@ Deno.test("command routes: each group's children in the full tree equal its tabl
     );
   }
 });
-
-// a module first imported inside withMockedEnv carries the mocked env into
-// later tests, so every gated route is loaded once outside it
-async function warmGatedModules(): Promise<void> {
-  await buildCommandTree();
-  for (const { routes } of GATED_GROUP_TABLES) {
-    for (const route of routes) await route.load([]);
-  }
-}
 
 Deno.test("command routes: with its gate set, each gated group's children in the full tree equal its table", async () => {
   await warmGatedModules();
@@ -748,12 +754,8 @@ async function inBatches<T, R>(
 }
 
 Deno.test("command routes: each route loads alone in a fresh module graph with the full tree's schema and error handlers", async () => {
-  assertEquals(
-    Deno.env.get(SERVE_VIA_HOST_GATE_VARIABLE),
-    undefined,
-    "an earlier test left the serve-via-host gate mocked on",
-  );
-  const full = await buildCommandTree();
+  await warmGatedModules();
+  const full = await withMockedEnv(GATE_OFF_ENV, () => buildCommandTree());
   const requests: Array<RouteWorkerRequest & { expected: string }> = [
     ...ROOT_ROUTES.map((route) => ({
       args: [route.name],
@@ -776,7 +778,11 @@ Deno.test("command routes: each route loads alone in a fresh module graph with t
   const results = await inBatches(requests, 4, async (request) => ({
     label: request.args?.join(" ") ?? "the full tree",
     expected: request.expected,
-    response: await inWorker({ args: request.args, path: request.path }),
+    response: await inWorker({
+      args: request.args,
+      path: request.path,
+      env: GATE_OFF_ENV,
+    }),
   }));
 
   for (const { label, expected, response } of results) {
