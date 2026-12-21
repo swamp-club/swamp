@@ -1025,6 +1025,7 @@ import {
 } from "../../domain/datastore_v3/serve_leader.ts";
 import { SERVE_WRITER_LEASE_TTL_MS } from "../../domain/datastore_v3/writer_lease.ts";
 import { coLocatedTokenKeyWarningFor } from "../../serve/token_key_exposure.ts";
+import { reapWebhookDeliveryClaims } from "../../serve/webhook_delivery_claims.ts";
 import {
   ADDRESS_DESCRIPTION,
   ADVERTISE_ADDRESS_DESCRIPTION,
@@ -10783,6 +10784,27 @@ export const serveCommand = new Command()
       );
       Deno.unrefTimer(reaperTimer);
     }
+
+    const DELIVERY_CLAIM_REAP_INTERVAL_MS = 10 * 60 * 1000;
+    // claims expire when read, so a pass that is skipped or late refuses nothing
+    let reapingDeliveryClaims = false;
+    const deliveryClaimTimer = runDetached(() =>
+      setInterval(() => {
+        if (
+          reapingDeliveryClaims || !leadsScheduledFires() ||
+          !webhookService.rejectsRepeats()
+        ) return;
+        reapingDeliveryClaims = true;
+        reapWebhookDeliveryClaims(controlPlaneStore)
+          .catch((error: unknown) => {
+            logger.warn`Webhook delivery claim reaper failed: ${error}`;
+          })
+          .finally(() => {
+            reapingDeliveryClaims = false;
+          });
+      }, DELIVERY_CLAIM_REAP_INTERVAL_MS)
+    );
+    Deno.unrefTimer(deliveryClaimTimer);
 
     // a daemon reaches the CLI's teardown flush only at process exit, so this
     // loop flushes meanwhile; no context means telemetry is disabled for this

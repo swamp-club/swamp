@@ -1673,6 +1673,43 @@ either:
   `config` (`webhooks[].config`, yaml only) is validated against the type's
   `configSchema`.
 
+**Repeated deliveries.** The `github`, `jira`, `linear` and `generic` schemes
+sign no timestamp, so a delivery that was accepted once verifies again if it is
+sent again. A route with `reject-repeats: true` (a `webhooks[]` entry or a route
+file; the `--webhook` flag has no field for it) refuses a delivery whose signed
+body it already accepted in the last 24 hours, for any scheme. Just before
+queueing the run, serve writes a claim keyed by the route and the body's SHA-256
+under `webhook-deliveries/` in the control plane, with `putIfAbsent`, so every node of a team shares it and two identical deliveries racing start one run. A
+repeat is answered 200 with `status: "duplicate"` and the first run's
+`X-Swamp-Run-Id`, starts nothing, and is audited as a rejection with reason
+`Duplicate delivery`. Nothing is claimed for a delivery refused earlier (401,
+413, 503), so a sender's retry of it runs. A claim is released if queueing
+throws, or if serve stops taking runs or its queue fills while the claim is
+written, which is refused with a 503; a store that cannot write the claim gets
+the delivery a 503 too. A claim older than 24 hours counts as absent when it is
+read, so the leader's 10-minute reaper, which runs only while some route sets
+the option and never overlaps itself, only clears storage. Three races are accepted, each needing identical deliveries timed to the
+moment: a store without `putIfAbsent` reads then writes, so two racing repeats
+can both run there; two repeats that both find the same expired claim each
+delete it and claim again, so both can run; and the reaper can delete a claim a
+delivery wrote between its read and its delete. The store has no
+compare-and-delete to close the last two (`src/serve/webhook_delivery_claims.ts`).
+
+During a leader handover the old leader queues a delivery for the next leader
+and cannot know whether that write lands, so it refuses a repeat of a delivery
+already accepted but writes no claim for the one it queues. A delivery that
+arrives during a handover is therefore not protected against a later replay.
+Claiming it when the next leader runs it would close that window.
+
+The duplicate check runs after a webhook extension's `respond` hook, so a
+repeat still runs that hook and gets the `duplicate` reply in place of the
+hook's own response.
+
+It is opt-in: on a route with it, GitHub's Redeliver of an accepted delivery and
+a sender that posts the same body for different events are refused as repeats.
+In a team, upgrade every node before adding the key to a version 2 `serve.yaml`,
+which an older node refuses.
+
 **Optional routes.** Serve resolves the `webhooks[]` entries all-or-nothing: one
 secret or scheme that fails stops startup, and on a reload leaves every route
 as it was. An entry with `optional: true` is parsed on its own instead

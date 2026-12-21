@@ -44,6 +44,7 @@ const ROUTE_FILE_KEYS: ReadonlySet<string> = new Set([
   "header",
   "prefix",
   "config",
+  "reject-repeats",
 ]);
 
 const ROUTE_FILE_EXTENSIONS: ReadonlySet<string> = new Set([".yaml", ".yml"]);
