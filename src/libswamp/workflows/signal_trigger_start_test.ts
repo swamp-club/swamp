@@ -513,3 +513,39 @@ Deno.test("workflowSignal: while a signal held for an ended run cannot start its
   assertEquals(h.started.length, 2);
   assertEquals(h.started[1].inputs, { title: "Older", pr: "PR-7" });
 });
+
+Deno.test("workflowSignal: a held signal dropped while a newer signal is delivered is reported for the audit", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals(
+    (await signal(h, {
+      scope: "PR-7",
+      payload: { title: "Older" },
+      submittedBy: "user:bob",
+    })).kind,
+    "pending",
+  );
+  await endSignalStart(h.waits, h.started[0].start, NOW);
+  const dropped: string[] = [];
+  h.deps.onHeldSignalDropped = (hold, workflowName, why) =>
+    dropped.push(`${workflowName}:${hold.submittedBy}:${why}`);
+  h.refuse.message = "denied.";
+  h.refuse.denied = true;
+
+  assertEquals(refusal(await signal(h, { scope: "PR-7" })), "start_denied");
+  assertEquals(dropped, ["on-pr:user:bob:start_denied"]);
+});
+
+Deno.test("workflowSignal: a store error while starting an older held signal refuses the new one busy", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  await endSignalStart(h.waits, h.started[0].start, NOW);
+  const list = h.waits.listPendingAddresses.bind(h.waits);
+  h.waits.listPendingAddresses = () =>
+    Promise.reject(new Error("bucket unreachable"));
+
+  assertEquals(refusal(await signal(h, { scope: "PR-7" })), "busy");
+  assertEquals(h.started.length, 1);
+  h.waits.listPendingAddresses = list;
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+});

@@ -123,13 +123,19 @@ export function signalTriggerStartDeps(
       }
     },
     startRun,
-    onDropped: (hold, workflowName, why) =>
-      emitSystemAuditEvent(
-        ctx,
-        "workflow.signal.hold_dropped",
-        `workflow=${workflowName} key=${hold.key} receipt=${hold.receiptId} sender=${hold.submittedBy} reason=${why}`,
-      ),
+    onDropped: heldSignalDropAudit(ctx),
   };
+}
+
+export function heldSignalDropAudit(
+  ctx: ConnectionContext,
+): NonNullable<SignalTriggerStartDeps["onDropped"]> {
+  return (hold, workflowName, why) =>
+    emitSystemAuditEvent(
+      ctx,
+      "workflow.signal.hold_dropped",
+      `workflow=${workflowName} key=${hold.key} receipt=${hold.receiptId} sender=${hold.submittedBy} reason=${why}`,
+    );
 }
 
 /** returns once the run is launched; the run itself goes on detached */
@@ -368,8 +374,13 @@ export async function sweepSignalStarts(
           if (held.has(scopedWaitKeyPath(scopedWaitKey(head)))) {
             acted += await startHeldSignals(deps, head);
           }
-        } else if (await runNoLongerHolds(ctx, head, now)) {
-          if (await endSignalStart(waits.store, head, now) === "ended") {
+        } else {
+          const holds = await runNoLongerHolds(ctx, head, now);
+          if (
+            holds !== "holds" &&
+            await endSignalStart(waits.store, head, now) === "ended"
+          ) {
+            if (holds !== "ended") reportReleased(ctx, holds);
             acted++;
             acted += await startHeldSignals(deps, head);
           }
@@ -428,32 +439,36 @@ async function launchEnded(
   }
 }
 
+/** a stopped run is returned so its release is reported once it is made */
 async function runNoLongerHolds(
   ctx: ConnectionContext,
   start: SignalStart,
   now: Date,
-): Promise<boolean> {
-  if (signalRunsInFlight().has(start.runId)) return false;
-  if (ctx.activeRunRegistry?.get(start.runId) !== undefined) return false;
+): Promise<"holds" | "ended" | WorkflowRun> {
+  if (signalRunsInFlight().has(start.runId)) return "holds";
+  if (ctx.activeRunRegistry?.get(start.runId) !== undefined) return "holds";
   const run = await ctx.repoContext.workflowRunRepo.findById(
     createWorkflowId(start.workflowId),
     createWorkflowRunId(start.runId),
   );
-  if (run && stoppedForAnOperator(run)) {
-    logger.warn(
-      "Run {runId} of workflow {workflow}, which a signal started, was interrupted and serve will not continue it, so it no longer holds its item: the item's next signal starts a new run. Recovering and resuming it runs it beside that one.",
-      { runId: run.id, workflow: run.workflowName },
-    );
-    emitSystemAuditEvent(
-      ctx,
-      "workflow.signal.start_released",
-      `workflow=${run.workflowName} run=${run.id} reason=${run.autoContinuation?.refused?.reason}`,
-    );
-    return true;
-  }
-  if (run) return isEndedRunStatus(run.status);
+  if (run && stoppedForAnOperator(run)) return run;
+  if (run) return isEndedRunStatus(run.status) ? "ended" : "holds";
   return now.getTime() - new Date(start.recordedAt).getTime() >
-    SIGNAL_START_ABSENT_GRACE_MS;
+      SIGNAL_START_ABSENT_GRACE_MS
+    ? "ended"
+    : "holds";
+}
+
+function reportReleased(ctx: ConnectionContext, run: WorkflowRun): void {
+  logger.warn(
+    "Run {runId} of workflow {workflow}, which a signal started, was interrupted and serve will not continue it, so it no longer holds its item: the item's next signal starts a new run. Recovering and resuming it runs it beside that one.",
+    { runId: run.id, workflow: run.workflowName },
+  );
+  emitSystemAuditEvent(
+    ctx,
+    "workflow.signal.start_released",
+    `workflow=${run.workflowName} run=${run.id} reason=${run.autoContinuation?.refused?.reason}`,
+  );
 }
 
 /**

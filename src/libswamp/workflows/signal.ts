@@ -50,6 +50,7 @@ import { signalTriggerInputs } from "../../domain/workflows/signal_trigger_input
 import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
   type SignalRunStarter,
+  type SignalTriggerStartDeps,
   startHeldSignals,
   startHeldSignalsOf,
 } from "./signal_trigger_start.ts";
@@ -358,6 +359,8 @@ export interface WorkflowSignalDeps {
    * the local command, such a signal is answered as any other key's
    */
   startRun?: SignalRunStarter;
+  /** told of a held signal dropped while a signal is delivered, for the audit */
+  onHeldSignalDropped?: SignalTriggerStartDeps["onDropped"];
 }
 
 export function createWorkflowSignalDeps(
@@ -1308,6 +1311,9 @@ async function deliverToTrigger(
     findWorkflowById: () => Promise.resolve(workflow),
     startRun,
     ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.onHeldSignalDropped
+      ? { onDropped: deps.onHeldSignalDropped }
+      : {}),
   };
   // twice: a claim lost to another signal's start holds the item for that run
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -1369,10 +1375,15 @@ async function deliverToTrigger(
     // An older signal held for an ended run goes first, or a newer one's run
     // would keep it from every run after.
     if (attempt === 0) {
-      const earlier = await startHeldSignalsOf(heldStarts, {
-        ...item,
-        workflowName: workflow.name,
-      });
+      let earlier: { started: number; left: number };
+      try {
+        earlier = await startHeldSignalsOf(heldStarts, {
+          ...item,
+          workflowName: workflow.name,
+        });
+      } catch {
+        earlier = { started: 0, left: 1 };
+      }
       if (earlier.started > 0) continue;
       if (earlier.left > 0) {
         return {

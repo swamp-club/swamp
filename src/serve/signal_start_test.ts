@@ -263,5 +263,40 @@ Deno.test("sweepSignalStarts: an interrupted run serve will not continue without
       each.released ? 2 : 1,
       JSON.stringify(each),
     );
+    await sweepSignalStarts(
+      f.ctx,
+      new Date(SENT.getTime() + 120_000),
+      f.startRun,
+    );
+    assertEquals(
+      f.audited.filter((event) =>
+        event.action === "workflow.signal.start_released"
+      ).length,
+      each.released ? 1 : 0,
+      JSON.stringify(each),
+    );
   }
+});
+
+Deno.test("sweepSignalStarts: a release that cannot be written is not reported as made", async () => {
+  const f = fixture();
+  assertEquals((await signal(f, "one")).kind, "started");
+  const runId = f.started[0].start.runId;
+  const at = "2026-03-01T00:05:00.000Z";
+  f.runs.set(runId, {
+    id: runId,
+    workflowName: f.workflow.name,
+    status: "interrupted",
+    continuableSince: new Date(at),
+    autoContinuation: {
+      count: 0,
+      refused: { at, interruptedAt: at, reason: "unguarded_step" },
+    },
+  });
+  f.waits.createSignalStartRecord = () =>
+    Promise.reject(new Error("bucket unreachable"));
+
+  await sweepSignalStarts(f.ctx, new Date(SENT.getTime() + 60_000), f.startRun);
+
+  assertEquals(f.audited, []);
 });

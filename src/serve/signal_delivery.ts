@@ -81,7 +81,7 @@ import type {
   WorkflowSignalResponseData,
   WorkflowSignalStartedResponseData,
 } from "./protocol.ts";
-import { createSignalRunStarter } from "./signal_start.ts";
+import { createSignalRunStarter, heldSignalDropAudit } from "./signal_start.ts";
 import { SERVER_WAITS_COMMAND } from "./protocol.ts";
 import { fetchMissingRunUnderGate } from "./nested_run_cascade.ts";
 import { continueSettledRun } from "./resume_launcher.ts";
@@ -599,6 +599,7 @@ async function deliverSignal(
       principal: caller.principal,
       sourceIp: caller.sourceIp,
     }),
+    onHeldSignalDropped: heldSignalDropAudit(ctx),
   };
   const address = "waitId" in request ? { waitId: waitId! } : {
     workflow: request.workflow,
