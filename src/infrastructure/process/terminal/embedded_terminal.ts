@@ -229,8 +229,30 @@ export class EmbeddedTerminalSession {
     await this.#writer.write(bytes);
   }
 
+  // one stty at a time: a burst of resize frames sets the latest size once
+  #resizing = false;
+  #pendingSize: { cols: number; rows: number } | null = null;
+
   async resize(cols: number, rows: number): Promise<void> {
     if (!this.live) return;
+    if (this.#resizing) {
+      this.#pendingSize = { cols, rows };
+      return;
+    }
+    this.#resizing = true;
+    try {
+      let next: { cols: number; rows: number } | null = { cols, rows };
+      while (next !== null && this.live) {
+        this.#pendingSize = null;
+        await this.#setSize(next.cols, next.rows);
+        next = this.#pendingSize;
+      }
+    } finally {
+      this.#resizing = false;
+    }
+  }
+
+  async #setSize(cols: number, rows: number): Promise<void> {
     if (this.#tty === null) this.#tty = await readTtyPath(this.#ttyFile);
     if (this.#tty === null) return;
     // Setting the size on the terminal signals the agent to redraw.

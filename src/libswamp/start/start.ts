@@ -247,7 +247,6 @@ export interface StartContents {
 }
 
 const CONTENTS_LIMIT = 8;
-const SWAMPIFY_EXTENSION_TYPE_PREFIX = "@swamp/agent-sessions";
 
 export interface StartHarnessInfo {
   readonly id: string;
@@ -298,12 +297,12 @@ export interface StartDeps {
     content: string,
   ) => Promise<void>;
   readonly signals: () => Promise<StartSignals>;
+  /** the guided start flow's brief and features; off gives the earlier ones */
+  readonly guidedFlow?: boolean;
   /**
    * makes an extension's type and skills available in a workspace before an
    * agent starts there; false when it could not, and the agent pulls instead
    */
-  /** the guided start flow's brief and features; off gives the earlier ones */
-  readonly guidedFlow?: boolean;
   readonly prepareExtension?: (
     workspacePath: string,
     extension: string,
@@ -579,10 +578,7 @@ async function listTasks(
     );
 }
 
-async function listContents(
-  workspacePath: string,
-  lastRuns: ReadonlyMap<string, LastRun>,
-): Promise<StartContents> {
+async function listContents(workspacePath: string): Promise<StartContents> {
   let models: StartContents["modelList"][number][] = [];
   let modelCount = 0;
   let workflows: string[] = [];
@@ -621,7 +617,6 @@ async function listContents(
     modelCount = found.length;
     found.splice(CONTENTS_LIMIT);
     models = found.map(({ definition, type }) => {
-      const last = lastRuns.get(definition.name);
       return {
         name: definition.name,
         type: type.toString(),
@@ -629,7 +624,6 @@ async function listContents(
         ...(stepOf.has(definition.name)
           ? { stepOf: stepOf.get(definition.name) }
           : {}),
-        ...(last ? { lastRun: last } : {}),
       };
     });
   } catch {
@@ -650,14 +644,22 @@ async function statusOf(
   session: StartSession | null,
   signedIn?: SignedInState,
 ): Promise<StartStatus> {
-  let contents = await listContents(workspacePath, new Map());
-  // an empty workspace has no runs or swampify items, so no query runs for it
-  const rows = deps.workspaceRows && contents.models > 0
+  const registry = await deps.registry.load();
+  const trusted = registry?.isTrusted(workspacePath) ?? false;
+  const listed = await listContents(workspacePath);
+  // the query is a swamp command in the workspace, which can load its own
+  // extension code, so it waits until the user trusts the workspace
+  const rows = deps.workspaceRows && trusted && listed.models > 0
     ? await deps.workspaceRows(workspacePath)
     : [];
-  if (rows.length > 0) {
-    contents = await listContents(workspacePath, lastRunsByBehavior(rows));
-  }
+  const lastRuns = lastRunsByBehavior(rows);
+  const contents: StartContents = lastRuns.size === 0 ? listed : {
+    ...listed,
+    modelList: listed.modelList.map((m) => {
+      const last = lastRuns.get(m.name);
+      return last ? { ...m, lastRun: last } : m;
+    }),
+  };
   const status = buildStartStatus(
     workspacePath,
     session,
@@ -668,20 +670,13 @@ async function statusOf(
     contents,
     await deps.repo.enrolledTools(workspacePath),
   );
-  // only once the agent has made the swampify behavior is there anything to read
-  const swampify =
-    contents.modelList.some((m) =>
-        m.type.startsWith(SWAMPIFY_EXTENSION_TYPE_PREFIX)
-      )
-      ? summariseSwampifyProgress(rows)
-      : null;
-  const registry = await deps.registry.load();
+  const swampify = summariseSwampifyProgress(rows);
   const lastAgent = registry?.lastAgent();
   return {
     ...status,
     ...(await deps.isRunning(workspacePath) ? { alsoOpenElsewhere: true } : {}),
     tasks: await listTasks(deps, workspacePath),
-    trusted: registry?.isTrusted(workspacePath) ?? false,
+    trusted,
     ...(lastAgent !== undefined ? { lastAgent } : {}),
     canPickFolder: await canPickFolder(deps),
     ...(await loadWorkProfile(deps)),

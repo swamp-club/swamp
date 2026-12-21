@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WORK_PROFILE_FILE } from "../../domain/start/work_profile.ts";
 import {
   assert,
   assertEquals,
@@ -76,6 +77,7 @@ import {
   startResume,
   startSaveSwampifyKickoff,
   startSaveTask,
+  startSaveWorkProfile,
   type StartSignals,
   startSignIn,
   type StartSignInEvent,
@@ -3634,5 +3636,30 @@ Deno.test("startOpenWorkspace: opens the newest open task, else the newest task"
     const second = await open();
     assert(second.kind === "completed");
     assertEquals(second.data.taskId, newer);
+  });
+});
+
+Deno.test("startSaveWorkProfile: keeps what you do for work in a private file, and an empty text removes it", async () => {
+  await withTempDir(async (dir) => {
+    await withMockedEnv({ SWAMP_CONFIG_DIR: dir }, async () => {
+      const deps = createStartDeps({
+        version: "0.0.0-test",
+        checkSignedIn: () => Promise.resolve(SIGNED_IN),
+        serverUrl: "http://127.0.0.1:1",
+        isRunning: () => Promise.resolve(false),
+      });
+      const file = join(dir, WORK_PROFILE_FILE);
+      await startSaveWorkProfile(deps, "  platform engineer, Kubernetes  \n");
+      assertEquals(
+        await deps.workProfile?.load(),
+        "platform engineer, Kubernetes",
+      );
+      if (Deno.build.os !== "windows") {
+        assertEquals((await Deno.stat(file)).mode! & 0o777, 0o600);
+      }
+      await startSaveWorkProfile(deps, "   ");
+      assertEquals(await deps.workProfile?.load(), null);
+      assertEquals(await Deno.stat(file).then(() => true, () => false), false);
+    });
   });
 });

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { pickMessage } from "./shell_word.ts";
 import { shellWord } from "./shell_word.ts";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
@@ -419,7 +420,7 @@ function KeptPanel(
     );
   const inputsOf = (workflow: string) =>
     (contents?.workflowInputs?.[workflow] ?? [])
-      .map((name) => ` --input ${name}=<${name}>`).join("");
+      .map((name) => ` --input ${shellWord(`${name}=<${name}>`)}`).join("");
   const workflows = contents?.workflowList ?? [];
   const built = behaviors.length + workflows.length > 0;
 
@@ -643,7 +644,7 @@ function LookPanel(
                             offer.state === "picked"}
                           onClick={() => {
                             setAsked(o.id);
-                            tell(`Build "${o.name}" here in this session.`);
+                            tell(pickMessage(o.name));
                           }}
                         >
                           {offer.state === "built" ? "Build this next" : "Pick"}

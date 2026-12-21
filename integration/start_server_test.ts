@@ -797,6 +797,67 @@ Deno.test("startStartServer: a slow extension pull before an in-page kick-off ho
   );
 });
 
+async function writeBehaviors(ws: string, names: readonly string[]) {
+  const dir = join(ws, "models", "command", "shell");
+  await Deno.mkdir(dir, { recursive: true });
+  for (const name of names) {
+    await Deno.writeTextFile(
+      join(dir, `${name}.yaml`),
+      [
+        "type: command/shell",
+        "typeVersion: 2026.02.09.1",
+        `id: ${crypto.randomUUID()}`,
+        `name: ${name}`,
+        "version: 1",
+        "tags: {}",
+        "globalArguments: {}",
+        "methods: {}",
+        "",
+      ].join("\n"),
+    );
+  }
+}
+
+Deno.test("startStartServer: workspace data is read only once the workspace is trusted, and swampify shows past the listing cap", async () => {
+  await withStartServer(async ({ handle, fakes, dataDir }) => {
+    const reads: string[] = [];
+    // the server holds this deps object, so it is changed in place
+    Object.assign(fakes.deps, {
+      workspaceRows: (path: string) => {
+        reads.push(path);
+        return Promise.resolve([{
+          name: "swampify-candidates",
+          modelName: "swampify",
+          tags: { type: "swampify-candidates" },
+          content: {},
+        }]);
+      },
+    });
+    const client = await Client.open(handle.port);
+    try {
+      await client.request("start.workspace.choose", { name: "looked" });
+      const ws = workspaceDir(dataDir, "looked");
+      // nine behaviors that sort before swampify, so it is past the cap of 8
+      await writeBehaviors(ws, [
+        ..."abcdefghi".split("").map((c) => `a-${c}`),
+        "swampify",
+      ]);
+      const untrusted = await client.request("start.status");
+      assertEquals(untrusted.trusted, false);
+      assertEquals(reads.length, 0);
+      await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+        .update((r) => r.markTrusted(ws, "2026-12-21T10:00:00.000Z"));
+      const trusted = await client.request("start.status");
+      assertEquals(trusted.trusted, true);
+      assertEquals(reads.length, 1);
+      assertEquals(trusted.contents?.models, 10);
+      assert(trusted.swampify !== undefined, "swampify progress shows");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
 Deno.test("startStartServer: serves the previous start pages unless asked for the new flow", async () => {
   for (
     const [serving, classic] of [[{}, true], [

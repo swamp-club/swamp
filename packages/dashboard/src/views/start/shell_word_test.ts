@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { shellWord } from "./shell_word.ts";
+import { pickMessage, shellWord } from "./shell_word.ts";
 
 Deno.test("shellWord: leaves a plain path alone", () => {
   assertEquals(
@@ -41,4 +41,15 @@ Deno.test("shellWord: quotes spaces, substitutions, separators and quotes", () =
 Deno.test("shellWord: quotes a leading tilde and an empty word, so neither expands or vanishes", () => {
   assertEquals(shellWord("~ada"), "'~ada'");
   assertEquals(shellWord(""), "''");
+});
+
+Deno.test("pickMessage: an option name reaches the terminal as one line of printable text", () => {
+  assertEquals(
+    pickMessage("Check pods"),
+    'Build "Check pods" here in this session.',
+  );
+  assertEquals(
+    pickMessage('evil\r\x1b[2Jrm -rf ~\u009b"x"'),
+    "Build \"evil [2Jrm -rf ~ 'x'\" here in this session.",
+  );
 });

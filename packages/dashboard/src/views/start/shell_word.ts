@@ -28,3 +28,18 @@ export function shellWord(value: string): string {
   if (value !== "" && PLAIN.test(value) && !value.startsWith("~")) return value;
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
+
+// C0 and C1 controls, DEL and ESC: typed into a terminal they act as keys
+// deno-lint-ignore no-control-regex
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/**
+ * What the Pick button types to the agent. The option name comes from data an
+ * agent wrote, so it is reduced to printable text on one line before it
+ * reaches the terminal.
+ */
+export function pickMessage(optionName: string): string {
+  const name = optionName.replace(CONTROLS, " ").replace(/\s+/g, " ").trim()
+    .replaceAll('"', "'");
+  return `Build "${name}" here in this session.`;
+}
