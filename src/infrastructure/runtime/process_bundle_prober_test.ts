@@ -21,10 +21,7 @@ import { assertEquals } from "@std/assert";
 import { probeHostCommandFor } from "./process_bundle_prober.ts";
 import { helperTempDir } from "./helper_process_env.ts";
 import { withMockedEnv } from "../persistence/path_test_helpers.ts";
-import {
-  BUNDLE_PROBE_HOST_MARKER,
-  isBundleProbeHostInvocation,
-} from "./bundle_probe_host.ts";
+import { BUNDLE_PROBE_HOST_MARKER } from "./bundle_probe_host.ts";
 
 async function withTempDir(fn: (dir: string) => void): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-probe-command-" });
@@ -91,14 +88,4 @@ Deno.test("probeHostCommandFor: a binary whose name only contains deno is not de
       BUNDLE_PROBE_HOST_MARKER,
     ]);
   });
-});
-
-Deno.test("isBundleProbeHostInvocation: only the marker as the first argument starts a host", () => {
-  assertEquals(isBundleProbeHostInvocation([BUNDLE_PROBE_HOST_MARKER]), true);
-  assertEquals(isBundleProbeHostInvocation(["version"]), false);
-  assertEquals(
-    isBundleProbeHostInvocation(["model", BUNDLE_PROBE_HOST_MARKER]),
-    false,
-  );
-  assertEquals(isBundleProbeHostInvocation([]), false);
 });

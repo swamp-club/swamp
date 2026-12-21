@@ -21,9 +21,12 @@ import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { assertPathEquals } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { TELEMETRY_SENDER_MARKER } from "../src/infrastructure/telemetry/telemetry_sender_process.ts";
+import { SUPERVISOR_MARKER } from "../src/infrastructure/datastore_v3/litestream/litestream_processes.ts";
+import { BUNDLE_PROBE_HOST_MARKER } from "../src/infrastructure/runtime/bundle_probe_host_marker.ts";
 import {
   BENCH_COMMANDS,
   codeCachePath,
+  expectedExitCode,
   formatTable,
   maxRssBytes,
   median,
@@ -153,7 +156,34 @@ Deno.test("BENCH_COMMANDS: covers the issue's command set in order", () => {
     "behavior run",
     "workflow run",
     "telemetry sender",
+    "litestream supervisor",
+    "bundle probe host",
   ]);
+});
+
+Deno.test("BENCH_COMMANDS: the supervisor and probe host start bare and expect exit 2", () => {
+  const context = { newToken: () => "token" };
+  const byLabel = new Map(BENCH_COMMANDS.map((c) => [c.label, c]));
+  assertEquals(byLabel.get("litestream supervisor")?.args(context), [
+    SUPERVISOR_MARKER,
+  ]);
+  assertEquals(byLabel.get("bundle probe host")?.args(context), [
+    BUNDLE_PROBE_HOST_MARKER,
+  ]);
+  assertEquals(
+    BENCH_COMMANDS.map((c) => [c.label, expectedExitCode(c)]),
+    [
+      ["version", 0],
+      ["--help", 0],
+      ["help data get", 0],
+      ["data get", 0],
+      ["behavior run", 0],
+      ["workflow run", 0],
+      ["telemetry sender", 0],
+      ["litestream supervisor", 2],
+      ["bundle probe host", 2],
+    ],
+  );
 });
 
 Deno.test("BENCH_COMMANDS: the sender gets a fresh token on every run", () => {

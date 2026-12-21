@@ -140,6 +140,10 @@ a pre-PR gate — the verification workflows cover all of them.
 
 - Follows domain driven design principles. Use the `ddd` skill when designing or
   reviewing code.
+- `main.ts` dispatches helper processes from light marker modules and loads the
+  CLI through exactly one `import()` of `cli_main.ts`: a compiled binary writes
+  its V8 code cache once, when the first module graph finishes loading, so a
+  module loaded later runs uncached (`integration/main_entry_rules_test.ts`)
 - Uses Cliffy for the command line; top-level commands load lazily through
   `src/cli/root_routes.ts`, never by a static import from startup code, and
   `data`, `workflow`, `behavior`, `model`, `model method`, `extension`, `vault`,

@@ -334,7 +334,7 @@ Deno.test("replacesDenoCommand: finds each way to replace it, and no plain use",
 Deno.test("only the awaited Command and the marker tell a child its run waits for it", async () => {
   const callers: string[] = [];
   const replacers: string[] = [];
-  const files = [join(ROOT, "main.ts")];
+  const files = [join(ROOT, "main.ts"), join(ROOT, "cli_main.ts")];
   for await (const filePath of productionSourceFiles(SRC_DIR)) {
     files.push(filePath);
   }
@@ -356,7 +356,7 @@ Deno.test("only the awaited Command and the marker tell a child its run waits fo
   );
   assertPinnedSet(
     replacers.sort(),
-    ["main.ts"],
+    ["cli_main.ts"],
     "files that replace Deno.Command",
     "Tests run runCli in process, so only the entry point may replace it.",
   );

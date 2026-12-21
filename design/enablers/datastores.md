@@ -12765,7 +12765,7 @@ variable.
 
 The variable is set per spawn, by the starts that wait for their child:
 
-- `Deno.Command`'s `output()` and `outputSync()`. `main.ts` replaces
+- `Deno.Command`'s `output()` and `outputSync()`. `cli_main.ts` replaces
   `Deno.Command` with a subclass (`awaitedCommand`,
   `src/infrastructure/process/awaited_command.ts`) that adds the nonces of the
   scope the call is made in, so parallel runs never name each other's locks. The

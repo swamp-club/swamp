@@ -232,7 +232,7 @@ Deno.test(
   },
 );
 
-// only main.ts may import the CLI composition root, and only the composition
+// only cli_main.ts may import the CLI composition root, and only the composition
 // root may import the route table: any other importer pulls the whole CLI into
 // its module closure, so affectedCommands would name nearly every command
 const CLI_COMPOSITION_ROOT = "src/cli/mod.ts";
