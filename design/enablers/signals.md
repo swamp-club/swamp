@@ -384,7 +384,16 @@ about line 270); serve's `startRun` where it builds its signal deps
   datastore see only their own runs in flight, so one whose run has written no
   record an hour after its claim, still queued on locks, can have its item
   released by another's sweep. A held signal starts its run under the grants in
-  force when it was held, as an early signal does.
+  force when it was held, as an early signal does. An item holds one signal while its run is busy
+  (`pending` with `heldForRun: true`); another is refused `already_pending`
+  until that run ends. A caller who may only signal gets the receipt alone, but
+  the refusals it can get (`busy`, `start_denied`, `invalid_payload` against
+  the mapping, `already_pending`) still tell whether the item's run is busy or
+  absent. A WebSocket client too old to read `started` is refused
+  `upgrade_required` for any signal on a trigger key, an open wait's included.
+  With `signal` a swamp root, `${{ signal.* }}` text outside
+  `trigger.signal.inputs` no longer passes validation as foreign text, as with
+  `webhook`.
 - A local `swamp workflow signal` for a declared trigger key with no waiting run
   starts nothing, and answers as it does today.
 

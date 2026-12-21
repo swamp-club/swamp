@@ -169,6 +169,8 @@ export interface WorkflowSignalPendingData {
   workflowName: string;
   signal: PendingSignalReceipt;
   heldUntil: string;
+  /** held until the item's busy run ends, whatever heldUntil says */
+  heldForRun?: true;
   /**
    * the wait that last held the key, as on a no_open_wait refusal. A step with
    * acceptEarly never refuses a retry by key, so this is how a sender retrying
@@ -1512,6 +1514,7 @@ function pendingAnswer(
       workflowName: workflow.name,
       signal: receiptOfPending(record),
       heldUntil: heldUntil(record).toISOString(),
+      ...(record.forRun !== undefined ? { heldForRun: true as const } : {}),
     },
   };
 }
@@ -1653,6 +1656,15 @@ async function arriveEarly(
         return { pending: { ...pending, duplicate: true } };
       }
       // Who sent it stays in the details: the message reaches telemetry.
+      if (arrival.record.forRun !== undefined) {
+        return {
+          error: refused(
+            "already_pending",
+            `A signal is already held for ${named} until the run for it ends: signal ${arrival.record.receiptId}. This one was not stored: an item holds one signal while its run is busy. Send it again once that run has ended.`,
+            { receipt: receiptOfPending(arrival.record) },
+          ),
+        };
+      }
       return {
         error: refused(
           "already_pending",

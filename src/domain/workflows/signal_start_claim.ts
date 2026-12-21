@@ -208,8 +208,14 @@ export interface SignalStartRecords {
     at: SignalStartAddress,
   ): Promise<StoredWaitRecord<SignalStartRecord>>;
 
-  /** every item's highest record, or only those of one workflow */
-  listSignalStartHeads(workflowId?: string): Promise<SignalStartRecord[]>;
+  /**
+   * the highest record of every held item, or of one workflow's; an ended
+   * item's only when its path is in endedOf, so ended items cost no reads
+   */
+  listSignalStartHeads(
+    workflowId?: string,
+    endedOf?: ReadonlySet<string>,
+  ): Promise<SignalStartRecord[]>;
 
   /** read from names alone */
   listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]>;
@@ -437,6 +443,14 @@ export async function findSignalStart(
 export const MAX_OPEN_SIGNAL_STARTS = 1000;
 
 /** a start sits only over an end or nothing, so an odd highest is a start */
+export function isReadHead(
+  at: SignalStartAddress,
+  endedOf: ReadonlySet<string> | undefined,
+): boolean {
+  return at.generation % 2 === 1 ||
+    endedOf?.has(scopedWaitKeyPath(at)) === true;
+}
+
 export function countOpenItems(storeKeys: Iterable<string>): number {
   const heads = new Map<string, number>();
   for (const storeKey of storeKeys) {
@@ -459,8 +473,8 @@ export function sentBy(
 }
 
 /**
- * the items these runs hold are released; reads every item's highest record,
- * so it is for a run's end and for deleting runs, not for each request
+ * the items these runs hold are released; lists every record name and reads
+ * each held item, so it is for a run's end and for deleting runs
  */
 export async function endSignalStartsOfRuns(
   store: Pick<

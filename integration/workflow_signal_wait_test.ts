@@ -2001,7 +2001,7 @@ Deno.test("signal wait: a new run opens its waits without reading every registra
       highestSignalStartRecord: (at) => h.waits.highestSignalStartRecord(at),
       createSignalStartRecord: (r) => h.waits.createSignalStartRecord(r),
       findSignalStartRecord: (at) => h.waits.findSignalStartRecord(at),
-      listSignalStartHeads: (w) => h.waits.listSignalStartHeads(w),
+      listSignalStartHeads: (w, e) => h.waits.listSignalStartHeads(w, e),
       countOpenSignalStarts: (w) => h.waits.countOpenSignalStarts(w),
       listSignalStartGenerations: (at) =>
         h.waits.listSignalStartGenerations(at),

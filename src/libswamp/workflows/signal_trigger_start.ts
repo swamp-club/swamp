@@ -116,7 +116,7 @@ export async function startHeldSignals(
   if (slots.size === 0) return 0;
   // A start only ever moves forward, so a hold whose run is not the holder
   // was held for a run that has ended.
-  const current = await currentSignalStart(store, at);
+  const current = await currentSignalStart(store, ended);
   if (current.kind === "unreadable") return 0;
   const holder = current.kind === "held" ? current.start.runId : undefined;
   let started = 0;
@@ -127,7 +127,7 @@ export async function startHeldSignals(
     if (hold.forRun === undefined || hold.forRun === holder) continue;
     if (hold.scope !== ended.scope) continue;
     if (await findTakerOf(store, hold)) continue;
-    if (await startFromHold(deps, ended, hold)) started++;
+    if (await startFromHold(deps, ended, hold, holder)) started++;
   }
   return started;
 }
@@ -136,6 +136,7 @@ async function startFromHold(
   deps: SignalTriggerStartDeps,
   ended: Pick<SignalStart, "workflowId" | "workflowName" | "key" | "scope">,
   hold: PendingSignal,
+  holder: string | undefined,
 ): Promise<boolean> {
   const { store } = deps;
   const now = deps.now?.() ?? new Date();
@@ -145,7 +146,9 @@ async function startFromHold(
     (start) => start.fromHold === hold.receiptId,
   );
   if (already) {
-    await lapse(store, hold, now);
+    // While its start holds the item, the release that made it may still be
+    // refused and need the hold again: only that release lapses it.
+    if (already.runId !== holder) await lapse(store, hold, now);
     return false;
   }
   const workflow = await deps.findWorkflowById(ended.workflowId);
@@ -194,12 +197,8 @@ async function startFromHold(
     ...(hold.chain !== undefined ? { chain: hold.chain } : {}),
     fromHold: hold.receiptId,
   }, now);
-  if (claim.kind === "held") {
-    // Another copy of this release started it, or another signal's run holds
-    // the item: the sweep tries again once that run ends.
-    if (claim.start.fromHold === hold.receiptId) await lapse(store, hold, now);
-    return false;
-  }
+  // another release of this hold, or another signal's run, holds the item
+  if (claim.kind === "held") return false;
   if (claim.kind !== "acquired") return false;
   const result = await deps.startRun({
     workflow,

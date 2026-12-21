@@ -238,7 +238,10 @@ export function renderPendingSignalResult(
     console.log(JSON.stringify({ ...data, pending: true }));
     return;
   }
-  if (
+  if (data.heldForRun) {
+    cliCtx.logger
+      .info`Signal ${data.signal.id} is held until the item's busy run ends`;
+  } else if (
     data.key !== undefined && data.workflowName !== undefined &&
     data.scope !== undefined
   ) {
@@ -257,6 +260,12 @@ export function renderPendingSignalResult(
       `A signal with this idempotency key was already received at ${
         escapeControlCharacters(data.signal.receivedAt)
       } and is the one held. Nothing more was stored.`,
+    );
+    return;
+  }
+  if (data.heldForRun) {
+    writeOutput(
+      "A run that this workflow's signal trigger started holds the item and is busy. It takes the signal when it waits on the key; if it ends without taking it, the signal starts the item's next run.",
     );
     return;
   }

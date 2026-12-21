@@ -339,7 +339,9 @@ export async function sweepSignalStarts(
     for (const address of await waits.store.listPendingAddresses()) {
       held.add(scopedWaitKeyPath(address));
     }
-    for (const head of await waits.store.listSignalStartHeads()) {
+    for (
+      const head of await waits.store.listSignalStartHeads(undefined, held)
+    ) {
       try {
         if (head.kind === "end") {
           if (held.has(scopedWaitKeyPath(scopedWaitKey(head)))) {

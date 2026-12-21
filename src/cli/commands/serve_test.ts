@@ -2456,6 +2456,25 @@ Deno.test("resolveServeStartupSettings: rejects a max-concurrent-webhook-runs be
   }
 });
 
+Deno.test("resolveServeStartupSettings: rejects a max-concurrent-signal-runs below 1 or not an integer, and keeps a valid one", () => {
+  for (const value of [0, -1, 1.5]) {
+    assertThrows(
+      () =>
+        resolveServeStartupSettings(
+          mergedServeOptions({ maxConcurrentSignalRuns: value }),
+        ),
+      UserError,
+      `--max-concurrent-signal-runs must be a positive integer, got ${value}`,
+    );
+  }
+  assertEquals(
+    resolveServeStartupSettings(
+      mergedServeOptions({ maxConcurrentSignalRuns: 4 }),
+    ).maxConcurrentSignalRuns,
+    4,
+  );
+});
+
 Deno.test("resolveServeStartupSettings: min-workers is unset by default and kept when set", () => {
   assertEquals(
     resolveServeStartupSettings(mergedServeOptions()).minWorkers,

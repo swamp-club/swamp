@@ -66,6 +66,7 @@ import {
   decodeSignalStartRecord,
   encodeSignalStartRecord,
   type HighestSignalStartRecord,
+  isReadHead,
   type SignalStartAddress,
   signalStartAddressFromKey,
   signalStartAddressOf,
@@ -179,7 +180,10 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve(this.#findSignalStartRecord(at));
   }
 
-  listSignalStartHeads(workflowId?: string): Promise<SignalStartRecord[]> {
+  listSignalStartHeads(
+    workflowId?: string,
+    endedOf?: ReadonlySet<string>,
+  ): Promise<SignalStartRecord[]> {
     const heads = new Map<string, SignalStartAddress>();
     const prefix = workflowId === undefined
       ? ""
@@ -194,6 +198,7 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     }
     const found: SignalStartRecord[] = [];
     for (const at of heads.values()) {
+      if (!isReadHead(at, endedOf)) continue;
       const stored = this.#findSignalStartRecord(at);
       if (stored.kind === "found") found.push(stored.record);
     }

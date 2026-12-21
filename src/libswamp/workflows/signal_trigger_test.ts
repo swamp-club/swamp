@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
@@ -274,7 +275,6 @@ Deno.test("releaseSignalStart: a signal held for a run that ended without taking
   assertEquals(h.started[1].inputs, { title: "Second", pr: "PR-7" });
   assertEquals(h.started[1].start.fromHold !== undefined, true);
 
-  // a second release of the ended run, or a sweep, starts nothing more
   await releaseSignalStart(deps, h.started[0].start);
   assertEquals(await startHeldSignals(deps, h.started[0].start), 0);
   assertEquals(h.started.length, 2);
@@ -403,4 +403,52 @@ Deno.test("workflowSignal: a free item starts the signal held for its ended run 
   const current = await currentSignalStart(h.waits, h.started[1].start);
   assert(current.kind === "held");
   assertEquals(current.start.runId, h.started[1].start.runId);
+});
+
+Deno.test("workflowSignal: a signal held for a busy run says so, and a second is refused without a time to retry at", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  const held = await signal(h, { scope: "PR-7" });
+  assert(held.kind === "pending");
+  assertEquals(held.data.heldForRun, true);
+  const second = await signal(h, { scope: "PR-7", payload: { title: "Two" } });
+  assertEquals(refusal(second), "already_pending");
+  assert(second.kind === "error");
+  assert(second.error.message.includes("until the run for it ends"));
+  assertEquals(
+    (second.error.details as Record<string, unknown>).heldUntil,
+    undefined,
+  );
+});
+
+Deno.test("startHeldSignals: a release that loses the race to one later refused leaves the hold for the next release", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "pending");
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => open = resolve);
+  let calls = 0;
+  const startRun: SignalRunStarter = async (request) => {
+    calls++;
+    if (calls === 1) {
+      await gate;
+      return { kind: "refused", message: "at capacity" };
+    }
+    return await h.deps.startRun!(request);
+  };
+  const deps = {
+    store: h.waits,
+    findWorkflowById: () => Promise.resolve(h.workflow),
+    startRun,
+    now: () => NOW,
+  };
+  await endSignalStart(h.waits, h.started[0].start, NOW);
+  const winner = startHeldSignals(deps, h.started[0].start);
+  await waitFor(() => calls === 1, "the first release to reach startRun");
+  assertEquals(await startHeldSignals(deps, h.started[0].start), 0);
+  open();
+  assertEquals(await winner, 0);
+
+  assertEquals(await startHeldSignals(deps, h.started[0].start), 1);
+  assertEquals(h.started.length, 2);
 });

@@ -1304,11 +1304,13 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   same scope. The `signal` namespace (`signal.key`, `signal.scope`,
   `signal.payload`) exists only in `trigger.signal.inputs`. One run per item
   (scope value, or the workflow when unscoped): a signal wakes its waiting run,
-  is held while it is busy, and otherwise starts one, answered `started` with
-  its `runId`; a payload whose mapped inputs fail is `invalid_payload` and no
-  run exists. The sender needs only `signal`; the run is attributed to them and
-  decided as `service:signal-trigger`; a deny on it refuses starts
-  `start_denied` (HTTP 403, never cleared by retrying). Past
+  is held while it is busy (one signal per item, answered `pending` with
+  `heldForRun: true`; a second is `already_pending` until that run ends; if the
+  run ends without taking it, it starts the next run), and otherwise starts one,
+  answered `started` with its `runId`; a payload whose mapped inputs fail is
+  `invalid_payload` and no run exists. The sender needs only `signal`; the run
+  is attributed to them and decided as `service:signal-trigger`; a deny on it
+  refuses starts `start_denied` (HTTP 403, never cleared by retrying). Past
   `--max-concurrent-signal-runs` (default 20) executing runs, or 1000 unended
   items of one workflow, a signal is `busy` (503): send it again later. A signal
   held for a busy run is checked against the step waiting on the key.

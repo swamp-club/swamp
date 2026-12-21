@@ -2632,6 +2632,7 @@ export const WorkflowSignalReplySchema = accepting<WorkflowSignalResponse>()(
     pending: z.object({
       signal: workflowSignalReceipt,
       heldUntil: text,
+      heldForRun: flag,
       duplicate: flag,
       key: text.optional(),
       scope: text.optional(),

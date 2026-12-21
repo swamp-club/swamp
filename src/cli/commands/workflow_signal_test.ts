@@ -867,3 +867,15 @@ Deno.test("renderStartedSignalResult: json mode prints one document marked start
   assertEquals(lines.length, 1);
   assertEquals(JSON.parse(lines[0]), { ...STARTED, duplicate: true });
 });
+
+Deno.test("renderPendingSignalResult: a signal held for a busy run names no time and says the run takes it or it starts the next", () => {
+  const lines = captureStdout(() =>
+    renderPendingSignalResult(hintTestContext(), {
+      ...HELD,
+      heldForRun: true,
+    })
+  );
+  assertEquals(lines.length, 1);
+  assertStringIncludes(lines[0], "starts the item's next run");
+  assertEquals(lines[0].includes("ignored"), false);
+});

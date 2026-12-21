@@ -756,6 +756,7 @@ async function deliverSignal(
       data: {
         signal: { ...held.signal },
         heldUntil: held.heldUntil,
+        ...(held.heldForRun ? { heldForRun: true as const } : {}),
         ...(held.duplicate ? { duplicate: true as const } : {}),
         ...(readable
           ? {

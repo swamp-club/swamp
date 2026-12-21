@@ -2211,6 +2211,8 @@ export interface WorkflowSignalPendingResponseData {
     idempotencyKey?: string;
   };
   heldUntil: string;
+  /** held until the item's busy run ends, whatever heldUntil says */
+  heldForRun?: true;
   duplicate?: true;
   key?: string;
   scope?: string;

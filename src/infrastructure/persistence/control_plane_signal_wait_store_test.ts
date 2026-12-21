@@ -54,6 +54,7 @@ import {
 } from "../../domain/workflows/wait_key_claim.ts";
 import {
   scopedWaitKey,
+  scopedWaitKeyPath,
   waitScopeHash,
 } from "../../domain/workflows/wait_scope.ts";
 
@@ -858,7 +859,14 @@ Deno.test("ControlPlaneSignalWaitStore: an unscoped item's start records are rea
   assert(highest.kind === "found");
   assertEquals(highest.record.runId, unscoped.start.runId);
 
-  const heads = await store.listSignalStartHeads(workflowId);
+  assertEquals(
+    (await store.listSignalStartHeads(workflowId)).map((head) => head.kind),
+    ["start"],
+  );
+  const heads = await store.listSignalStartHeads(
+    workflowId,
+    new Set([scopedWaitKeyPath(scopedWaitKey(scoped.start))]),
+  );
   assertEquals(heads.map((head) => head.kind).sort(), ["end", "start"]);
   assertEquals(await store.countOpenSignalStarts(workflowId), 1);
   assertEquals(
@@ -878,4 +886,35 @@ Deno.test("ControlPlaneSignalWaitStore: removing a workflow's start records leav
   assertEquals((await store.listSignalStartHeads(gone)).length, 0);
   assertEquals((await store.listSignalStartHeads(kept)).length, 1);
   assertEquals((await store.listSignalStartHeads()).length, 1);
+});
+
+Deno.test("ControlPlaneSignalWaitStore: pending addresses of an unscoped item leave out the scoped items listed under its prefix", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  const workflowId = crypto.randomUUID();
+  const pending = (scope: string | undefined): PendingSignal => ({
+    kind: "pending",
+    workflowId,
+    key: "pr-opened",
+    ...(scope !== undefined ? { scope } : {}),
+    slot: 1,
+    number: 1,
+    receiptId: crypto.randomUUID(),
+    receivedAt: "2026-03-01T00:00:00.000Z",
+    submittedBy: "user:alice",
+    payload: {},
+    acceptEarly: 60,
+  });
+  await store.createPendingRecord(pending(undefined));
+  await store.createPendingRecord(pending("PR-1"));
+  const unscoped = scopedWaitKey({ workflowId, key: "pr-opened" });
+  const scoped = scopedWaitKey({ workflowId, key: "pr-opened", scope: "PR-1" });
+  assertEquals(
+    (await store.listPendingAddresses(unscoped)).map((at) => at.scopeHash),
+    [undefined],
+  );
+  assertEquals(
+    (await store.listPendingAddresses(scoped)).map((at) => at.scopeHash),
+    [scoped.scopeHash],
+  );
+  assertEquals((await store.listPendingAddresses()).length, 2);
 });

@@ -72,6 +72,7 @@ import {
   decodeSignalStartRecord,
   encodeSignalStartRecord,
   type HighestSignalStartRecord,
+  isReadHead,
   SIGNAL_START_PREFIX,
   type SignalStartAddress,
   signalStartAddressFromKey,
@@ -304,6 +305,7 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
 
   async listSignalStartHeads(
     workflowId?: string,
+    endedOf?: ReadonlySet<string>,
   ): Promise<SignalStartRecord[]> {
     const heads = new Map<string, SignalStartAddress>();
     const prefix = workflowId === undefined
@@ -318,6 +320,7 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
     }
     const found: SignalStartRecord[] = [];
     for (const at of heads.values()) {
+      if (!isReadHead(at, endedOf)) continue;
       const stored = await this.findSignalStartRecord(at);
       if (stored.kind === "found") found.push(stored.record);
     }
