@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, serve]
-last-verified: 2026-12-14 @ 9320de7f
+last-verified: 2026-12-21 @ 062da7302
 ---
 
 # Lifecycle timers and triggers
@@ -330,14 +330,51 @@ one at depth 1. A nested `runModel` run inherits its caller's tags, so a
 transition it records continues the chain. Only a run started as
 `service:lifecycle-trigger`, and runs nested in it, may carry a chain: the
 chain tags on any other run are ignored, so a caller cannot set a depth that
-stops other behaviors' triggers. A run past a depth of 10 is refused
-with `trigger_chain_too_deep`. This mirrors `MAX_WORKFLOW_NESTING_DEPTH`
-(`src/domain/workflows/nested_run_ref.ts`). A trigger that would fire on one
-behavior at more than 10 distinct depths in one chain is refused with
-`trigger_chain_repeated`; the depths are kept in the control-plane store for
-the claim TTL, and a store that fails while counting fires anyway. At depth 10
-that limit cannot be reached.
+stops other behaviors' triggers.
+
+Two limits bound a chain (`src/domain/models/lifecycle_trigger_firing.ts`):
+
+- **Repeats stop a loop.** A trigger that would fire on one behavior at more
+  than 10 distinct depths in one chain (`MAX_TRIGGER_REPEATS`) is refused with
+  `trigger_chain_repeated`. The depths are kept in the control-plane store, and
+  a store that fails while counting fires anyway. A count idle for longer than
+  the claim TTL, four hours, is deleted, so a loop with slower laps is stopped
+  by depth instead.
+- **Depth stops a chain that never repeats but never ends.** A run past a depth
+  of 100 (`MAX_TRIGGER_DEPTH`) is refused with `trigger_chain_too_deep`. Depth
+  is not a count of firings: a chain that branches fires several triggers at
+  one depth.
+
+A firing refused as `trigger_chain_too_deep`, or a `run` denied by a grant,
+takes no claim, and the serve that refused it does not offer it again. Only a
+new leader's first look does, and only for a transition in the last 15 minutes.
+(A signal refused as `forbidden` keeps its claim, so no leader sends it.) So:
+
+- **Raising the limit restarts chains.** The first leader with the higher limit
+  carries on any chain the old one stopped in that time, a loop included.
+- **In a mixed fleet the leader's limit applies.** Releases before the raise
+  refuse past depth 10. If one leads, during a rolling upgrade or after a
+  rollback, it stops every chain at that depth or deeper. A newer leader carries
+  a chain on only if it takes the lead within 15 minutes of the chain's last
+  transition; after that the chain stays stopped.
+- **Lifting a deny restarts nothing.** A chain it stopped stays stopped until a
+  new leader looks, within the same 15 minutes. The longer a chain, the likelier
+  a deny lands in the middle of it.
+
+To move a stopped chain on, run the refused trigger's method, or send its
+signal, by hand; that starts a new chain at depth 1. Serve's audit log, off by
+default, names the trigger. Without it, `behavior get` shows the state the
+behavior stopped in, and `behavior type describe` the triggers on that state.
+
+The service runs a chain's firings one after another inside one tick. An event
+that arrives meanwhile waits for the whole chain, which can be 100 methods deep,
+and of the slots one schedule passes meanwhile only the first fires. Keep the
+methods of a long chain short.
+
 `doctor extensions` also reports trigger cycles it can see among loaded types.
+It follows a trigger only when its method can run again from the state it moves
+to, so it misses a loop in which another method moves the behavior back first.
+A clean report does not mean there is no loop.
 
 ## Triggers
 

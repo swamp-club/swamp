@@ -113,6 +113,8 @@ const SLOT = nextSlotAfter(
 const AT_0859 = new Date(SLOT.getTime() - 10_000);
 const MIN = 60_000;
 const LOOP_CAP = 30;
+const depthsTo = (last: number) =>
+  Array.from({ length: last }, (_, i) => i + 1);
 const AT_0900 = new Date(SLOT.getTime() + 10_000);
 
 function watch(
@@ -186,7 +188,6 @@ function harness(options: {
   store?: ReturnType<typeof memoryStore>;
   lookbackMs?: number;
   countRepeat?: LifecycleTriggerServiceDeps["countRepeat"];
-  maxDepth?: number;
   release?: LifecycleTriggerServiceDeps["release"];
 }) {
   const store = options.store ?? memoryStore();
@@ -278,7 +279,6 @@ function harness(options: {
       ? { lookbackMs: options.lookbackMs }
       : {}),
     ...(options.countRepeat ? { countRepeat: options.countRepeat } : {}),
-    ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
   });
   return { service, state, store, records, put };
 }
@@ -393,46 +393,6 @@ Deno.test("LifecycleTriggerService: a state reached before the lookback when thi
   await service.atLead();
   for (let i = 0; i < 10; i++) await service.tick();
   assertEquals(state.fired, []);
-});
-
-Deno.test("LifecycleTriggerService: a chain of trigger runs stops past depth 10 with trigger_chain_too_deep", async () => {
-  const records = new Map([["b1", read("draft", 1)]]);
-  let version = 2;
-  const { service, state } = harness({
-    watches: [watch(B1, LOOP)],
-    records,
-    // the gate writes the run's chain onto the record, as its tags name it
-    fire: (f) => {
-      // a loop the limits fail to stop ends here, so the test fails, not hangs
-      if (state.fired.length > LOOP_CAP) {
-        return Promise.resolve({ kind: "ran", runId: "r" });
-      }
-      records.set(
-        "b1",
-        read("review", version, `gate-${version}`, AT_0859, {
-          id: f.chainId,
-          depth: f.depth,
-        }),
-      );
-      return Promise.resolve({ kind: "ran", runId: `output-${version++}` });
-    },
-  });
-  await service.atLead();
-  records.set("b1", read("review", version++));
-  for (let i = 0; i < 10; i++) await service.tick();
-  assertEquals(state.fired.map((f) => f.depth), [
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-  ]);
-  assertEquals(skips(state.audits), ["trigger_chain_too_deep"]);
 });
 
 Deno.test("LifecycleTriggerService: not leading, it reads and claims nothing", async () => {
@@ -792,7 +752,7 @@ Deno.test("LifecycleTriggerService: a firing takes its chain from the record tha
 Deno.test("LifecycleTriggerService: a new leader continues a chain's depth from the record", async () => {
   const records = new Map([[
     "b1",
-    read("review", 5, "g", AT_0859, { id: "chain-a", depth: 9 }),
+    read("review", 5, "g", AT_0859, { id: "chain-a", depth: 99 }),
   ]]);
   let version = 6;
   const { service, state } = harness({
@@ -814,11 +774,13 @@ Deno.test("LifecycleTriggerService: a new leader continues a chain's depth from 
     },
   });
   await service.atLead();
-  assertEquals(state.fired.map((f) => [f.chainId, f.depth]), [["chain-a", 10]]);
+  assertEquals(state.fired.map((f) => [f.chainId, f.depth]), [
+    ["chain-a", 100],
+  ]);
   assertEquals(skips(state.audits), ["trigger_chain_too_deep"]);
 });
 
-Deno.test("LifecycleTriggerService: with the depth limit raised, a loop stops at its 11th distinct depth as trigger_chain_repeated", async () => {
+Deno.test("LifecycleTriggerService: a loop stops at its 11th distinct depth as trigger_chain_repeated", async () => {
   const store = memoryStore();
   const records = new Map([["b1", read("draft", 1, undefined, before(30))]]);
   let version = 2;
@@ -826,7 +788,6 @@ Deno.test("LifecycleTriggerService: with the depth limit raised, a loop stops at
     watches: [watch(B1, LOOP)],
     records,
     store,
-    maxDepth: 100,
     countRepeat: chainCounter(store),
     fire: (f) => {
       // a loop the limits fail to stop ends here, so the test fails, not hangs
@@ -846,31 +807,20 @@ Deno.test("LifecycleTriggerService: with the depth limit raised, a loop stops at
   await service.atLead();
   records.set("b1", read("review", version++, undefined, AT_0900));
   for (let i = 0; i < 10; i++) await service.tick();
-  assertEquals(state.fired.map((f) => f.depth), [
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-  ]);
+  assertEquals(state.fired.map((f) => f.depth), depthsTo(10));
   assertEquals(skips(state.audits), ["trigger_chain_repeated"]);
 });
 
-Deno.test("LifecycleTriggerService: with the depth limit raised, a chain of 15 firings of different triggers runs to the end", async () => {
-  const states = Array.from({ length: 17 }, (_, i) => `s${i}`);
-  // a trigger on each of s1..s15 moves on to the next state, each one distinct
-  const STEPS = LifecycleDefinitionSchema.parse({
+/** a chain of this many firings, each of a different trigger, from s1 on */
+async function runSteps(firings: number) {
+  const states = Array.from({ length: firings + 2 }, (_, i) => `s${i}`);
+  const steps = LifecycleDefinitionSchema.parse({
     states,
     initial: "s0",
     transitions: Object.fromEntries(
       states.slice(1).map((to, i) => [`to${i + 1}`, { from: [`s${i}`], to }]),
     ),
-    triggers: states.slice(1, 16).map((on, i) => ({
+    triggers: states.slice(1, -1).map((on, i) => ({
       on: { transition: { to: on } },
       run: `to${i + 2}`,
     })),
@@ -879,10 +829,9 @@ Deno.test("LifecycleTriggerService: with the depth limit raised, a chain of 15 f
   const records = new Map([["b1", read("s0", 1, undefined, before(30))]]);
   let version = 2;
   const { service, state } = harness({
-    watches: [watch(B1, STEPS)],
+    watches: [watch(B1, steps)],
     records,
     store,
-    maxDepth: 100,
     countRepeat: chainCounter(store),
     fire: (f) => {
       const to = Number(f.trigger.run!.slice(2));
@@ -899,24 +848,23 @@ Deno.test("LifecycleTriggerService: with the depth limit raised, a chain of 15 f
   await service.atLead();
   records.set("b1", read("s1", version++, undefined, AT_0900));
   for (let i = 0; i < 10; i++) await service.tick();
-  assertEquals(state.fired.map((f) => f.depth), [
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-  ]);
+  return state;
+}
+
+Deno.test("LifecycleTriggerService: a chain of 15 firings of different triggers runs to the end", async () => {
+  const state = await runSteps(15);
+  assertEquals(state.fired.map((f) => f.depth), depthsTo(15));
   assertEquals(skips(state.audits), []);
+});
+
+Deno.test("LifecycleTriggerService: a chain of different triggers fires to depth 100 and is refused past it as trigger_chain_too_deep", async () => {
+  const atLimit = await runSteps(100);
+  assertEquals(atLimit.fired.map((f) => f.depth), depthsTo(100));
+  assertEquals(skips(atLimit.audits), []);
+
+  const past = await runSteps(102);
+  assertEquals(past.fired.map((f) => f.depth), depthsTo(100));
+  assertEquals(skips(past.audits), ["trigger_chain_too_deep"]);
 });
 
 Deno.test("LifecycleTriggerService: fan-in of 12 firings of one trigger on one behavior at one depth all fire", async () => {

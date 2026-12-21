@@ -38,8 +38,8 @@ export const TRIGGER_DEPTH_TAG = "swamp.lifecycle.trigger.depth";
 /** the chain of trigger firings the run belongs to */
 export const TRIGGER_CHAIN_TAG = "swamp.lifecycle.trigger.chain";
 
-/** a run past this many trigger hops is refused, as nested workflows are */
-export const MAX_TRIGGER_DEPTH = 10;
+/** the backstop for a chain the repeat limit does not stop first */
+export const MAX_TRIGGER_DEPTH = 100;
 
 /** distinct depths one trigger may fire at on one behavior in one chain */
 export const MAX_TRIGGER_REPEATS = 10;
