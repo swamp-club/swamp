@@ -19,7 +19,13 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { helperProcessEnv, helperTempDir } from "./helper_process_env.ts";
+import {
+  HELPER_PARENT_TEMP_ENV,
+  helperProcessEnv,
+  helperProcessEnvKeepingParentTemp,
+  helperTempDir,
+  parentTempEnv,
+} from "./helper_process_env.ts";
 
 async function withTempDir(
   fn: (dir: string) => Promise<void> | void,
@@ -248,4 +254,122 @@ Deno.test("helperProcessEnv: env is unchanged when no temp dir resolves", () => 
     helperProcessEnv({ A: "1" }, { parentEnv: {}, os: "windows", uid: null }),
     { A: "1" },
   );
+});
+
+// the temp dir's helper dir is made unusable by putting a file where it goes
+function blockTempDirHelper(dir: string): void {
+  Deno.writeTextFileSync(
+    helperTempDir(parentEnvFor(dir), Deno.build.os, Deno.uid())!,
+    "",
+  );
+}
+
+Deno.test("helperProcessEnv: an unusable temp-dir helper dir falls back to one under SWAMP_HOME", async () => {
+  await withTempDir((dir) => {
+    const temp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Deno.mkdirSync(temp);
+    Deno.mkdirSync(home);
+    blockTempDirHelper(temp);
+    const env = helperProcessEnv({ A: "1" }, {
+      parentEnv: { ...parentEnvFor(temp), SWAMP_HOME: home },
+    });
+    const expected = helperTempDir(
+      parentEnvFor(home),
+      Deno.build.os,
+      Deno.uid(),
+    )!;
+    assertEquals(env, {
+      A: "1",
+      TMPDIR: expected,
+      TMP: expected,
+      TEMP: expected,
+    });
+    assert(Deno.statSync(expected).isDirectory);
+    if (!isWindows) assertEquals(Deno.statSync(expected).mode! & 0o777, 0o700);
+  });
+});
+
+Deno.test({
+  name:
+    "helperProcessEnv: a relative temp dir falls back to one under HOME/.swamp",
+  ignore: isWindows,
+  fn: async () => {
+    await withTempDir((dir) => {
+      const dataDir = join(dir, ".swamp");
+      Deno.mkdirSync(dataDir);
+      const env = helperProcessEnv({}, {
+        parentEnv: { TMPDIR: "relative/tmp", HOME: dir },
+      });
+      const expected = helperTempDir(
+        parentEnvFor(dataDir),
+        "linux",
+        Deno.uid(),
+      )!;
+      assertEquals(env.TMPDIR, expected);
+    });
+  },
+});
+
+Deno.test("helperProcessEnv: env is unchanged when the data-dir helper dir is unusable too", async () => {
+  await withTempDir((dir) => {
+    const temp = join(dir, "tmp");
+    const home = join(dir, "home");
+    Deno.mkdirSync(temp);
+    Deno.mkdirSync(home);
+    blockTempDirHelper(temp);
+    blockTempDirHelper(home);
+    assertEquals(
+      helperProcessEnv({ A: "1" }, {
+        parentEnv: { ...parentEnvFor(temp), SWAMP_HOME: home },
+      }),
+      { A: "1" },
+    );
+  });
+});
+
+Deno.test("helperProcessEnvKeepingParentTemp: parentTempEnv gives the started swamp exactly the env's own temp variables", async () => {
+  await withTempDir((dir) => {
+    const envs: Record<string, string>[] = [
+      { A: "1", TMPDIR: dir, TMP: dir, TEMP: dir },
+      { A: "1", TMPDIR: dir },
+    ];
+    for (const env of envs) {
+      const helper = helperProcessEnvKeepingParentTemp(env, {
+        parentEnv: parentEnvFor(dir),
+      });
+      const expected = helperTempDir(
+        parentEnvFor(dir),
+        Deno.build.os,
+        Deno.uid(),
+      )!;
+      assertEquals(helper.TMPDIR, expected);
+      assert(helper[HELPER_PARENT_TEMP_ENV] !== undefined);
+      assertEquals(parentTempEnv(helper), env);
+    }
+  });
+});
+
+Deno.test("helperProcessEnvKeepingParentTemp: saves nothing when the helper shares the env's temp dir", () => {
+  const env = { A: "1", TMPDIR: "/somewhere" };
+  const helper = helperProcessEnvKeepingParentTemp(env, {
+    parentEnv: {},
+    os: "windows",
+    uid: null,
+  });
+  assertEquals(helper, env);
+  assertEquals(parentTempEnv(helper), env);
+});
+
+Deno.test("parentTempEnv: an unreadable saved value leaves the helper's temp variables and drops the marker", () => {
+  for (const saved of ["not json", "null", "[]"]) {
+    assertEquals(
+      parentTempEnv({
+        A: "1",
+        TMPDIR: "/helper",
+        [HELPER_PARENT_TEMP_ENV]: saved,
+      }),
+      { A: "1", TMPDIR: "/helper" },
+    );
+  }
 });

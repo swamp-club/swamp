@@ -26,6 +26,10 @@ import type { LaunchedHost } from "./host/detached_host_launcher.ts";
 import { hostLayout, hostLogFile } from "./host/host_layout.ts";
 import { HOST_LOG_RELAY_MARKER, relayHostLog } from "./host/host_log_relay.ts";
 import { swampInvocation } from "./swamp_invocation.ts";
+import {
+  helperProcessEnvKeepingParentTemp,
+  parentTempEnv,
+} from "../infrastructure/runtime/helper_process_env.ts";
 
 export interface DetachedLaunchOptions {
   /** the host's whole environment: the child starts with nothing else */
@@ -51,7 +55,7 @@ export function launchDetachedHost(
     : [self.execPath, self.args];
   const child = new Deno.Command(command, {
     args,
-    env: options.env,
+    env: relayEnv(options.env),
     clearEnv: true,
     cwd: options.cwd,
     stdin: "null",
@@ -69,6 +73,16 @@ export function launchDetachedHost(
   return { pid: child.pid, exited: () => exited };
 }
 
+/**
+ * the relay can be the first process of a binary an update just swapped in, so
+ * it gets a helper temp dir and keeps the CLI's code cache whole
+ */
+export function relayEnv(
+  hostEnv: Readonly<Record<string, string>>,
+): Record<string, string> {
+  return helperProcessEnvKeepingParentTemp(hostEnv, { parentEnv: hostEnv });
+}
+
 /** the relay's process: the launcher gave it the host's whole environment */
 export async function runHostLogRelayMain(): Promise<number> {
   const stateDir = hostLayout({
@@ -82,6 +96,8 @@ export async function runHostLogRelayMain(): Promise<number> {
     spawn: () =>
       new Deno.Command(invocation.execPath, {
         args: invocation.args,
+        env: parentTempEnv(Deno.env.toObject()),
+        clearEnv: true,
         stdin: "piped",
         stdout: "piped",
         stderr: "piped",
