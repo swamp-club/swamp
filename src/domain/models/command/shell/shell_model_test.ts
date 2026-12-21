@@ -719,7 +719,7 @@ posixOnlyTest(
       },
       async () => {
         const args: ShellInputAttributes = {
-          run:
+          run: '[ "$SWAMP_NESTED_GATE_PASS" = 4242.e30.c2ln ] && ' +
             "echo PASS=$SWAMP_NESTED_GATE_PASS LOCK=$SWAMP_LOCK_HOLDER_PID " +
             "ANCESTORS=$SWAMP_LOCK_ANCESTOR_PIDS " +
             "KEY=$SWAMP_API_KEY$SWAMP_API_KEY_FILE$SWAMP_SIGNIN_TOKEN",
@@ -731,7 +731,7 @@ posixOnlyTest(
         const logContent = getOutputLogContent(getResults());
         assertEquals(
           logContent.trimEnd().endsWith(
-            "PASS=4242.e30.c2ln LOCK=4242 ANCESTORS=4141,4242 KEY=",
+            "PASS=4242.***.*** LOCK=4242 ANCESTORS=4141,4242 KEY=",
           ),
           true,
         );
@@ -2351,5 +2351,71 @@ posixOnlyTest(
     assertEquals(typeof run.stdout, "string");
     assert(!(run.stdout as string).includes("wörld"));
     assert(!new TextDecoder().decode(logContent(run)).includes("wörld"));
+  },
+);
+
+const PASS_PROOF = "eyJzdWIiOiJ1c2VyLTEyMyIsImV4cCI6OTk5OTk5OTk5OX0";
+const PASS_SIGNATURE =
+  "c2lnbmF0dXJlLW9mLXRoZS1uZXN0ZWQtZ2F0ZS1wYXNzLWZvci10ZXN0cw";
+const NESTED_PASS = `4242.${PASS_PROOF}.${PASS_SIGNATURE}`;
+
+function assertNoPass(text: string): void {
+  assertEquals(text.includes(PASS_PROOF), false);
+  assertEquals(text.includes(PASS_SIGNATURE), false);
+}
+
+posixOnlyTest(
+  "shellModel: the nested gate pass is masked in the live log, stored stdout and stderr, and the log",
+  async () => {
+    await withMockedEnv({ SWAMP_NESTED_GATE_PASS: NESTED_PASS }, async () => {
+      const lines: string[] = [];
+      const logger = {
+        info: (line: string) => lines.push(line),
+        warn: (line: string) => lines.push(line),
+      } as unknown as MethodContext["logger"];
+      const { context, getResults } = createTestContext({ logger });
+      await shellModel.methods.execute.execute({
+        run: "env | sort; echo $SWAMP_NESTED_GATE_PASS >&2",
+      }, context);
+
+      const attrs = getResultAttributes(getResults(), "result");
+      assertStringIncludes(
+        String(attrs?.stdout),
+        "SWAMP_NESTED_GATE_PASS=4242.***.***",
+      );
+      assertEquals(attrs?.stderr, "4242.***.***");
+      assertNoPass(JSON.stringify(attrs));
+      assertNoPass(getOutputLogContent(getResults()));
+      assertStringIncludes(lines.join("\n"), "4242.***.***");
+      assertNoPass(lines.join("\n"));
+    });
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a spooled stdout without the pass stays spooled while a pass is set",
+  async () => {
+    await withMockedEnv({ SWAMP_NESTED_GATE_PASS: NESTED_PASS }, async () => {
+      const spooled = await runSpooledShell(SPOOLED_RUN, { streams: true });
+      assertEquals(spooled.spoolRequested, true);
+      assertSpoolRemoved(spooled.stdout);
+    });
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a spooled stdout that prints the pass is masked in its stored result and log",
+  async () => {
+    await withMockedEnv({ SWAMP_NESTED_GATE_PASS: NESTED_PASS }, async () => {
+      const spooled = await runSpooledShell(
+        `${SPOOLED_RUN}; echo; echo $SWAMP_NESTED_GATE_PASS`,
+        { streams: true },
+      );
+      assertEquals(spooled.error, undefined);
+      assertEquals(typeof spooled.stdout, "string");
+      assert((spooled.stdout as string).endsWith("4242.***.***"));
+      assertNoPass(new TextDecoder().decode(resultContent(spooled)));
+      assertNoPass(new TextDecoder().decode(logContent(spooled)));
+    });
   },
 );

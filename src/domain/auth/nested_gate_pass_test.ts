@@ -23,6 +23,7 @@ import {
   formatNestedGatePass,
   formatOrchestratorGatePass,
   type NestedGatePass,
+  nestedGatePassSecrets,
   parseNestedGatePass,
   parseOrchestratorGatePass,
 } from "./nested_gate_pass.ts";
@@ -111,4 +112,18 @@ Deno.test("parseOrchestratorGatePass: rejects malformed values", () => {
   assertEquals(parseOrchestratorGatePass(".c2ln"), null);
   assertEquals(parseOrchestratorGatePass("e30"), null);
   assertEquals(parseOrchestratorGatePass(""), null);
+});
+
+Deno.test("nestedGatePassSecrets: returns the proof and signature, not the pid", () => {
+  const value = formatNestedGatePass(PASS);
+  const [, proofB64, signature] = value.split(".");
+  assertEquals(nestedGatePassSecrets(value), [proofB64, signature]);
+});
+
+Deno.test("nestedGatePassSecrets: masks a value that does not parse whole", () => {
+  assertEquals(nestedGatePassSecrets("not-a-pass"), ["not-a-pass"]);
+});
+
+Deno.test("nestedGatePassSecrets: returns nothing for an empty value", () => {
+  assertEquals(nestedGatePassSecrets(""), []);
 });

@@ -35,6 +35,10 @@ import {
   StdoutSpoolWriter,
 } from "./spooled_stdout.ts";
 import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
+import type {
+  OutputMask,
+  OutputMaskMatcher,
+} from "../../domain/secrets/output_mask.ts";
 
 const spoolLogger = getLogger(["process", "stdout-spool"]);
 
@@ -62,6 +66,8 @@ export interface ProcessExecutorOptions {
   timeoutMs?: number;
   logger?: Logger;
   redactor?: SecretRedactor;
+  /** masked in live lines and returned text; a spooled stdout is only checked */
+  outputMask?: OutputMask;
   onOutput?: (line: string, stream: "stdout" | "stderr") => void;
   signal?: AbortSignal;
   /**
@@ -91,6 +97,8 @@ export interface ProcessResult {
   stderr: string;
   durationMs: number;
   stdoutSpool?: SpooledStdout;
+  /** the spooled stdout holds a value of the output mask, still unmasked */
+  stdoutSpoolNeedsMask?: boolean;
 }
 
 type StreamedOutput = string | SpooledStdout;
@@ -114,6 +122,7 @@ export interface StreamLinesOptions {
   /** a consumer far behind on this output: the next chunk waits for it */
   backpressure?: () => Promise<void> | undefined;
   spool?: StdoutSpoolRequest;
+  maskMatcher?: OutputMaskMatcher;
 }
 
 /** as streamLines; output past `spool.pastBytes` comes back as a spool the caller disposes */
@@ -164,6 +173,7 @@ export async function streamOutput(
 
       const spooling = output.append(value);
       if (spooling !== undefined) await spooling;
+      options.maskMatcher?.feed(value);
       if (onLine) {
         const text = decoder.decode(value);
         let start = 0;
@@ -651,7 +661,12 @@ export async function executeProcess(
     liveProcessGroups.delete(child.pid);
   };
 
-  const stdoutOptions = { ...lineOptions, spool: options.spoolStdout };
+  const maskMatcher = options.outputMask?.matcher();
+  const stdoutOptions = {
+    ...lineOptions,
+    spool: options.spoolStdout,
+    maskMatcher,
+  };
 
   let stdout: StreamedOutput;
   let stderr: string;
@@ -670,26 +685,7 @@ export async function executeProcess(
       pipeAbort.abort();
     };
 
-    const redact = (line: string) =>
-      options.redactor?.hasSecrets ? options.redactor.redact(line) : line;
-
-    let stdoutOnLine: ((line: string) => void) | undefined;
-    let stderrOnLine: ((line: string) => void) | undefined;
-
-    if (options.logger) {
-      const logger = options.logger;
-      const onOutput = options.onOutput;
-      stdoutOnLine = (line: string) => {
-        const redacted = redact(line);
-        if (onOutput) onOutput(redacted, "stdout");
-        logger.info(escapeLogTemplate(redacted));
-      };
-      stderrOnLine = (line: string) => {
-        const redacted = redact(line);
-        if (onOutput) onOutput(redacted, "stderr");
-        logger.warn(escapeLogTemplate(redacted));
-      };
-    }
+    const { stdoutOnLine, stderrOnLine } = outputLineCallbacks(options);
 
     // Start pipe reading immediately (prevents buffer deadlock)
     const stdoutPromise = streamOutput(
@@ -768,24 +764,7 @@ export async function executeProcess(
 
     const detachAbort = onSignalAbort(options.signal, stop);
 
-    let stdoutOnLine: ((line: string) => void) | undefined;
-    let stderrOnLine: ((line: string) => void) | undefined;
-    if (options.logger) {
-      const logger = options.logger;
-      const redact = (line: string) =>
-        options.redactor?.hasSecrets ? options.redactor.redact(line) : line;
-      const onOutput = options.onOutput;
-      stdoutOnLine = (line) => {
-        const redacted = redact(line);
-        if (onOutput) onOutput(redacted, "stdout");
-        logger.info(escapeLogTemplate(redacted));
-      };
-      stderrOnLine = (line) => {
-        const redacted = redact(line);
-        if (onOutput) onOutput(redacted, "stderr");
-        logger.warn(escapeLogTemplate(redacted));
-      };
-    }
+    const { stdoutOnLine, stderrOnLine } = outputLineCallbacks(options);
 
     const stdoutPromise = streamOutput(
       process.stdout,
@@ -825,14 +804,46 @@ export async function executeProcess(
   }
 
   const durationMs = Date.now() - startTime;
+  const mask = (text: string) => options.outputMask?.mask(text) ?? text;
 
   return {
     exitCode,
     success: exitCode === 0,
-    stdout: typeof stdout === "string" ? stdout : "",
-    stderr,
+    stdout: typeof stdout === "string" ? mask(stdout) : "",
+    stderr: mask(stderr),
     durationMs,
-    ...(typeof stdout === "string" ? {} : { stdoutSpool: stdout }),
+    ...(typeof stdout === "string" ? {} : {
+      stdoutSpool: stdout,
+      ...(maskMatcher?.matched ? { stdoutSpoolNeedsMask: true } : {}),
+    }),
+  };
+}
+
+function outputLineCallbacks(options: ProcessExecutorOptions): {
+  stdoutOnLine?: (line: string) => void;
+  stderrOnLine?: (line: string) => void;
+} {
+  const logger = options.logger;
+  if (!logger) return {};
+  const outputMask = options.outputMask;
+  const hide = (line: string) => {
+    const redacted = options.redactor?.hasSecrets
+      ? options.redactor.redact(line)
+      : line;
+    return outputMask ? outputMask.mask(redacted) : redacted;
+  };
+  const onOutput = options.onOutput;
+  return {
+    stdoutOnLine: (line) => {
+      const hidden = hide(line);
+      if (onOutput) onOutput(hidden, "stdout");
+      logger.info(escapeLogTemplate(hidden));
+    },
+    stderrOnLine: (line) => {
+      const hidden = hide(line);
+      if (onOutput) onOutput(hidden, "stderr");
+      logger.warn(escapeLogTemplate(hidden));
+    },
   };
 }
 

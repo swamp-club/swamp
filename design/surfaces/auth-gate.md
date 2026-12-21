@@ -177,6 +177,15 @@ pass it inherited and hands nothing down. The shell behavior lets this one
 variable through to its children, next to `SWAMP_LOCK_HOLDER_PID`. The value is
 fixed for the life of the process, because the gate runs once.
 
+A step that prints its environment would record the pass, so the shell behavior
+masks its proof and its signature, each on its own, in the step's live log
+lines, its stored stdout and stderr, and its log; the pid stays visible. The
+mask is separate from vault redaction: a step whose output never shows the pass
+keeps spooling a long stdout to disk, and only a spool that holds it is read
+back into memory to be masked. Expressions cannot read the pass through `env.*`.
+Masking covers only what swamp records: a command that sends its environment
+elsewhere still sends the pass.
+
 A swamp with no credential accepts the pass when all three checks hold:
 
 - **swamp-club signed the proof.** The signature is checked against the pinned
