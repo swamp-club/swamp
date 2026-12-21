@@ -1271,7 +1271,7 @@ async function deliverToTrigger(
       ),
     };
   }
-  const mapInputs = async (): Promise<
+  const mapInputs = async (held = false): Promise<
     { inputs: Record<string, unknown> } | { error: SwampError }
   > => {
     const mapped = await signalTriggerInputs(
@@ -1287,6 +1287,12 @@ async function deliverToTrigger(
     const errors = mapped.errors.map((error) =>
       error.path ? `${error.path}: ${error.message}` : error.message
     );
+    // an entry, not prose, so serve passes it on with the rest
+    if (held) {
+      errors.push(
+        "a signal held for a busy run starts the item's next run if that run does not take it, so it must also map onto the workflow's inputs",
+      );
+    }
     return {
       error: refused(
         "invalid_payload",
@@ -1333,10 +1339,9 @@ async function deliverToTrigger(
       }
       const runId = current.start.runId;
       const hold = triggerHoldWait(workflow, input.key);
-      if (!hold.waitStep) {
-        const mapped = await mapInputs();
-        if ("error" in mapped) return mapped;
-      }
+      // the held signal starts the next run if this one never takes it
+      const mapped = await mapInputs(true);
+      if ("error" in mapped) return mapped;
       const held = await arriveEarly(
         deps,
         store,

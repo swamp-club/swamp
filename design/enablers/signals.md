@@ -346,14 +346,16 @@ about line 270); serve's `startRun` where it builds its signal deps
   its key with `acceptEarly: 0` when it declares none, so its wait reads that
   slot; a signal held for a run is taken by that run whenever it arrived.
 - **When the run ends.** The run repository's save hook releases the item when
-  the run reaches an ended status (`closeWaitsOfEndedRun`), and deleting runs or
-  the workflow releases or removes the records. A held signal the run never took
-  starts the item's next run, once: the start records which hold it came from
-  (`src/libswamp/workflows/signal_trigger_start.ts`). A signal for a free item
-  starts such a hold first and is held for its run, so held signals start runs
-  in the order they came; while such a hold cannot start its run yet, the new
-  signal is refused `busy`. The continuation sweep repeats both, in case a hook
-  was missed (`src/serve/signal_start.ts`).
+  the run reaches an ended status (`closeWaitsOfEndedRun`), reading only the
+  item the run recorded at launch (`signalItem`: its key and scope hash); a run
+  with none, written by an older serve, lists its workflow's records. Deleting
+  runs or the workflow releases or removes the records. A held signal the run
+  never took starts the item's next run, once: the start records which hold it
+  came from (`src/libswamp/workflows/signal_trigger_start.ts`). A signal for a
+  free item starts such a hold first and is held for its run, so held signals
+  start runs in the order they came; while such a hold cannot start its run yet,
+  the new signal is refused `busy`. The continuation sweep repeats both, in case
+  a hook was missed (`src/serve/signal_start.ts`).
 - **Whose grants.** Serve decides the run, and its vault and step access, as the
   service principal `service:signal-trigger`, the way a webhook run is decided
   as `service:webhook`, and attributes the run to the sender. A service may run
@@ -361,16 +363,18 @@ about line 270); serve's `startRun` where it builds its signal deps
   workflow with a deny on that principal. That refusal is `start_denied` (HTTP
   `403`), which no retry clears; a server that cannot start a run now answers
   `busy` (`503`). Neither stores anything. A held signal whose run the deny
-  refuses is dropped and logged, not retried.
+  refuses is dropped, not retried.
 - **Bounded.** At most `--max-concurrent-signal-runs` (default 20)
   signal-started runs execute at once on an instance, and about 1000 items of
   one workflow are held by runs that have not ended (`MAX_OPEN_SIGNAL_STARTS`,
   counted from record names before the claim, so signals for new scopes at one
   moment can pass it by a few); past either a signal is refused `busy`.
 - **What a signal is checked against.** A signal that would start a run must map
-  onto the inputs. One held for a busy run is checked against the waiting step's
-  schema when a step waits on the key, and against the mapping when none does; a
-  held signal that cannot map when its run ends is dropped and logged.
+  onto the inputs. One held for a busy run must map too, since it starts the
+  next run if that run never takes it, and is also checked against the waiting
+  step's schema when a step waits on the key. A held signal is dropped only if
+  the workflow changes or a deny refuses its run; each drop is logged and
+  audited as `workflow.signal.hold_dropped`, with its sender and receipt.
 - **The launch keeps a suspended run's item.** After the launch returns, serve
   reads the run record and releases the item only when the run ended or never
   got a record; a suspended or parked run keeps it.

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import "../src/domain/models/models.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -408,7 +408,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "serve signal trigger: a run suspended at another wait keeps its item, so the next signal is held for it, starts nothing, and is taken when the run waits on the key",
+    "serve signal trigger: a run suspended at another wait keeps its item, so the next signal is held for it only if it maps, starts nothing, and is taken when the run waits on the key",
   ...opts,
   fn: async () => {
     await withServeRepo(async (repo) => {
@@ -475,8 +475,21 @@ Deno.test({
         "held",
       );
 
-      const second = replyOf(
+      // held, it would start the next run if not taken, so it must map too
+      const unmappable = errorFrame(
         await signalByKey(ctx, workflow.name, "PR-5", { verdict: "ship" }),
+      )?.error as { message: string; details?: { refusal?: string } };
+      assertEquals(unmappable.details?.refusal, "invalid_payload");
+      assertStringIncludes(
+        unmappable.message,
+        "starts the item's next run if that run does not take it",
+      );
+
+      const second = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-5", {
+          verdict: "ship",
+          title: "Two",
+        }),
       );
       assert(second.pending, JSON.stringify(second));
       assertEquals(

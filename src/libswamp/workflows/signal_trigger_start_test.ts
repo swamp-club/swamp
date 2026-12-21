@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
@@ -334,11 +334,27 @@ Deno.test("workflowSignal: a start an operator's grant refuses is start_denied, 
   assertEquals(refusal(events.at(-1)!), "start_denied");
 });
 
-Deno.test("workflowSignal: a signal held for a busy run is checked against the wait step, not the start mapping", async () => {
+Deno.test("workflowSignal: a signal held for a busy run that a step waits on must also map onto the inputs, since it starts the next run if not taken", async () => {
   const h = harness(triggered());
   assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
-  const held = await signal(h, { scope: "PR-7", payload: { verdict: "ship" } });
+  const held = await signal(h, {
+    scope: "PR-7",
+    payload: { verdict: "ship", title: "Ship it" },
+  });
   assertEquals(held.kind, "pending");
+
+  const unmappable = await signal(h, {
+    scope: "PR-7",
+    payload: { verdict: "ok" },
+    idempotencyKey: "d-2",
+  });
+  assertEquals(refusal(unmappable), "invalid_payload");
+  assert(unmappable.kind === "error");
+  assertStringIncludes(
+    unmappable.error.message,
+    "starts the item's next run if that run does not take it",
+  );
+  assertEquals((await h.waits.listPendingAddresses()).length, 1);
 });
 
 Deno.test("workflowSignal: with no wait step on the key, a signal held for a busy run must map onto the inputs", async () => {
@@ -364,15 +380,19 @@ Deno.test("releaseSignalStart: a held signal whose next run an operator's grant 
   const h = harness(triggered());
   assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
   assertEquals((await signal(h, { scope: "PR-7" })).kind, "pending");
+  const dropped: string[] = [];
   const deps = {
     store: h.waits,
     findWorkflowById: () => Promise.resolve(h.workflow),
     startRun: h.deps.startRun!,
     now: () => NOW,
+    onDropped: (_hold: unknown, workflowName: string, why: string) =>
+      dropped.push(`${workflowName}:${why}`),
   };
   h.refuse.message = "denied.";
   h.refuse.denied = true;
   await releaseSignalStart(deps, h.started[0].start);
+  assertEquals(dropped, ["on-pr:start_denied"]);
   h.refuse.message = undefined;
   h.refuse.denied = undefined;
   assertEquals(await startHeldSignals(deps, h.started[0].start), 0);

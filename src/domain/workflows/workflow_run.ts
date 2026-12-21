@@ -100,6 +100,12 @@ export const ApprovalDecisionSchema = z.object({
 
 export type ApprovalDecisionData = z.infer<typeof ApprovalDecisionSchema>;
 
+/** where a signal-started run's item is kept: its trigger key and scope hash */
+export interface SignalItem {
+  readonly key: string;
+  readonly scopeHash?: string;
+}
+
 export const APPROVAL_RECEIPT_LIMIT = 1024;
 
 export const ApprovalReceiptSchema = z.object({
@@ -409,6 +415,11 @@ export const WorkflowRunSchema = z.object({
   initiatedByUsername: z.string().optional(),
   client: z.string().optional(),
   startKey: RunStartKeyDataSchema.optional(),
+  // the item a signal started this run for, so its end reads that item alone
+  signalItem: z.object({
+    key: z.string().min(1),
+    scopeHash: z.string().regex(/^[0-9a-f]+$/).optional(),
+  }).optional(),
   instanceId: z.string().optional(),
   // pid and instanceId name the live process only while it runs, otherwise the
   // run's owner, which cancel routing and supersede read; kept while a resume
@@ -1560,6 +1571,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
   private _continuableSince: Date | undefined;
   private _autoContinuation: AutoContinuationData | undefined;
   private _startKey: RunStartKeyData | undefined;
+  private _signalItem: SignalItem | undefined;
   private _inheritedPlacement: InheritedPlacement | undefined;
   private _inheritedChain: WokenChain | undefined;
   private _initiatedByUsername: string | undefined;
@@ -1805,6 +1817,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
       run._autoContinuation = structuredClone(validated.autoContinuation);
     }
     run._startKey = validated.startKey;
+    if (validated.signalItem) run._signalItem = { ...validated.signalItem };
     run._inheritedPlacement = validated.inheritedPlacement;
     if (validated.inheritedChain) {
       run._inheritedChain = copyWokenChain(validated.inheritedChain);
@@ -1878,6 +1891,14 @@ export class WorkflowRun implements TriggerEvaluationContext {
 
   recordStartKey(key: RunStartKeyData): void {
     this._startKey = key;
+  }
+
+  get signalItem(): SignalItem | undefined {
+    return this._signalItem;
+  }
+
+  recordSignalItem(item: SignalItem): void {
+    this._signalItem = { ...item };
   }
 
   /** a run that failed before it started: a retry of its key starts afresh */
@@ -2887,6 +2908,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
     }
     if (this._resumedAt) data.resumedAt = this._resumedAt.toISOString();
     if (this._startKey) data.startKey = { ...this._startKey };
+    if (this._signalItem) data.signalItem = { ...this._signalItem };
     if (this._inputsProvenance) {
       data.inputsProvenance = this._inputsProvenance.toData();
     }

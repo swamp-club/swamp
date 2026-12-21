@@ -71,6 +71,8 @@ export interface SignalTriggerStartDeps {
   findWorkflowById: (workflowId: string) => Promise<Workflow | null>;
   startRun: SignalRunStarter;
   now?: () => Date;
+  /** told of a held signal dropped without starting a run, for the audit */
+  onDropped?: (hold: PendingSignal, workflowName: string, why: string) => void;
 }
 
 const logger = getSwampLogger(["workflow", "signal"]);
@@ -174,6 +176,7 @@ async function startFromHold(
       "A signal held for an ended run of workflow {workflow} was dropped: the workflow no longer declares a signal trigger for key {key}.",
       { workflow: name, key: hold.key },
     );
+    deps.onDropped?.(hold, name, "trigger_removed");
     await lapse(store, hold, now);
     return "dropped";
   }
@@ -188,9 +191,10 @@ async function startFromHold(
   );
   if (!mapped.valid) {
     logger.warn(
-      "A signal held for an ended run of workflow {workflow} was dropped: its payload no longer maps onto the workflow's inputs.",
+      "A signal held for an ended run of workflow {workflow} was dropped: its payload does not map onto the workflow's inputs.",
       { workflow: name },
     );
+    deps.onDropped?.(hold, name, "invalid_payload");
     await lapse(store, hold, now);
     return "dropped";
   }
@@ -224,6 +228,7 @@ async function startFromHold(
         "A signal held for an ended run of workflow {workflow} was dropped: {reason}",
         { workflow: workflow.name, reason: result.message },
       );
+      deps.onDropped?.(hold, workflow.name, "start_denied");
       await lapse(store, hold, now);
       return "dropped";
     }

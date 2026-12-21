@@ -28,6 +28,7 @@ import {
   WAIT_KEY_FORM,
 } from "./signal_wait.ts";
 import type { StoredWaitRecord } from "./signal_wait_records.ts";
+import type { SignalItem } from "./workflow_run.ts";
 import {
   isWaitScope,
   parseScopedWaitKeyPath,
@@ -472,9 +473,39 @@ export function sentBy(
     start.submittedBy === sent.submittedBy;
 }
 
+export function signalItemOf(
+  start: Pick<SignalStart, "workflowId" | "key" | "scope">,
+): SignalItem {
+  const { key, scopeHash } = scopedWaitKey(start);
+  return scopeHash === undefined ? { key } : { key, scopeHash };
+}
+
+/** reads the one item the run recorded; a run without one lists the workflow */
+export async function endSignalStartOfRun(
+  store: Parameters<typeof endSignalStartsOfRuns>[0],
+  run: { id: string; workflowId: string; signalItem?: SignalItem },
+  now: Date,
+): Promise<void> {
+  if (!run.signalItem) {
+    await endSignalStartsOfRuns(store, new Set([run.id]), now, run.workflowId);
+    return;
+  }
+  const highest = await store.highestSignalStartRecord({
+    workflowId: run.workflowId,
+    key: run.signalItem.key,
+    scopeHash: run.signalItem.scopeHash,
+  });
+  if (
+    highest.kind === "found" && highest.record.kind === "start" &&
+    highest.record.runId === run.id
+  ) {
+    await endSignalStart(store, highest.record, now);
+  }
+}
+
 /**
  * the items these runs hold are released; lists every record name and reads
- * each held item, so it is for a run's end and for deleting runs
+ * each held item, so it is for deleting runs and runs that recorded no item
  */
 export async function endSignalStartsOfRuns(
   store: Pick<

@@ -48,7 +48,10 @@ import {
   takePendingSignal,
 } from "./pending_signal.ts";
 import { scopedWaitKeyPath } from "./wait_scope.ts";
-import { endSignalStartsOfRuns } from "./signal_start_claim.ts";
+import {
+  endSignalStartOfRun,
+  endSignalStartsOfRuns,
+} from "./signal_start_claim.ts";
 import { findTakerOf } from "./early_signal.ts";
 
 /**
@@ -358,12 +361,7 @@ export function closeWaitsOfEndedRun(
     await closeRunWaits(store, run, now());
     // a run a signal started holds its item until it ends, wherever it ends
     if (run.triggerSource === "signal") {
-      await endSignalStartsOfRuns(
-        store,
-        new Set([run.id]),
-        now(),
-        run.workflowId,
-      );
+      await endSignalStartOfRun(store, run, now());
     }
   };
 }
@@ -398,10 +396,11 @@ export async function removeWaitRecordsOfRuns(
   store: SignalWaitStore,
   runIds: ReadonlySet<string>,
   now: Date = new Date(),
+  workflowId?: string,
 ): Promise<number> {
   if (runIds.size === 0) return 0;
   await releaseKeyClaims(store, (claim) => runIds.has(claim.runId), now);
-  await endSignalStartsOfRuns(store, runIds, now);
+  await endSignalStartsOfRuns(store, runIds, now, workflowId);
   const waitIds = new Set<string>();
   for (const registration of await store.listRegistrations()) {
     if (runIds.has(registration.runId)) waitIds.add(registration.waitId);

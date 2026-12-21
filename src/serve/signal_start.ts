@@ -35,6 +35,7 @@ import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   endSignalStart,
+  signalItemOf,
   type SignalStart,
 } from "../domain/workflows/signal_start_claim.ts";
 import {
@@ -122,6 +123,12 @@ export function signalTriggerStartDeps(
       }
     },
     startRun,
+    onDropped: (hold, workflowName, why) =>
+      emitSystemAuditEvent(
+        ctx,
+        "workflow.signal.hold_dropped",
+        `workflow=${workflowName} key=${hold.key} receipt=${hold.receiptId} sender=${hold.submittedBy} reason=${why}`,
+      ),
   };
 }
 
@@ -222,6 +229,7 @@ function startSignalRun(
           // by the id and name the signal was authorized for, never a name
           // looked up again
           workflowIdOrName: workflow.id,
+          signalItem: signalItemOf(start),
           byId: true,
           expectedName: start.workflowName,
           runId,

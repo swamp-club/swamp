@@ -114,7 +114,10 @@ export interface WorkflowDeleteDeps {
     workflowId: WorkflowId,
   ) => Promise<void>;
   /** the given runs' wait records and claims, never the workflow's key records */
-  deleteRunWaitRecords?: (runIds: readonly string[]) => Promise<void>;
+  deleteRunWaitRecords?: (
+    runIds: readonly string[],
+    workflowId: string,
+  ) => Promise<void>;
   deleteEvaluated: (workflowId: WorkflowId) => Promise<void>;
   deleteWorkflow: (workflowId: WorkflowId, name?: string) => Promise<void>;
   /**
@@ -182,9 +185,14 @@ export function createWorkflowDeleteDeps(
     deleteRunsByIds: (workflowId, runIds) =>
       workflowRunRepo.deleteByIds(workflowId, runIds),
     deleteRunWaitRecords: signalWaits?.supported || continuationClaims
-      ? async (runIds) => {
+      ? async (runIds, workflowId) => {
         if (signalWaits?.supported) {
-          await removeWaitRecordsOfRuns(signalWaits.store, new Set(runIds));
+          await removeWaitRecordsOfRuns(
+            signalWaits.store,
+            new Set(runIds),
+            new Date(),
+            workflowId,
+          );
         }
         await removeClaimsOfRuns(
           continuationClaims,
@@ -196,7 +204,12 @@ export function createWorkflowDeleteDeps(
       ? async (runIds, workflowId) => {
         if (signalWaits?.supported) {
           try {
-            await removeWaitRecordsOfRuns(signalWaits.store, new Set(runIds));
+            await removeWaitRecordsOfRuns(
+              signalWaits.store,
+              new Set(runIds),
+              new Date(),
+              workflowId,
+            );
           } finally {
             // every key record of the workflow goes with it, including release
             // records left by its last claims, even when the runs' records
@@ -327,7 +340,7 @@ export async function* workflowDelete(
               if (deps.deleteRunWaitRecords) {
                 await removeRecordsQuietly(
                   ctx,
-                  () => deps.deleteRunWaitRecords!(removed),
+                  () => deps.deleteRunWaitRecords!(removed, workflow.id),
                 );
               }
               return removed.length;

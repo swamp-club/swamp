@@ -40,6 +40,7 @@ import type { Workflow } from "../../domain/workflows/workflow.ts";
 import { findWorkflowById } from "../../domain/workflows/workflow_lookup.ts";
 import type {
   ApprovalDecisionData,
+  SignalItem,
   WorkflowRun,
 } from "../../domain/workflows/workflow_run.ts";
 import type { StepRun } from "../../domain/workflows/workflow_run.ts";
@@ -454,6 +455,8 @@ export interface WorkflowRunInput {
   /** serve-internal: the name serve knows for initiatedBy; never set from a client */
   initiatedByUsername?: string;
   startKey?: RunStartKeyData;
+  /** serve-internal: the item a signal started the run for; never set from a client */
+  signalItem?: SignalItem;
   /** serve-internal: the id a webhook delivery was told; never set from a client */
   runId?: string;
   instanceId?: string;
@@ -1304,6 +1307,7 @@ export async function* workflowRun(
                   client: resolvedInput.client,
                   initiatedByUsername: resolvedInput.initiatedByUsername,
                   startKey: resolvedInput.startKey,
+                  signalItem: resolvedInput.signalItem,
                   runId: resolvedInput.runId,
                   instanceId: resolvedInput.instanceId,
                   triggerSource: resolvedInput.triggerSource,

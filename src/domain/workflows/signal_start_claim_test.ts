@@ -25,9 +25,11 @@ import {
   decodeSignalStartRecord,
   encodeSignalStartRecord,
   endSignalStart,
+  endSignalStartOfRun,
   endSignalStartsOfRuns,
   findSignalStart,
   sentBy,
+  signalItemOf,
   type SignalStart,
   type SignalStartRequest,
 } from "./signal_start_claim.ts";
@@ -140,6 +142,56 @@ Deno.test("endSignalStartsOfRuns: only the items of the named runs are released"
   assertEquals(ended.map((start) => start.runId), [ending.runId]);
   assertEquals((await currentSignalStart(store, ending)).kind, "free");
   assertEquals((await currentSignalStart(store, staying)).kind, "held");
+});
+
+Deno.test("endSignalStartOfRun: a run that recorded its item reads that item alone and releases it", async () => {
+  const store = new InMemorySignalWaitStore();
+  const ending = await acquire(store, request({ scope: "A" }));
+  const staying = await acquire(
+    store,
+    request({ workflowId: ending.workflowId, scope: "B" }),
+  );
+  let listed = 0;
+  const list = store.listSignalStartHeads.bind(store);
+  store.listSignalStartHeads = (...args) => {
+    listed++;
+    return list(...args);
+  };
+
+  await endSignalStartOfRun(store, {
+    id: ending.runId,
+    workflowId: ending.workflowId,
+    signalItem: signalItemOf(ending),
+  }, NOW);
+
+  assertEquals(listed, 0);
+  assertEquals((await currentSignalStart(store, ending)).kind, "free");
+  assertEquals((await currentSignalStart(store, staying)).kind, "held");
+});
+
+Deno.test("endSignalStartOfRun: another run's start on the recorded item is kept, and a run with no recorded item lists its workflow", async () => {
+  const store = new InMemorySignalWaitStore();
+  const holder = await acquire(store, request({ scope: "A" }));
+  await endSignalStartOfRun(store, {
+    id: crypto.randomUUID(),
+    workflowId: holder.workflowId,
+    signalItem: signalItemOf(holder),
+  }, NOW);
+  assertEquals((await currentSignalStart(store, holder)).kind, "held");
+
+  await endSignalStartOfRun(store, {
+    id: holder.runId,
+    workflowId: holder.workflowId,
+  }, NOW);
+  assertEquals((await currentSignalStart(store, holder)).kind, "free");
+});
+
+Deno.test("signalItemOf: an unscoped item records no scope hash", () => {
+  assertEquals(signalItemOf({ workflowId: "w", key: "k" }), { key: "k" });
+  assertEquals(
+    signalItemOf({ workflowId: "w", key: "k", scope: "A" }).scopeHash,
+    scopedWaitKey({ workflowId: "w", key: "k", scope: "A" }).scopeHash,
+  );
 });
 
 Deno.test("findSignalStart: an idempotency key names only its own sender's start", async () => {

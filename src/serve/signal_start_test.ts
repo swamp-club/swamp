@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { collect } from "../libswamp/testing.ts";
 import { createLibSwampContext } from "../libswamp/context.ts";
 import {
@@ -73,6 +73,7 @@ interface Fixture {
   startRun: SignalRunStarter;
   runStatus: Map<string, string>;
   runs: Map<string, Record<string, unknown>>;
+  audited: { action: string; detail?: string }[];
   ctx: ConnectionContext;
 }
 
@@ -82,11 +83,16 @@ function fixture(): Fixture {
   const started: SignalRunStart[] = [];
   const runStatus = new Map<string, string>();
   const runs = new Map<string, Record<string, unknown>>();
+  const audited: { action: string; detail?: string }[] = [];
   const startRun: SignalRunStarter = (request) => {
     started.push(request);
     return Promise.resolve({ kind: "started" });
   };
   const ctx = {
+    auditEmitter: {
+      emit: (event: { action: string; detail?: string }) =>
+        audited.push({ action: event.action, detail: event.detail }),
+    },
     repoContext: {
       signalWaits: { supported: true, store: waits },
       workflowRepo: {
@@ -103,7 +109,16 @@ function fixture(): Fixture {
       },
     },
   } as unknown as ConnectionContext;
-  return { workflow, waits, started, startRun, runStatus, runs, ctx };
+  return {
+    workflow,
+    waits,
+    started,
+    startRun,
+    runStatus,
+    runs,
+    audited,
+    ctx,
+  };
 }
 
 async function signal(f: Fixture, title: string): Promise<WorkflowSignalEvent> {
@@ -150,6 +165,30 @@ Deno.test("sweepSignalStarts: an ended run's item is released and the signal hel
 
   assertEquals(await sweepSignalStarts(f.ctx, later, f.startRun), 0);
   assertEquals(f.started.length, 2);
+});
+
+Deno.test("sweepSignalStarts: a held signal an operator's grant refuses to start is dropped and audited with its sender", async () => {
+  const f = fixture();
+  assertEquals((await signal(f, "one")).kind, "started");
+  assertEquals((await signal(f, "two")).kind, "pending");
+  f.runStatus.set(f.started[0].start.runId, "succeeded");
+
+  const later = new Date(SENT.getTime() + 60_000);
+  await sweepSignalStarts(
+    f.ctx,
+    later,
+    () =>
+      Promise.resolve({ kind: "refused", message: "denied.", denied: true }),
+  );
+
+  const dropped = f.audited.filter((event) =>
+    event.action === "workflow.signal.hold_dropped"
+  );
+  assertEquals(dropped.length, 1);
+  assertStringIncludes(dropped[0].detail ?? "", "sender=user:alice");
+  assertStringIncludes(dropped[0].detail ?? "", "reason=start_denied");
+  assertEquals(await sweepSignalStarts(f.ctx, later, f.startRun), 0);
+  assertEquals(f.started.length, 1);
 });
 
 Deno.test("sweepSignalStarts: a suspended run keeps its item", async () => {
