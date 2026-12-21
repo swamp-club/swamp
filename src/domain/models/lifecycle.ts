@@ -738,7 +738,7 @@ function triggerIssues(
         code: "duplicate_trigger",
         message: trigger.signal === undefined
           ? `${label} is declared more than once.`
-          : `${label} is declared more than once with the same key and scope, and a different payload does not tell them apart.`,
+          : `${label} is declared more than once with the same key and scope (payloads are not compared).`,
       });
     }
     seen.add(key);

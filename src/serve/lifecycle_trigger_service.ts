@@ -179,7 +179,12 @@ export class LifecycleTriggerService {
   #retry = new Map<string, TriggerFiring>();
   #waiting = new Map<
     string,
-    { firing: TriggerFiring; dueAt: number; last: SignalFireResult }
+    {
+      firing: TriggerFiring;
+      dueAt: number;
+      giveUpAt: number;
+      last: SignalFireResult;
+    }
   >();
   #deniedAudited = new Set<string>();
   // behavior id to the version seen when this serve recorded its transition
@@ -256,6 +261,15 @@ export class LifecycleTriggerService {
     this.#cancelEvery = undefined;
     await this.#tick;
     this.#refuseWaitingSlots();
+    for (const { firing, giveUpAt, last } of this.#waiting.values()) {
+      const until = new Date(giveUpAt).toISOString();
+      const code = last.result.outcome === "refused" ? last.result.code : "";
+      logger
+        .warn`Lifecycle signal for ${firing.behavior.name}, ${
+        triggerLabel(firing.trigger)
+      } at ${firing.event}, was still waiting to be sent again after ${code}: it is lost unless a serve leads before ${until}`;
+    }
+    this.#waiting.clear();
   }
 
   async tick(): Promise<void> {
@@ -858,6 +872,7 @@ export class LifecycleTriggerService {
     this.#waiting.set(firing.key, {
       firing: { ...firing, unsent },
       dueAt: Math.min(now + delay, giveUpAt),
+      giveUpAt,
       last: {
         workflow,
         key,

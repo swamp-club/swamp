@@ -115,7 +115,9 @@ triggers: [
   ```
 
 - A signal that is lost is a warning in serve's log, `Lifecycle signal lost`,
-  with the reason. The audit log has it too, when serve audit is on.
+  with the reason. The audit log has it too, when serve audit is on. One still
+  waiting when serve stops is warned of with the time by which serve must lead
+  again.
 - Editing `payload` sends nothing again. A new `workflow`, `key` or `scope`
   value also gets the transitions of the 15 minutes before serve restarts.
 - A loop back to the same state through the workflow is allowed. It stops at the

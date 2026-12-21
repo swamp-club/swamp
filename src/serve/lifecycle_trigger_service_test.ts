@@ -1186,6 +1186,20 @@ Deno.test("LifecycleTriggerService: a signal that is lost is warned of in serve'
       await lines({ fire: fakeSender([{ outcome: "accepted" }]).fire }),
       [],
     );
+    records.length = 0;
+    const stopped = harness({
+      watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+      fire: fakeSender([BUSY]).fire,
+    });
+    await stopped.service.atLead();
+    assertEquals(records, []);
+    await stopped.service.stop();
+    const [waiting, ...others] = records.map((r) => r.message.join(""));
+    assertEquals(others, []);
+    const until = new Date(AT_0859.getTime() + LIFECYCLE_TRIGGER_LOOKBACK_MS);
+    for (const part of ["change-1", "busy", until.toISOString()]) {
+      assertStringIncludes(waiting, part);
+    }
   } finally {
     await reset();
   }

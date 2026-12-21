@@ -658,7 +658,8 @@ rule. Only the action changes:
   `started`, `duplicate`, `refused`).
 - **What an operator sees.** Serve's audit log is off by default, so every signal
   that is lost, refused for good or stopped by a chain limit, is also a warning
-  in serve's log. A caller outside serve is told only `not_found` when it may not
+  in serve's log. A transition's signal still waiting when serve stops is warned
+  of with the time by which a serve must lead for it to be sent. A caller outside serve is told only `not_found` when it may not
   signal a workflow; the sender inside serve is told `forbidden`, with the grant
   to add.
 - **What is tried again.** A refusal keeps its claim, so it is final. The
