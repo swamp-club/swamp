@@ -57,6 +57,7 @@ import type { CompletedRunSlot } from "./handlers/run_data_attributes.ts";
 import {
   confirmRunReplicated,
   type ConnectionContext,
+  emitSystemAuditEvent,
   runFailureForClient,
 } from "./handlers/shared.ts";
 import { RunEventBuffer } from "./run_event_buffer.ts";
@@ -66,6 +67,8 @@ import {
 } from "./run_vault_access_policy.ts";
 import { isWireEvent, serializeEvent } from "./serializer.ts";
 import { authorizeServiceWorkflowRun } from "./trigger_authorizer.ts";
+import { refusalIsRetried } from "../domain/workflows/auto_continuation.ts";
+import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import { emitTriggerDenial } from "./trigger_audit.ts";
 
 const logger = getSwampLogger(["serve", "signal-start"]);
@@ -428,7 +431,30 @@ async function runNoLongerHolds(
     createWorkflowId(start.workflowId),
     createWorkflowRunId(start.runId),
   );
+  if (run && stoppedForAnOperator(run)) {
+    logger.warn(
+      "Run {runId} of workflow {workflow}, which a signal started, was interrupted and serve will not continue it, so it no longer holds its item: the item's next signal starts a new run. Recovering and resuming it runs it beside that one.",
+      { runId: run.id, workflow: run.workflowName },
+    );
+    emitSystemAuditEvent(
+      ctx,
+      "workflow.signal.start_released",
+      `workflow=${run.workflowName} run=${run.id} reason=${run.autoContinuation?.refused?.reason}`,
+    );
+    return true;
+  }
   if (run) return isEndedRunStatus(run.status);
   return now.getTime() - new Date(start.recordedAt).getTime() >
     SIGNAL_START_ABSENT_GRACE_MS;
+}
+
+/**
+ * interrupted, and serve refused this interruption for a cause only an
+ * operator lifts; it would hold its item until then
+ */
+function stoppedForAnOperator(run: WorkflowRun): boolean {
+  const refused = run.autoContinuation?.refused;
+  return run.status === "interrupted" && refused !== undefined &&
+    refused.interruptedAt === run.continuableSince?.toISOString() &&
+    !refusalIsRetried(refused.reason);
 }

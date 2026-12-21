@@ -3605,7 +3605,10 @@ the whole workflow when the trigger declares no scope. A signal held for a run
 that ends without taking it starts the item's next run. The run's
 `triggerSource` is `signal`; it is attributed to the sender and decided as
 `service:signal-trigger`. The local `swamp workflow signal` never starts a run.
-See [signals](../enablers/signals.md#s2-a-signal-starts-a-workflow).
+Upgrade every host and serve instance before a workflow declares
+`trigger.signal`: an older swamp ignores it, and `workflow edit` there saves the
+file without it. See
+[signals](../enablers/signals.md#s2-a-signal-starts-a-workflow).
 
 ## Jobs
 

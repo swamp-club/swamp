@@ -1313,7 +1313,14 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   refuses starts `start_denied` (HTTP 403, never cleared by retrying). Past
   `--max-concurrent-signal-runs` (default 20) executing runs, or 1000 unended
   items of one workflow, a signal is `busy` (503): send it again later. A signal
-  held for a busy run is checked against the step waiting on the key.
+  held for a busy run is checked against the step waiting on the key. Upgrade
+  every host and serve instance before adding `trigger.signal`: an older swamp
+  ignores it, so `workflow validate` passes, `workflow get` shows `trigger: {}`
+  and `workflow edit` saves the file without it, and an older serve on the same
+  datastore treats a signal held for a run as an early signal held for an hour.
+  A run that serve cannot continue after a crash (a cut-off step with no guard)
+  gives up its item at the next sweep, so the item's next signal starts a new
+  run; recovering and resuming the old run then runs it beside that one.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is

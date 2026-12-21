@@ -391,7 +391,15 @@ about line 270); serve's `startRun` where it builds its signal deps
   the mapping, `already_pending`) still tell whether the item's run is busy or
   absent. A WebSocket client too old to read `started` is refused
   `upgrade_required` for any signal on a trigger key, an open wait's included.
-  With `signal` a swamp root, `${{ signal.* }}` text outside
+  A run interrupted by a crash that serve refuses to continue for a cause only
+  an operator lifts (a cut-off step with no guard) gives up its item at the next
+  sweep, audited as `workflow.signal.start_released`, and a held signal starts
+  the next run; recovering and resuming the old run later runs it outside the
+  item, beside the new one. An older swamp ignores `trigger.signal`: it
+  validates the workflow, shows `trigger: {}`, and `workflow edit` saves the
+  file without it, and an older serve sharing the datastore reads a signal held
+  for a run as an early signal held for an hour, so every host and instance is
+  upgraded before a workflow declares one. With `signal` a swamp root, `${{ signal.* }}` text outside
   `trigger.signal.inputs` no longer passes validation as foreign text, as with
   `webhook`.
 - A local `swamp workflow signal` for a declared trigger key with no waiting run

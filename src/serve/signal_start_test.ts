@@ -72,6 +72,7 @@ interface Fixture {
   started: SignalRunStart[];
   startRun: SignalRunStarter;
   runStatus: Map<string, string>;
+  runs: Map<string, Record<string, unknown>>;
   ctx: ConnectionContext;
 }
 
@@ -80,6 +81,7 @@ function fixture(): Fixture {
   const waits = new InMemorySignalWaitStore();
   const started: SignalRunStart[] = [];
   const runStatus = new Map<string, string>();
+  const runs = new Map<string, Record<string, unknown>>();
   const startRun: SignalRunStarter = (request) => {
     started.push(request);
     return Promise.resolve({ kind: "started" });
@@ -94,12 +96,14 @@ function fixture(): Fixture {
       workflowRunRepo: {
         findById: (_workflowId: string, runId: string) => {
           const status = runStatus.get(runId);
-          return Promise.resolve(status === undefined ? null : { status });
+          return Promise.resolve(
+            runs.get(runId) ?? (status === undefined ? null : { status }),
+          );
         },
       },
     },
   } as unknown as ConnectionContext;
-  return { workflow, waits, started, startRun, runStatus, ctx };
+  return { workflow, waits, started, startRun, runStatus, runs, ctx };
 }
 
 async function signal(f: Fixture, title: string): Promise<WorkflowSignalEvent> {
@@ -180,4 +184,45 @@ Deno.test("signalStartSweeper: sweeps on the first call and then at most once an
   swept.push(await sweep(f.ctx, new Date(SENT.getTime() + 500)));
   assertEquals(swept, [1, 0]);
   assert((await currentSignalStart(f.waits, item(f))).kind === "free");
+});
+
+Deno.test("sweepSignalStarts: an interrupted run serve will not continue without an operator gives up its item, and a held signal starts the next run", async () => {
+  const interruptedAt = "2026-03-01T00:05:00.000Z";
+  const cases = [
+    { reason: "unguarded_step", refusedThis: true, released: true },
+    { reason: "nested_run_unsettled", refusedThis: true, released: false },
+    { reason: "unguarded_step", refusedThis: false, released: false },
+  ];
+  for (const each of cases) {
+    const f = fixture();
+    assertEquals((await signal(f, "one")).kind, "started");
+    assertEquals((await signal(f, "two")).kind, "pending");
+    const runId = f.started[0].start.runId;
+    f.runs.set(runId, {
+      id: runId,
+      workflowName: f.workflow.name,
+      status: "interrupted",
+      continuableSince: new Date(interruptedAt),
+      autoContinuation: {
+        count: 0,
+        refused: {
+          at: interruptedAt,
+          interruptedAt: each.refusedThis
+            ? interruptedAt
+            : "2026-03-01T00:01:00.000Z",
+          reason: each.reason,
+        },
+      },
+    });
+    await sweepSignalStarts(
+      f.ctx,
+      new Date(SENT.getTime() + 60_000),
+      f.startRun,
+    );
+    assertEquals(
+      f.started.length,
+      each.released ? 2 : 1,
+      JSON.stringify(each),
+    );
+  }
 });
