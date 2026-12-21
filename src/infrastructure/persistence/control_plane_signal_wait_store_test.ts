@@ -38,6 +38,11 @@ import {
   isAtomicControlPlaneStore,
 } from "./control_plane_signal_wait_store.ts";
 import { FileSystemControlPlaneStore } from "./fs_control_plane_store.ts";
+import {
+  claimSignalStart,
+  endSignalStart,
+  type SignalStartRequest,
+} from "../../domain/workflows/signal_start_claim.ts";
 import type { PendingSignal } from "../../domain/workflows/pending_signal.ts";
 import {
   claimWaitKey,
@@ -810,4 +815,67 @@ Deno.test("ControlPlaneSignalWaitStore: listKeyScopes and listPendingScopes name
     new Set([waitScopeHash("claimed"), waitScopeHash("pending only")]),
   );
   assertEquals(await store.listKeyScopes("wf-1", "none"), new Set());
+});
+
+function startRequest(
+  workflowId: string,
+  scope: string | undefined,
+): SignalStartRequest {
+  return {
+    workflowId,
+    workflowName: "deploy",
+    key: "pr-opened",
+    ...(scope !== undefined ? { scope } : {}),
+    runId: crypto.randomUUID(),
+    receiptId: crypto.randomUUID(),
+    receivedAt: "2026-03-01T00:00:00.000Z",
+    submittedBy: "user:alice",
+  };
+}
+
+Deno.test("ControlPlaneSignalWaitStore: an unscoped item's start records are read apart from the scoped items listed under its prefix", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  const workflowId = crypto.randomUUID();
+  const now = new Date("2026-03-01T00:00:00.000Z");
+  const scoped = await claimSignalStart(
+    store,
+    startRequest(workflowId, "PR-1"),
+    now,
+  );
+  assert(scoped.kind === "acquired");
+  await endSignalStart(store, scoped.start, now);
+  const unscoped = await claimSignalStart(
+    store,
+    startRequest(workflowId, undefined),
+    now,
+  );
+  assert(unscoped.kind === "acquired");
+  assertEquals(unscoped.start.generation, 1);
+
+  const highest = await store.highestSignalStartRecord(
+    scopedWaitKey({ workflowId, key: "pr-opened" }),
+  );
+  assert(highest.kind === "found");
+  assertEquals(highest.record.runId, unscoped.start.runId);
+
+  const heads = await store.listSignalStartHeads(workflowId);
+  assertEquals(heads.map((head) => head.kind).sort(), ["end", "start"]);
+  assertEquals(await store.countOpenSignalStarts(workflowId), 1);
+  assertEquals(
+    (await store.listSignalStartHeads(crypto.randomUUID())).length,
+    0,
+  );
+});
+
+Deno.test("ControlPlaneSignalWaitStore: removing a workflow's start records leaves other workflows' records", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  const now = new Date("2026-03-01T00:00:00.000Z");
+  const gone = crypto.randomUUID();
+  const kept = crypto.randomUUID();
+  await claimSignalStart(store, startRequest(gone, "A"), now);
+  await claimSignalStart(store, startRequest(kept, "A"), now);
+  await store.removeSignalStartRecordsOfWorkflow(gone);
+  assertEquals((await store.listSignalStartHeads(gone)).length, 0);
+  assertEquals((await store.listSignalStartHeads(kept)).length, 1);
+  assertEquals((await store.listSignalStartHeads()).length, 1);
 });

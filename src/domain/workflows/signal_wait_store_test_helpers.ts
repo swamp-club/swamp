@@ -62,6 +62,7 @@ import {
   scopedWaitKeyPath,
 } from "./wait_scope.ts";
 import {
+  countOpenItems,
   decodeSignalStartRecord,
   encodeSignalStartRecord,
   type HighestSignalStartRecord,
@@ -178,9 +179,13 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve(this.#findSignalStartRecord(at));
   }
 
-  listSignalStartHeads(): Promise<SignalStartRecord[]> {
+  listSignalStartHeads(workflowId?: string): Promise<SignalStartRecord[]> {
     const heads = new Map<string, SignalStartAddress>();
+    const prefix = workflowId === undefined
+      ? ""
+      : signalStartWorkflowPrefix(workflowId);
     for (const storeKey of this.signalStartRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
       const at = signalStartAddressFromKey(storeKey);
       if (at === undefined) continue;
       const item = scopedWaitKeyPath(at);
@@ -193,6 +198,17 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
       if (stored.kind === "found") found.push(stored.record);
     }
     return Promise.resolve(found);
+  }
+
+  countOpenSignalStarts(workflowId: string): Promise<number> {
+    const prefix = signalStartWorkflowPrefix(workflowId);
+    return Promise.resolve(
+      countOpenItems(
+        [...this.signalStartRecords.keys()].filter((key) =>
+          key.startsWith(prefix)
+        ),
+      ),
+    );
   }
 
   removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void> {

@@ -358,7 +358,12 @@ export function closeWaitsOfEndedRun(
     await closeRunWaits(store, run, now());
     // a run a signal started holds its item until it ends, wherever it ends
     if (run.triggerSource === "signal") {
-      await endSignalStartsOfRuns(store, new Set([run.id]), now());
+      await endSignalStartsOfRuns(
+        store,
+        new Set([run.id]),
+        now(),
+        run.workflowId,
+      );
     }
   };
 }

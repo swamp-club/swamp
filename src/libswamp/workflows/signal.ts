@@ -42,6 +42,7 @@ import {
   currentSignalStart,
   endSignalStart,
   findSignalStart,
+  MAX_OPEN_SIGNAL_STARTS,
   sentBy,
   type SignalStart,
 } from "../../domain/workflows/signal_start_claim.ts";
@@ -300,7 +301,8 @@ export type SignalRefusalKind =
   | "closed"
   | "unreadable"
   | "unsupported"
-  | "busy";
+  | "busy"
+  | "start_denied";
 
 const SIGNAL_REFUSAL_KINDS: ReadonlySet<string> = new Set<SignalRefusalKind>([
   "unknown",
@@ -315,6 +317,7 @@ const SIGNAL_REFUSAL_KINDS: ReadonlySet<string> = new Set<SignalRefusalKind>([
   "unreadable",
   "unsupported",
   "busy",
+  "start_denied",
 ]);
 
 export function signalRefusalKind(
@@ -1048,7 +1051,21 @@ async function deliverByKey(
     ? workflow.signalTrigger
     : undefined;
   if (!workflow || (!declared && !trigger)) {
-    return { error: unknownWait(namedByKey({ ...input, scope: undefined })) };
+    const error = unknownWait(namedByKey({ ...input, scope: undefined }));
+    // only the local command has no startRun, and it authorizes nothing
+    if (
+      workflow && deps.startRun === undefined &&
+      workflow.signalTrigger?.key === input.key
+    ) {
+      return {
+        error: {
+          ...error,
+          message:
+            `${error.message}. The key starts runs of ${workflow.name} only through swamp serve: send it with --server.`,
+        },
+      };
+    }
+    return { error };
   }
   // validation keeps a step on the trigger key to the trigger's scope
   const declaredScope = declared ? declared.scope : trigger?.scope;
@@ -1194,7 +1211,10 @@ function startedAnswer(
  * step waits on it at all; it is checked against that step's schema as an
  * early signal is
  */
-function triggerHoldWait(workflow: Workflow, key: string): DeclaredEarlyWait {
+function triggerHoldWait(
+  workflow: Workflow,
+  key: string,
+): DeclaredEarlyWait & { waitStep: boolean } {
   for (const job of workflow.jobs) {
     for (const step of job.steps) {
       const task = step.task?.data;
@@ -1204,6 +1224,7 @@ function triggerHoldWait(workflow: Workflow, key: string): DeclaredEarlyWait {
           stepName: step.name,
           acceptEarly: SIGNAL_ACCEPT_EARLY_MAX_SECONDS,
           schema: task.schema,
+          waitStep: true,
         };
       }
     }
@@ -1213,13 +1234,15 @@ function triggerHoldWait(workflow: Workflow, key: string): DeclaredEarlyWait {
     stepName: "",
     acceptEarly: SIGNAL_ACCEPT_EARLY_MAX_SECONDS,
     schema: { type: "object", additionalProperties: true },
+    waitStep: false,
   };
 }
 
 /**
  * no run of the item waits on the key: the signal is held for the item's run
- * if one is in flight, or starts one. Its inputs are checked first, so a
- * signal that could not start a run is neither held nor starts one
+ * if one is in flight, or starts one. A signal is checked against the trigger's
+ * inputs wherever it could start a run: before a start, and before a hold no
+ * wait step can take, so it is never held only to be dropped
  */
 async function deliverToTrigger(
   deps: WorkflowSignalDeps,
@@ -1247,16 +1270,19 @@ async function deliverToTrigger(
       ),
     };
   }
-  const mapped = await signalTriggerInputs(
-    workflow,
-    {
-      key: trigger.key,
-      ...(input.scope !== undefined ? { scope: input.scope } : {}),
-      payload: payload as Record<string, unknown>,
-    },
-    new CelEvaluator(),
-  );
-  if (!mapped.valid) {
+  const mapInputs = async (): Promise<
+    { inputs: Record<string, unknown> } | { error: SwampError }
+  > => {
+    const mapped = await signalTriggerInputs(
+      workflow,
+      {
+        key: trigger.key,
+        ...(input.scope !== undefined ? { scope: input.scope } : {}),
+        payload: payload as Record<string, unknown>,
+      },
+      new CelEvaluator(),
+    );
+    if (mapped.valid) return { inputs: mapped.inputs };
     const errors = mapped.errors.map((error) =>
       error.path ? `${error.path}: ${error.message}` : error.message
     );
@@ -1268,7 +1294,7 @@ async function deliverToTrigger(
         { errors, early: true },
       ),
     };
-  }
+  };
   const submittedBy = senderOf(input);
   // twice: a claim lost to another signal's start holds the item for that run
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -1286,12 +1312,17 @@ async function deliverToTrigger(
         };
       }
       const runId = current.start.runId;
+      const hold = triggerHoldWait(workflow, input.key);
+      if (!hold.waitStep) {
+        const mapped = await mapInputs();
+        if ("error" in mapped) return mapped;
+      }
       const held = await arriveEarly(
         deps,
         store,
         input,
         workflow,
-        triggerHoldWait(workflow, input.key),
+        hold,
         runId,
       );
       if (!("pending" in held)) return held;
@@ -1313,6 +1344,18 @@ async function deliverToTrigger(
         );
       }
       return held;
+    }
+    const mapped = await mapInputs();
+    if ("error" in mapped) return mapped;
+    if (
+      await store.countOpenSignalStarts(workflow.id) >= MAX_OPEN_SIGNAL_STARTS
+    ) {
+      return {
+        error: refused(
+          "busy",
+          `The signal for ${named} did not start a run: ${MAX_OPEN_SIGNAL_STARTS} runs signals started for this workflow have not ended. Nothing was stored. Send it again once some have.`,
+        ),
+      };
     }
     const now = deps.now?.() ?? new Date();
     const claim = await claimSignalStart(store, {
@@ -1359,10 +1402,15 @@ async function deliverToTrigger(
         // Left for the sweep, which ends a start whose run never existed.
       }
       return {
-        error: refused(
-          "busy",
-          `The signal for ${named} did not start a run: ${result.message} Nothing was stored. Send it again later.`,
-        ),
+        error: result.denied
+          ? refused(
+            "start_denied",
+            `The signal for ${named} did not start a run: ${result.message} Nothing was stored. Sending it again will not help until an operator changes the grant.`,
+          )
+          : refused(
+            "busy",
+            `The signal for ${named} did not start a run: ${result.message} Nothing was stored. Send it again later.`,
+          ),
       };
     }
     return { started: startedAnswer(workflow, claim.start) };

@@ -349,17 +349,30 @@ about line 270); serve's `startRun` where it builds its signal deps
   the service principal `service:signal-trigger`, the way a webhook run is
   decided as `service:webhook`, and attributes the run to the sender. A service
   may run a workflow unless a grant denies it, so an operator stops signals
-  starting a workflow with a deny on that principal. A refused run answers
-  `busy` and stores nothing.
+  starting a workflow with a deny on that principal. That refusal is
+  `start_denied` (HTTP `403`), which no retry clears; a server that cannot start
+  a run now answers `busy` (`503`). Neither stores anything.
 - **Bounded.** At most `--max-concurrent-signal-runs` (default 20) signal-started
-  runs execute at once on an instance; past it a signal is refused `busy`.
+  runs execute at once on an instance, and at most 1000 items of one workflow
+  are held by runs that have not ended (`MAX_OPEN_SIGNAL_STARTS`), counted from
+  record names; past either a signal is refused `busy`.
+- **What a signal is checked against.** A signal that would start a run must
+  map onto the inputs. One held for a busy run is checked against the waiting
+  step's schema when a step waits on the key, and against the mapping when none
+  does; a held signal that cannot map when its run ends is dropped and logged.
+- **The launch keeps a suspended run's item.** After the launch returns, serve
+  reads the run record and releases the item only when the run ended or never
+  got a record; a suspended or parked run keeps it.
 - **Who is told.** A caller who may not read the workflow, or a WebSocket client
   that does not send `acceptsStarted`, gets the receipt alone (`accepted`). The
   HTTP action route sends no `acceptsStarted`, so released integration clients
   keep reading `accepted`. The HTTP signal route answers `202` with
   `status: started`. Serve advertises the `signal-start` capability.
-- **Known limit.** A crash between claiming the item and starting the run can
-  drop a signal released from a hold.
+- **Known limits.** A crash between claiming the item and starting the run can
+  drop a signal released from a hold, and holds the item, with every signal for
+  it held, until the sweep releases a start with no run record an hour on. A
+  signal held for a run that ends elsewhere than its launch starts the next run
+  at the next sweep, not at once.
 - A local `swamp workflow signal` for a declared trigger key with no waiting run
   starts nothing, and answers as it does today.
 

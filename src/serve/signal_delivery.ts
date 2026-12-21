@@ -156,7 +156,8 @@ export type SignalRefusalStatus =
   | "closed"
   | "unreadable"
   | "unsupported"
-  | "busy";
+  | "busy"
+  | "start_denied";
 
 export type SignalDeliveryResult =
   | {
@@ -256,6 +257,8 @@ const GENERIC_REFUSAL: Record<SignalRefusalStatus, string> = {
   unsupported: "This server's datastore cannot hold waits for a signal.",
   busy:
     "The signal did not start a run, and nothing was stored. Send it again later.",
+  start_denied:
+    "The signal did not start a run, and nothing was stored: this server's grants do not let a signal start that workflow. Sending it again will not help until an operator changes them.",
 };
 
 /**

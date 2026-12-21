@@ -1307,8 +1307,11 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   is held while it is busy, and otherwise starts one, answered `started` with
   its `runId`; a payload whose mapped inputs fail is `invalid_payload` and no
   run exists. The sender needs only `signal`; the run is attributed to them and
-  decided as `service:signal-trigger` (deny it to stop starts). A refused start,
-  or one past `--max-concurrent-signal-runs` (default 20), is `busy`.
+  decided as `service:signal-trigger`; a deny on it refuses starts
+  `start_denied` (HTTP 403, never cleared by retrying). Past
+  `--max-concurrent-signal-runs` (default 20) executing runs, or 1000 unended
+  items of one workflow, a signal is `busy` (503): send it again later. A signal
+  held for a busy run is checked against the step waiting on the key.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is

@@ -51,7 +51,12 @@ export interface SignalRunStart {
 
 export type SignalRunStartResult =
   | { readonly kind: "started" }
-  | { readonly kind: "refused"; readonly message: string };
+  | {
+    readonly kind: "refused";
+    readonly message: string;
+    /** an operator's grant refused it: sending again cannot help */
+    readonly denied?: true;
+  };
 
 /**
  * launches the run and answers once it is launched, not when it ends; the

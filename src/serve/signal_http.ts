@@ -138,6 +138,8 @@ export const SIGNAL_STATUS: Record<SignalDeliveryResult["status"], number> = {
   unsupported: 501,
   // nothing was stored: the server would not start a run now
   busy: 503,
+  // an operator's grant, which no retry clears
+  start_denied: 403,
   unreadable: 500,
   failed: 500,
 };

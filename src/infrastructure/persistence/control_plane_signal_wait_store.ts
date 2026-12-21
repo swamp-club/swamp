@@ -68,6 +68,7 @@ import {
   scopedWaitKeyPath,
 } from "../../domain/workflows/wait_scope.ts";
 import {
+  countOpenItems,
   decodeSignalStartRecord,
   encodeSignalStartRecord,
   type HighestSignalStartRecord,
@@ -301,9 +302,14 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
     );
   }
 
-  async listSignalStartHeads(): Promise<SignalStartRecord[]> {
+  async listSignalStartHeads(
+    workflowId?: string,
+  ): Promise<SignalStartRecord[]> {
     const heads = new Map<string, SignalStartAddress>();
-    for (const storeKey of await this.#store.list(SIGNAL_START_PREFIX)) {
+    const prefix = workflowId === undefined
+      ? SIGNAL_START_PREFIX
+      : signalStartWorkflowPrefix(workflowId);
+    for (const storeKey of await this.#store.list(prefix)) {
       const at = signalStartAddressFromKey(storeKey);
       if (at === undefined) continue;
       const item = scopedWaitKeyPath(at);
@@ -316,6 +322,12 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
       if (stored.kind === "found") found.push(stored.record);
     }
     return found;
+  }
+
+  async countOpenSignalStarts(workflowId: string): Promise<number> {
+    return countOpenItems(
+      await this.#store.list(signalStartWorkflowPrefix(workflowId)),
+    );
   }
 
   async removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void> {

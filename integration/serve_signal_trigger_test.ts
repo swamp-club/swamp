@@ -28,6 +28,7 @@ import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { TriggerCondition } from "../src/domain/workflows/trigger_condition.ts";
 import type { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { createWorkflowId } from "../src/domain/workflows/workflow_id.ts";
 import { currentSignalStart } from "../src/domain/workflows/signal_start_claim.ts";
@@ -320,7 +321,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "serve signal trigger: a grant denying the signal-trigger service run refuses the signal busy and audits the denial",
+    "serve signal trigger: a grant denying the signal-trigger service run refuses the signal start_denied and audits the denial",
   ...opts,
   fn: async () => {
     await withServeRepo(async (repo) => {
@@ -336,7 +337,11 @@ Deno.test({
       const error = errorFrame(frames)?.error as {
         details?: Record<string, unknown>;
       };
-      assertEquals(error?.details?.refusal, "busy", JSON.stringify(frames));
+      assertEquals(
+        error?.details?.refusal,
+        "start_denied",
+        JSON.stringify(frames),
+      );
       assertEquals((await runsOf(repo, workflow)).length, 0);
       assert(
         audit.some((e) =>
@@ -393,6 +398,83 @@ Deno.test({
       assertEquals(Object.keys(receipt), ["accepted"]);
       await settled(signalOnly);
       await settled(older);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a run suspended at another wait keeps its item, so the next signal is held for it and starts nothing",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = Workflow.create({
+        name: `on-pr-${crypto.randomUUID().slice(0, 8)}`,
+        autoResume: false,
+        inputs: {
+          required: ["pr", "title"],
+          properties: { pr: { type: "string" }, title: { type: "string" } },
+        },
+        trigger: {
+          signal: {
+            key: KEY,
+            scope: "pr",
+            inputs: { title: "${{ signal.payload.title }}" },
+          },
+        },
+        jobs: [Job.create({
+          name: "main",
+          steps: [
+            Step.create({
+              name: "review",
+              task: StepTask.waitForSignal(
+                3600,
+                WAIT_SCHEMA,
+                "reviewed",
+                undefined,
+                "pr",
+              ),
+            }),
+            Step.create({
+              name: "merge",
+              task: StepTask.waitForSignal(
+                3600,
+                WAIT_SCHEMA,
+                KEY,
+                undefined,
+                "pr",
+              ),
+              dependsOn: [
+                { step: "review", condition: TriggerCondition.succeeded() },
+              ],
+            }),
+          ],
+        })],
+      });
+      await repo.repoContext.workflowRepo.save(workflow);
+      const ctx = serveCtx(repo, [
+        workflowGrant(["signal", "read"], workflow.name),
+        SERVICE_RUN,
+      ]);
+      const first = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-5", { title: "One" }),
+      ).started as Record<string, unknown>;
+      await suspendedRun(repo, workflow, first.runId as string);
+      await settled(ctx);
+      assertEquals(
+        (await currentSignalStart(waitStore(repo), {
+          workflowId: workflow.id,
+          key: KEY,
+          scope: "PR-5",
+        })).kind,
+        "held",
+      );
+
+      const second = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-5", { verdict: "ship" }),
+      );
+      assert(second.pending, JSON.stringify(second));
+      assertEquals((await runsOf(repo, workflow)).length, 1);
     });
   },
 });

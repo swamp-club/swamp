@@ -38,7 +38,10 @@ import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
 import { InMemorySignalWaitStore } from "../../domain/workflows/signal_wait_store_test_helpers.ts";
-import { currentSignalStart } from "../../domain/workflows/signal_start_claim.ts";
+import {
+  currentSignalStart,
+  MAX_OPEN_SIGNAL_STARTS,
+} from "../../domain/workflows/signal_start_claim.ts";
 
 const NOW = new Date("2026-03-01T00:00:00.000Z");
 const KEY = "pr-opened";
@@ -308,4 +311,49 @@ Deno.test("workflowSignal: a retry with the same idempotency key after a busy re
   assert(retry.kind === "started", `got ${retry.kind}`);
   assertEquals(retry.data.duplicate, undefined);
   assertEquals(h.started.length, 1);
+});
+
+Deno.test("workflowSignal: a start an operator's grant refuses is start_denied, not busy", async () => {
+  const h = harness(triggered());
+  const deps: WorkflowSignalDeps = {
+    ...h.deps,
+    startRun: () =>
+      Promise.resolve({ kind: "refused", message: "denied.", denied: true }),
+  };
+  const events = await collect<WorkflowSignalEvent>(
+    workflowSignal(createLibSwampContext(), deps, {
+      workflow: h.workflow.name,
+      key: KEY,
+      scope: "PR-7",
+      payload: { title: "x" },
+      submittedBy: "user:alice",
+    }),
+  );
+  assertEquals(refusal(events.at(-1)!), "start_denied");
+});
+
+Deno.test("workflowSignal: a signal held for a busy run is checked against the wait step, not the start mapping", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  const held = await signal(h, { scope: "PR-7", payload: { verdict: "ship" } });
+  assertEquals(held.kind, "pending");
+});
+
+Deno.test("workflowSignal: with no wait step on the key, a signal held for a busy run must map onto the inputs", async () => {
+  const h = harness(triggered({ waits: false }));
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals(
+    refusal(await signal(h, { scope: "PR-7", payload: { other: 1 } })),
+    "invalid_payload",
+  );
+});
+
+Deno.test("workflowSignal: past the open starts of a workflow a new item is refused busy", async () => {
+  const h = harness(triggered());
+  const count = h.waits.countOpenSignalStarts.bind(h.waits);
+  h.waits.countOpenSignalStarts = () => Promise.resolve(MAX_OPEN_SIGNAL_STARTS);
+  assertEquals(refusal(await signal(h, { scope: "PR-9" })), "busy");
+  assertEquals(h.started.length, 0);
+  h.waits.countOpenSignalStarts = count;
+  assertEquals((await signal(h, { scope: "PR-9" })).kind, "started");
 });

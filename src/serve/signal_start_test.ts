@@ -1,0 +1,183 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals } from "@std/assert";
+import { collect } from "../libswamp/testing.ts";
+import { createLibSwampContext } from "../libswamp/context.ts";
+import {
+  workflowSignal,
+  type WorkflowSignalDeps,
+  type WorkflowSignalEvent,
+} from "../libswamp/workflows/signal.ts";
+import type {
+  SignalRunStart,
+  SignalRunStarter,
+} from "../libswamp/workflows/signal_trigger_start.ts";
+import { Workflow } from "../domain/workflows/workflow.ts";
+import { Job } from "../domain/workflows/job.ts";
+import { Step } from "../domain/workflows/step.ts";
+import { StepTask } from "../domain/workflows/step_task.ts";
+import { InMemorySignalWaitStore } from "../domain/workflows/signal_wait_store_test_helpers.ts";
+import { currentSignalStart } from "../domain/workflows/signal_start_claim.ts";
+import type { ConnectionContext } from "./handlers/shared.ts";
+import {
+  SIGNAL_START_ABSENT_GRACE_MS,
+  signalStartSweeper,
+  sweepSignalStarts,
+} from "./signal_start.ts";
+
+const KEY = "pr-opened";
+const SENT = new Date("2026-03-01T00:00:00.000Z");
+
+function triggered(): Workflow {
+  return Workflow.create({
+    name: "on-pr",
+    inputs: {
+      required: ["pr"],
+      properties: { pr: { type: "string" }, title: { type: "string" } },
+    },
+    trigger: {
+      signal: {
+        key: KEY,
+        scope: "pr",
+        inputs: { title: "${{ signal.payload.title }}" },
+      },
+    },
+    jobs: [Job.create({
+      name: "main",
+      steps: [Step.create({ name: "build", task: StepTask.model("m", "run") })],
+    })],
+  });
+}
+
+interface Fixture {
+  workflow: Workflow;
+  waits: InMemorySignalWaitStore;
+  started: SignalRunStart[];
+  startRun: SignalRunStarter;
+  runStatus: Map<string, string>;
+  ctx: ConnectionContext;
+}
+
+function fixture(): Fixture {
+  const workflow = triggered();
+  const waits = new InMemorySignalWaitStore();
+  const started: SignalRunStart[] = [];
+  const runStatus = new Map<string, string>();
+  const startRun: SignalRunStarter = (request) => {
+    started.push(request);
+    return Promise.resolve({ kind: "started" });
+  };
+  const ctx = {
+    repoContext: {
+      signalWaits: { supported: true, store: waits },
+      workflowRepo: {
+        findById: (id: string) =>
+          Promise.resolve(id === workflow.id ? workflow : null),
+      },
+      workflowRunRepo: {
+        findById: (_workflowId: string, runId: string) => {
+          const status = runStatus.get(runId);
+          return Promise.resolve(status === undefined ? null : { status });
+        },
+      },
+    },
+  } as unknown as ConnectionContext;
+  return { workflow, waits, started, startRun, runStatus, ctx };
+}
+
+async function signal(f: Fixture, title: string): Promise<WorkflowSignalEvent> {
+  const deps: WorkflowSignalDeps = {
+    now: () => SENT,
+    findWorkflow: () => Promise.resolve(f.workflow),
+    signalWaits: { supported: true, store: f.waits },
+    runRepo: {
+      findById: () => Promise.resolve(null),
+      findGlobalByStatus: () => Promise.resolve([]),
+      findAllGlobal: () => Promise.resolve([]),
+    } as unknown as WorkflowSignalDeps["runRepo"],
+    startRun: f.startRun,
+  };
+  const events = await collect<WorkflowSignalEvent>(
+    workflowSignal(createLibSwampContext(), deps, {
+      workflow: f.workflow.name,
+      key: KEY,
+      scope: "PR-1",
+      payload: { title },
+      submittedBy: "user:alice",
+    }),
+  );
+  return events.at(-1)!;
+}
+
+const item = (f: Fixture) => ({
+  workflowId: f.workflow.id,
+  key: KEY,
+  scope: "PR-1",
+});
+
+Deno.test("sweepSignalStarts: an ended run's item is released and the signal held for it starts the next run, once", async () => {
+  const f = fixture();
+  assertEquals((await signal(f, "one")).kind, "started");
+  assertEquals((await signal(f, "two")).kind, "pending");
+  const first = f.started[0].start;
+  f.runStatus.set(first.runId, "succeeded");
+
+  const later = new Date(SENT.getTime() + 60_000);
+  assertEquals(await sweepSignalStarts(f.ctx, later, f.startRun), 2);
+  assertEquals(f.started.length, 2);
+  assertEquals(f.started[1].inputs, { title: "two", pr: "PR-1" });
+
+  assertEquals(await sweepSignalStarts(f.ctx, later, f.startRun), 0);
+  assertEquals(f.started.length, 2);
+});
+
+Deno.test("sweepSignalStarts: a suspended run keeps its item", async () => {
+  const f = fixture();
+  assertEquals((await signal(f, "one")).kind, "started");
+  f.runStatus.set(f.started[0].start.runId, "suspended");
+  const later = new Date(SENT.getTime() + SIGNAL_START_ABSENT_GRACE_MS * 2);
+  assertEquals(await sweepSignalStarts(f.ctx, later, f.startRun), 0);
+  assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+});
+
+Deno.test("sweepSignalStarts: a start with no run record is kept within the grace period and released past it", async () => {
+  const f = fixture();
+  assertEquals((await signal(f, "one")).kind, "started");
+  const within = new Date(SENT.getTime() + SIGNAL_START_ABSENT_GRACE_MS);
+  assertEquals(await sweepSignalStarts(f.ctx, within, f.startRun), 0);
+  assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+
+  const past = new Date(SENT.getTime() + SIGNAL_START_ABSENT_GRACE_MS + 1);
+  assertEquals(await sweepSignalStarts(f.ctx, past, f.startRun), 1);
+  assertEquals((await currentSignalStart(f.waits, item(f))).kind, "free");
+});
+
+Deno.test("signalStartSweeper: sweeps on the first call and then at most once an interval", async () => {
+  const f = fixture();
+  assertEquals((await signal(f, "one")).kind, "started");
+  f.runStatus.set(f.started[0].start.runId, "failed");
+  const sweep = signalStartSweeper(1000);
+  const swept: number[] = [];
+  // the default starter is never reached: no held signal remains
+  swept.push(await sweep(f.ctx, new Date(SENT.getTime() + 10)));
+  swept.push(await sweep(f.ctx, new Date(SENT.getTime() + 500)));
+  assertEquals(swept, [1, 0]);
+  assert((await currentSignalStart(f.waits, item(f))).kind === "free");
+});

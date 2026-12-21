@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import {
   claimSignalStart,
+  countOpenItems,
   currentSignalStart,
   decodeSignalStartRecord,
   encodeSignalStartRecord,
@@ -210,5 +211,21 @@ Deno.test("findSignalStart: a start whose run the server refused is not found, s
       sentBy({ idempotencyKey: "k-3", submittedBy: "user:alice" }),
     ),
     undefined,
+  );
+});
+
+Deno.test("countOpenItems: an item whose highest record is a start is open, one that has ended is not", async () => {
+  const store = new InMemorySignalWaitStore();
+  const open = await acquire(store, request({ scope: "A" }));
+  const ended = await acquire(
+    store,
+    request({ workflowId: open.workflowId, scope: "B" }),
+  );
+  await endSignalStart(store, ended, NOW);
+  await acquire(store, request({ scope: "C" }));
+  assertEquals(await store.countOpenSignalStarts(open.workflowId), 1);
+  assertEquals(
+    countOpenItems(store.signalStartRecords.keys()),
+    2,
   );
 });

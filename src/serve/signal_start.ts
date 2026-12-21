@@ -29,7 +29,6 @@ import {
   scopedWaitKey,
   scopedWaitKeyPath,
 } from "../domain/workflows/wait_scope.ts";
-import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import { withoutVaultAccess } from "../domain/vaults/run_vault_access.ts";
 import { runDetached } from "../infrastructure/tracing/mod.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
@@ -152,6 +151,7 @@ function startSignalRun(
       message: `this server's grants do not let ${
         principalToString(SIGNAL_TRIGGER_PRINCIPAL)
       } run that workflow.`,
+      denied: true,
     };
   }
   const inFlight = signalRunsInFlight();
@@ -209,7 +209,6 @@ function startSignalRun(
   }
   inFlight.add(runId);
 
-  let ended: WorkflowRun | undefined;
   const launch = async (): Promise<void> => {
     try {
       await executeWorkflowWithLocks(
@@ -262,7 +261,6 @@ function startSignalRun(
           signalInputs: inputs,
           onCompletedRun: (run) => {
             completedRun.run = run;
-            ended = run;
           },
         },
       );
@@ -288,9 +286,7 @@ function startSignalRun(
       }
       resolveCompletion();
     }
-    // A run that suspended still holds its item; whoever sees it end releases
-    // it. A run that never got a record ends here, or the item stays held.
-    if (ended === undefined || isEndedRunStatus(ended.status)) {
+    if (await launchEnded(ctx, start)) {
       const deps = signalTriggerStartDeps(ctx, self);
       if (deps) await releaseSignalStart(deps, start);
     }
@@ -328,13 +324,14 @@ export const SIGNAL_START_ABSENT_GRACE_MS = 60 * 60 * 1000;
 export async function sweepSignalStarts(
   ctx: ConnectionContext,
   now: Date = new Date(),
+  startRun: SignalRunStarter = createSignalRunStarter(ctx, {
+    principal: undefined,
+    sourceIp: "serve",
+  }),
 ): Promise<number> {
   const waits = ctx.repoContext.signalWaits;
   if (!waits?.supported) return 0;
-  const deps = signalTriggerStartDeps(
-    ctx,
-    createSignalRunStarter(ctx, { principal: undefined, sourceIp: "serve" }),
-  );
+  const deps = signalTriggerStartDeps(ctx, startRun);
   if (!deps) return 0;
   let acted = 0;
   try {
@@ -386,6 +383,26 @@ export function signalStartSweeper(
     last = now.getTime();
     return await sweepSignalStarts(ctx, now);
   };
+}
+
+/**
+ * read from the run record, since a run that suspends or parks returns here
+ * too and keeps its item; one that never got a record ended at launch. A read
+ * that fails keeps the item for the sweep
+ */
+async function launchEnded(
+  ctx: ConnectionContext,
+  start: SignalStart,
+): Promise<boolean> {
+  try {
+    const run = await ctx.repoContext.workflowRunRepo.findById(
+      createWorkflowId(start.workflowId),
+      createWorkflowRunId(start.runId),
+    );
+    return run === null || isEndedRunStatus(run.status);
+  } catch {
+    return false;
+  }
 }
 
 async function runNoLongerHolds(

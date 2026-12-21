@@ -214,7 +214,11 @@ export interface SignalStartRecords {
   ): Promise<StoredWaitRecord<SignalStartRecord>>;
 
   /** the highest record of every item, for the sweep */
-  listSignalStartHeads(): Promise<SignalStartRecord[]>;
+  /** every item's highest record, or only those of one workflow */
+  listSignalStartHeads(workflowId?: string): Promise<SignalStartRecord[]>;
+
+  /** items of the workflow a run holds, counted from record names alone */
+  countOpenSignalStarts(workflowId: string): Promise<number>;
 
   removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void>;
 }
@@ -397,6 +401,29 @@ export async function findSignalStart(
   return undefined;
 }
 
+/**
+ * a start is created only over an end or nothing and an end only over its
+ * start, so an item whose highest generation is odd is held
+ */
+/**
+ * items of one workflow whose runs have not ended; a sender inventing scope
+ * values past it is refused, as one is past the unclaimed pending scopes
+ */
+export const MAX_OPEN_SIGNAL_STARTS = 1000;
+
+export function countOpenItems(storeKeys: Iterable<string>): number {
+  const heads = new Map<string, number>();
+  for (const storeKey of storeKeys) {
+    const at = signalStartAddressFromKey(storeKey);
+    if (at === undefined) continue;
+    const item = scopedWaitKeyPath(at);
+    heads.set(item, Math.max(heads.get(item) ?? 0, at.generation));
+  }
+  let open = 0;
+  for (const generation of heads.values()) if (generation % 2 === 1) open++;
+  return open;
+}
+
 export function sentBy(
   sent: { idempotencyKey: string; submittedBy: string },
 ): (start: SignalStart) => boolean {
@@ -418,10 +445,11 @@ export async function endSignalStartsOfRuns(
   >,
   runIds: ReadonlySet<string>,
   now: Date,
+  workflowId?: string,
 ): Promise<SignalStart[]> {
   const ended: SignalStart[] = [];
   if (runIds.size === 0) return ended;
-  for (const head of await store.listSignalStartHeads()) {
+  for (const head of await store.listSignalStartHeads(workflowId)) {
     if (head.kind !== "start" || !runIds.has(head.runId)) continue;
     if (await endSignalStart(store, head, now) === "ended") ended.push(head);
   }

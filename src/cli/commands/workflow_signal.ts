@@ -455,12 +455,10 @@ export function renderAcceptedSignalResult(
 export function renderStartedSignalResult(
   cliCtx: CommandContext,
   data: WorkflowSignalStartedResponseData | WorkflowSignalStartedData,
+  commandTarget = "",
 ): void {
   if (cliCtx.outputMode === "json") {
-    const { started: _started, ...rest } = data as
-      & WorkflowSignalStartedResponseData
-      & { started?: true };
-    console.log(JSON.stringify({ ...rest, started: true }));
+    console.log(JSON.stringify({ ...data, started: true }));
     return;
   }
   cliCtx.logger.info`Signal ${data.signal.id} started run ${data.runId}`;
@@ -479,6 +477,11 @@ export function renderStartedSignalResult(
           ? ` for scope ${JSON.stringify(escapeControlCharacters(data.scope))}`
           : ""
       }, so the signal started run ${escapeControlCharacters(data.runId)}.`,
+  );
+  writeOutput(
+    `Follow it: swamp workflow history get ${
+      escapeControlCharacters(data.runId)
+    }${commandTarget}`,
   );
 }
 
@@ -572,7 +575,7 @@ export const workflowSignalCommand = withRemoteOptions(
     )
     .option(
       "--key <key:string>",
-      "With --workflow, in place of a wait ID: the key a wait_for_signal step declares. A step that sets acceptEarly holds a signal sent before its wait opens",
+      "With --workflow, in place of a wait ID: the key a wait_for_signal step declares. A step that sets acceptEarly holds a signal sent before its wait opens. Through --server, a key the workflow's signal trigger declares starts a run when none is waiting",
     )
     .option(
       "--scope <value:string>",
@@ -632,7 +635,11 @@ export const workflowSignalCommand = withRemoteOptions(
         return;
       }
       if (response.started !== undefined) {
-        renderStartedSignalResult(cliCtx, response.started);
+        renderStartedSignalResult(
+          cliCtx,
+          response.started,
+          commandTargetOf(options),
+        );
         return;
       }
       // A reply of a kind added since this build has none of them.
