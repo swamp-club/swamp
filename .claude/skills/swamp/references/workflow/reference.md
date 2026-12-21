@@ -1271,13 +1271,14 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   nothing is stored, so send again once the run reaches the wait. A retry after
   a signal that landed gets `no_open_wait` too: the message says how and when
   the key's last wait was settled, and the `--json` error carries `refusal` and
-  `lastWait` (`waitId`, `settledAs`, `settledAt`). `settledAs: accepted` at
-  about the time of the first attempt means it landed; an older time means the
-  next run has not reached its wait. Changing a step's `key` while its wait is
-  open strands that wait for key senders (old key: not found; new key:
-  `no_open_wait`, no `lastWait`): signal it by wait ID, or let it settle first.
-  Upgrade every host before adding a key: an older swamp ignores it and opens
-  the wait unclaimed.
+  `lastWait` (`waitId`, `settledAs`, `settledAt`, and `deadline` when
+  `timed_out`: `settledAt` is only when the timeout was noticed).
+  `settledAs: accepted` at about the time of the first attempt means it landed;
+  an older time means the next run has not reached its wait. Changing a step's
+  `key` while its wait is open strands that wait for key senders (old key: not
+  found; new key: `no_open_wait`, no `lastWait`): signal it by wait ID, or let
+  it settle first. Upgrade every host before adding a key: an older swamp
+  ignores it and opens the wait unclaimed.
 - `scope` lets many runs wait on one `key` at once, one per item. It names a
   workflow input (a literal name, not an expression) declared `type: string`,
   and required or with a default. Each run holds the key for its own value:

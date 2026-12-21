@@ -280,12 +280,13 @@ export interface SignalWaitSubject {
  * retrying sender to tell "my signal landed" from "the run has not reached its
  * wait"; only for a caller who may signal the wait
  */
-export interface SignalLastWait {
-  waitId: string;
-  settledAs: "accepted" | "timed_out" | "cancelled";
-  settledAt: string;
-  receipt?: SignalReceipt;
-}
+export type SignalLastWait =
+  & { waitId: string; settledAt: string; receipt?: SignalReceipt }
+  & (
+    | { settledAs: "accepted" | "cancelled" }
+    // settledAt is when the timeout was noticed, which can be much later
+    | { settledAs: "timed_out"; deadline: string }
+  );
 
 export function signalLastWait(error: SwampError): SignalLastWait | undefined {
   const details = error.details;
@@ -1004,14 +1005,23 @@ async function lastWaitUnder(
     });
     if (!allowed) return undefined;
   }
-  return {
-    waitId: outcome.waitId,
-    settledAs: outcome.kind,
-    settledAt: outcome.settledAt,
-    ...(outcome.kind === "accepted"
-      ? { receipt: receiptForCaller(outcome.receipt) }
-      : {}),
-  };
+  const settledWait = { waitId: outcome.waitId, settledAt: outcome.settledAt };
+  switch (outcome.kind) {
+    case "accepted":
+      return {
+        ...settledWait,
+        settledAs: outcome.kind,
+        receipt: receiptForCaller(outcome.receipt),
+      };
+    case "timed_out":
+      return {
+        ...settledWait,
+        settledAs: outcome.kind,
+        deadline: outcome.deadline,
+      };
+    case "cancelled":
+      return { ...settledWait, settledAs: outcome.kind };
+  }
 }
 
 function lastWaitSentence(last: SignalLastWait): string {
@@ -1021,7 +1031,7 @@ function lastWaitSentence(last: SignalLastWait): string {
         last.receipt?.id ?? "unknown"
       } at ${last.settledAt}. A signal you sent at about that time has landed; one meant for a later run is early.`;
     case "timed_out":
-      return ` The last wait under the key expired unsignalled at ${last.settledAt}.`;
+      return ` The last wait under the key expired unsignalled at ${last.deadline}.`;
     case "cancelled":
       return ` The last wait under the key was closed at ${last.settledAt}, before a signal arrived.`;
   }

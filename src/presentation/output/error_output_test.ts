@@ -1247,6 +1247,7 @@ Deno.test("buildErrorJson: a refused signal carries the refusal, and the key's l
     waitId: "6f1c0a52-3f0e-4c4b-9d53-2f6a7c1e8b90",
     settledAs: "timed_out" as const,
     settledAt: "2026-01-01T00:00:30.000Z",
+    deadline: "2026-01-01T00:00:10.000Z",
   };
   assertEquals(
     buildErrorJson(

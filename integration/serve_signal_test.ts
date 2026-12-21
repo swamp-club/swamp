@@ -28,6 +28,7 @@ import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
 import { MAX_UNCLAIMED_PENDING_SCOPES } from "../src/domain/workflows/early_signal.ts";
+import { timedOutOutcome } from "../src/domain/workflows/signal_wait_records.ts";
 import { waitScopeHash } from "../src/domain/workflows/wait_scope.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
 import {
@@ -1452,6 +1453,74 @@ Deno.test({
           id: string;
         }).id,
         receipt.id,
+      );
+    });
+  },
+});
+
+async function timeOutLate(
+  repo: ServeRepo,
+  workflow: Workflow,
+): Promise<{ waitId: string; deadline: string; settledAt: string }> {
+  const runs = await repo.repoContext.workflowRunRepo
+    .findSummariesByStatus(workflow.id, "suspended");
+  assertEquals(runs.length, 1);
+  const run = await repo.repoContext.workflowRunRepo.findById(
+    workflow.id,
+    createWorkflowRunId(runs[0].id),
+  );
+  const wait = run!.findSignalWaits()[0].wait;
+  assert(wait, "the run holds a readable wait");
+  const waits = repo.repoContext.signalWaits;
+  assert(waits?.supported, "the datastore holds wait records");
+  const deadline = wait.deadline.toISOString();
+  const noticed = new Date(wait.deadline.getTime() + 105_000);
+  await waits.store.settle(timedOutOutcome({
+    waitId: wait.id,
+    workflowId: workflow.id,
+    runId: run!.id,
+    deadline,
+  }, noticed));
+  return { waitId: wait.id, deadline, settledAt: noticed.toISOString() };
+}
+
+Deno.test({
+  name:
+    "serve signal by key: after a wait that timed out, the refusal and the pending reply name its deadline, not when the timeout was noticed",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const w = await keyed(repo);
+      const settled = await timeOutLate(repo, w.workflow);
+      const lastWait = { ...settled, settledAs: "timed_out" };
+      const payload = { verdict: "ship" };
+      const reader = ctxWith(repo, [workflowGrant(["signal", "read"])]);
+      for (
+        const ctx of [ctxWith(repo, [workflowGrant(["signal"])]), reader]
+      ) {
+        const refusal = refusalOf(
+          await signalByKey(ctx, w.workflow.name, KEY, payload),
+        );
+        assertEquals(refusal.details, { refusal: "no_open_wait", lastWait });
+        assertStringIncludes(
+          refusal.message,
+          `expired unsignalled at ${settled.deadline}.`,
+        );
+        assertEquals(refusal.message.includes(settled.settledAt), false);
+      }
+
+      const early = await saveEarly(repo);
+      await runThroughServe(repo, early);
+      const earlySettled = await timeOutLate(repo, early);
+      const frames = await signalByKey(reader, early.name, KEY, payload);
+      const reply = frames.find((f) => f.type === "workflow.signal");
+      const pending = reply?.payload?.pending as
+        | { lastWait?: unknown }
+        | undefined;
+      assertEquals(
+        pending?.lastWait,
+        { ...earlySettled, settledAs: "timed_out" },
+        JSON.stringify(frames),
       );
     });
   },

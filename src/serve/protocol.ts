@@ -2227,6 +2227,8 @@ export interface WorkflowSignalPendingResponseData {
     waitId: string;
     settledAs: "accepted" | "timed_out" | "cancelled";
     settledAt: string;
+    /** with timed_out */
+    deadline?: string;
     receipt?: { id: string; receivedAt: string; submittedBy: string };
   };
 }

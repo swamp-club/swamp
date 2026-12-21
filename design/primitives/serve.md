@@ -1386,8 +1386,11 @@ What differs by key, in order:
   (the error's details over WebSocket, the body over HTTP):
   `{ waitId, settledAs, settledAt }`, with `settledAs` one of `accepted`,
   `timed_out` or `cancelled`, and the earlier `receipt` for a caller who may
-  read the workflow. A sender that retries after a lost reply gets
-  `no_open_wait`, not the `already_settled` a retry by ID gets, because the key
+  read the workflow. A `timed_out` one also carries its `deadline`, which is
+  the time the message names: `settledAt` is when a signal, the sweep or a
+  resume noticed the timeout, and can be much later. A sender that retries
+  after a lost reply gets `no_open_wait`, not the `already_settled` a retry by
+  ID gets, because the key
   is free once its wait is settled; so does a sender that is early for the next
   run. `lastWait` tells them apart: `accepted` with a `settledAt` after the
   first attempt means the signal landed. The server cannot tell them apart
