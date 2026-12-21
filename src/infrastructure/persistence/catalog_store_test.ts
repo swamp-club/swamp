@@ -4471,6 +4471,71 @@ Deno.test("CatalogStore: a catalog written before idx_catalog_model_id gains it 
   }
 });
 
+function hasModelIdIndex(path: string): boolean {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_catalog_model_id'",
+    ).get() !== undefined;
+  } finally {
+    db.close();
+  }
+}
+
+function catalogWithoutModelIdIndex(path: string): void {
+  const store = new CatalogStore(path);
+  store.upsert(makeRow());
+  store.close();
+  const db = new DatabaseSync(path);
+  db.exec("DROP INDEX idx_catalog_model_id");
+  db.close();
+}
+
+Deno.test({
+  name:
+    "CatalogStore: a read-only catalog without idx_catalog_model_id still opens and reads",
+  // Windows has no file modes; root writes any file whatever its mode.
+  ignore: Deno.build.os === "windows" || Deno.uid() === 0,
+  fn: () => {
+    using tempDb = makeTempDb();
+    catalogWithoutModelIdIndex(tempDb.path);
+    Deno.chmodSync(tempDb.path, 0o444);
+    try {
+      const store = new CatalogStore(tempDb.path);
+      try {
+        assertEquals(store.count(), 1);
+      } finally {
+        store.close();
+      }
+      assertEquals(hasModelIdIndex(tempDb.path), false);
+    } finally {
+      Deno.chmodSync(tempDb.path, 0o644);
+    }
+  },
+});
+
+Deno.test("CatalogStore: a catalog whose write lock is held opens without idx_catalog_model_id, and the next open builds it", () => {
+  using tempDb = makeTempDb();
+  catalogWithoutModelIdIndex(tempDb.path);
+  const writer = new DatabaseSync(tempDb.path);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    const store = new CatalogStore(tempDb.path);
+    try {
+      assertEquals(store.count(), 1);
+    } finally {
+      store.close();
+    }
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+  assertEquals(hasModelIdIndex(tempDb.path), false);
+
+  new CatalogStore(tempDb.path).close();
+  assertEquals(hasModelIdIndex(tempDb.path), true);
+});
+
 Deno.test("CatalogStore.hasSettledVersion: true only for a settled row of that version (swamp-club#6027)", () => {
   using tempDb = makeTempDb();
   const store = new CatalogStore(tempDb.path);

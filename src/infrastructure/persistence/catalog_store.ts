@@ -1027,6 +1027,7 @@ export class CatalogStore {
         `);
         this.migrateIfNeeded();
         this.createSchema();
+        this.#createModelIdIndex();
         return;
       } catch (error: unknown) {
         const isLock = error instanceof Error &&
@@ -1044,6 +1045,24 @@ export class CatalogStore {
         }
         throw error;
       }
+    }
+  }
+
+  // the index only speeds identity reads: a read-only or busy catalog opens
+  // without it rather than waiting on the write lock, and a later open builds it
+  #createModelIdIndex(): void {
+    try {
+      this.db.exec("PRAGMA busy_timeout=0");
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS ${MODEL_ID_INDEX} ON catalog(model_id)`,
+      );
+    } catch (error: unknown) {
+      const skippable = error instanceof Error &&
+        /readonly|database is (locked|busy)/i.test(error.message);
+      if (!skippable) throw error;
+      logger.debug`Catalog index ${MODEL_ID_INDEX} not built: ${error}`;
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
     }
   }
 
@@ -1094,7 +1113,6 @@ export class CatalogStore {
       CREATE INDEX IF NOT EXISTS ${STEP_LATEST_FLAG_INDEX} ON catalog(namespace, type_normalized, model_id, data_name, is_step_latest, version);
       CREATE INDEX IF NOT EXISTS idx_catalog_latest_lookup ON catalog(model_name, data_name, is_latest, namespace);
       CREATE INDEX IF NOT EXISTS idx_catalog_pending ON catalog(namespace, type_normalized, model_id, data_name, version) WHERE is_pending = 1;
-      CREATE INDEX IF NOT EXISTS ${MODEL_ID_INDEX} ON catalog(model_id);
 
       CREATE TABLE IF NOT EXISTS catalog_renames (
         namespace       TEXT NOT NULL DEFAULT '',
