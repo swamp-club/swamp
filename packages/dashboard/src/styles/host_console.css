@@ -11,9 +11,24 @@
   grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
 }
 
+/* `.panel.` outranks the shared `.panel { overflow: hidden }` whatever the sheet order. */
+.host-console-layout.has-details .panel.host-console-details {
+  position: sticky;
+  /* `top` counts from inside .main's 24px padding: a gap of 24px above and below. */
+  top: 0;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 @media (max-width: 900px) {
   .host-console-layout.has-details {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .host-console-layout.has-details .panel.host-console-details {
+    position: static;
+    max-height: none;
+    overflow-y: hidden;
   }
 }
 

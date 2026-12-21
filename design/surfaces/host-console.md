@@ -294,6 +294,10 @@ The panel shows the observed state, what the host should keep it at ("Should
 be"), restarts, the last change, Held by, Whose, the creator of a workspace
 created here, the address and a log tail.
 
+Beside the table, the panel stays in view as the workspace list scrolls, and
+scrolls on its own when it is taller than the window, so its actions and log
+tail stay reachable. Under 900px wide it follows the list instead.
+
 For a workspace in backoff, the State row also counts down to the host's next
 try, "The host tries again in 8s.", from `retryAt` on the list, ticking each
 second, and says "The host is trying again now." once that time has passed,
