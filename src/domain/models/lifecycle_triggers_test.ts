@@ -145,6 +145,119 @@ Deno.test("validateLifecycle: a chain of triggers that ends is not a cycle", () 
   assertEquals(codes(lifecycle), []);
 });
 
+function retrying(limit: Record<string, unknown>): LifecycleDefinition {
+  return LifecycleDefinitionSchema.parse({
+    states: ["deploying", "failed", "waiting", "done"],
+    final: ["done"],
+    transitions: {
+      fail: { from: ["deploying"], to: "failed" },
+      retry: { from: ["failed"], to: "deploying", limit },
+      succeed: { from: "*", to: "done" },
+    },
+    triggers: [{ on: { transition: { to: "failed" } }, run: "retry" }],
+  });
+}
+
+Deno.test("validateLifecycle: a trigger whose used-up limit moves back into its own state keeps the state", () => {
+  const issues = validateLifecycle(retrying({ times: 3, then: "failed" }));
+  assertEquals(issues.map((i) => i.code), ["trigger_keeps_state"]);
+  assertEquals(
+    issues[0].message,
+    'Trigger on reaching "failed" running "retry": once its limit is used up, "retry" moves to "failed", so every run would fire it again; give the limit another then.',
+  );
+  assertEquals(codes(retrying({ times: 3, then: "waiting" })), []);
+});
+
+Deno.test("validateLifecycle: a limit that resets in the trigger's state is never used up there, so its then is no loop", () => {
+  assertEquals(
+    codes(retrying({ times: 3, then: "failed", resetOn: ["failed"] })),
+    [],
+  );
+  assertEquals(
+    codes(retrying({ times: 3, then: "failed", resetOn: ["waiting"] })),
+    ["trigger_keeps_state"],
+  );
+});
+
+function limitedLoop(
+  limit: Record<string, unknown> | undefined,
+  options: { back?: Record<string, unknown>; triggers?: unknown[] } = {},
+): LifecycleDefinition {
+  return LifecycleDefinitionSchema.parse({
+    states: ["a", "b", "c", "d"],
+    transitions: {
+      go: { from: ["a"], to: "b", ...(limit === undefined ? {} : { limit }) },
+      back: { from: ["b"], to: "a", ...options.back },
+      again: { from: ["c"], to: "a" },
+      finish: { from: "*", to: "d" },
+    },
+    final: ["d"],
+    triggers: options.triggers ?? [
+      { on: { transition: { to: "a" } }, run: "go" },
+      { on: { transition: { to: "b" } }, run: "back" },
+    ],
+  });
+}
+
+const GO_AND_AGAIN = [
+  { on: { transition: { to: "a" } }, run: "go" },
+  { on: { transition: { to: "c" } }, run: "again" },
+];
+
+Deno.test("validateLifecycle: a loop through a limit's then is a cycle", () => {
+  const issues = validateLifecycle(
+    limitedLoop({ times: 2, then: "c" }, { triggers: GO_AND_AGAIN }),
+  );
+  assertEquals(issues.map((i) => i.code), ["trigger_cycle"]);
+  assertStringIncludes(issues[0].message, '"a" → "c" → "a"');
+});
+
+Deno.test("validateLifecycle: a then loop that resets its own limit each time round ends in to", () => {
+  assertEquals(
+    codes(limitedLoop({ times: 2, then: "c", resetOn: ["c"] }, {
+      triggers: GO_AND_AGAIN,
+    })),
+    [],
+  );
+});
+
+Deno.test("validateLifecycle: a loop that a limit ends is not a cycle, unless the loop resets the limit", () => {
+  assertEquals(codes(limitedLoop({ times: 3, then: "d" })), []);
+  assertEquals(codes(limitedLoop({ times: 3, then: "d", resetOn: ["c"] })), []);
+  assertEquals(
+    codes(limitedLoop({ times: 3, then: "d", resetOn: ["a"] })),
+    ["trigger_cycle"],
+  );
+  assertEquals(
+    codes(limitedLoop({ times: 3, then: "d" }, {
+      back: { limit: { times: 5, then: "c", resetOn: ["c"] } },
+    })),
+    [],
+  );
+});
+
+Deno.test("validateLifecycle: a loop that needs both a limit's to and its then is a cycle, naming each state once", () => {
+  const issues = validateLifecycle(
+    limitedLoop({ times: 2, then: "c", resetOn: ["c"] }, {
+      triggers: [
+        ...GO_AND_AGAIN,
+        { on: { transition: { to: "b" } }, run: "back" },
+      ],
+    }),
+  );
+  assertEquals(issues.map((i) => i.code), ["trigger_cycle"]);
+  assertStringIncludes(issues[0].message, 'a cycle through "a", "b", "c"');
+});
+
+Deno.test("validateLifecycle: a loop through then is found however large times is, and a large times alone is not a loop", () => {
+  const times = Number.MAX_SAFE_INTEGER;
+  assertEquals(
+    codes(limitedLoop({ times, then: "c" }, { triggers: GO_AND_AGAIN })),
+    ["trigger_cycle"],
+  );
+  assertEquals(codes(limitedLoop({ times, then: "d" })), []);
+});
+
 Deno.test("validateLifecycle: every trigger issue is returned at once", () => {
   assertEquals(
     codes(
@@ -266,6 +379,94 @@ Deno.test("validateLifecycle: a trigger on a type the lifecycle applies to is ch
     validateLifecycle(cycle, options).map((i) => i.code),
     ["trigger_cycle"],
   );
+});
+
+Deno.test("validateLifecycle: a limit does not end a loop through a trigger naming its own type, whose targets count on their own", () => {
+  const loop = limitedLoop({ times: 3, then: "d" }, {
+    triggers: [selfTrigger("a", "go"), selfTrigger("b", "back")],
+  });
+  assertEquals(
+    validateLifecycle(loop, { ownTypes: [SELF] }).map((i) => i.code),
+    ["trigger_cycle"],
+  );
+});
+
+Deno.test("validateLifecycle: a trigger naming its own type may target the behavior that fired it, so a loop through then counts there too", () => {
+  const own = (lifecycle: LifecycleDefinition) =>
+    validateLifecycle(lifecycle, { ownTypes: [SELF] }).map((i) => i.code);
+  const keeps = (resetOn?: string[]) =>
+    limitedLoop({ times: 3, then: "a", resetOn }, {
+      triggers: [selfTrigger("a", "go")],
+    });
+  assertEquals(own(keeps()), ["trigger_keeps_state"]);
+  assertEquals(own(keeps(["a"])), []);
+  const mixed = (resetOn?: string[]) =>
+    limitedLoop({ times: 2, then: "c", resetOn }, {
+      triggers: [
+        { on: { transition: { to: "a" } }, run: "go" },
+        selfTrigger("c", "again"),
+      ],
+    });
+  assertEquals(own(mixed()), ["trigger_cycle"]);
+  assertEquals(own(mixed(["c"])), []);
+  // its targets wait in b, so none is the behavior that reached a
+  const elsewhere = limitedLoop({ times: 3, then: "d" }, {
+    back: { limit: { times: 3, then: "a" }, to: "c" },
+    triggers: [selfTrigger("a", "back")],
+  });
+  assertEquals(own(elsewhere), []);
+});
+
+Deno.test("validateLifecycle: a loop with one step through a trigger naming its own type is a cycle, whatever limits the other steps", () => {
+  for (const resetOn of [undefined, ["b"]]) {
+    const loop = LifecycleDefinitionSchema.parse({
+      states: ["a", "b", "c", "d"],
+      final: ["d"],
+      transitions: {
+        next: { from: "*", to: "b" },
+        go: { from: ["b"], to: "a", limit: { times: 2, then: "c", resetOn } },
+        finish: { from: "*", to: "d" },
+      },
+      triggers: [
+        selfTrigger("a", "next"),
+        { on: { transition: { to: "b" } }, run: "go" },
+      ],
+    });
+    assertEquals(
+      validateLifecycle(loop, { ownTypes: [SELF] }).map((i) => i.code),
+      ["trigger_cycle"],
+    );
+  }
+});
+
+Deno.test("validateLifecycle: a limited loop too long to follow does not hide another loop", () => {
+  const withOther = (q: Record<string, unknown>) =>
+    LifecycleDefinitionSchema.parse({
+      states: ["a0", "a1", "a2", "p", "q", "z"],
+      final: ["z"],
+      transitions: {
+        enter: { from: ["a0"], to: "a1" },
+        go: {
+          from: ["a1"],
+          to: "a2",
+          limit: { times: 1_000_000, then: "z", resetOn: ["a0"] },
+        },
+        back: { from: ["a2"], to: "a1" },
+        toQ: { from: ["p"], to: "q", ...q },
+        toP: { from: ["q"], to: "p" },
+        finish: { from: "*", to: "z" },
+      },
+      triggers: [["a0", "enter"], ["a1", "go"], ["a2", "back"], ["p", "toQ"], [
+        "q",
+        "toP",
+      ]].map(([to, run]) => ({ on: { transition: { to } }, run })),
+    });
+  assertEquals(codes(withOther({})), ["trigger_cycle"]);
+  assertEquals(
+    codes(withOther({ limit: { times: 2, then: "z", resetOn: ["p"] } })),
+    ["trigger_cycle"],
+  );
+  assertEquals(codes(withOther({ limit: { times: 2, then: "z" } })), []);
 });
 
 Deno.test("validateLifecycle: triggers that differ only in the order of in or of their keys are duplicates", () => {

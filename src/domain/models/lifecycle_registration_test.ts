@@ -129,6 +129,42 @@ Deno.test("register: an invalid lifecycle is refused listing every issue", () =>
   }
 });
 
+Deno.test("register: a trigger loop through a limit's then is refused with the way to fix it", () => {
+  const type = typeName();
+  try {
+    const error = assertThrows(
+      () =>
+        registerIn(
+          {},
+          model(type, {
+            states: ["draft", "failed", "done"],
+            initial: "draft",
+            final: ["done"],
+            transitions: {
+              finish: {
+                from: ["failed"],
+                to: "done",
+                limit: { times: 3, then: "failed" },
+              },
+              fail: { from: ["draft"], to: "failed" },
+            },
+            triggers: [{
+              on: { transition: { to: "failed" } },
+              run: "finish",
+            }],
+          }),
+        ),
+      UserError,
+    );
+    assertEquals(error.code, "lifecycle_invalid");
+    assertStringIncludes(error.message, "once its limit is used up");
+    assertStringIncludes(error.message, "give the limit another then");
+    assertEquals(modelRegistry.has(type), false);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
 Deno.test("register: a type without a lifecycle registers as before", () => {
   for (const env of [{}]) {
     const type = typeName();

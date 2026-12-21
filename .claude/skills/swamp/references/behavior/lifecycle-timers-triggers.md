@@ -136,6 +136,10 @@ listing every issue:
   `trigger_schedule_invalid`, `trigger_target_missing`,
   `trigger_target_invalid`, `trigger_target_unexpected`,
   `trigger_in_unexpected`, `duplicate_trigger`.
+- A `limit` that ends a trigger loop makes it valid, but its `then` must not
+  lead back into the loop: give `then` a state that no timer or trigger returns
+  from. Keep `times` under 10: a trigger fires on one behavior at no more than
+  10 depths in one chain, so an unattended loop stops there, short of `then`.
 - Signal triggers: `trigger_action_missing`, `trigger_action_both`,
   `trigger_signal_cross_type`, `trigger_signal_key_invalid`,
   `trigger_signal_scope_invalid`, `trigger_signal_payload_invalid`.
