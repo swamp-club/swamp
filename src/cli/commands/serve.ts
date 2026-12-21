@@ -9572,7 +9572,7 @@ export const serveCommand = new Command()
           if (appResponse) return appResponse;
         }
 
-        // the root serves a hosted workspace's pages, whatever its own setting
+        // a host's root serves its workspaces' pages, whatever their own setting
         if (hostedAddress !== null) {
           const redirect = hostedDashboardRedirect(req, hostedAddress);
           if (redirect) return redirect;

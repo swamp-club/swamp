@@ -29,7 +29,6 @@ import {
 
 const ROOT_PAGE = "<!doctype html><title>root dashboard</title>";
 
-/** a host's router before a root and a hosted workspace, answering as serve.ts does */
 async function withHost(
   rootDashboard: boolean,
   run: (base: string) => Promise<void>,

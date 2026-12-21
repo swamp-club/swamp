@@ -22,7 +22,6 @@ import { APPS_PAGE_PATH } from "./dashboard_assets.ts";
 
 const DASHBOARD_PAGE_PATH = "/dashboard";
 
-/** the page area a path is in, and the rest of the path after it */
 function pageArea(
   pathname: string,
 ): { area: string; rest: string } | null {
@@ -55,7 +54,6 @@ export function hostedDashboardRedirect(
   return new Response(null, { status: 302, headers: { location } });
 }
 
-/** a host's root with its dashboard off, asked for the pages it would serve */
 export function hostRootDashboardOff(req: Request): Response | null {
   const url = new URL(req.url);
   if (pageArea(url.pathname) === null) return null;
