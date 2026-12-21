@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { z } from "zod";
 import "../src/domain/models/models.ts";
@@ -533,6 +533,11 @@ Deno.test({
           e.action === "behavior.lifecycle.trigger.signalled"
         );
         assertEquals(refused.outcome, "failure");
+        const [event] = serve.events;
+        assert(event.kind === "trigger_signalled");
+        assert(event.result.outcome === "refused");
+        assertEquals(event.result.code, saved ? "forbidden" : "not_found");
+        assertStringIncludes(event.result.message, fixture.workflowName);
         serve.clock.ahead = 60 * 60_000;
         await serve.service.tick();
         assertEquals(serve.outcomes().length, 1);

@@ -633,15 +633,21 @@ rule. Only the action changes:
   unchanged and makes no permission check of its own on it.
 - `doctor extensions` warns when a `signal` trigger's workflow has no `signal`
   grant for `service:lifecycle-trigger`, because every firing would otherwise
-  be denied with nothing but an audit event.
-- **The signal's idempotency key comes from the claim.** The claim key itself
+  be denied, and seen only in serve's log and audit.
+- **The signal's idempotency key comes from the event.** The claim key itself
   can't be used: it contains `/` and may contain `%`, and a signal's
   idempotency key is 1 to 128 letters, digits, dots, colons, hyphens and
   underscores (`isIdempotencyKey`, `src/domain/workflows/signal_wait.ts`). One
   function, next to `triggerFireKey`, derives
-  `lt:<behaviorId>:<triggerId>:<event>` from the same three parts, and uses
+  `lt:<behaviorId>:<triggerEventId>:<event>`, whose middle part hashes only the
+  trigger's `on`, and uses
   `lt:` followed by a sha256 of them when that is longer than 128 or has any
-  other character. The same firing always gets the same key. If a firing is
+  other character. The same firing always gets the same key. Delivery
+  compares keys within one workflow, key and scope value, so a trigger edited
+  inside the lookback reaches an item it already signalled as a `duplicate`. The
+  claim's trigger id leaves out the payload for the same reason, so two triggers
+  that differ only in it are a `duplicate_trigger`. A new workflow, key or scope
+  value is a new signal, sent for the last 15 minutes of events. If a firing is
   retried after the claim but before delivery, the signals side answers
   `duplicate`, so the workflow sees the signal once. A unit test checks every
   derived key passes `isIdempotencyKey`, schedule events included.
@@ -650,6 +656,11 @@ rule. Only the action changes:
 - Audit events: `behavior.lifecycle.trigger.signalled`, with the workflow, key,
   scope value and the result the signals side returned (`accepted`, `held`,
   `started`, `duplicate`, `refused`).
+- **What an operator sees.** Serve's audit log is off by default, so every signal
+  that is lost, refused for good or stopped by a chain limit, is also a warning
+  in serve's log. A caller outside serve is told only `not_found` when it may not
+  signal a workflow; the sender inside serve is told `forbidden`, with the grant
+  to add.
 - **What is tried again.** A refusal keeps its claim, so it is final. The
   exceptions stored nothing and may pass: `failed` (a datastore fault, or a send
   that threw), `busy` (a cap on signal-started runs), `already_pending` (the
@@ -1018,6 +1029,8 @@ These were open and are now settled. Each is reflected in the slices above.
 | L4a | Scheduled signal trigger | One signal per behavior per slot, told apart by `scope` |
 | L4b | Another workspace | Not allowed |
 | L4b | An instance too old to carry the chain | Signals are held at the firing while it is live, not refused at load (the user's decision) |
+| L4b | A trigger's payload is edited | Not part of the claim or the idempotency key, so no event is signalled again |
+| L4b | A signal that is lost | Warned of in serve's log as well as audited |
 | L4b | A signal that could not be delivered | Sent again up to five times over about 15 minutes under the same key, then refused and audited |
 | L4a | Default `signal` grant for `service:lifecycle-trigger` | None; an operator grants it |
 | L5 | `counts` in history | Yes |

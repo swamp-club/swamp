@@ -103,8 +103,8 @@ triggers: [
   that is not final) or this behavior's own transition, never another type's.
 - Upgrade every host first: an older swamp refuses the lifecycle, and serve
   holds signals while an instance too old for them is live.
-- Grant the signal, since there is no default. Without it each firing is
-  refused, and a grant added later does not send it again:
+- Grant the signal, since there is no default. Without it each firing is refused
+  as `forbidden`, and a grant added later does not send it again:
 
   ```yaml
   grants:
@@ -114,6 +114,10 @@ triggers: [
       resource: "workflow:deploy"
   ```
 
+- A signal that is lost is a warning in serve's log, `Lifecycle signal lost`,
+  with the reason. The audit log has it too, when serve audit is on.
+- Editing `payload` sends nothing again. A new `workflow`, `key` or `scope`
+  value also gets the transitions of the 15 minutes before serve restarts.
 - A loop back to the same state through the workflow is allowed. It stops at the
   chain limit; give the transition a `limit` to stop it sooner.
 

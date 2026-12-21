@@ -31,7 +31,6 @@ import { parseDataDuration } from "../data/duration.ts";
 import { isValidCronExpression } from "../cron_expression.ts";
 import { matchSingleExpression } from "../expressions/expression_scanner.ts";
 import { parsesAsCel } from "../expressions/cel_grammar.ts";
-import { canonicalJson } from "../expressions/expression_references.ts";
 import { armedTimers } from "./lifecycle_timer_due.ts";
 import {
   type LifecycleRequires,
@@ -573,27 +572,35 @@ function isOwnTypeTrigger(
 // fields in a fixed order and in sorted, so two triggers that fire alike match;
 // claims are keyed by a hash of this, so a run trigger's key must never change
 export function triggerKey(trigger: LifecycleTrigger): string {
-  const on = "schedule" in trigger.on
-    ? [trigger.on.schedule, null, null, null]
-    : [
-      null,
-      trigger.on.transition.to,
-      trigger.on.transition.type ?? null,
-      trigger.on.transition.target ?? null,
-    ];
+  const on = eventParts(trigger);
   const states = trigger.in === undefined
     ? null
     : [...new Set(trigger.in)].sort();
   if (trigger.signal === undefined) {
     return JSON.stringify([...on, states, trigger.run]);
   }
-  const { workflow, key, scope, payload } = trigger.signal;
-  return canonicalJson([
+  // without the payload, so editing it does not signal an old event again
+  const { workflow, key, scope } = trigger.signal;
+  return JSON.stringify([
     ...on,
     states,
     null,
-    [workflow, key, scope ?? null, payload ?? null],
+    [workflow, key, scope ?? null],
   ]);
+}
+
+/** the event a trigger fires on, whatever it then does */
+export function triggerEventKey(trigger: LifecycleTrigger): string {
+  return JSON.stringify(eventParts(trigger));
+}
+
+function eventParts({ on }: LifecycleTrigger): (string | null)[] {
+  return "schedule" in on ? [on.schedule, null, null, null] : [
+    null,
+    on.transition.to,
+    on.transition.type ?? null,
+    on.transition.target ?? null,
+  ];
 }
 
 function triggerIssues(
@@ -730,7 +737,9 @@ function triggerIssues(
     if (seen.has(key)) {
       issues.push({
         code: "duplicate_trigger",
-        message: `${label} is declared more than once.`,
+        message: trigger.signal === undefined
+          ? `${label} is declared more than once.`
+          : `${label} is declared more than once with the same key and scope.`,
       });
     }
     seen.add(key);

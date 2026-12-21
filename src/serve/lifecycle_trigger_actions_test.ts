@@ -22,7 +22,7 @@ import { z } from "zod";
 import { Definition } from "../domain/definitions/definition.ts";
 import type { LifecycleTrigger } from "../domain/models/lifecycle.ts";
 import { lifecycleExpressionRoot } from "../domain/models/lifecycle_requires.ts";
-import { triggerId } from "../domain/models/lifecycle_trigger_firing.ts";
+import { triggerEventId } from "../domain/models/lifecycle_trigger_firing.ts";
 import type {
   SignalSender,
   SignalSendOutcome,
@@ -147,10 +147,27 @@ Deno.test("fireTrigger: a signal is sent as the trigger service with its derived
     workflow: "deploy",
     key: "ready",
     payload: { owner: "alice" },
-    idempotencyKey: `lt:b1:${triggerId(SIGNAL)}:v3`,
+    idempotencyKey: `lt:b1:${triggerEventId(SIGNAL)}:v3`,
     sender: { kind: "service", id: "lifecycle-trigger" },
     chain: { id: "b1:v1", depth: 2 },
   }]);
+});
+
+Deno.test("fireTrigger: an edited workflow, scope or payload keeps the event's idempotency key, and another event has its own", async () => {
+  const { deps: d, sent } = deps();
+  const { signal } = SIGNAL;
+  for (
+    const trigger of [
+      SIGNAL,
+      { ...SIGNAL, signal: { ...signal!, payload: { note: "edited" } } },
+      { ...SIGNAL, signal: { ...signal!, scope: "${{ self.id }}" } },
+      { ...SIGNAL, signal: { ...signal!, workflow: "renamed" } },
+      { on: { schedule: "0 9 * * *" }, signal: signal! },
+    ]
+  ) await fireTrigger(firing(trigger), live(), d);
+  const keys = sent.map((s) => s.idempotencyKey);
+  assertEquals(new Set(keys.slice(0, 4)).size, 1);
+  assertEquals(new Set(keys).size, 2);
 });
 
 Deno.test("fireTrigger: a refusal is final unless its cause may pass, and a cancelled send is offered again", async () => {

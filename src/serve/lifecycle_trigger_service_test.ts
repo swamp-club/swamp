@@ -16,7 +16,13 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { Cron } from "croner";
 import { Definition } from "../domain/definitions/definition.ts";
 import {
@@ -592,6 +598,50 @@ Deno.test("LifecycleTriggerService: a change made inside the lookback before the
   assertEquals(skips(state.audits), ["claimed", "claimed"]);
 });
 
+Deno.test("LifecycleTriggerService: a lead held only after atLead ran still looks back no further than the lookback", async () => {
+  let held = false;
+  const { sent, fire } = fakeSender(Array(5).fill({ outcome: "accepted" }));
+  const { service, put } = harness({
+    watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+    leads: () => held,
+    fire,
+  });
+  put(
+    "b1",
+    read("review", 1, undefined, before(300)),
+    read("draft", 2, undefined, before(200)),
+    read("review", 3, undefined, before(22)),
+    read("draft", 4, undefined, before(12)),
+    read("review", 5, undefined, before(10)),
+  );
+  await service.atLead();
+  await service.tick();
+  assertEquals(sent.length, 0);
+  held = true;
+  for (let i = 0; i < 20; i++) await service.tick();
+  assertEquals(sent.map((s) => s.idempotencyKey.split(":").at(-1)), ["v5"]);
+});
+
+Deno.test("LifecycleTriggerService: a signal whose payload was edited is not sent again for an event already claimed", async () => {
+  const store = memoryStore();
+  const { sent, fire } = fakeSender(Array(5).fill({ outcome: "started" }));
+  for (const note of ["one", "two"]) {
+    const { service } = harness({
+      watches: [watch(
+        B1,
+        signalling({
+          on: ON_REVIEW_SIGNAL.on,
+          signal: { ...ON_REVIEW_SIGNAL.signal!, payload: { note } },
+        }),
+      )],
+      store,
+      fire,
+    });
+    await service.atLead();
+  }
+  assertEquals(sent.length, 1);
+});
+
 Deno.test("LifecycleTriggerService: the lookback cannot reach the fire claim TTL", () => {
   assertThrows(() => harness({ lookbackMs: FIRE_CLAIM_TTL_MS }));
   harness({ lookbackMs: FIRE_CLAIM_TTL_MS - 1 });
@@ -1091,6 +1141,55 @@ Deno.test("LifecycleTriggerService: a signal first tried late is given up on at 
 
 type Harness = ReturnType<typeof harness>;
 type Lead = { held: boolean };
+
+Deno.test("LifecycleTriggerService: a signal that is lost is warned of in serve's log, and one that is delivered or already claimed is not", async () => {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [{
+      category: [],
+      sinks: ["capture"],
+      lowestLevel: "warning",
+    }],
+    reset: true,
+  });
+  try {
+    const lines = async (options: Parameters<typeof harness>[0]) => {
+      records.length = 0;
+      const { service } = harness({
+        watches: [watch(B1, signalling(ON_REVIEW_SIGNAL))],
+        ...options,
+      });
+      await service.atLead();
+      return records.map((r) => r.message.join(""));
+    };
+    const denied = fakeSender([{
+      outcome: "refused",
+      code: "forbidden",
+      message: "allow it the signal action on workflow:deploy",
+    }]);
+    const [line, ...rest] = await lines({ fire: denied.fire });
+    assertEquals(rest, []);
+    for (const part of ["change-1", "deploy", "forbidden", "allow it"]) {
+      assertStringIncludes(line, part);
+    }
+    assertEquals(
+      (await lines({ countRepeat: () => Promise.resolve("repeated") })).length,
+      1,
+    );
+    assertEquals(
+      (await lines({ claim: () => Promise.resolve("unsupported") })).length,
+      1,
+    );
+    assertEquals(await lines({ claim: () => Promise.resolve("lost") }), []);
+    assertEquals(
+      await lines({ fire: fakeSender([{ outcome: "accepted" }]).fire }),
+      [],
+    );
+  } finally {
+    await reset();
+  }
+});
 
 const BUSY: SignalSendOutcome = {
   outcome: "refused",

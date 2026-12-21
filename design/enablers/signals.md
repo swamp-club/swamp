@@ -135,7 +135,8 @@ provides it.
   | `pending`, or `accepted` without `run`            | `held`                       |
   | any of the above with `duplicate`                 | `duplicate`                  |
   | a run started by the signal (S2)                  | `started`                    |
-  | `not_found`, `invalid_payload`, any refusal       | `refused`, with that status  |
+  | `not_found` because the sender has no grant       | `refused`, with code `forbidden` and the grant to add |
+  | `not_found`, `invalid_payload`, any other refusal | `refused`, with that status  |
   | `failed`                                          | `refused`, with code `failed` |
 
   `upgrade_required` cannot happen, because the sender accepts a receipt.

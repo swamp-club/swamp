@@ -19,6 +19,7 @@
 import {
   type LifecycleChain,
   type LifecycleTrigger,
+  triggerEventKey,
   triggerKey,
   type WokenChain,
 } from "./lifecycle.ts";
@@ -55,11 +56,23 @@ export const TRIGGER_SKIP_REASONS = [
 
 export type TriggerSkipReason = typeof TRIGGER_SKIP_REASONS[number];
 
-/** stable across loads while the trigger's declaration is unchanged */
+/** stable across loads while the trigger's declaration is unchanged, a signal's payload aside */
 export function triggerId(trigger: LifecycleTrigger): string {
-  // FNV-1a: a short key component, not a security boundary
+  return shortHash(triggerKey(trigger));
+}
+
+/**
+ * for a signal's idempotency key: delivery compares those within one workflow,
+ * key and scope value, so an edit that reaches the same item is a duplicate
+ */
+export function triggerEventId(trigger: LifecycleTrigger): string {
+  return shortHash(triggerEventKey(trigger));
+}
+
+// FNV-1a: a short key component, not a security boundary
+function shortHash(text: string): string {
   let hash = 0x811c9dc5;
-  for (const char of triggerKey(trigger)) {
+  for (const char of text) {
     hash ^= char.codePointAt(0)!;
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }

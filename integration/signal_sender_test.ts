@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { z } from "zod";
 import "../src/domain/models/models.ts";
@@ -359,7 +359,8 @@ Deno.test({
 
       const outcome = await send(serve, workflow, "approved");
       assertEquals(outcome.outcome, "refused");
-      assert(outcome.outcome === "refused" && outcome.code === "not_found");
+      assert(outcome.outcome === "refused" && outcome.code === "forbidden");
+      assertStringIncludes(outcome.message, `workflow:${workflow.name}`);
       assertEquals(await runStatus(repo, workflow, runId), "suspended");
       const serviceAudit = serve.audit.splice(0);
 

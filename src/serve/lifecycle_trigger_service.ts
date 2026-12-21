@@ -165,7 +165,8 @@ interface Observed {
 export class LifecycleTriggerService {
   #ticks = 0;
   #built = false;
-  #leadAt = 0;
+  /** undefined until this serve first leads */
+  #leadAt: number | undefined;
   #stopping = false;
   #inFlight = false;
   #abort = new AbortController();
@@ -265,6 +266,8 @@ export class LifecycleTriggerService {
     }
     this.#ticks++;
     const now = this.deps.now();
+    // the lead may arrive after atLead ran, and without it every version looks new
+    this.#leadAt ??= now.getTime();
     const firings = [...this.#retry.values()];
     this.#retry.clear();
     for (const [key, { firing, dueAt }] of [...this.#waiting]) {
@@ -350,9 +353,8 @@ export class LifecycleTriggerService {
       versions = await this.#versionsAfter(watch, read, previous.version ?? 0);
     } else {
       // only the first look reaches before the lead; a behavior seen later fires from the lead on
-      const cutoff = this.#built
-        ? this.#leadAt
-        : this.#leadAt - this.#lookbackMs;
+      const leadAt = this.#leadAt ?? this.deps.now().getTime();
+      const cutoff = this.#built ? leadAt : leadAt - this.#lookbackMs;
       versions = await this.#versionsSince(watch, read, cutoff);
     }
     for (const version of versions) {
@@ -513,6 +515,10 @@ export class LifecycleTriggerService {
   }
 
   #auditSkipped(watch: TriggerWatch, versions: number[]): void {
+    if (watch.lifecycle.triggers?.some((t) => t.signal !== undefined)) {
+      logger
+        .warn`Lifecycle signals may be lost for ${watch.behavior.name}: ${versions.length} transitions past the limit for one look were not offered`;
+    }
     this.deps.audit({
       kind: "versions_skipped",
       behaviorName: watch.behavior.name,
@@ -743,6 +749,7 @@ export class LifecycleTriggerService {
         ...base,
         reason: "trigger_chain_too_deep",
       });
+      this.#warnLost(firing, "trigger_chain_too_deep");
       return [];
     }
     // before the claim, so a denied firing holds no claim
@@ -767,6 +774,7 @@ export class LifecycleTriggerService {
         ...base,
         reason: claim === "lost" ? "claimed" : "claim_failed",
       });
+      if (claim !== "lost") this.#warnLost(firing, "claim_failed");
       return [];
     }
     if (await this.#repeated(firing)) {
@@ -775,6 +783,7 @@ export class LifecycleTriggerService {
         ...base,
         reason: "trigger_chain_repeated",
       });
+      this.#warnLost(firing, "trigger_chain_repeated");
       return [];
     }
     const outcome = await this.deps.fire(firing, this.#abort.signal);
@@ -881,6 +890,23 @@ export class LifecycleTriggerService {
       depth: firing.depth,
       ...sent,
     });
+    if (sent.result.outcome === "refused") {
+      this.#warnLost(firing, sent.result.code, sent.result.message);
+    }
+  }
+
+  // audit is off by default, so a signal nobody receives is also logged
+  #warnLost(firing: TriggerFiring, code: string, message?: string): void {
+    if (firing.trigger.signal === undefined) return;
+    const { name } = firing.behavior;
+    const label = triggerLabel(firing.trigger);
+    if (message === undefined) {
+      logger
+        .warn`Lifecycle signal lost for ${name}, ${label} at ${firing.event}: ${code}`;
+    } else {
+      logger
+        .warn`Lifecycle signal lost for ${name}, ${label} at ${firing.event}: ${code}, ${message}`;
+    }
   }
 
   // an outage of the counter never stops a firing that holds its claim

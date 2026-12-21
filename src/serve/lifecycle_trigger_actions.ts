@@ -23,7 +23,7 @@ import type { Definition } from "../domain/definitions/definition.ts";
 import { vaultlessRefusingEvaluate } from "../domain/expressions/expression_evaluation_service.ts";
 import type { LifecycleSignal } from "../domain/models/lifecycle.ts";
 import { evaluateSignal } from "../domain/models/lifecycle_signal.ts";
-import { triggerId } from "../domain/models/lifecycle_trigger_firing.ts";
+import { triggerEventId } from "../domain/models/lifecycle_trigger_firing.ts";
 import { withoutSensitiveArguments } from "../domain/models/sensitive_field_extractor.ts";
 import type {
   SignalSender,
@@ -166,7 +166,7 @@ async function sendSignal(
     payload,
     idempotencyKey: triggerSignalKey(
       behavior.id,
-      triggerId(firing.trigger),
+      triggerEventId(firing.trigger),
       firing.event,
     ),
     sender: LIFECYCLE_TRIGGER_PRINCIPAL,

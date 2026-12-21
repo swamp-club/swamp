@@ -125,6 +125,8 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
       };
       const requestId = crypto.randomUUID();
       let named = request.workflow;
+      let resolved = false;
+      let denied: string | undefined;
       const result = await deliverAnswerAndContinue(
         ctx,
         caller,
@@ -143,11 +145,26 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
         {
           onWorkflowResolved: (name) => {
             named = name;
+            resolved = true;
+          },
+          onSignalDenied: (workflow) => {
+            denied = workflow;
           },
           answer: (result) =>
             emitSignalResponseAudit(ctx, caller, requestId, named, result),
         },
       );
+      // no outside caller reads this, so it may tell a denial from an absence
+      if (result.status === "not_found" && denied !== undefined) {
+        const sender = principalToString(request.sender);
+        return refused(
+          "forbidden",
+          `${sender} may not signal workflow ${denied}: allow it the signal action on workflow:${denied}`,
+        );
+      }
+      if (result.status === "not_found" && !resolved) {
+        return refused("not_found", `No workflow is named ${named}`);
+      }
       return signalSendOutcome(result);
     },
   };

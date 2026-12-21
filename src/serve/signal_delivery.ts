@@ -144,6 +144,11 @@ export interface SignalDeliveryHooks {
    * one resource. Never sent to the caller.
    */
   readonly onWorkflowResolved?: (name: string) => void;
+  /**
+   * the workflow the caller may not signal, before that is answered as
+   * not_found. Only for a sender inside serve; never sent to a caller.
+   */
+  readonly onSignalDenied?: (workflow: string) => void;
 }
 
 export type SignalRefusalStatus =
@@ -370,6 +375,9 @@ async function authorizeKeyTarget(
     hooks.onWorkflowResolved?.(resolution.name);
   }
   if (!isCallerAuthorized(caller, requestId, "signal", resource, ctx)) {
+    hooks.onSignalDenied?.(
+      resolution.status === "found" ? resolution.name : workflow,
+    );
     return NOT_FOUND;
   }
   if (resolution.status === "failed") {
@@ -408,6 +416,7 @@ async function authorizeKeyTarget(
   }
   for (const other of sharing) {
     if (!isCallerAuthorized(caller, requestId, "signal", other, ctx)) {
+      hooks.onSignalDenied?.(other.name);
       return NOT_FOUND;
     }
   }
