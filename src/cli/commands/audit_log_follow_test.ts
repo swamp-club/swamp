@@ -126,7 +126,29 @@ Deno.test("followAuditLog: an explicit cursor pages from it and sends no newest"
   assertEquals(lines, ["history x"]);
 });
 
-Deno.test("followAuditLog: a reply to newest that carries a cursor came from an older serve, and says so", async () => {
+Deno.test("followAuditLog: a reply to newest whose cursor is its last event came from an older serve, and says so", async () => {
+  const { lines, render } = recorder();
+  await followAuditLog({
+    openSubscription: subscription([]).open,
+    query: () => Promise.resolve(reply(["a", "b"], { cursor: "b" })),
+    render,
+    signal: new AbortController().signal,
+  });
+  assertEquals(lines, ["history a,b", "older serve"]);
+});
+
+Deno.test("followAuditLog: a reply to newest whose cursor is its first event prints no older-serve note", async () => {
+  const { lines, render } = recorder();
+  await followAuditLog({
+    openSubscription: subscription([]).open,
+    query: () => Promise.resolve(reply(["a", "b"], { cursor: "a" })),
+    render,
+    signal: new AbortController().signal,
+  });
+  assertEquals(lines, ["history a,b"]);
+});
+
+Deno.test("followAuditLog: a one-event page with a cursor prints no older-serve note", async () => {
   const { lines, render } = recorder();
   await followAuditLog({
     openSubscription: subscription([]).open,
@@ -134,7 +156,7 @@ Deno.test("followAuditLog: a reply to newest that carries a cursor came from an 
     render,
     signal: new AbortController().signal,
   });
-  assertEquals(lines, ["history a", "older serve"]);
+  assertEquals(lines, ["history a"]);
 });
 
 Deno.test("followAuditLog: a cut reply prints the truncated note after the history", async () => {
