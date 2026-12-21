@@ -31,6 +31,7 @@ import { consumeStream } from "../../libswamp/stream.ts";
 import {
   createDataBatchDeleteRenderer,
   createDataDeleteRenderer,
+  dataDeletePreviewError,
   renderDataDeleteCancelled,
 } from "../../presentation/renderers/data_delete.ts";
 import {
@@ -317,9 +318,7 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
                 filter,
               });
             } catch (error) {
-              throw new UserError(
-                error instanceof Error ? error.message : String(error),
-              );
+              throw dataDeletePreviewError(error);
             }
 
             const filterDesc = filter.kind === "prefix"
@@ -357,9 +356,7 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
                 dataName: dataName!,
               });
             } catch (error) {
-              throw new UserError(
-                error instanceof Error ? error.message : String(error),
-              );
+              throw dataDeletePreviewError(error);
             }
 
             const target = options.version !== undefined

@@ -81,6 +81,8 @@ const COMMANDS = [
   ["data", "list", "edge"],
   ["data", "versions", "edge", "_lifecycle"],
   ["data", "delete", "edge", "_lifecycle", "--yes"],
+  ["data", "delete", "edge", "--all", "--force"],
+  ["data", "delete", "edge", "--prefix", "_", "--force"],
   ["data", "rename", "edge", "_lifecycle", "moved"],
 ];
 

@@ -27,6 +27,7 @@ import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
   createDataBatchDeleteRenderer,
   createDataDeleteRenderer,
+  dataDeletePreviewError,
   renderDataDeleteCancelled,
 } from "./data_delete.ts";
 import type {
@@ -285,4 +286,34 @@ Deno.test("createDataDeleteRenderer: an error keeps its code in log and json mod
       "not_found",
     );
   }
+});
+
+Deno.test("createDataBatchDeleteRenderer: an error keeps its code in log and json mode", () => {
+  for (const mode of ["log", "json"] as const) {
+    const handlers = createDataBatchDeleteRenderer(mode).handlers();
+    const throwFor = (error: DataBatchDeleteEvent & { kind: "error" }) =>
+      assertThrows(() => handlers.error!(error), UserError);
+    assertEquals(
+      throwFor({ kind: "error", error: validationFailed("shared") }).code,
+      "validation_failed",
+    );
+    assertEquals(
+      throwFor({ kind: "error", error: { code: "not_found", message: "x" } })
+        .code,
+      "not_found",
+    );
+  }
+});
+
+Deno.test("dataDeletePreviewError: a refusal carried as the cause keeps its code", () => {
+  const refused = dataDeletePreviewError(
+    new Error("shared", { cause: validationFailed("shared") }),
+  );
+  assertEquals([refused.message, refused.code], [
+    "shared",
+    "validation_failed",
+  ]);
+
+  const plain = dataDeletePreviewError(new Error("no cause"));
+  assertEquals([plain.message, plain.code], ["no cause", undefined]);
 });
