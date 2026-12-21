@@ -106,5 +106,7 @@ export function failedLaunchDetail(
  * copy_command outcome
  */
 export interface TerminalLauncher {
+  /** the agent runs in a terminal inside the start page */
+  readonly inPage?: boolean;
   open(spec: HarnessLaunchSpec, workspacePath: string): Promise<LaunchOutcome>;
 }

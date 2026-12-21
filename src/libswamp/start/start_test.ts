@@ -33,6 +33,7 @@ import type { AuthLoginEvent } from "../auth/login.ts";
 import { BRIEF_HEADER, renderBrief } from "../../domain/start/brief.ts";
 import { UserError } from "../../domain/errors.ts";
 import type { HarnessLaunchSpec } from "../../domain/start/harness.ts";
+import { IN_PAGE_LAUNCH_LINE } from "../../domain/start/harness.ts";
 import { StartSession } from "../../domain/start/start_session.ts";
 import type { StartSessionRepository } from "../../domain/start/start_session_repository.ts";
 import { StartTask } from "../../domain/start/start_task.ts";
@@ -2793,6 +2794,43 @@ Deno.test("startSaveSwampifyKickoff: launching it writes the swampify brief and 
     assertStringIncludes(args, `Read ${f.briefs[0].briefFile}`);
     assertStringIncludes(args, "use the swampify skill");
   });
+});
+
+Deno.test("startLaunch: a swampify launch in the page says so in its prompt; one in a window does not", async () => {
+  for (const inPage of [true, false]) {
+    await withTempDir(async (dir) => {
+      const f = makeFakes(dir);
+      f.signals = { ...SIGNALS, codexSessions: true };
+      f.onPath = { codex: ["/usr/local/bin/codex"] };
+      const launcher = f.deps.terminalLauncher;
+      Object.assign(f.deps, {
+        terminalLauncher: { inPage, open: launcher.open },
+      });
+      const ws = await kickoffWorkspace(f);
+      await f.deps.registry.update((r) =>
+        r.register({
+          name: "swampify",
+          path: ws,
+          createdAt: "2026-10-11T00:00:00.000Z",
+        })
+      );
+      const s = await status(
+        startSaveSwampifyKickoff(ctx, f.deps, {
+          workspacePath: ws,
+          windowDays: 30,
+          harness: "codex",
+          ...(inPage ? { inPage: true } : {}),
+        }),
+      );
+      await collect(
+        startLaunch(ctx, f.deps, { workspacePath: ws, taskId: s.taskId! }),
+      );
+      assertEquals(
+        f.opened[0].spec.args.join(" ").includes(IN_PAGE_LAUNCH_LINE),
+        inPage,
+      );
+    });
+  }
 });
 
 Deno.test("startSaveSwampifyKickoff: refuses without writing anything", async () => {

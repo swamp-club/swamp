@@ -340,6 +340,8 @@ export class EmbeddedTerminals {
 }
 
 export class EmbeddedTerminalLauncher implements TerminalLauncher {
+  readonly inPage = true;
+
   constructor(
     private readonly terminals: EmbeddedTerminals,
     private readonly execPath: string = Deno.execPath(),

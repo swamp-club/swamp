@@ -65,7 +65,11 @@ page, whose panel shows the offer beside the agent's terminal: the skill asks
 nothing again, reads with a cheaper default model, offers in the session and
 never points to the Swampify page. Its step 1 pulls the extension only when
 the type does not already load. A skill older than this line reads the
-kick-off as before.
+kick-off as before. A brief is a file in the workspace, which a repo could
+carry, so start also says it on the command line that launches the agent in
+the page: the launch prompt ends `You run in the swamp start page, with the
+user's consent.` only for a swampify task whose launcher is the page's own
+terminal. The skill takes the page's consent only when both say so.
 
 Every swampify brief, the kick-off and the build, ends its `# Context` with
 `- Swampify page: <url>` when start knows the page's address, pinned on both

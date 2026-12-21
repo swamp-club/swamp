@@ -1792,6 +1792,7 @@ export async function* startLaunch(
         session.task!.kind,
         sessionId,
         await sandboxWritableRoots(deps, harness, input.workspacePath),
+        deps.terminalLauncher.inPage === true,
       ),
       input.workspacePath,
     );
