@@ -280,7 +280,9 @@ export async function dataDeletePreview(
     deps.owners,
     input,
   );
-  if (!resolved.ok) throw new Error(resolved.error.message);
+  if (!resolved.ok) {
+    throw new Error(resolved.error.message, { cause: resolved.error });
+  }
   const preview = await deps.preview(resolved.target, input.dataName);
   return {
     modelId: preview.modelId,
@@ -393,7 +395,9 @@ export async function dataBatchDeletePreview(
     deps.owners,
     input,
   );
-  if (!resolved.ok) throw new Error(resolved.error.message);
+  if (!resolved.ok) {
+    throw new Error(resolved.error.message, { cause: resolved.error });
+  }
   const preview = await deps.batchPreview(resolved.target, input.filter);
   return {
     modelId: preview.modelId,

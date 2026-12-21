@@ -32,6 +32,7 @@ import {
   type DataOwnerTarget,
 } from "./delete.ts";
 import type { DataOwnerLookupDeps } from "./recorded_owner.ts";
+import { isDataServiceFallback, type SwampError } from "../errors.ts";
 import { Definition } from "../../domain/definitions/definition.ts";
 import { DataDeleteService } from "../../domain/data/data_delete_service.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
@@ -504,15 +505,32 @@ Deno.test("dataDelete, dataDeletePreview and dataBatchDelete: an untyped name se
       dryRun: false,
     }),
   );
-  await assertRejects(
-    () =>
-      dataDeletePreview(ctx, deps, {
-        modelIdOrName: "my-model",
-        dataName: "my-data",
-      }),
-    Error,
-    "several types",
-  );
+  const previews = [
+    await assertRejects(
+      () =>
+        dataDeletePreview(ctx, deps, {
+          modelIdOrName: "my-model",
+          dataName: "my-data",
+        }),
+      Error,
+      "several types",
+    ),
+    await assertRejects(
+      () =>
+        dataBatchDeletePreview(ctx, deps, {
+          modelIdOrName: "my-model",
+          filter: { kind: "all" },
+        }),
+      Error,
+      "several types",
+    ),
+  ];
+  for (const error of previews) {
+    assertEquals(
+      (error.cause as { code?: unknown } | undefined)?.code,
+      "validation_failed",
+    );
+  }
 
   for (const events of [single, batch]) {
     const last = events.at(-1);
@@ -522,6 +540,41 @@ Deno.test("dataDelete, dataDeletePreview and dataBatchDelete: an untyped name se
     );
   }
   assertEquals(acted, false);
+});
+
+Deno.test("dataDeletePreview and dataBatchDeletePreview: a failed owner lookup rides as a fallback cause", async () => {
+  const failing = () => Promise.reject(new Error("catalog unreadable"));
+  const deps = makeDeps({
+    owners: {
+      lookupDefinition: failing,
+      lookupDefinitionById: failing,
+      lookupDefinitionOfType: failing,
+    },
+  });
+  const ctx = createLibSwampContext();
+  const previews = [
+    await assertRejects(
+      () =>
+        dataDeletePreview(ctx, deps, {
+          modelIdOrName: "my-model",
+          dataName: "my-data",
+        }),
+      Error,
+      "catalog unreadable",
+    ),
+    await assertRejects(
+      () =>
+        dataBatchDeletePreview(ctx, deps, {
+          modelIdOrName: "my-model",
+          filter: { kind: "all" },
+        }),
+      Error,
+      "catalog unreadable",
+    ),
+  ];
+  for (const error of previews) {
+    assertEquals(isDataServiceFallback(error.cause as SwampError), true);
+  }
 });
 
 Deno.test("dataDelete: an invalid behavior type is refused before any lookup", async () => {
