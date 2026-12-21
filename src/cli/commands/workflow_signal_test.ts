@@ -553,6 +553,30 @@ Deno.test("remoteSignalUserError: a server's refusal reads as the local one, wit
   });
 });
 
+Deno.test("remoteSignalUserError: a timed-out last wait keeps its deadline, and one from an older server without it is kept too", () => {
+  const timedOut = { ...LAST_WAIT, settledAs: "timed_out" };
+  for (
+    const lastWait of [
+      { ...timedOut, deadline: "2026-01-01T00:00:10.000Z" },
+      timedOut,
+    ]
+  ) {
+    const error = remoteSignalUserError(
+      new ServerResponseError({
+        code: "workflow_signal_refused",
+        message: "refused",
+        details: { refusal: "no_open_wait", lastWait },
+      }),
+    );
+    assertEquals(buildErrorJson(error as Error), {
+      error: "refused",
+      code: "validation_failed",
+      refusal: "no_open_wait",
+      lastWait,
+    });
+  }
+});
+
 Deno.test("remoteSignalUserError: a last wait that is not in the form of one is dropped, and other errors pass through", () => {
   const malformed = remoteSignalUserError(
     new ServerResponseError({

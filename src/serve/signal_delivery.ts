@@ -261,6 +261,15 @@ const GENERIC_REFUSAL: Record<SignalRefusalStatus, string> = {
     "The signal did not start a run, and nothing was stored: this server's grants do not let a signal start that workflow. Sending it again will not help until an operator changes them.",
 };
 
+/** the receipt says who sent the signal, so only a reader is given it */
+function lastWaitFor(last: SignalLastWait, readable: boolean): SignalLastWait {
+  const { receipt, ...settled } = last;
+  return {
+    ...settled,
+    ...(readable && receipt ? { receipt: { ...receipt } } : {}),
+  };
+}
+
 /**
  * how and when the last wait settled, never by which signal, so a client
  * showing only the message can set the time against its own attempt: the same
@@ -271,7 +280,7 @@ function genericLastWait(last: SignalLastWait): string {
     case "accepted":
       return ` The last wait under the key was settled by a signal at ${last.settledAt}. A signal you sent at about that time has landed; one meant for a later run is early.`;
     case "timed_out":
-      return ` The last wait under the key expired unsignalled at ${last.settledAt}.`;
+      return ` The last wait under the key expired unsignalled at ${last.deadline}.`;
     case "cancelled":
       return ` The last wait under the key was closed at ${last.settledAt}, before a signal arrived.`;
   }
@@ -717,18 +726,7 @@ async function deliverSignal(
                   },
                 }
                 : {}),
-              ...(last
-                ? {
-                  lastWait: {
-                    waitId: last.waitId,
-                    settledAs: last.settledAs,
-                    settledAt: last.settledAt,
-                    ...(readable && last.receipt
-                      ? { receipt: { ...last.receipt } }
-                      : {}),
-                  },
-                }
-                : {}),
+              ...(last ? { lastWait: lastWaitFor(last, readable) } : {}),
             };
           }
         },
@@ -768,16 +766,7 @@ async function deliverSignal(
           }
           : {}),
         ...(held.lastWait
-          ? {
-            lastWait: {
-              waitId: held.lastWait.waitId,
-              settledAs: held.lastWait.settledAs,
-              settledAt: held.lastWait.settledAt,
-              ...(readable && held.lastWait.receipt
-                ? { receipt: { ...held.lastWait.receipt } }
-                : {}),
-            },
-          }
+          ? { lastWait: lastWaitFor(held.lastWait, readable) }
           : {}),
       },
     };

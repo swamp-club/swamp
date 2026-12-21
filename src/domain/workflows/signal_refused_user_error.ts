@@ -24,6 +24,8 @@ const SignalRefusalLastWaitSchema = z.object({
   waitId: z.string(),
   settledAs: z.enum(["accepted", "timed_out", "cancelled"]),
   settledAt: z.string(),
+  // an older server does not send it
+  deadline: z.string().optional(),
   receipt: SignalReceiptSchema.optional(),
 });
 
