@@ -175,15 +175,20 @@ export class EmbeddedTerminalSession {
       env: Deno.env.toObject(),
     });
 
-    this.#child = new Deno.Command("script", {
-      args,
-      cwd: workspacePath,
-      env,
-      clearEnv: true,
-      stdin: "piped",
-      stdout: "piped",
-      stderr: "piped",
-    }).spawn();
+    try {
+      this.#child = new Deno.Command("script", {
+        args,
+        cwd: workspacePath,
+        env,
+        clearEnv: true,
+        stdin: "piped",
+        stdout: "piped",
+        stderr: "piped",
+      }).spawn();
+    } catch (error) {
+      Deno.removeSync(this.#ttyDir, { recursive: true });
+      throw error;
+    }
     this.#writer = this.#child.stdin.getWriter();
 
     const pump = async (stream: ReadableStream<Uint8Array>) => {

@@ -338,7 +338,11 @@ root help; each reads the gate where it is shown.
   After saving the kick-off and before replying, start makes
   `@swamp/agent-sessions` available with this binary's `behavior type
   describe`, pulling it only when the type does not load. This runs outside the
-  request queue, since a pull can take a minute or more.
+  request queue, since a pull can take a minute or more, and only in a
+  workspace already trusted: like any swamp command in a workspace, it can load
+  the workspace's own extension code. Elsewhere the agent pulls it after the
+  trust question. For the same reason, the per-status workspace query runs only
+  once the workspace is trusted.
 - **What stays the same without the gate.** The previous pages, their rail and
   briefs are unchanged; `start.profile.save` is refused, and the brief gains
   `# About my work` and the guided first-run steps only in the guided flow.

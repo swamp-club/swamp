@@ -51,7 +51,10 @@ async function succeeds(
 export function createExtensionPreparer(
   execPath: string = Deno.execPath(),
 ): (workspacePath: string, extension: string) => Promise<boolean> {
-  return async (workspacePath, extension) => {
+  // a second request for the same workspace (a double click, another tab)
+  // joins the one running, so two pulls never write the same files at once
+  const running = new Map<string, Promise<boolean>>();
+  const prepare = async (workspacePath: string, extension: string) => {
     if (basename(execPath).startsWith("deno")) return false;
     if (
       await succeeds(
@@ -75,5 +78,15 @@ export function createExtensionPreparer(
       workspacePath,
       PULL_TIMEOUT_MS,
     );
+  };
+  return (workspacePath, extension) => {
+    const key = JSON.stringify([workspacePath, extension]);
+    const joined = running.get(key);
+    if (joined) return joined;
+    const started = prepare(workspacePath, extension).finally(() =>
+      running.delete(key)
+    );
+    running.set(key, started);
+    return started;
   };
 }

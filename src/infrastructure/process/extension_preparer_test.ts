@@ -92,3 +92,25 @@ Deno.test("createExtensionPreparer: under deno run there is no swamp binary, so 
   );
   assertEquals(calls.length, 0);
 });
+
+Deno.test("createExtensionPreparer: a second request for the same workspace joins the one running", async () => {
+  let calls = 0;
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => release = resolve);
+  const prepare = createExtensionPreparer(SWAMP);
+  const { result } = await withMockedCommand(
+    async () => {
+      calls++;
+      await gate;
+      return { stdout: "", stderr: "", code: 0 };
+    },
+    async () => {
+      const first = prepare("/ws/one", "@swamp/agent-sessions");
+      const second = prepare("/ws/one", "@swamp/agent-sessions");
+      release();
+      return await Promise.all([first, second]);
+    },
+  );
+  assertEquals(result, [true, true]);
+  assertEquals(calls, 1);
+});

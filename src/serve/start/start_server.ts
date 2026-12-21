@@ -1050,8 +1050,13 @@ export function startStartServer(
         });
         // Outside the queue, since a pull can take minutes; the page waits for
         // this reply before it launches, so the agent finds the skill at
-        // startup. On failure the agent pulls the extension itself.
-        if (saved.inPage) {
+        // startup. It is a swamp command in the workspace, which can load the
+        // workspace's own extension code, so only a trusted workspace gets it;
+        // elsewhere, and on failure, the agent pulls the extension itself.
+        if (
+          saved.inPage &&
+          ((await deps.registry.load())?.isTrusted(saved.path) ?? false)
+        ) {
           await deps.prepareExtension?.(saved.path, SWAMPIFY_EXTENSION);
         }
         return respond(saved.status);

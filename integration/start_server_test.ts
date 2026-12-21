@@ -756,7 +756,7 @@ Deno.test("startStartServer: a kick-off says it is in the page only when the pag
 
 Deno.test("startStartServer: a slow extension pull before an in-page kick-off holds up no other request", async () => {
   await withStartServer(
-    async ({ handle, fakes }) => {
+    async ({ handle, fakes, dataDir }) => {
       fakes.signals = { ...fakes.signals, claudeTranscripts: true };
       let release = () => {};
       const gate = new Promise<void>((resolve) => release = resolve);
@@ -771,6 +771,14 @@ Deno.test("startStartServer: a slow extension pull before an in-page kick-off ho
       });
       const client = await Client.open(handle.port);
       try {
+        await client.request("start.workspace.choose", { name: "looked" });
+        await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+          .update((r) =>
+            r.markTrusted(
+              workspaceDir(dataDir, "looked"),
+              "2026-12-21T10:00:00.000Z",
+            )
+          );
         const kickoff = client.request("start.swampify.kickoff", {
           name: "looked",
           windowDays: 30,
@@ -856,6 +864,41 @@ Deno.test("startStartServer: workspace data is read only once the workspace is t
       await client.close();
     }
   });
+});
+
+Deno.test("startStartServer: an in-page kick-off in a workspace not yet trusted runs no swamp command there", async () => {
+  await withStartServer(
+    async ({ handle, fakes }) => {
+      fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+      let prepared = 0;
+      Object.assign(fakes.deps, {
+        prepareExtension: () => {
+          prepared++;
+          return Promise.resolve(true);
+        },
+      });
+      const client = await Client.open(handle.port);
+      try {
+        const saved = await client.request("start.swampify.kickoff", {
+          name: "untrusted",
+          windowDays: 30,
+          harness: "claude",
+          inPage: true,
+        });
+        assertEquals(saved.trusted, false);
+        assertEquals(prepared, 0);
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+    },
+  );
 });
 
 Deno.test("startStartServer: serves the previous start pages unless asked for the new flow", async () => {
