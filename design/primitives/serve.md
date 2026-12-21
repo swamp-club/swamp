@@ -1213,6 +1213,11 @@ transports to that. What it does, in order:
 | by key: held as the key's pending signal (the reply carries the receipt and `heldUntil`, and no wait or run) | — (`workflow.signal` reply, `status: pending`) | 202 |
 | by key, on a step with `acceptEarly`, for a caller with `signal` and not `read`: received, delivered or held alike (the reply carries the receipt alone) | — (`workflow.signal` reply, `accepted`) | 202, `status: accepted` |
 | by key, the same caller, from a WebSocket client that does not set `acceptsReceipt` (nothing is delivered or stored) | `workflow_signal_refused`, `refusal: upgrade_required` | — |
+| by key on a `trigger.signal` key: no run of the item to wake, so a run was started (the reply carries the receipt, the run ID, the workflow, key and scope) | — (`workflow.signal` reply, `started`) | 202, `status: started` |
+| by key on a `trigger.signal` key: the item's run is busy, so the signal is held for it (`pending.heldForRun: true`) | — (`workflow.signal` reply, `status: pending`) | 202 |
+| by key on a `trigger.signal` key: a deny on `service:signal-trigger` refuses the start | `workflow_signal_refused`, `refusal: start_denied` | 403 |
+| by key on a `trigger.signal` key: too many signal-started runs (nothing is stored) | `workflow_signal_refused`, `refusal: busy` | 503 |
+| by key on a `trigger.signal` key, from a WebSocket client that sets neither `acceptsStarted` nor `acceptsReceipt` (nothing is delivered or stored) | `workflow_signal_refused`, `refusal: upgrade_required` | — |
 | a retry under the idempotency key of a signal already received (the reply is that signal's, with `duplicate: true`; nothing is delivered or stored) | — (`workflow.signal` reply) | 200, or 202 while that signal is held |
 | unknown wait, unknown workflow or undeclared key, or not allowed | `not_found` | 404 |
 | by key: an earlier signal is pending for the key (the earlier receipt and `pending.heldUntil` for a caller who may read the workflow) | `workflow_signal_refused`, `refusal: already_pending` | 409 |
@@ -1436,7 +1441,54 @@ token is checked before the body is read. With auth mode `none` the route takes 
 anyone who can reach the listener, as the cancel routes take a cancel; that mode
 is only permitted on loopback.
 
-A signal writes one control-plane record and nothing else: no run is saved, no
+**A signal that starts a run.** On a workflow that declares `trigger.signal`, a
+signal by key that finds no run of its item to wake starts one ("Signal
+Trigger" in [workflows](workflows.md); built as S2 of
+[signals](../enablers/signals.md)). The caller needs `signal` on the workflow,
+not `run`. What serve does, in order:
+
+- The payload is mapped onto the workflow's inputs through
+  `trigger.signal.inputs` and checked against its inputs schema. A payload that
+  fails is `invalid_payload` and nothing is stored. The error never quotes the
+  mapping.
+- The item (the scope value, or the workflow when the trigger has no scope) is
+  claimed in the control plane under `signal-starts/`, so two signals for one
+  item at once, on one instance or two sharing a datastore, start one run. A
+  retry under the idempotency key of a signal that started a run is answered
+  with that run, `duplicate: true`.
+- The run is decided, with its vaults and steps, for the service principal
+  `service:signal-trigger` (`src/serve/signal_start.ts`) and attributed to the
+  sender. It is found by the authorized workflow's ID and accepted only under
+  the authorized name, so a workflow renamed meanwhile is not started, and its
+  item is released. A deny on that principal refuses the start `start_denied`,
+  which no retry clears.
+- At most `--max-concurrent-signal-runs` (default 20) signal-started runs execute
+  at once on an instance, and at most 1000 items of one workflow are held by
+  runs that have not ended. Past either the signal is `busy`, and nothing is
+  stored.
+- The reply is `started`, with the run ID, for a caller who may read the
+  workflow; any other caller gets the receipt alone (`accepted`). A WebSocket
+  client is told `started` only if it sets `acceptsStarted`; one that sets
+  neither that nor `acceptsReceipt` is refused `upgrade_required` for any signal
+  on a trigger key. A server that starts runs advertises the `signal-start`
+  capability.
+- While the item's run is busy, the signal is held for that run and taken at the
+  run's next wait on the key. It must still map onto the inputs, since it starts
+  the item's next run if that run ends without taking it. An item holds one such
+  signal; another is `already_pending`.
+- When the run ends, its item is released and a held signal it never took starts
+  the next run. The continuation sweep repeats this for a run that ended where
+  nothing released it, for a start with no run record an hour after its claim,
+  and for an interrupted run serve will not continue without an operator.
+
+Audit: `workflow.signal.started` carries the receipt, the key and the run. A
+start the deny refuses is an access denial of `run` for
+`service:signal-trigger`. `workflow.signal.start_released` records an
+interrupted run that gave up its item, and `workflow.signal.hold_dropped` a held
+signal dropped without starting a run (the trigger changed, or a deny refused
+its run), with its sender and receipt. No event carries the payload.
+
+A signal to a wait writes one control-plane record and nothing else: no run is saved, no
 run claim or registry reservation is taken, nothing is pushed, and the request
 is not sync-gated. The run continues only when someone resumes it; serve does
 not resume a signalled run by itself (swamp-club#3108).

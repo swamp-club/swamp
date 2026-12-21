@@ -785,13 +785,17 @@ interface SignalSender {
   `deliverSignalForCaller` (`src/serve/signal_delivery.ts`), the response audit
   and the run's continuation. The permission check, idempotency handling and
   audit are the same.
-- `started` means the signal started a new run (S2 in signals). `accepted`
-  means it woke a waiting run. `held` means it was kept for a wait that hasn't
+- `started` means the signal started a new run (S2 in signals, landed: a
+  workflow's `trigger.signal` starts one when no run of the item is waiting).
+  `accepted` means it woke a waiting run. `held` means it was kept for a wait that hasn't
   opened (`acceptEarly`). The outcome is derived from the delivery result as
   [S1](./signals.md#s1-swamp-sends-a-signal-itself) says, because a service
   principal usually cannot read the workflow and gets a receipt-only answer.
 - It must carry the chain id and depth onto the run it starts or wakes, and
-  that run must carry them onto every method step it executes. Without that, a
+  that run must carry them onto every method step it executes. A run a signal
+  starts gets them as its `swamp.lifecycle.trigger.chain` and
+  `swamp.lifecycle.trigger.depth` tags, and a held signal that starts a later
+  run passes its own chain on. Without that, a
   loop through a workflow is not bounded (see
   [Bounding a chain](#bounding-a-chain)), so it is required.
 - `workflow` is passed as given. The delivery path resolves a name or an id

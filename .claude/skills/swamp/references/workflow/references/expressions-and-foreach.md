@@ -449,6 +449,34 @@ credentials, and headers ending in `-token` or `-secret`) are redacted before
 the payload is exposed to workflow expressions. Redacted headers are omitted
 entirely, so a workflow referencing one will fail on the missing field.
 
+## Signal Payload Context
+
+For a run a signal starts through `trigger.signal` (only under `swamp serve`),
+the `signal` namespace exposes the signal. It is available **only inside
+`trigger.signal.inputs`**, which maps it onto named inputs before the inputs are
+validated.
+
+| Variable         | Type   | Description                                     |
+| ---------------- | ------ | ----------------------------------------------- |
+| `signal.payload` | object | The signal's JSON payload                       |
+| `signal.key`     | string | The trigger key                                 |
+| `signal.scope`   | string | The scope sent with the signal, when it has one |
+
+```yaml
+trigger:
+  signal:
+    key: change-approved
+    scope: change
+    inputs:
+      approvedBy: "${{ signal.payload.approvedBy }}"
+```
+
+The scope input (`change` here) takes the signal's scope itself; do not map it.
+A payload that lacks a mapped field is refused `invalid_payload` and no run
+starts, so guard optional fields with `has()` as for webhooks. A signal held for
+a busy run must map too: it starts the next run if that run never takes it.
+Payload values are data, never evaluated as expressions.
+
 ## Data Artifact Tracking
 
 Workflow steps track all Data artifacts produced during execution. Each step run

@@ -31,9 +31,13 @@ import { StepTask } from "../src/domain/workflows/step_task.ts";
 import { TriggerCondition } from "../src/domain/workflows/trigger_condition.ts";
 import type { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { createWorkflowId } from "../src/domain/workflows/workflow_id.ts";
-import { currentSignalStart } from "../src/domain/workflows/signal_start_claim.ts";
+import {
+  claimSignalStart,
+  currentSignalStart,
+} from "../src/domain/workflows/signal_start_claim.ts";
 import { SIGNAL_TRIGGER_PRINCIPAL } from "../src/domain/access/service_principal.ts";
 import { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
+import { createSignalRunStarter } from "../src/serve/signal_start.ts";
 import {
   handleSignalHttpRequest,
   matchSignalRoute,
@@ -49,6 +53,7 @@ import {
   withServeRepo,
 } from "./serve_request_harness.ts";
 import { ctxWith, workflowGrant } from "./serve_signal_harness.ts";
+import { startProcessHost } from "./process_host.ts";
 
 await initializeLogging({});
 
@@ -519,6 +524,128 @@ Deno.test({
         "the run takes the held signal at its wait on the key and succeeds",
       );
       assertEquals((await runsOf(repo, workflow)).length, 1);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: two serves on one store, each sent a signal for one item at once, start one run between them, which takes the other signal held for it",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const grants = [
+        workflowGrant(["signal", "read"], workflow.name),
+        SERVICE_RUN,
+      ];
+      const here = serveCtx(repo, grants);
+      const answers: Record<string, unknown>[] = [];
+      let other: ReturnType<typeof serveCtx> | undefined;
+      const host = startProcessHost<"signal", Record<string, unknown>>(
+        "second-serve",
+        (post) => {
+          const ctx = serveCtx(repo, grants);
+          other = ctx;
+          return () => {
+            signalByKey(ctx, workflow.name, "PR-7", {
+              title: "From two",
+              verdict: "ship",
+            })
+              .then((frames) => post(replyOf(frames)))
+              .catch((error) => post({ error: String(error) }));
+          };
+        },
+        (answer) => void answers.push(answer),
+      );
+      try {
+        host.postMessage("signal");
+        answers.push(replyOf(
+          await signalByKey(here, workflow.name, "PR-7", {
+            title: "From one",
+            verdict: "ship",
+          }),
+        ));
+        await waitFor(() => answers.length === 2, "both serves answer");
+      } finally {
+        host.terminate();
+      }
+
+      assertEquals(
+        answers.filter((answer) => answer.started !== undefined).length,
+        1,
+        JSON.stringify(answers),
+      );
+      assertEquals(
+        answers.filter((answer) =>
+          (answer.pending as Record<string, unknown> | undefined)
+            ?.heldForRun === true
+        ).length,
+        1,
+        JSON.stringify(answers),
+      );
+      await waitFor(
+        async () =>
+          (await runsOf(repo, workflow)).some((run) =>
+            run.status === "succeeded"
+          ),
+        "the one run takes the other signal, held for it, at its wait and succeeds",
+      );
+      assertEquals((await runsOf(repo, workflow)).length, 1);
+      await settled(here);
+      if (other) await settled(other);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a workflow renamed between authorization and launch is not started under either name, and its item is released",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const ctx = serveCtx(repo, [SERVICE_RUN]);
+      const claim = await claimSignalStart(waitStore(repo), {
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        key: KEY,
+        scope: "PR-9",
+        runId: crypto.randomUUID(),
+        receiptId: crypto.randomUUID(),
+        receivedAt: new Date().toISOString(),
+        submittedBy: "user:caller",
+      }, new Date());
+      assert(claim.kind === "acquired", claim.kind);
+      // renamed on disk after the signal was authorized under the old name
+      await repo.repoContext.workflowRepo.save(
+        Workflow.fromData({
+          ...workflow.toData(),
+          name: `renamed-${crypto.randomUUID().slice(0, 8)}`,
+        }),
+      );
+
+      const result = await createSignalRunStarter(ctx, {
+        principal: null,
+        sourceIp: "127.0.0.1",
+      })({
+        workflow,
+        start: claim.start,
+        inputs: { pr: "PR-9", title: "Old name" },
+      });
+
+      assertEquals(result.kind, "started");
+      await waitFor(
+        async () =>
+          (await currentSignalStart(waitStore(repo), {
+            workflowId: workflow.id,
+            key: KEY,
+            scope: "PR-9",
+          })).kind === "free",
+        "the launch that found no workflow under the authorized name releases the item",
+      );
+      assertEquals((await runsOf(repo, workflow)).length, 0);
+      await settled(ctx);
     });
   },
 });
