@@ -44,6 +44,7 @@ import {
 } from "./litestream_processes.ts";
 import {
   DEFAULT_REPLICATOR_TIMINGS,
+  hostSupervisorCommand,
   LitestreamReplicator,
   type ReplicaReader,
   type ReplicatorDeps,
@@ -62,6 +63,8 @@ import {
   writePresence,
 } from "./replication_files.ts";
 import { parseSupervisorArgs } from "./replication_supervisor.ts";
+import { withMockedEnv } from "../../persistence/path_test_helpers.ts";
+import { helperTempDir } from "../../runtime/helper_process_env.ts";
 import { ReplicaBridgeError } from "./replica_bridge.ts";
 import {
   localProcess,
@@ -843,14 +846,24 @@ Deno.test({
   },
 });
 
-function neverLockingLaunch(world: FakeWorld, alive: boolean) {
+function neverLockingLaunch(
+  world: FakeWorld,
+  alive: boolean,
+  options: {
+    supervisor?: ReplicatorDeps["supervisor"];
+    onLaunch?: (launch: SupervisorLaunch) => void;
+  } = {},
+) {
   const launched: number[] = [];
-  const deps = world.deps();
+  const deps = world.deps(
+    options.supervisor !== undefined ? { supervisor: options.supervisor } : {},
+  );
   const replicator = new LitestreamReplicator({
     ...deps,
     processes: {
       ...world.processes,
-      launch: () => {
+      launch: (launch) => {
+        options.onLaunch?.(launch);
         const pid = world.nextPid++;
         launched.push(pid);
         return pid;
@@ -861,6 +874,53 @@ function neverLockingLaunch(world: FakeWorld, alive: boolean) {
   });
   return { replicator, launched, startWaitMs: deps.timings.startWaitMs };
 }
+
+Deno.test({
+  name:
+    "LitestreamReplicator: the supervisor env is built at each launch, not once",
+  ignore: !UNIX,
+  async fn() {
+    await withWorld(async (world, db) => {
+      let built = 0;
+      const envs: (Record<string, string> | undefined)[] = [];
+      const { replicator, launched } = neverLockingLaunch(world, false, {
+        supervisor: {
+          command: "swamp",
+          prefixArgs: [],
+          env: () => ({ SWAMP_BUILD: String(++built) }),
+        },
+        onLaunch: (launch) => envs.push(launch.env),
+      });
+      for (let i = 0; i < 2; i++) {
+        await assertRejects(
+          () => replicator.acquire(world.request(db, 1)),
+          V3ReplicationUnavailableError,
+        );
+      }
+      assertEquals(launched.length, 2);
+      assertEquals(envs, [{ SWAMP_BUILD: "1" }, { SWAMP_BUILD: "2" }]);
+    });
+  },
+});
+
+Deno.test("hostSupervisorCommand: the env keeps the parent's and points the temp dir at the helper dir", async () => {
+  await withTempDir((dir) => {
+    const parent = {
+      TMPDIR: dir,
+      TMP: dir,
+      TEMP: dir,
+      SWAMP_SUPERVISOR_SENTINEL: "kept",
+    };
+    const env = withMockedEnv(parent, () => hostSupervisorCommand().env!());
+    const helperDir = helperTempDir(parent, Deno.build.os, Deno.uid());
+    assertEquals(env.SWAMP_SUPERVISOR_SENTINEL, "kept");
+    assertEquals(env.TMPDIR, helperDir);
+    assertEquals(env.TMP, helperDir);
+    assertEquals(env.TEMP, helperDir);
+    assert(env.PATH !== undefined, "the inherited env survives clearEnv");
+    return Promise.resolve();
+  });
+});
 
 Deno.test({
   name:

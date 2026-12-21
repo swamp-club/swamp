@@ -19,6 +19,8 @@
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { withMockedEnv } from "../persistence/path_test_helpers.ts";
+import { helperTempDir } from "../runtime/helper_process_env.ts";
 import { TelemetryService } from "../../domain/telemetry/telemetry_service.ts";
 import type { TelemetryEntry } from "../../domain/telemetry/telemetry_entry.ts";
 import type {
@@ -112,55 +114,72 @@ Deno.test("claimSenderLock: one holder at a time; a lock a dead sender left is t
   });
 });
 
+// the helper temp dir lands in the test's own dir, never the real temp dir
+function withHelperTempDir<T>(dir: string, fn: () => T): T {
+  return withMockedEnv({ TMPDIR: dir, TMP: dir, TEMP: dir }, fn);
+}
+
 Deno.test("startTelemetrySender: a burst of commands starts one sender (swamp-club#4457)", async () => {
-  await withDir(async (dir) => {
-    const launches: { args: string[]; env: Record<string, string> }[] = [];
-    const started = await Promise.all(
-      Array.from({ length: 20 }, () =>
-        startTelemetrySender(dir, {
-          endpoint: ENDPOINT,
-          userAgent: "swamp-cli/test",
-          repoId: "repo-1",
-          keepFlushed: false,
-        }, {
-          command: { command: "swamp", prefixArgs: [] },
-          launch: (_command, args, env) =>
-            launches.push({ args: [...args], env }),
-        })),
-    );
-    assertEquals(started.filter((s) => s).length, 1);
-    assertEquals(launches.length, 1);
-    const parsed = parseSenderArgs(
-      launches[0].args,
-      launches[0].env[SENDER_REPO_ID_ENV],
-    );
-    assertEquals(parsed?.endpoint, ENDPOINT);
-    assertEquals(parsed?.repoId, "repo-1");
-    // an evaluated value never reaches argv, which every user can read
-    assert(!launches[0].args.includes("repo-1"));
-    assertEquals(
-      await Deno.readTextFile(join(dir, SENDER_LOCK_FILE)),
-      parsed?.token,
-    );
-  });
+  await withDir((dir) =>
+    withHelperTempDir(dir, async () => {
+      const launches: { args: string[]; env: Record<string, string> }[] = [];
+      const started = await Promise.all(
+        Array.from({ length: 20 }, () =>
+          startTelemetrySender(dir, {
+            endpoint: ENDPOINT,
+            userAgent: "swamp-cli/test",
+            repoId: "repo-1",
+            keepFlushed: false,
+          }, {
+            command: { command: "swamp", prefixArgs: [] },
+            launch: (_command, args, env) =>
+              launches.push({ args: [...args], env }),
+          })),
+      );
+      assertEquals(started.filter((s) => s).length, 1);
+      assertEquals(launches.length, 1);
+      const parsed = parseSenderArgs(
+        launches[0].args,
+        launches[0].env[SENDER_REPO_ID_ENV],
+      );
+      assertEquals(parsed?.endpoint, ENDPOINT);
+      assertEquals(parsed?.repoId, "repo-1");
+      // an evaluated value never reaches argv, which every user can read
+      assert(!launches[0].args.includes("repo-1"));
+      assertEquals(
+        await Deno.readTextFile(join(dir, SENDER_LOCK_FILE)),
+        parsed?.token,
+      );
+      const helperDir = helperTempDir(
+        { TMPDIR: dir, TMP: dir, TEMP: dir },
+        Deno.build.os,
+        Deno.uid(),
+      );
+      assertEquals(launches[0].env.TMPDIR, helperDir);
+      assertEquals(launches[0].env.TMP, helperDir);
+      assertEquals(launches[0].env.TEMP, helperDir);
+    })
+  );
 });
 
 Deno.test("startTelemetrySender: a sender that cannot be started leaves the lock free", async () => {
-  await withDir(async (dir) => {
-    await assertRejects(() =>
-      startTelemetrySender(dir, {
-        endpoint: ENDPOINT,
-        userAgent: "swamp-cli/test",
-        keepFlushed: false,
-      }, {
-        command: { command: "swamp", prefixArgs: [] },
-        launch: () => {
-          throw new Error("no such binary");
-        },
-      })
-    );
-    assert(await claimSenderLock(join(dir, SENDER_LOCK_FILE)) !== undefined);
-  });
+  await withDir((dir) =>
+    withHelperTempDir(dir, async () => {
+      await assertRejects(() =>
+        startTelemetrySender(dir, {
+          endpoint: ENDPOINT,
+          userAgent: "swamp-cli/test",
+          keepFlushed: false,
+        }, {
+          command: { command: "swamp", prefixArgs: [] },
+          launch: () => {
+            throw new Error("no such binary");
+          },
+        })
+      );
+      assert(await claimSenderLock(join(dir, SENDER_LOCK_FILE)) !== undefined);
+    })
+  );
 });
 
 Deno.test("hostSenderCommand: the compiled binary runs itself, deno runs the entry module", () => {

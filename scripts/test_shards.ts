@@ -19,6 +19,7 @@
 
 import { join, relative, SEPARATOR } from "@std/path";
 import { TextLineStream } from "@std/streams";
+import { HELPER_TEMP_DIR_PREFIX } from "../src/infrastructure/runtime/helper_process_env.ts";
 
 export const WEIGHTS_FILE = "scripts/test_shard_weights.json";
 export const DEFAULT_WEIGHT_SECONDS = 0.05;
@@ -295,6 +296,28 @@ const SHARD_DIR_NAMES = "0123456789abcdefghijklmnopqrstuvwxyz";
 
 // one-character names keep TMPDIR short for tests' socket and tar paths;
 // exclusive mkdir keeps concurrent runs apart
+async function isEmptyDir(path: string): Promise<boolean> {
+  for await (const _ of Deno.readDir(path)) return false;
+  return true;
+}
+
+/**
+ * what a shard's tests left in its TMPDIR; an empty helper temp dir is made by
+ * design whenever a test starts a real helper, so it is not a leftover
+ */
+export async function shardLeftovers(tmp: string): Promise<string[]> {
+  const leftovers: string[] = [];
+  for await (const entry of Deno.readDir(tmp)) {
+    const path = join(tmp, entry.name);
+    if (
+      entry.isDirectory && entry.name.startsWith(HELPER_TEMP_DIR_PREFIX) &&
+      await isEmptyDir(path)
+    ) continue;
+    leftovers.push(path);
+  }
+  return leftovers;
+}
+
 export async function allocateShardDirs(
   base: string,
   count: number,
@@ -422,10 +445,7 @@ async function runShard(
     pipeLines(child.stderr, onLine),
   ]);
   children.delete(child);
-  const leftovers: string[] = [];
-  for await (const entry of Deno.readDir(tmp)) {
-    leftovers.push(join(tmp, entry.name));
-  }
+  const leftovers = await shardLeftovers(tmp);
   return {
     index,
     files: files?.length ?? 0,

@@ -22,6 +22,7 @@ import type {
   TelemetryService,
 } from "../../domain/telemetry/telemetry_service.ts";
 import type { TelemetrySender } from "../../domain/telemetry/telemetry_sender.ts";
+import { helperProcessEnv } from "../runtime/helper_process_env.ts";
 
 export const TELEMETRY_SENDER_MARKER = "__swamp_telemetry_sender";
 export const SENDER_LOCK_FILE = "sender.lock";
@@ -227,9 +228,11 @@ export async function startTelemetrySender(
     (deps.launch ?? launchDetached)(
       command.command,
       [...command.prefixArgs, ...senderArgs(token, options)],
-      options.repoId !== undefined
-        ? { [SENDER_REPO_ID_ENV]: options.repoId }
-        : {},
+      helperProcessEnv(
+        options.repoId !== undefined
+          ? { [SENDER_REPO_ID_ENV]: options.repoId }
+          : {},
+      ),
     );
     return true;
   } catch (error) {
