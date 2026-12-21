@@ -984,7 +984,8 @@ finish. The default deadline is 60 s.
 > The rethrow already finishes the teardown: the CLI's error path runs the
 > auth-gate refresh and records the failure in telemetry before it exits. The
 > supervisor keeps the launching command's environment, which it needs to
-> find the binary; since 4E, Litestream itself runs with only what its replica
+> find the binary, except its temp dir (`helperProcessEnv`); since 4E,
+> Litestream itself runs with only what its replica
 > needs (`litestreamChildEnv`, [the replica target](#phase-4-the-replica-target-swamp-club3507)).
 
 **Lineage.** A listener on the writer lease (`onV3LeaseTaken`) records every
@@ -2006,7 +2007,8 @@ come from anywhere else cannot be replicated. Since 4E, Litestream itself
 runs with only what its replica needs (`litestreamChildEnv`, applied with
 `clearEnv` by the supervisor, which learns the replica's kind from
 `--replica-type`, and by the restorer). The swamp supervisor keeps the
-launching command's environment, which it needs to resolve the binary. A
+launching command's environment, which it needs to resolve the binary, except
+its temp dir, which `helperProcessEnv` moves to a helper directory. A
 file replica keeps `HOME` and `PATH`; a bucket replica keeps:
 
 | Replica | Inherited                                                                                                                                                |

@@ -31,6 +31,7 @@ import {
   parseTestDepsTask,
   parseTestTask,
   OWN_PROCESS_FILES,
+  shardLeftovers,
   partition,
   shardGroups,
   shardPlan,
@@ -318,6 +319,28 @@ Deno.test("parseCliArgs: passes deno test flags through and refuses file argumen
     Error,
     "deno run test src/a_test.ts",
   );
+});
+
+Deno.test("shardLeftovers: an empty helper temp dir is not a leftover; a non-empty one, another swamp-helper name and anything else are", async () => {
+  const tmp = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
+  try {
+    assertEquals(await shardLeftovers(tmp), []);
+    await Deno.mkdir(join(tmp, "swamp-helper-1000"));
+    assertEquals(await shardLeftovers(tmp), []);
+    await Deno.mkdir(join(tmp, "swamp-helper"));
+    await Deno.writeTextFile(join(tmp, "swamp-helper", "leak"), "");
+    await Deno.writeTextFile(join(tmp, "swamp-helper-file"), "");
+    await Deno.mkdir(join(tmp, "swamp-helper-scratch"));
+    await Deno.mkdir(join(tmp, "other"));
+    assertEquals((await shardLeftovers(tmp)).sort(), [
+      join(tmp, "other"),
+      join(tmp, "swamp-helper"),
+      join(tmp, "swamp-helper-file"),
+      join(tmp, "swamp-helper-scratch"),
+    ]);
+  } finally {
+    await Deno.remove(tmp, { recursive: true });
+  }
 });
 
 Deno.test("allocateShardDirs: one single-character directory per shard, skipping names in use", async () => {

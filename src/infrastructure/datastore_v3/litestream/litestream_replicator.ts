@@ -39,6 +39,7 @@ import {
 } from "../../../domain/datastore_v3/litestream_replication.ts";
 import { markErrorPaths } from "../../../domain/errors.ts";
 import { withSpan } from "../../tracing/tracer.ts";
+import { helperProcessEnv } from "../../runtime/helper_process_env.ts";
 import {
   type LitestreamControl,
   LitestreamControlError,
@@ -126,7 +127,8 @@ export const DEFAULT_REPLICATOR_TIMINGS: ReplicatorTimings = {
 export interface SupervisorCommand {
   readonly command: string;
   readonly prefixArgs: readonly string[];
-  readonly env?: Record<string, string>;
+  /** called at each launch: a replicator outlives a temp-dir clean in serve */
+  readonly env?: () => Record<string, string>;
 }
 
 export interface ReplicatorDeps {
@@ -228,9 +230,12 @@ export function sourceSupervisorCommand(): SupervisorCommand {
 
 export function hostSupervisorCommand(): SupervisorCommand {
   const execPath = Deno.execPath();
-  return /[\\/]deno(\.exe)?$/.test(execPath)
+  const command = /[\\/]deno(\.exe)?$/.test(execPath)
     ? sourceSupervisorCommand()
     : { command: execPath, prefixArgs: [] };
+  // The whole live env, not only the temp variables: a launch with an env
+  // clears the rest.
+  return { ...command, env: () => helperProcessEnv(Deno.env.toObject()) };
 }
 
 /**
@@ -635,7 +640,7 @@ export class LitestreamReplicator {
       ],
       // Outside any repo, so nothing in one is loaded.
       cwd: paths.privateDir,
-      ...(supervisor.env !== undefined ? { env: supervisor.env } : {}),
+      ...(supervisor.env !== undefined ? { env: supervisor.env() } : {}),
     };
     return this.deps.processes.launch(launch);
   }
