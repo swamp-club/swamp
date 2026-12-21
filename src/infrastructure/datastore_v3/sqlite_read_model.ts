@@ -2376,7 +2376,10 @@ export class SqliteReadModel implements ReadModel {
         (fallback === undefined || fallback === "rebuild_in_progress")
       ? rebuild.reason
       : {
-        reason: fallback ?? "unknown",
+        // an entry that always rebuilds in full is the reason, not the fallback
+        reason: fallback === "entry" && options.entry !== undefined
+          ? options.entry
+          : fallback ?? "unknown",
         ...(fallbackDetail === undefined ? {} : { detail: fallbackDetail }),
       };
     span.setAttribute(
@@ -2384,10 +2387,24 @@ export class SqliteReadModel implements ReadModel {
       why.reason,
     );
     if (resuming) {
-      logger
-        .info`Resuming the local read model rebuild (started because ${why.reason})`;
+      if (why.reason === "view_change") {
+        logger
+          .info`Resuming the local read model rebuild (started because this checkout now reads the datastore through another view)`;
+      } else if (why.reason === "rebuilt") {
+        logger
+          .info`Resuming the local read model rebuild (started because a restore of the datastore dropped commits it was built from)`;
+      } else {
+        logger
+          .info`Resuming the local read model rebuild (started because ${why.reason})`;
+      }
     } else {
-      if (why.detail === undefined) {
+      if (why.reason === "view_change") {
+        logger
+          .warn`Rebuilding the local read model because this checkout now reads the datastore through another view; a command cut short resumes it`;
+      } else if (why.reason === "rebuilt") {
+        logger
+          .warn`Rebuilding the local read model because a restore of the datastore dropped commits it was built from; a command cut short resumes it`;
+      } else if (why.detail === undefined) {
         logger
           .warn`Rebuilding the local read model because ${why.reason}; a command cut short resumes it`;
       } else {

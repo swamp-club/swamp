@@ -2624,6 +2624,30 @@ async function anotherProcessWritesCheckout(
   return writes ? recorded : undefined;
 }
 
+/**
+ * no lease is read: a process that never opened a bucket datastore cannot read
+ * its lease, and an unknown or gone writer never refuses anything
+ */
+export async function liveWriterOfCheckout(
+  repoDir: string,
+  datastorePath: string,
+): Promise<number | undefined> {
+  const recorded = await readWriterCheckout(datastorePath);
+  if (
+    recorded === undefined || recorded.process === undefined ||
+    recorded.repoDir !== await canonicalPath(repoDir)
+  ) {
+    return undefined;
+  }
+  const local = await localProcess();
+  if (isOwnWriterCheckout(datastorePath, recorded, local)) return undefined;
+  const verdict = judgeRecordedProcess(
+    { pid: recorded.pid, process: recorded.process },
+    local,
+  );
+  return verdict === "alive" ? recorded.pid : undefined;
+}
+
 function isOwnWriterCheckout(
   datastorePath: string,
   recorded: WriterCheckoutRecord,
@@ -2781,7 +2805,10 @@ export async function v3RepositoryFactoryConfig(
         ),
         // a sectioned writer between commits holds no lease: it takes one to
         // rebuild
-        { holdsWriterLock: holdsV3WriterLock(config.path) },
+        {
+          holdsWriterLock: holdsV3WriterLock(config.path),
+          liveWriterOf: (path) => liveWriterOfCheckout(repoDir, path),
+        },
       ),
   );
   // in a checkout another process writes its files are already newest, so

@@ -17,13 +17,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import {
+  assertEquals,
+  assertInstanceOf,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join, resolve } from "@std/path";
 import {
   alignCheckoutView,
   CHECKOUT_VIEW_FILE,
   type CheckoutView,
   checkoutViewOf,
+  SERVE_OWN_CHECKOUT_CODE,
+  ServeOwnCheckoutError,
 } from "./checkout_view.ts";
 import { readModelStateDir } from "./record_path_guard.ts";
 import type { V3Datastore } from "./v3_datastore.ts";
@@ -450,4 +457,86 @@ Deno.test({
       }
     });
   },
+});
+
+Deno.test("alignCheckoutView: a switch from a solo view to a serve view is refused while another live process writes the checkout from the solo datastore, and changes nothing (swamp-club#6155)", async () => {
+  await withTempDir(async (repoDir) => {
+    const handle = countingHandle();
+    await alignCheckoutView(repoDir, handle, SOLO, { holdsWriterLock: true });
+    const asked: string[] = [];
+    const error = await assertRejects(
+      () =>
+        alignCheckoutView(repoDir, handle, SERVE, {
+          holdsWriterLock: true,
+          liveWriterOf: (path) => {
+            asked.push(path);
+            return Promise.resolve(4242);
+          },
+        }),
+      ServeOwnCheckoutError,
+    );
+    assertInstanceOf(error, ServeOwnCheckoutError);
+    assertEquals(error.code, SERVE_OWN_CHECKOUT_CODE);
+    assertStringIncludes(error.message, "PID 4242");
+    assertStringIncludes(error.message, `--server ${SERVE.serverUrl}`);
+    assertStringIncludes(error.message, "Nothing was changed.");
+    assertEquals(asked, [SOLO.datastore]);
+    assertEquals(handle.rebuilds, 0);
+    assertEquals(await recordedView(repoDir), SOLO);
+    assertEquals(
+      JSON.parse(
+        await Deno.readTextFile(
+          join(readModelStateDir(repoDir), CHECKOUT_VIEW_FILE),
+        ),
+      ).rebuilding,
+      undefined,
+    );
+  });
+});
+
+Deno.test("alignCheckoutView: a solo view that moved with its checkout is judged at its new place as well as the recorded one (swamp-club#6155)", async () => {
+  await withTempDir(async (repoDir) => {
+    const handle = countingHandle();
+    const keyed: CheckoutView = {
+      kind: "solo",
+      datastore: "/old/place/.swamp",
+      namespace: "",
+      repoId: "11111111-2222-4333-8444-555555555555",
+      location: ".swamp",
+    };
+    await alignCheckoutView(repoDir, handle, keyed, { holdsWriterLock: true });
+    const moved = resolve(repoDir, ".swamp");
+    await assertRejects(
+      () =>
+        alignCheckoutView(repoDir, handle, SERVE, {
+          holdsWriterLock: true,
+          liveWriterOf: (path) =>
+            Promise.resolve(path === moved ? 4242 : undefined),
+        }),
+      ServeOwnCheckoutError,
+    );
+    assertEquals(handle.rebuilds, 0);
+  });
+});
+
+Deno.test("alignCheckoutView: with no live writer of the solo datastore, and from a serve view back to solo, the switch rebuilds as before (swamp-club#6155)", async () => {
+  await withTempDir(async (repoDir) => {
+    const handle = countingHandle();
+    await alignCheckoutView(repoDir, handle, SOLO, { holdsWriterLock: true });
+    await alignCheckoutView(repoDir, handle, SERVE, {
+      holdsWriterLock: true,
+      liveWriterOf: () => Promise.resolve(undefined),
+    });
+    assertEquals(handle.rebuilds, 1);
+    let asked = 0;
+    await alignCheckoutView(repoDir, handle, SOLO, {
+      holdsWriterLock: true,
+      liveWriterOf: () => {
+        asked++;
+        return Promise.resolve(4242);
+      },
+    });
+    assertEquals(handle.rebuilds, 2);
+    assertEquals(asked, 0);
+  });
 });
