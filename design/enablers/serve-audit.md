@@ -332,8 +332,10 @@ Every `audit.*` request needs `admin` on `access:audit`, except
   were emitted shortly before the subscription and not yet written to the
   store when the query read it: at most one audit flush interval, 5 seconds by
   default. With `--cursor` it starts from that cursor instead. A serve that
-  predates `newest` returns the oldest page, and log mode says so. In JSON mode
-  the output is one event object per line and carries neither note.
+  predates `newest` returns the oldest page, and log mode says so. It is
+  recognised by its cursor, which is the last event of the page instead of the
+  first; a one-event page cannot tell the two apart and carries no note. In
+  JSON mode the output is one event object per line and carries neither note.
 
 ## Behavior spelling
 

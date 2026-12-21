@@ -48,6 +48,15 @@ export interface FollowAuditLogOptions {
 }
 
 /**
+ * a serve that predates newest ignores it and its cursor is the page's last event, not its first;
+ * a one-event page cannot tell the two apart, so it counts as current
+ */
+function pagesForward({ events, cursor }: AuditQueryResponse): boolean {
+  return events.length > 1 && cursor !== undefined &&
+    cursor === events.at(-1)?.id;
+}
+
+/**
  * subscribes before it reads, so an event written after the read is still
  * streamed; an event in both is printed once. An abort at any point ends it
  * quietly, as Ctrl+C on the stream always has.
@@ -76,8 +85,7 @@ export async function followAuditLog(
     }
     render.history(reply.events);
     if (reply.truncated) render.truncated();
-    // a serve that predates newest drops the field and pages from the oldest end
-    if ("newest" in start && reply.cursor !== undefined) render.olderServe();
+    if ("newest" in start && pagesForward(reply)) render.olderServe();
     const shown = new Set(
       reply.events.map((event) => event.id).filter((id) =>
         typeof id === "string"
