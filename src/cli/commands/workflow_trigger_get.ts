@@ -39,6 +39,7 @@ import {
 import type {
   EffectiveTrigger,
   WorkflowTriggerGetResponse,
+  WorkflowTriggerGetResult,
 } from "../../serve/protocol.ts";
 import { WorkflowTriggerGetReplySchema } from "../../serve/reply_schemas.ts";
 
@@ -97,6 +98,7 @@ export const workflowTriggerGetCommand = withRemoteOptions(
     config?.triggers?.[workflowName] ?? null;
 
   let builtIn: EffectiveTrigger | null = null;
+  let signal: WorkflowTriggerGetResult["signal"];
   try {
     const { repoContext } = await requireInitializedRepoReadOnly({
       repoDir,
@@ -111,6 +113,14 @@ export const workflowTriggerGetCommand = withRemoteOptions(
         inputs: workflow.triggerInputs ?? {},
         catchUp: workflow.catchUp ?? null,
       };
+      const trigger = workflow.signalTrigger;
+      if (trigger) {
+        signal = {
+          key: trigger.key,
+          ...(trigger.scope !== undefined ? { scope: trigger.scope } : {}),
+          inputs: trigger.inputs ?? {},
+        };
+      }
     }
   } catch {
     cliCtx.logger.debug(
@@ -136,6 +146,7 @@ export const workflowTriggerGetCommand = withRemoteOptions(
     builtIn,
     override,
     effective,
+    ...(signal ? { signal } : {}),
   });
 
   cliCtx.logger.debug("Workflow trigger get command completed");

@@ -70,6 +70,29 @@
             "type": "integer",
             "exclusiveMinimum": 0,
             "maximum": 3600
+          },
+          "signal": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inputs": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "additionalProperties": false
           }
         },
         "additionalProperties": false

@@ -2632,6 +2632,7 @@ export const WorkflowSignalReplySchema = accepting<WorkflowSignalResponse>()(
     pending: z.object({
       signal: workflowSignalReceipt,
       heldUntil: text,
+      heldForRun: flag,
       duplicate: flag,
       key: text.optional(),
       scope: text.optional(),
@@ -2644,6 +2645,15 @@ export const WorkflowSignalReplySchema = accepting<WorkflowSignalResponse>()(
     }).optional(),
     accepted: z.object({ signal: workflowSignalReceipt, duplicate: flag })
       .optional(),
+    started: z.object({
+      signal: workflowSignalReceipt,
+      duplicate: flag,
+      key: text,
+      scope: text.optional(),
+      workflowId: text,
+      workflowName: text,
+      runId: text,
+    }).optional(),
   }),
 );
 
@@ -2673,6 +2683,8 @@ export const WorkflowTriggerGetReplySchema = accepting<
     inputs: anyRecord,
     catchUp: workflowCatchUp,
   }),
+  signal: z.object({ key: text, scope: text.optional(), inputs: anyRecord })
+    .optional(),
 })));
 
 export const WorkflowTriggerSetReplySchema = accepting<

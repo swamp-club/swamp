@@ -41,6 +41,12 @@ export function workflowInputsProvenance(
      * it is authored text; for any other run every static literal is.
      */
     webhook?: boolean;
+    /**
+     * The run was started by a signal. Its inputs come from
+     * `trigger.signal.inputs`, templates as a webhook's are, and never from
+     * `trigger.inputs`.
+     */
+    signal?: boolean;
   } = {},
 ): ProvenanceMap {
   if (!inputs) return ProvenanceMap.authored();
@@ -52,8 +58,10 @@ export function workflowInputsProvenance(
     const authored = authoredValues(
       key,
       workflow.inputs,
-      workflow.triggerInputs,
-      options.webhook === true,
+      options.signal === true
+        ? workflow.signalTrigger?.inputs
+        : workflow.triggerInputs,
+      options.webhook === true || options.signal === true,
     );
     map = map.graft(keySegment(key), valueProvenance(value, authored));
   }

@@ -60,6 +60,7 @@ import {
   SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
   SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
   SERVE_CAPABILITY_SIGNAL_SCOPE,
+  SERVE_CAPABILITY_SIGNAL_START,
   type ServerRequest,
 } from "./protocol.ts";
 import {
@@ -1118,6 +1119,7 @@ const WorkflowSignalRequestSchema = z.object({
       payload: z.unknown(),
       acceptsPending: z.boolean().optional(),
       acceptsReceipt: z.boolean().optional(),
+      acceptsStarted: z.boolean().optional(),
       idempotencyKey: SignalIdempotencyKeySchema,
     }),
   ], {
@@ -2654,6 +2656,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_DATA_ARGUMENTS,
                 SERVE_CAPABILITY_RUN_GC_WORKFLOW,
                 SERVE_CAPABILITY_SIGNAL_SCOPE,
+                SERVE_CAPABILITY_SIGNAL_START,
                 SERVE_CAPABILITY_DATA_MODEL_TYPE,
               ],
             },

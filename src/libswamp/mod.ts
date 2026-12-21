@@ -618,7 +618,16 @@ export {
   type WorkflowSignalEvent,
   type WorkflowSignalInput,
   type WorkflowSignalPendingData,
+  type WorkflowSignalStartedData,
 } from "./workflows/signal.ts";
+export {
+  releaseSignalStart,
+  type SignalRunStart,
+  type SignalRunStarter,
+  type SignalRunStartResult,
+  type SignalTriggerStartDeps,
+  startHeldSignals,
+} from "./workflows/signal_trigger_start.ts";
 export {
   createWorkflowWaitsDeps,
   type PendingSignalInfo,

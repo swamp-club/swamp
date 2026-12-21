@@ -56,13 +56,32 @@ import {
   pendingSlotPrefix,
   pendingWorkflowPrefix,
 } from "./pending_signal.ts";
-import { type ScopedWaitKey, scopedWaitKey } from "./wait_scope.ts";
+import {
+  type ScopedWaitKey,
+  scopedWaitKey,
+  scopedWaitKeyPath,
+} from "./wait_scope.ts";
+import {
+  countOpenItems,
+  decodeSignalStartRecord,
+  encodeSignalStartRecord,
+  type HighestSignalStartRecord,
+  isReadHead,
+  type SignalStartAddress,
+  signalStartAddressFromKey,
+  signalStartAddressOf,
+  signalStartPrefix,
+  type SignalStartRecord,
+  signalStartRecordKey,
+  signalStartWorkflowPrefix,
+} from "./signal_start_claim.ts";
 
 export class InMemorySignalWaitStore implements SignalWaitStore {
   readonly registrations = new Map<string, Uint8Array>();
   readonly outcomes = new Map<string, Uint8Array>();
   readonly keyRecords = new Map<string, Uint8Array>();
   readonly pendingRecords = new Map<string, Uint8Array>();
+  readonly signalStartRecords = new Map<string, Uint8Array>();
   pendingTaken?: PendingSignalTakenListener;
 
   register(registration: WaitRegistration): Promise<void> {
@@ -122,6 +141,114 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
   removeOutcome(waitId: string): Promise<void> {
     this.outcomes.delete(waitId);
     return Promise.resolve();
+  }
+
+  highestSignalStartRecord(
+    at: ScopedWaitKey,
+  ): Promise<HighestSignalStartRecord> {
+    const prefix = signalStartPrefix(at);
+    let generation = 0;
+    for (const storeKey of this.signalStartRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const found = signalStartAddressFromKey(storeKey);
+      if (
+        found !== undefined && found.scopeHash === at.scopeHash &&
+        found.generation > generation
+      ) generation = found.generation;
+    }
+    if (generation === 0) return Promise.resolve({ kind: "none" });
+    const stored = this.#findSignalStartRecord({ ...at, generation });
+    return Promise.resolve(
+      stored.kind === "found" ? stored : { kind: "unreadable", generation },
+    );
+  }
+
+  createSignalStartRecord(
+    record: SignalStartRecord,
+  ): Promise<StoredWaitRecord<SignalStartRecord>> {
+    const at = signalStartAddressOf(record);
+    const storeKey = signalStartRecordKey(at);
+    if (!this.signalStartRecords.has(storeKey)) {
+      this.signalStartRecords.set(storeKey, encodeSignalStartRecord(record));
+    }
+    return Promise.resolve(this.#findSignalStartRecord(at));
+  }
+
+  findSignalStartRecord(
+    at: SignalStartAddress,
+  ): Promise<StoredWaitRecord<SignalStartRecord>> {
+    return Promise.resolve(this.#findSignalStartRecord(at));
+  }
+
+  listSignalStartHeads(
+    workflowId?: string,
+    endedOf?: ReadonlySet<string>,
+  ): Promise<SignalStartRecord[]> {
+    const heads = new Map<string, SignalStartAddress>();
+    const prefix = workflowId === undefined
+      ? ""
+      : signalStartWorkflowPrefix(workflowId);
+    for (const storeKey of this.signalStartRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const at = signalStartAddressFromKey(storeKey);
+      if (at === undefined) continue;
+      const item = scopedWaitKeyPath(at);
+      const head = heads.get(item);
+      if (!head || head.generation < at.generation) heads.set(item, at);
+    }
+    const found: SignalStartRecord[] = [];
+    for (const at of heads.values()) {
+      if (!isReadHead(at, endedOf)) continue;
+      const stored = this.#findSignalStartRecord(at);
+      if (stored.kind === "found") found.push(stored.record);
+    }
+    return Promise.resolve(found);
+  }
+
+  listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]> {
+    const prefix = signalStartPrefix(at);
+    const generations: number[] = [];
+    for (const storeKey of this.signalStartRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const found = signalStartAddressFromKey(storeKey);
+      if (found !== undefined && found.scopeHash === at.scopeHash) {
+        generations.push(found.generation);
+      }
+    }
+    return Promise.resolve(generations);
+  }
+
+  removeSignalStartRecord(at: SignalStartAddress): Promise<void> {
+    this.signalStartRecords.delete(signalStartRecordKey(at));
+    return Promise.resolve();
+  }
+
+  countOpenSignalStarts(workflowId: string): Promise<number> {
+    const prefix = signalStartWorkflowPrefix(workflowId);
+    return Promise.resolve(
+      countOpenItems(
+        [...this.signalStartRecords.keys()].filter((key) =>
+          key.startsWith(prefix)
+        ),
+      ),
+    );
+  }
+
+  removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void> {
+    const prefix = signalStartWorkflowPrefix(workflowId);
+    for (const storeKey of [...this.signalStartRecords.keys()]) {
+      if (storeKey.startsWith(prefix)) this.signalStartRecords.delete(storeKey);
+    }
+    return Promise.resolve();
+  }
+
+  #findSignalStartRecord(
+    at: SignalStartAddress,
+  ): StoredWaitRecord<SignalStartRecord> {
+    return decodeSignalStartRecord(
+      this.signalStartRecords.get(signalStartRecordKey(at)) ?? null,
+      at,
+    );
   }
 
   highestKeyRecord(at: ScopedWaitKey): Promise<HighestKeyRecord> {
@@ -234,11 +361,15 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve(this.#findPendingRecord(at));
   }
 
-  listPendingAddresses(): Promise<PendingAddress[]> {
+  listPendingAddresses(item?: ScopedWaitKey): Promise<PendingAddress[]> {
     const found: PendingAddress[] = [];
+    const prefix = item === undefined ? "" : pendingKeyPrefix(item);
     for (const storeKey of this.pendingRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
       const at = pendingAddressFromKey(storeKey);
-      if (at !== undefined) found.push(at);
+      if (at !== undefined && (!item || at.scopeHash === item.scopeHash)) {
+        found.push(at);
+      }
     }
     return Promise.resolve(found);
   }

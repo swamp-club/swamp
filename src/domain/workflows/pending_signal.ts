@@ -90,6 +90,11 @@ export const PendingSignalSchema = z.object({
   authorizedFor: z.string().min(1).optional(),
   idempotencyKey: z.string().refine(isIdempotencyKey).optional(),
   chain: StoredSignalChainSchema,
+  /**
+   * held for this run, the item's run a signal trigger started, until it ends:
+   * only it takes the signal, whatever acceptEarly says
+   */
+  forRun: z.string().uuid().optional(),
 });
 
 export type PendingSignal = z.infer<typeof PendingSignalSchema>;
@@ -236,7 +241,8 @@ export interface PendingSignalRecords {
     at: PendingAddress,
   ): Promise<StoredWaitRecord<PendingRecord>>;
 
-  listPendingAddresses(): Promise<PendingAddress[]>;
+  /** every pending record's address, or only those of one item */
+  listPendingAddresses(at?: ScopedWaitKey): Promise<PendingAddress[]>;
 
   /** read from names alone: the scope hashes of one key with a pending record */
   listPendingScopes(workflowId: string, key: string): Promise<Set<string>>;
@@ -279,7 +285,8 @@ export function earliestReceipt(claimedAt: Date, acceptEarly: number): string {
 }
 
 export function isPendingHeld(pending: PendingSignal, now: Date): boolean {
-  return now.getTime() <= heldUntil(pending).getTime();
+  return pending.forRun !== undefined ||
+    now.getTime() <= heldUntil(pending).getTime();
 }
 
 export function heldUntil(pending: PendingSignal): Date {
@@ -289,10 +296,11 @@ export function heldUntil(pending: PendingSignal): Date {
 }
 
 export function isReceivedForWait(
-  pending: Pick<PendingSignal, "slot" | "receivedAt">,
-  wait: { early: WaitEarly; deadline: string },
+  pending: Pick<PendingSignal, "slot" | "receivedAt" | "forRun">,
+  wait: { early: WaitEarly; deadline: string; runId?: string },
 ): boolean {
   if (!earlySlots(wait.early).includes(pending.slot)) return false;
+  if (pending.forRun !== undefined) return pending.forRun === wait.runId;
   const received = new Date(pending.receivedAt).getTime();
   return received >= new Date(wait.early.from).getTime() &&
     received <= new Date(wait.deadline).getTime();

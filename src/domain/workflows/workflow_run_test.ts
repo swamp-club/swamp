@@ -5291,3 +5291,11 @@ Deno.test("WorkflowRun.findApprovalReceipt: an unnamed job cannot choose between
     { ...base, jobName: "two" },
   );
 });
+
+Deno.test("WorkflowRun: the item a signal started the run for round-trips, and a run without one records none", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  assertEquals(run.toData().signalItem, undefined);
+  run.recordSignalItem({ key: "pr-opened", scopeHash: "0a1b2c" });
+  const back = WorkflowRun.fromData(run.toData());
+  assertEquals(back.signalItem, { key: "pr-opened", scopeHash: "0a1b2c" });
+});

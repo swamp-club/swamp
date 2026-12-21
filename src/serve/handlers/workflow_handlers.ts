@@ -2314,6 +2314,8 @@ export async function handleWorkflowSignal(
         holdEarly: payload.acceptsPending === true,
         // Nor can one from before the accepted reply read that.
         acceptsReceipt: payload.acceptsReceipt === true,
+        // Nor one from before a signal could start a run read that.
+        acceptsStarted: payload.acceptsStarted === true,
         ...idempotencyKeyOf(payload),
       },
     captureDecisionSubject(socket, principal),
@@ -2371,6 +2373,20 @@ function answerWorkflowSignal(
         type: "workflow.signal",
         id: requestId,
         payload: { accepted: result.data },
+      });
+      return;
+    case "started":
+      recordAuditedResource(
+        socket,
+        requestId,
+        "workflow",
+        result.data.workflowName,
+        ctx,
+      );
+      send(socket, {
+        type: "workflow.signal",
+        id: requestId,
+        payload: { started: result.data },
       });
       return;
     case "not_found":
@@ -4148,6 +4164,17 @@ export async function handleWorkflowTriggerGet(
           builtIn,
           override,
           effective,
+          ...(workflow?.signalTrigger
+            ? {
+              signal: {
+                key: workflow.signalTrigger.key,
+                ...(workflow.signalTrigger.scope !== undefined
+                  ? { scope: workflow.signalTrigger.scope }
+                  : {}),
+                inputs: workflow.signalTrigger.inputs ?? {},
+              },
+            }
+            : {}),
         },
       },
     });

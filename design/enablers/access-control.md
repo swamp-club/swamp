@@ -34,10 +34,11 @@ is refused at authentication with `401 invalid-principal`.
 Serve starts some runs with no client behind them. Those runs act as a built-in
 service principal, recorded as the run's `initiatedBy`:
 
-| Principal           | Runs                                   |
-| ------------------- | -------------------------------------- |
-| `service:scheduler` | Cron fires, and fires replayed at boot |
-| `service:webhook`   | Verified webhook deliveries            |
+| Principal                | Runs                                                           |
+| ------------------------ | -------------------------------------------------------------- |
+| `service:scheduler`      | Cron fires, and fires replayed at boot                         |
+| `service:webhook`        | Verified webhook deliveries                                    |
+| `service:signal-trigger` | Signals that start a run through a workflow's `trigger.signal` |
 
 Service principals exist only in-process. Every token mint path (local CLI,
 `access.token.mint`, the `swamp/server-token` behavior) refuses a service
@@ -210,12 +211,12 @@ token, even for an admin person.
 
 ### What each action allows
 
-| Action    | Allows, on a workflow the ceiling names                                                                                                                                                            |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run`     | Start a run, resume one (including from a job), attach to one, and cancel any run of it; save an evaluation when `read` also allows the evaluate                                                   |
-| `read`    | The definition, search, run history and logs, approvals, waits, triggers, schedules, schema, validate, an unsaved evaluate, and that workflow's health entries                                     |
-| `approve` | Approve or reject a gate                                                                                                                                                                           |
-| `signal`  | Deliver a signal to a wait                                                                                                                                                                         |
+| Action    | Allows, on a workflow the ceiling names                                                                                                                        |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run`     | Start a run, resume one (including from a job), attach to one, and cancel any run of it; save an evaluation when `read` also allows the evaluate               |
+| `read`    | The definition, search, run history and logs, approvals, waits, triggers, schedules, schema, validate, an unsaved evaluate, and that workflow's health entries |
+| `approve` | Approve or reject a gate                                                                                                                                       |
+| `signal`  | Deliver a signal to a wait, or by key start a run of a workflow that declares `trigger.signal`                                                                 |
 
 **`run` includes cancel.** It reaches any run of the workflow, including another
 person's or a scheduled one, and there is no separate action to narrow this.
@@ -1410,7 +1411,7 @@ type that names a resource, and
 | `read`    | Query data, view definitions, list resources                                                                                                                                                |
 | `write`   | Create or update behaviors, definitions, data (implies `tag`)                                                                                                                               |
 | `approve` | Approve or reject a workflow manual-approval gate                                                                                                                                           |
-| `signal`  | Deliver a signal to a `wait_for_signal` step of a workflow, and nothing else                                                                                                                |
+| `signal`  | Deliver a signal to a `wait_for_signal` step of a workflow, or start a run of a workflow that declares `trigger.signal` with it                                                             |
 | `tag`     | Change a behavior's or workflow's tags, in addition to `write` on it                                                                                                                        |
 | `admin`   | Manage grants, groups, tokens, restricted behaviors (`--restricted-model-types`, matched in any spelling: a leading `@` is ignored; see below), and any operation on a control-plane record |
 
@@ -1465,8 +1466,9 @@ share it.
 
 **`signal` is its own action, and `run` implies it** (swamp-club#3094). A grant
 with `actions: [signal]` lets its holder deliver a signal to a wait on the
-workflows it covers and do nothing else there: it cannot start, approve, resume,
-read or list. That suits a callback identity, or a person who answers a wait
+workflows it covers and do nothing else there: it cannot approve, resume, read
+or list, and it starts a run only where the workflow declares `trigger.signal`
+(below). That suits a callback identity, or a person who answers a wait
 without being able to run the workflow. A grant with `actions: [run]` also
 passes `signal` checks, for the reason it passes `approve`: whoever may start
 the workflow gains little from answering its waits. `approve` does not imply
@@ -1482,6 +1484,15 @@ to is then authorized as a wait named by ID is. A key with a `scope` is not
 divided by it: `signal` on the workflow covers every scope. A refused caller gets the answer
 an unknown workflow or key gets. See
 "Signal" in [serve](../primitives/serve.md).
+
+On a workflow that declares `trigger.signal`, a signal by key that finds no run
+of its item to wake starts one, so `signal` alone can start that workflow. The
+author consents by declaring the trigger, as with a webhook route, and the
+sender reaches only what it maps. The run is attributed to the sender and
+decided for `service:signal-trigger`, like `service:webhook` allowed unless a
+grant denies it: an operator stops signals starting a workflow with a deny on
+that principal, and the signal is refused `start_denied`. See "A signal that
+starts a run" in [serve](../primitives/serve.md).
 
 **Requiring an explicit `signal` grant** (opt-in): `swamp serve
 --signal-requires-explicit-grant` (config key

@@ -44,9 +44,15 @@ import {
   type PendingLapse,
   type PendingRecord,
   type PendingSignalRecords,
+  type PendingSlot,
   takePendingSignal,
 } from "./pending_signal.ts";
 import { scopedWaitKeyPath } from "./wait_scope.ts";
+import {
+  endSignalStartOfRun,
+  endSignalStartsOfRuns,
+} from "./signal_start_claim.ts";
+import { findTakerOf } from "./early_signal.ts";
 
 /**
  * age alone never proves absence from a shared datastore: an accepted outcome
@@ -351,7 +357,12 @@ export function closeWaitsOfEndedRun(
   now: () => Date = () => new Date(),
 ): (run: WorkflowRun) => Promise<void> {
   return async (run) => {
-    if (isEndedRunStatus(run.status)) await closeRunWaits(store, run, now());
+    if (!isEndedRunStatus(run.status)) return;
+    await closeRunWaits(store, run, now());
+    // a run a signal started holds its item until it ends, wherever it ends
+    if (run.triggerSource === "signal") {
+      await endSignalStartOfRun(store, run, now());
+    }
   };
 }
 
@@ -385,9 +396,11 @@ export async function removeWaitRecordsOfRuns(
   store: SignalWaitStore,
   runIds: ReadonlySet<string>,
   now: Date = new Date(),
+  workflowId?: string,
 ): Promise<number> {
   if (runIds.size === 0) return 0;
   await releaseKeyClaims(store, (claim) => runIds.has(claim.runId), now);
+  await endSignalStartsOfRuns(store, runIds, now, workflowId);
   const waitIds = new Set<string>();
   for (const registration of await store.listRegistrations()) {
     if (runIds.has(registration.runId)) waitIds.add(registration.waitId);
@@ -436,6 +449,20 @@ export async function removeSupersededPendingSignal(
 }
 
 /**
+ * a signal held for a run is kept until its run takes it or it starts the
+ * item's next run, which supersedes it with a lapse
+ */
+async function heldForRun(
+  store: SignalWaitStore,
+  slotAt: PendingSlot,
+): Promise<boolean> {
+  const head = await store.highestPendingRecord(slotAt);
+  if (head.kind !== "found" || head.record.kind !== "pending") return false;
+  if (head.record.forRun === undefined) return false;
+  return await findTakerOf(store, head.record) === undefined;
+}
+
+/**
  * never reads a run record, so it is safe on every datastore; a slot's highest
  * record stays, or two signallers could both store a signal, except a day-old
  * lapse of a scope no wait claimed, which senders could otherwise multiply
@@ -468,6 +495,7 @@ export async function sweepPendingSignals(
         highest.kind === "found" ? highest.record : undefined,
       );
       if (readers.unreadable || readers.claims.length > 0) continue;
+      if (await heldForRun(store, slotAt)) continue;
       for (const at of addresses) {
         await store.removePendingRecord(at);
         removed++;
@@ -479,7 +507,7 @@ export async function sweepPendingSignals(
     if (head.kind !== "found") continue;
     let floor = head.record.number;
     if (
-      head.record.kind === "pending" &&
+      head.record.kind === "pending" && head.record.forRun === undefined &&
       now.getTime() >
         heldUntil(head.record).getTime() + PENDING_SIGNAL_LAPSE_GRACE_MS
     ) {

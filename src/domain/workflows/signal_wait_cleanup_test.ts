@@ -66,6 +66,7 @@ import {
   waitKeyRecordKey,
 } from "./wait_key_claim.ts";
 import { scopedWaitKey } from "./wait_scope.ts";
+import { claimSignalStart, currentSignalStart } from "./signal_start_claim.ts";
 
 const OPENED = new Date("2026-01-01T00:00:00.000Z");
 const IN_TIME = new Date("2026-01-01T00:00:30.000Z");
@@ -1319,4 +1320,62 @@ Deno.test("sweepWaitRecords: pending signals are swept where run records say not
     keyRecords: 0,
     pendingSignals: 1,
   });
+});
+
+Deno.test("sweepPendingSignals: a signal held for a run is never lapsed for its age, while its run may still take it", async () => {
+  const store = new InMemorySignalWaitStore();
+  const workflow = earlyWorkflow();
+  await store.createPendingRecord(
+    pendingFor(workflow, { forRun: crypto.randomUUID() }),
+  );
+  assertEquals(await sweepPendingSignals(store, LONG_AFTER), 0);
+  const left = await store.listPendingAddresses();
+  assertEquals(left.map((at) => at.number), [1]);
+  const head = await store.findPendingRecord(left[0]);
+  assertEquals(head.kind === "found" && head.record.kind, "pending");
+});
+
+Deno.test("sweepPendingSignals: in a slot no claim reads, a signal held for a run is kept and any other is removed", async () => {
+  for (const forRun of [crypto.randomUUID(), undefined]) {
+    const store = new InMemorySignalWaitStore();
+    const workflow = earlyWorkflow();
+    await store.createPendingRecord(
+      pendingFor(workflow, forRun !== undefined ? { forRun } : {}),
+    );
+    await store.createKeyRecord({
+      kind: "release",
+      workflowId: workflow.id,
+      key: EARLY_KEY,
+      generation: 2,
+      recordedAt: IN_TIME.toISOString(),
+    });
+    await sweepPendingSignals(store, LONG_AFTER);
+    assertEquals(
+      (await store.listPendingAddresses()).length,
+      forRun !== undefined ? 1 : 0,
+    );
+  }
+});
+
+Deno.test("removeWaitRecordsOfRuns: deleting a run a signal started releases its item", async () => {
+  const store = new InMemorySignalWaitStore();
+  const runId = crypto.randomUUID();
+  const item = {
+    workflowId: crypto.randomUUID(),
+    key: "pr-opened",
+    scope: "PR-1",
+  };
+  const claim = await claimSignalStart(store, {
+    ...item,
+    workflowName: "on-pr",
+    runId,
+    receiptId: crypto.randomUUID(),
+    receivedAt: IN_TIME.toISOString(),
+    submittedBy: "user:alice",
+  }, IN_TIME);
+  assert(claim.kind === "acquired");
+  await removeWaitRecordsOfRuns(store, new Set([crypto.randomUUID()]), IN_TIME);
+  assertEquals((await currentSignalStart(store, item)).kind, "held");
+  await removeWaitRecordsOfRuns(store, new Set([runId]), IN_TIME);
+  assertEquals((await currentSignalStart(store, item)).kind, "free");
 });

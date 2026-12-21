@@ -4747,3 +4747,158 @@ Deno.test("warns about a wait scope whose input a run may leave out", async () =
   assertEquals(results.length, 1);
   assertEquals(results[0].warning, true);
 });
+
+function signalTriggerWorkflow(options: {
+  trigger: { key: string; scope?: string; inputs?: Record<string, unknown> };
+  inputs?: InputsSchema;
+  waitScope?: string;
+  modelArgs?: Record<string, unknown>;
+}): Workflow {
+  return Workflow.create({
+    name: "on-pr",
+    ...(options.inputs ? { inputs: options.inputs } : {}),
+    trigger: { signal: options.trigger },
+    jobs: [Job.create({
+      name: "main",
+      steps: [
+        Step.create({
+          name: "build",
+          task: StepTask.model(
+            "test-model",
+            "run",
+            options.modelArgs,
+          ),
+        }),
+        ...(options.waitScope !== undefined ||
+            options.trigger.scope === undefined
+          ? [Step.create({
+            name: "next",
+            task: StepTask.waitForSignal(
+              60,
+              { type: "object" },
+              options.trigger.key,
+              undefined,
+              options.waitScope,
+            ),
+          })]
+          : []),
+      ],
+    })],
+  });
+}
+
+const PR_INPUTS: InputsSchema = {
+  required: ["pr"],
+  properties: { pr: { type: "string" }, title: { type: "string" } },
+};
+
+const signalTriggerResults = async (workflow: Workflow) =>
+  (await service.validate(workflow)).filter((r) =>
+    !r.passed &&
+    (r.name.startsWith("Signal") || r.name.startsWith("Signal trigger"))
+  );
+
+Deno.test("validate: a scoped signal trigger whose scope names a string input passes", async () => {
+  assertEquals(
+    await signalTriggerResults(signalTriggerWorkflow({
+      trigger: {
+        key: "pr-opened",
+        scope: "pr",
+        inputs: { title: "${{ signal.payload.title }}" },
+      },
+      inputs: PR_INPUTS,
+      waitScope: "pr",
+    })),
+    [],
+  );
+});
+
+Deno.test("validate: a signal trigger scope that names no string input fails", async () => {
+  for (
+    const [inputs, reason] of [
+      [undefined, "not an input"],
+      [
+        { properties: { pr: { type: "integer" } } } as InputsSchema,
+        "type: string",
+      ],
+    ] as const
+  ) {
+    const results = await signalTriggerResults(signalTriggerWorkflow({
+      trigger: { key: "pr-opened", scope: "pr" },
+      ...(inputs ? { inputs } : {}),
+    }));
+    assertEquals(results.length, 1, JSON.stringify(results));
+    assertStringIncludes(results[0].error ?? "", reason);
+  }
+});
+
+Deno.test("validate: a signal trigger that maps its scope input in inputs fails", async () => {
+  const results = await signalTriggerResults(signalTriggerWorkflow({
+    trigger: {
+      key: "pr-opened",
+      scope: "pr",
+      inputs: { pr: "${{ signal.payload.pr }}" },
+    },
+    inputs: PR_INPUTS,
+  }));
+  assertEquals(results.map((r) => r.name), ["Signal trigger inputs"]);
+});
+
+Deno.test("validate: a step that waits on the trigger key under another scope fails", async () => {
+  const results = await signalTriggerResults(signalTriggerWorkflow({
+    trigger: { key: "pr-opened", scope: "pr" },
+    inputs: { ...PR_INPUTS, required: ["pr", "title"] },
+    waitScope: "title",
+  }));
+  assertEquals(results.map((r) => r.name), ["Signal trigger key 'pr-opened'"]);
+});
+
+Deno.test("validate: the signal namespace outside trigger.signal.inputs fails", async () => {
+  const results = await signalTriggerResults(signalTriggerWorkflow({
+    trigger: { key: "pr-opened" },
+    modelArgs: { title: "${{ signal.payload.title }}" },
+  }));
+  assertEquals(results.length, 1, JSON.stringify(results));
+  assertStringIncludes(results[0].name, "Signal expression at");
+});
+
+Deno.test("Workflow: a signal trigger refuses a key that is not a wait key and a scope that is an expression", () => {
+  const parse = (signal: Record<string, unknown>) =>
+    Workflow.fromData(
+      {
+        id: crypto.randomUUID(),
+        name: "bad-trigger",
+        trigger: { signal },
+        jobs: [{
+          name: "main",
+          steps: [{
+            name: "build",
+            task: {
+              type: "model_method",
+              modelIdOrName: "m",
+              methodName: "run",
+            },
+          }],
+        }],
+      } as unknown as Parameters<typeof Workflow.fromData>[0],
+    );
+  assertEquals(
+    parse({ key: "pr-opened", scope: "pr", inputs: { a: 1 } }).signalTrigger,
+    { key: "pr-opened", scope: "pr", inputs: { a: 1 } },
+  );
+  for (
+    const signal of [
+      { key: "has space" },
+      { key: "pr-opened", scope: "${{ inputs.pr }}" },
+      { key: "pr-opened", extra: true },
+    ]
+  ) {
+    let threw = false;
+    try {
+      parse(signal);
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true, JSON.stringify(signal));
+  }
+});

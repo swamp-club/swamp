@@ -805,6 +805,12 @@ export interface WorkflowTriggerGetResult {
     readonly catchUp?: TriggerCatchUp;
   } | null;
   readonly effective: EffectiveTrigger;
+  /** the workflow's own signal trigger; serve.yaml cannot override one */
+  readonly signal?: {
+    readonly key: string;
+    readonly scope?: string;
+    readonly inputs: Record<string, unknown>;
+  };
 }
 
 // ── Server admin ─────────────────────────────────────────────────────────
@@ -2079,7 +2085,11 @@ export interface WorkflowGetData {
   guidance?: { description: string; body: string };
   version: number;
   inputs?: InputsSchema;
-  trigger?: { schedule?: string; inputs?: Record<string, unknown> };
+  trigger?: {
+    schedule?: string;
+    inputs?: Record<string, unknown>;
+    signal?: { key: string; scope?: string; inputs?: Record<string, unknown> };
+  };
   tags: Record<string, string>;
   reports?: ReportSelection;
   jobs: {

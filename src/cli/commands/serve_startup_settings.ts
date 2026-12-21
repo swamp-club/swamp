@@ -355,6 +355,12 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
       String(options.maxConcurrentWebhookRuns),
     );
   }
+  if (options.maxConcurrentSignalRuns !== undefined) {
+    args.push(
+      "--max-concurrent-signal-runs",
+      String(options.maxConcurrentSignalRuns),
+    );
+  }
   if (options.maxRunsPerPrincipal !== undefined) {
     args.push(
       "--max-runs-per-principal",
@@ -679,6 +685,7 @@ export interface ServeStartupSettings {
   minWorkers?: number;
   maxConcurrentScheduledRuns?: number;
   maxConcurrentWebhookRuns?: number;
+  maxConcurrentSignalRuns?: number;
   maxRunsPerPrincipal?: number;
   maxRunDurationMs?: number;
   grantReloadMode: "manual" | "auto";
@@ -847,6 +854,16 @@ export function resolveServeStartupSettings(
       `--max-concurrent-webhook-runs must be a positive integer, got ${maxConcurrentWebhookRuns}`,
     );
   }
+  const maxConcurrentSignalRuns = merged.maxConcurrentSignalRuns;
+  if (
+    maxConcurrentSignalRuns !== undefined &&
+    (!Number.isInteger(maxConcurrentSignalRuns) ||
+      maxConcurrentSignalRuns < 1)
+  ) {
+    throw new UserError(
+      `--max-concurrent-signal-runs must be a positive integer, got ${maxConcurrentSignalRuns}`,
+    );
+  }
   const maxRunsPerPrincipal = merged.maxRunsPerPrincipal;
   if (
     maxRunsPerPrincipal !== undefined &&
@@ -911,6 +928,7 @@ export function resolveServeStartupSettings(
     minWorkers,
     maxConcurrentScheduledRuns,
     maxConcurrentWebhookRuns,
+    maxConcurrentSignalRuns,
     maxRunsPerPrincipal,
     maxRunDurationMs,
     grantReloadMode,

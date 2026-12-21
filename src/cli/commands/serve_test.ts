@@ -1360,6 +1360,11 @@ Deno.test("collectServeExtraArgs: leaves out --max-concurrent-scheduled-runs whe
   assertEquals(collectServeExtraArgs({}), []);
 });
 
+Deno.test("collectServeExtraArgs: forwards --max-concurrent-signal-runs", () => {
+  const args = collectServeExtraArgs({ maxConcurrentSignalRuns: 6 });
+  assertEquals(args, ["--max-concurrent-signal-runs", "6"]);
+});
+
 Deno.test("collectServeExtraArgs: forwards --max-concurrent-webhook-runs", () => {
   const args = collectServeExtraArgs({ maxConcurrentWebhookRuns: 8 });
   assertEquals(args, ["--max-concurrent-webhook-runs", "8"]);
@@ -2454,6 +2459,25 @@ Deno.test("resolveServeStartupSettings: rejects a max-concurrent-webhook-runs be
       `--max-concurrent-webhook-runs must be a positive integer, got ${value}`,
     );
   }
+});
+
+Deno.test("resolveServeStartupSettings: rejects a max-concurrent-signal-runs below 1 or not an integer, and keeps a valid one", () => {
+  for (const value of [0, -1, 1.5]) {
+    assertThrows(
+      () =>
+        resolveServeStartupSettings(
+          mergedServeOptions({ maxConcurrentSignalRuns: value }),
+        ),
+      UserError,
+      `--max-concurrent-signal-runs must be a positive integer, got ${value}`,
+    );
+  }
+  assertEquals(
+    resolveServeStartupSettings(
+      mergedServeOptions({ maxConcurrentSignalRuns: 4 }),
+    ).maxConcurrentSignalRuns,
+    4,
+  );
 });
 
 Deno.test("resolveServeStartupSettings: min-workers is unset by default and kept when set", () => {

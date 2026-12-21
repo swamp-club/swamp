@@ -33,7 +33,7 @@ export function renderWorkflowTriggerGet(
 
   const logger = getSwampLogger(["workflow", "trigger", "get"]);
 
-  if (!data.builtIn && !data.override) {
+  if (!data.builtIn && !data.override && !data.signal) {
     logger.info`No trigger configured for workflow ${data.workflowName}`;
     return;
   }
@@ -101,5 +101,14 @@ export function renderWorkflowTriggerGet(
     logger.info`    catch-up: ${
       formatCatchUp(data.effective.catchUp)
     } (${source})`;
+  }
+  if (data.signal) {
+    logger.info`  signal: key ${data.signal.key}`;
+    if (data.signal.scope !== undefined) {
+      logger.info`    scope: ${data.signal.scope}`;
+    }
+    for (const [key, value] of Object.entries(data.signal.inputs)) {
+      logger.info`    input ${key}: ${value}`;
+    }
   }
 }

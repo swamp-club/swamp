@@ -913,6 +913,7 @@ import {
   heldSignalSweeper,
   sweepContinuations,
 } from "../../serve/continuation_sweep_service.ts";
+import { signalStartSweeper } from "../../serve/signal_start.ts";
 import { auditTakenSignals } from "../../serve/signal_delivery.ts";
 import { FilesystemDatastoreVerifier } from "../../infrastructure/persistence/filesystem_datastore_verifier.ts";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
@@ -2377,6 +2378,12 @@ export const serveCommand = new Command()
       "(env: SWAMP_MAX_CONCURRENT_WEBHOOK_RUNS)",
   )
   .option(
+    "--max-concurrent-signal-runs <count:integer>",
+    "Maximum workflow runs started by signals executing at once; further " +
+      "signals that would start a run are refused until one finishes. " +
+      "Default: 20 (env: SWAMP_MAX_CONCURRENT_SIGNAL_RUNS)",
+  )
+  .option(
     "--max-runs-per-principal <count:integer>",
     "Maximum number of concurrent detached runs per authenticated principal. " +
       "Unset by default (no per-principal limit). (env: SWAMP_MAX_RUNS_PER_PRINCIPAL)",
@@ -2617,6 +2624,7 @@ export const serveCommand = new Command()
       minWorkers: startupMinWorkers,
       maxConcurrentScheduledRuns,
       maxConcurrentWebhookRuns,
+      maxConcurrentSignalRuns,
       maxRunsPerPrincipal,
       maxRunDurationMs,
       grantReloadMode,
@@ -5443,6 +5451,9 @@ export const serveCommand = new Command()
         authConfig,
         cancelRegistry,
         activeRunRegistry,
+        ...(maxConcurrentSignalRuns !== undefined && {
+          maxConcurrentSignalRuns,
+        }),
         admission,
         runTracker,
         dispatchService,
@@ -7873,6 +7884,10 @@ export const serveCommand = new Command()
           webhookService.setMaxConcurrentRuns(
             startup.maxConcurrentWebhookRuns,
           ),
+        maxConcurrentSignalRuns: ({ startup }) => {
+          connectionCtx.maxConcurrentSignalRuns =
+            startup.maxConcurrentSignalRuns;
+        },
         shutdownListenerGrace: ({ startup }) => {
           shutdownListenerGraceMs = startup.shutdownListenerGraceMs;
         },
@@ -11222,6 +11237,7 @@ export const serveCommand = new Command()
     ): ContinuationSweepService => {
       // Built once, outside the pass: it remembers when it last swept.
       const sweepHeldSignalsWhenDue = heldSignalSweeper();
+      const sweepSignalStartsWhenDue = signalStartSweeper();
       return new ContinuationSweepService({
         get intervalMs() {
           return liveIntervals.continuationSweepMs;
@@ -11256,6 +11272,7 @@ export const serveCommand = new Command()
           }
           if (!isStopping()) await runDetached(continueParkedAfterBoot);
           if (!isStopping()) await sweepHeldSignalsWhenDue(connectionCtx);
+          if (!isStopping()) await sweepSignalStartsWhenDue(connectionCtx);
           return result;
         },
       });

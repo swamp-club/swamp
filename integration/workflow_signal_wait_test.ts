@@ -1998,10 +1998,20 @@ Deno.test("signal wait: a new run opens its waits without reading every registra
       listKeyScopes: (w, k) => h.waits.listKeyScopes(w, k),
       removeKeyRecord: (at) => h.waits.removeKeyRecord(at),
       removeKeyRecordsOfWorkflow: (w) => h.waits.removeKeyRecordsOfWorkflow(w),
+      highestSignalStartRecord: (at) => h.waits.highestSignalStartRecord(at),
+      createSignalStartRecord: (r) => h.waits.createSignalStartRecord(r),
+      findSignalStartRecord: (at) => h.waits.findSignalStartRecord(at),
+      listSignalStartHeads: (w, e) => h.waits.listSignalStartHeads(w, e),
+      countOpenSignalStarts: (w) => h.waits.countOpenSignalStarts(w),
+      listSignalStartGenerations: (at) =>
+        h.waits.listSignalStartGenerations(at),
+      removeSignalStartRecord: (at) => h.waits.removeSignalStartRecord(at),
+      removeSignalStartRecordsOfWorkflow: (w) =>
+        h.waits.removeSignalStartRecordsOfWorkflow(w),
       highestPendingRecord: (at) => h.waits.highestPendingRecord(at),
       createPendingRecord: (r) => h.waits.createPendingRecord(r),
       findPendingRecord: (at) => h.waits.findPendingRecord(at),
-      listPendingAddresses: () => h.waits.listPendingAddresses(),
+      listPendingAddresses: (at) => h.waits.listPendingAddresses(at),
       listPendingScopes: (w, k) => h.waits.listPendingScopes(w, k),
       removePendingRecord: (at) => h.waits.removePendingRecord(at),
       removePendingRecordsOfWorkflow: (w) =>

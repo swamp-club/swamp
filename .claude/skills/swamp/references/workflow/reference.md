@@ -1296,6 +1296,32 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   Upgrade every host, server and sender before adding `scope`: an older swamp
   ignores it and can signal another item's run. `--scope` with `--server`
   refuses an older server; a plain HTTP request cannot.
+- `trigger.signal` starts a run when a signal by key finds none to wake, in
+  `swamp serve` only (the local `workflow signal` never starts one):
+  `trigger: { signal: { key: change-approved, scope: change, inputs: { approvedBy: "${{ signal.payload.approvedBy }}" } } }`.
+  `scope` names a string input that the started run takes from the signal's
+  scope, so `inputs` must not map it; a step waiting on the key declares the
+  same scope. The `signal` namespace (`signal.key`, `signal.scope`,
+  `signal.payload`) exists only in `trigger.signal.inputs`. One run per item
+  (scope value, or the workflow when unscoped): a signal wakes its waiting run,
+  is held while it is busy (one signal per item, answered `pending` with
+  `heldForRun: true`; a second is `already_pending` until that run ends; if the
+  run ends without taking it, it starts the next run), and otherwise starts one,
+  answered `started` with its `runId`; a payload whose mapped inputs fail is
+  `invalid_payload` and no run exists. The sender needs only `signal`; the run
+  is attributed to them and decided as `service:signal-trigger`; a deny on it
+  refuses starts `start_denied` (HTTP 403, never cleared by retrying). Past
+  `--max-concurrent-signal-runs` (default 20) executing runs, or 1000 unended
+  items of one workflow, a signal is `busy` (503): send it again later. A signal
+  held for a busy run must map onto the inputs too, since it starts the next run
+  if not taken, and fit the step waiting on the key. Upgrade every host and
+  serve instance before adding `trigger.signal`: an older swamp ignores it, so
+  `workflow validate` passes, `workflow get` shows `trigger: {}` and
+  `workflow edit` saves the file without it, and an older serve on the same
+  datastore treats a signal held for a run as an early signal held for an hour.
+  A run that serve cannot continue after a crash (a cut-off step with no guard)
+  gives up its item at the next sweep, so the item's next signal starts a new
+  run; recovering and resuming the old run then runs it beside that one.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is

@@ -124,11 +124,15 @@ start serve with `--approve-requires-explicit-grant` (config
 count. A deny on `run` still denies `approve`. `swamp access can-i` marks
 approvals that come from a `run` grant as `[implied by run]`.
 
-`signal` delivers a signal to a `wait_for_signal` step and nothing else: a
-principal with only `signal` cannot run, approve, resume, read or list. Grant it
-alone to a callback system or to a person who answers waits without running the
-workflow. A `run` grant also permits `signal` unless serve runs with
-`--signal-requires-explicit-grant` (config
+`signal` delivers a signal to a `wait_for_signal` step: a principal with only
+`signal` cannot run, approve, resume, read or list. Grant it alone to a callback
+system or to a person who answers waits without running the workflow. On a
+workflow that declares `trigger.signal`, though, a signal for the trigger key
+with no run waiting starts one: it is decided as the service principal
+`service:signal-trigger`, which may run any workflow unless a grant denies it,
+and attributed to the sender. A deny on `service:signal-trigger` stops those
+starts (`start_denied`). A `run` grant also permits `signal` unless serve runs
+with `--signal-requires-explicit-grant` (config
 `auth.signal-requires-explicit-grant`). A deny on `run` still denies `signal`.
 
 `tag` changes a behavior's or workflow's tags. A `model edit` or `workflow edit`

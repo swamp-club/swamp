@@ -53,6 +53,7 @@ export const SERVE_ENV_MAP: Readonly<Record<string, string>> = {
   minWorkers: "SWAMP_MIN_WORKERS",
   maxConcurrentScheduledRuns: "SWAMP_MAX_CONCURRENT_SCHEDULED_RUNS",
   maxConcurrentWebhookRuns: "SWAMP_MAX_CONCURRENT_WEBHOOK_RUNS",
+  maxConcurrentSignalRuns: "SWAMP_MAX_CONCURRENT_SIGNAL_RUNS",
   maxRunsPerPrincipal: "SWAMP_MAX_RUNS_PER_PRINCIPAL",
   maxRunDuration: "SWAMP_MAX_RUN_DURATION",
   enableInternalApi: "SWAMP_ENABLE_INTERNAL_API",

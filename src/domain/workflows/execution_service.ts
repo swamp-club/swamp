@@ -59,6 +59,7 @@ import {
   // deno-lint-ignore verbatim-module-syntax
   JobRun,
   SERVER_RESTART_REASON,
+  type SignalItem,
   type StepRun,
   WorkflowRun,
   type WorkflowRunData,
@@ -3968,6 +3969,7 @@ export class WorkflowExecutionService {
       client?: string;
       initiatedByUsername?: string;
       startKey?: RunStartKeyData;
+      signalItem?: SignalItem;
       /** an id the caller handed out before the run existed */
       runId?: string;
       instanceId?: string;
@@ -4235,6 +4237,7 @@ export class WorkflowExecutionService {
               vouchInherited(
                 workflowInputsProvenance(runInputs, found, {
                   webhook: options?.triggerSource === "webhook",
+                  signal: options?.triggerSource === "signal",
                 }),
                 runInputs,
                 inheritedExpressions,
@@ -4265,6 +4268,7 @@ export class WorkflowExecutionService {
               vouchInherited(
                 workflowInputsProvenance(options?.inputs, found, {
                   webhook: options?.triggerSource === "webhook",
+                  signal: options?.triggerSource === "signal",
                 }),
                 options?.inputs,
                 options?.authoredExpressions ?? new Set(),
@@ -4325,6 +4329,7 @@ export class WorkflowExecutionService {
           { initiatedByUsername: options?.initiatedByUsername },
         );
         if (options?.startKey) run.recordStartKey(options.startKey);
+        if (options?.signalItem) run.recordSignalItem(options.signalItem);
         this.startedRunIds.add(run.id);
         // a serve run records who triggered it, so a resume is held to that
         // principal's vault access, not the resumer's
@@ -5307,6 +5312,7 @@ export class WorkflowExecutionService {
         vouchInherited(
           workflowInputsProvenance(existingRun.inputs, workflow, {
             webhook: existingRun.triggerSource === "webhook",
+            signal: existingRun.triggerSource === "signal",
           }),
           existingRun.inputs,
           new Set(existingRun.inheritedExpressions),
@@ -5316,6 +5322,7 @@ export class WorkflowExecutionService {
         workflow,
         {
           webhook: existingRun.triggerSource === "webhook",
+          signal: existingRun.triggerSource === "signal",
         },
       );
       // Resume inputs are deep-merged over the recorded ones, so data in
@@ -7554,6 +7561,9 @@ export class WorkflowExecutionService {
               deadline: wait.deadline.toISOString(),
               ...(task.acceptEarly !== undefined
                 ? { acceptEarly: task.acceptEarly }
+                : workflow.signalTrigger?.key === task.key
+                // reads its slot for a signal held for this run alone
+                ? { acceptEarly: 0 }
                 : {}),
               // read now, not when the step began: finding a wait to take over
               // reads every registration, and an earlier-dated claim would look

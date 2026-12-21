@@ -698,7 +698,15 @@ export function isAssertExprPath(path: string): boolean {
 export function isTriggerInputsPath(path: string): boolean {
   return path === "trigger.inputs" ||
     path.startsWith("trigger.inputs.") ||
-    path.startsWith("trigger.inputs[");
+    path.startsWith("trigger.inputs[") ||
+    isSignalTriggerInputsPath(path);
+}
+
+/** mapped from the payload of the signal that starts a run, when it starts it */
+export function isSignalTriggerInputsPath(path: string): boolean {
+  return path === "trigger.signal.inputs" ||
+    path.startsWith("trigger.signal.inputs.") ||
+    path.startsWith("trigger.signal.inputs[");
 }
 
 /**

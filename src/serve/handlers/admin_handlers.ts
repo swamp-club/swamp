@@ -3655,6 +3655,7 @@ export function redactServeOptions(
     maxConcurrentRuns: opts.maxConcurrentRuns ?? null,
     minWorkers: opts.minWorkers ?? null,
     maxConcurrentWebhookRuns: opts.maxConcurrentWebhookRuns ?? null,
+    maxConcurrentSignalRuns: opts.maxConcurrentSignalRuns ?? null,
     maxRunsPerPrincipal: opts.maxRunsPerPrincipal ?? null,
     maxRunDuration: opts.maxRunDuration ?? null,
     enableInternalApi: opts.enableInternalApi,

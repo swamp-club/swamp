@@ -46,6 +46,7 @@ import {
   WorkflowGuidanceSchema,
 } from "./workflow_guidance.ts";
 import { WorkflowGarbageCollectionSchema } from "./workflow_run_retention.ts";
+import { isWaitKey, WAIT_KEY_FORM } from "./signal_wait.ts";
 
 const WORKFLOW_NAME_MAX_LENGTH = 64;
 const WORKFLOW_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -102,6 +103,25 @@ export function workflowNameViolation(name: string): string | undefined {
   return result.success ? undefined : result.error.issues[0]?.message;
 }
 
+/**
+ * strict, unlike the rest of the trigger: a misspelt field would leave a
+ * workflow nobody's signal can start
+ */
+export const SignalTriggerSchema = z.object({
+  key: z.string().refine(
+    isWaitKey,
+    `A signal trigger key must be ${WAIT_KEY_FORM}. It takes no expression.`,
+  ),
+  // names the workflow input that says which item a started run is for
+  scope: z.string().min(1).refine(
+    (name) => !name.includes("${{"),
+    "A signal trigger scope is the name of a workflow input. It takes no expression.",
+  ).optional(),
+  inputs: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
+export type SignalTrigger = z.infer<typeof SignalTriggerSchema>;
+
 export const WorkflowObjectSchema = z.object({
   id: z.string().uuid(),
   name: workflowNameBase,
@@ -118,6 +138,7 @@ export const WorkflowObjectSchema = z.object({
     catchUp: ScheduleCatchUpSchema.optional(),
     /** seconds; each scheduled fire waits a random offset under it */
     jitter: JitterSecondsSchema.optional(),
+    signal: SignalTriggerSchema.optional(),
   }).refine(
     (trigger) =>
       trigger.catchUp === undefined || trigger.schedule !== undefined,
@@ -199,6 +220,7 @@ export interface WorkflowTrigger {
   inputs?: Record<string, unknown>;
   catchUp?: ScheduleCatchUp;
   jitter?: number;
+  signal?: SignalTrigger;
 }
 
 export interface CreateWorkflowProps {
@@ -399,6 +421,10 @@ export class Workflow {
 
   get jitter(): number | undefined {
     return this.trigger?.jitter;
+  }
+
+  get signalTrigger(): SignalTrigger | undefined {
+    return this.trigger?.signal;
   }
 
   /**

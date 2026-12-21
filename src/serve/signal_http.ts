@@ -118,6 +118,8 @@ export const SIGNAL_STATUS: Record<SignalDeliveryResult["status"], number> = {
   pending: 202,
   // Received, for a caller who is not told whether a wait took it.
   accepted: 202,
+  // A run was started for it, and is not finished.
+  started: 202,
   // Not reached over HTTP: this route always reads an `accepted` answer.
   upgrade_required: 426,
   not_found: 404,
@@ -134,6 +136,10 @@ export const SIGNAL_STATUS: Record<SignalDeliveryResult["status"], number> = {
   expired: 410,
   closed: 410,
   unsupported: 501,
+  // nothing was stored: the server would not start a run now
+  busy: 503,
+  // an operator's grant, which no retry clears
+  start_denied: 403,
   unreadable: 500,
   failed: 500,
 };
@@ -401,9 +407,15 @@ async function answerSignal(
   });
 
   // The run is for the server alone; the caller is told it only in `data`.
-  const { status, run: _run, workflow: _workflow, ...rest } = result as
+  const {
+    status,
+    run: _run,
+    workflow: _workflow,
+    started: _started,
+    ...rest
+  } = result as
     & typeof result
-    & { run?: unknown; workflow?: unknown };
+    & { run?: unknown; workflow?: unknown; started?: unknown };
   outcome.code = status;
   return Response.json({ status, ...rest }, { status: SIGNAL_STATUS[status] });
 }

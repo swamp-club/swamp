@@ -1357,6 +1357,45 @@ Deno.test("mergeServeOptions: max-concurrent-webhook-runs is independent of the 
   assertEquals(merged.maxConcurrentWebhookRuns, undefined);
 });
 
+Deno.test("mergeServeOptions: max-concurrent-signal-runs from CLI flag, env var or config file", () => {
+  assertEquals(
+    mergeServeOptions(
+      null,
+      { maxConcurrentSignalRuns: 4 },
+      new Set(["max-concurrent-signal-runs"]),
+      () => undefined,
+    ).maxConcurrentSignalRuns,
+    4,
+  );
+  assertEquals(
+    mergeServeOptions(
+      null,
+      {},
+      new Set<string>(),
+      (name) => name === "SWAMP_MAX_CONCURRENT_SIGNAL_RUNS" ? "3" : undefined,
+    ).maxConcurrentSignalRuns,
+    3,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "max-concurrent-signal-runs": 2 },
+      {},
+      new Set<string>(),
+      () => undefined,
+    ).maxConcurrentSignalRuns,
+    2,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "max-concurrent-webhook-runs": 5 },
+      {},
+      new Set<string>(),
+      () => undefined,
+    ).maxConcurrentSignalRuns,
+    undefined,
+  );
+});
+
 Deno.test("mergeServeOptions: max-runs-per-principal from CLI flag", () => {
   const cliOptions = { maxRunsPerPrincipal: 5 };
   const explicitFlags = new Set(["max-runs-per-principal"]);

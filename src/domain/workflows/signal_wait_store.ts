@@ -27,8 +27,10 @@ import type {
   PendingSignalRecords,
   PendingSignalTakenListener,
 } from "./pending_signal.ts";
+import type { SignalStartRecords } from "./signal_start_claim.ts";
 
-export interface SignalWaitStore extends WaitKeyRecords, PendingSignalRecords {
+export interface SignalWaitStore
+  extends WaitKeyRecords, PendingSignalRecords, SignalStartRecords {
   /**
    * an existing registration is left as it is, so a backfill and the executor
    * never overwrite each other
@@ -133,4 +135,13 @@ export const UNSHARED_SIGNAL_WAITS: SignalWaitStore = {
   listPendingScopes: () => Promise.resolve(new Set()),
   removePendingRecord: () => Promise.resolve(),
   removePendingRecordsOfWorkflow: () => Promise.resolve(),
+  highestSignalStartRecord: () => Promise.resolve({ kind: "none" }),
+  createSignalStartRecord: (record) =>
+    Promise.resolve({ kind: "found", record }),
+  findSignalStartRecord: () => Promise.resolve({ kind: "absent" }),
+  listSignalStartHeads: () => Promise.resolve([]),
+  countOpenSignalStarts: () => Promise.resolve(0),
+  listSignalStartGenerations: () => Promise.resolve([]),
+  removeSignalStartRecord: () => Promise.resolve(),
+  removeSignalStartRecordsOfWorkflow: () => Promise.resolve(),
 };

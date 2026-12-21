@@ -356,6 +356,12 @@ const daemonEnableCommand = new Command()
       "(env: SWAMP_MAX_CONCURRENT_WEBHOOK_RUNS)",
   )
   .option(
+    "--max-concurrent-signal-runs <count:integer>",
+    "Maximum workflow runs started by signals executing at once; further " +
+      "signals that would start a run are refused until one finishes. " +
+      "Default: 20 (env: SWAMP_MAX_CONCURRENT_SIGNAL_RUNS)",
+  )
+  .option(
     "--max-runs-per-principal <count:integer>",
     "Maximum concurrent detached runs per authenticated principal " +
       "(env: SWAMP_MAX_RUNS_PER_PRINCIPAL)",

@@ -61,10 +61,14 @@ export function signalSendOutcome(
       return {
         outcome: result.data.duplicate
           ? "duplicate"
+          : result.started
+          ? "started"
           : result.run
           ? "accepted"
           : "held",
       };
+    case "started":
+      return { outcome: result.data.duplicate ? "duplicate" : "started" };
     default:
       return refused(result.status, result.message);
   }

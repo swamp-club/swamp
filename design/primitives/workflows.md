@@ -3569,6 +3569,47 @@ also be declared in a `webhooks:` array in `.swamp/serve.yaml`
 `@vault=` references. CLI `--webhook` flags replace the config-file entries
 completely.
 
+#### Signal Trigger
+
+A workflow can declare that a signal for a key starts a run when no run of the
+item is waiting for it:
+
+```yaml
+inputs:
+  type: object
+  properties:
+    change: { type: string }
+    approvedBy: { type: string }
+  required: [change, approvedBy]
+trigger:
+  signal:
+    key: change-approved
+    scope: change
+    inputs:
+      approvedBy: ${{ signal.payload.approvedBy }}
+```
+
+- `key` is a literal wait key, under the rules a step's key follows.
+- `scope` is optional and names a `type: string` input. A started run gets the
+  signal's scope as that input, so `inputs` may not map it. A step that waits
+  on the trigger key declares the same scope.
+- `inputs` maps the signal through the `signal` namespace (`signal.key`,
+  `signal.scope`, `signal.payload`), which exists only here. A payload that
+  the mapping cannot read, or whose mapped inputs fail the inputs schema, is
+  refused `invalid_payload` before any run exists.
+
+In serve, a signal for the trigger key wakes the item's waiting run, is held for
+the item's run when it is busy until that run waits on the key or ends, and
+otherwise starts a run, answered `started`. One run per item: a scope value, or
+the whole workflow when the trigger declares no scope. A signal held for a run
+that ends without taking it starts the item's next run. The run's
+`triggerSource` is `signal`; it is attributed to the sender and decided as
+`service:signal-trigger`. The local `swamp workflow signal` never starts a run.
+Upgrade every host and serve instance before a workflow declares
+`trigger.signal`: an older swamp ignores it, and `workflow edit` there saves the
+file without it. See
+[signals](../enablers/signals.md#s2-a-signal-starts-a-workflow).
+
 ## Jobs
 
 Each job has a name, a description, a series of steps, and a list of the jobs
