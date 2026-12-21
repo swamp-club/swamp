@@ -321,7 +321,7 @@ Deno.test("parseCliArgs: passes deno test flags through and refuses file argumen
   );
 });
 
-Deno.test("shardLeftovers: an empty helper temp dir is not a leftover; a non-empty one and anything else are", async () => {
+Deno.test("shardLeftovers: an empty helper temp dir is not a leftover; a non-empty one, another swamp-helper name and anything else are", async () => {
   const tmp = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
   try {
     assertEquals(await shardLeftovers(tmp), []);
@@ -330,11 +330,13 @@ Deno.test("shardLeftovers: an empty helper temp dir is not a leftover; a non-emp
     await Deno.mkdir(join(tmp, "swamp-helper"));
     await Deno.writeTextFile(join(tmp, "swamp-helper", "leak"), "");
     await Deno.writeTextFile(join(tmp, "swamp-helper-file"), "");
+    await Deno.mkdir(join(tmp, "swamp-helper-scratch"));
     await Deno.mkdir(join(tmp, "other"));
     assertEquals((await shardLeftovers(tmp)).sort(), [
       join(tmp, "other"),
       join(tmp, "swamp-helper"),
       join(tmp, "swamp-helper-file"),
+      join(tmp, "swamp-helper-scratch"),
     ]);
   } finally {
     await Deno.remove(tmp, { recursive: true });

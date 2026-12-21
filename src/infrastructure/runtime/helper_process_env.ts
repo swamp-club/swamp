@@ -60,7 +60,12 @@ export function helperTempDir(
 
 function ownPrivateDir(dir: string, uid: number | null): boolean {
   try {
-    Deno.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Not recursive: a TMPDIR that does not exist is not swamp's to create.
+    try {
+      Deno.mkdirSync(dir, { mode: 0o700 });
+    } catch (error) {
+      if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+    }
     const info = Deno.lstatSync(dir);
     if (!info.isDirectory) return false;
     if (uid !== null && info.uid !== null && info.uid !== uid) return false;

@@ -292,10 +292,8 @@ export function combinedExitCode(outcomes: readonly ShardOutcome[]): number {
     : 1;
 }
 
-const SHARD_DIR_NAMES = "0123456789abcdefghijklmnopqrstuvwxyz";
+const HELPER_TEMP_DIR = new RegExp(`^${HELPER_TEMP_DIR_PREFIX}(-\\d+)?$`);
 
-// one-character names keep TMPDIR short for tests' socket and tar paths;
-// exclusive mkdir keeps concurrent runs apart
 async function isEmptyDir(path: string): Promise<boolean> {
   for await (const _ of Deno.readDir(path)) return false;
   return true;
@@ -310,7 +308,7 @@ export async function shardLeftovers(tmp: string): Promise<string[]> {
   for await (const entry of Deno.readDir(tmp)) {
     const path = join(tmp, entry.name);
     if (
-      entry.isDirectory && entry.name.startsWith(HELPER_TEMP_DIR_PREFIX) &&
+      entry.isDirectory && HELPER_TEMP_DIR.test(entry.name) &&
       await isEmptyDir(path)
     ) continue;
     leftovers.push(path);
@@ -318,6 +316,10 @@ export async function shardLeftovers(tmp: string): Promise<string[]> {
   return leftovers;
 }
 
+const SHARD_DIR_NAMES = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+// one-character names keep TMPDIR short for tests' socket and tar paths;
+// exclusive mkdir keeps concurrent runs apart
 export async function allocateShardDirs(
   base: string,
   count: number,

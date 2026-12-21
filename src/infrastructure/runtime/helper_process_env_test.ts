@@ -220,6 +220,17 @@ Deno.test({
   },
 });
 
+Deno.test("helperProcessEnv: env is unchanged, and nothing is made, when the parent temp dir does not exist", async () => {
+  await withTempDir((dir) => {
+    const missing = join(dir, "missing");
+    assertEquals(
+      helperProcessEnv({ A: "1" }, { parentEnv: parentEnvFor(missing) }),
+      { A: "1" },
+    );
+    assertEquals([...Deno.readDirSync(dir)], []);
+  });
+});
+
 Deno.test("helperProcessEnv: env is unchanged when no temp dir resolves", () => {
   assertEquals(
     helperProcessEnv({ A: "1" }, { parentEnv: {}, os: "windows", uid: null }),
