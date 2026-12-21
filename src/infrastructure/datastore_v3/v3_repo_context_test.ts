@@ -29,7 +29,12 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { join } from "@std/path";
+import { join, resolve } from "@std/path";
+import {
+  alignCheckoutView,
+  CHECKOUT_VIEW_FILE,
+  ServeOwnCheckoutError,
+} from "./checkout_view.ts";
 import { createInMemoryRemote, waitFor } from "@swamp-club/swamp-testing";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import {
@@ -64,6 +69,7 @@ import {
   holdV3Writer,
   hydrateV3BehaviorPartition,
   hydrateV3RunPartitions,
+  liveWriterOfCheckout,
   LOCK_HYDRATE_BUDGET_MS,
   refreshV3FollowerCopy,
   registerV3LazyCheckoutForTesting,
@@ -2642,5 +2648,73 @@ Deno.test("v3DirectControlPlaneAt: a refresh that refuses reaches the caller as 
       )
     );
     assertEquals(error, refused);
+  });
+});
+
+Deno.test("liveWriterOfCheckout: names another live process recorded as writing this checkout, with no lease to read; nothing for another checkout, an unjudgeable process or no record (swamp-club#6155)", async () => {
+  await withUncaughtCheckout(async ({ dir, datastorePath, repoDir }) => {
+    await Deno.mkdir(join(datastorePath, "_control"), { recursive: true });
+    assertEquals(await liveWriterOfCheckout(repoDir, datastorePath), undefined);
+    const kernel = await thisKernelIdentity();
+    await plantSidecar(datastorePath, repoDir, {
+      pid: Deno.ppid,
+      process: kernel,
+      fence: 1,
+    });
+    assertEquals(await v3WriterLeaseHolder(datastorePath), null);
+    assertEquals(await liveWriterOfCheckout(repoDir, datastorePath), Deno.ppid);
+    const other = join(dir, "other");
+    await Deno.mkdir(other);
+    assertEquals(await liveWriterOfCheckout(other, datastorePath), undefined);
+    await plantSidecar(datastorePath, repoDir, {
+      pid: 4242,
+      process: { ...kernel, host: `${kernel.host}#pid:[4026532999]` },
+      fence: 1,
+    });
+    assertEquals(await liveWriterOfCheckout(repoDir, datastorePath), undefined);
+  });
+});
+
+Deno.test("v3RepositoryFactoryConfig: a solo checkout another live process writes refuses a serve view and keeps its view and files (swamp-club#6155)", async () => {
+  await withUncaughtCheckout(async ({ dir, datastorePath, repoDir }) => {
+    await commitFromElsewhere(dir, datastorePath);
+    await v3RepositoryFactoryConfig(repoDir, config(datastorePath));
+    await closeV3Datastores();
+    assertEquals(await caughtUp(repoDir), true);
+    const viewFile = join(readModelStateDir(repoDir), CHECKOUT_VIEW_FILE);
+    const recorded = await Deno.readTextFile(viewFile);
+    assertEquals(JSON.parse(recorded).view.datastore, resolve(datastorePath));
+    await Deno.mkdir(join(datastorePath, "_control"), { recursive: true });
+    await plantSidecar(datastorePath, repoDir, {
+      pid: Deno.ppid,
+      process: await thisKernelIdentity(),
+      fence: 1,
+    });
+    const handle = openV3Datastore({ repoDir, datastorePath });
+    try {
+      await assertRejects(
+        () =>
+          alignCheckoutView(
+            repoDir,
+            handle,
+            {
+              kind: "serve",
+              root: join(repoDir, ".swamp", "_datastore_v3_copies", "serve-1"),
+              copy: "c".repeat(32),
+              caller: "a".repeat(64),
+              serverUrl: "http://127.0.0.1:1",
+            },
+            {
+              holdsWriterLock: true,
+              liveWriterOf: (path) => liveWriterOfCheckout(repoDir, path),
+            },
+          ),
+        ServeOwnCheckoutError,
+      );
+    } finally {
+      await handle.close();
+    }
+    assertEquals(await Deno.readTextFile(viewFile), recorded);
+    assertEquals(await caughtUp(repoDir), true);
   });
 });

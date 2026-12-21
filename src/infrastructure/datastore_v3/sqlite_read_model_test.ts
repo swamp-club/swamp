@@ -6659,6 +6659,33 @@ Deno.test("SqliteReadModel.recover: a full rebuild records why it began and warn
   });
 });
 
+Deno.test("SqliteReadModel.recover: a rebuild for a view change says the view changed, never the fallback code (swamp-club#6155)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    const lines = await readModelInfo(async () => {
+      const readModel = env.open({ clock, pageSize: 5 });
+      try {
+        await readModel.recover("", {
+          since,
+          admits: () => true,
+          signal: signal(),
+          entry: "view_change",
+          targeted: true,
+        });
+      } finally {
+        await readModel.close();
+      }
+    });
+    const warned = lines.filter((line) =>
+      line.startsWith("warning: Rebuilding the local read model because")
+    );
+    assertEquals(warned, [
+      "warning: Rebuilding the local read model because this checkout now reads the datastore through another view; a command cut short resumes it",
+    ]);
+    assert(!lines.some((line) => line.includes("entry")), lines.join("\n"));
+  });
+});
+
 Deno.test("SqliteReadModel.recover: a full rebuild's sweep cut off again and again resumes after the last directory it finished, composed and decomposed names alike, and removes every file no commit owns (swamp-club#5234)", async () => {
   await withEnv(async (env) => {
     const { since, clock } = await interruptedCheckout(env);
