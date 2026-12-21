@@ -59,7 +59,9 @@ export const dataRenameCommand = withRemoteOptions(
 
 Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports (match on "code", not the message):
 
-    lifecycle_reserved  The data is a behavior's lifecycle record, which swamp keeps`,
+    lifecycle_reserved  The data is a behavior's lifecycle record, which swamp keeps
+    validation_failed   Behaviors of several types share the name (pass --behavior-type), --behavior-type is not a type, or the old and new names are the same
+    not_found           No behavior of that name (and type) exists`,
     )
     .example(
       "Rename with forwarding",

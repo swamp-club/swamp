@@ -30,6 +30,11 @@ import {
   isLapsedServeRequest,
   V3StorageUnreachableError,
 } from "../domain/datastore_v3/writer_lease.ts";
+import {
+  carryModelWording,
+  wordedError,
+  wordedText,
+} from "../domain/behavior_wording.ts";
 import { StepStartUnrecordedError } from "../domain/workflows/step_start.ts";
 import {
   ServeLeaseLapsedLatch,
@@ -40,8 +45,10 @@ import {
   alreadyExists,
   behaviorOrphaned,
   cancelled,
+  dataServiceError,
   datastoreOutageOf,
   invalidApiKey,
+  isDataServiceFallback,
   isSwampError,
   notAuthenticated,
   notFound,
@@ -300,4 +307,28 @@ Deno.test("behaviorOrphaned: when the datastore could not be checked, nothing th
     ),
     true,
   );
+});
+
+Deno.test("isDataServiceFallback: marks only the generic fallback, unseen by JSON", () => {
+  const fallback = dataServiceError(new UserError("No data named x"));
+  assertEquals(fallback.code, "validation_failed");
+  assertEquals(isDataServiceFallback(fallback), true);
+  assertEquals(
+    JSON.stringify(fallback),
+    JSON.stringify(validationFailed("No data named x")),
+  );
+  assertEquals(
+    isDataServiceFallback(
+      dataServiceError(new UserError("reserved", "lifecycle_reserved")),
+    ),
+    false,
+  );
+  assertEquals(isDataServiceFallback(validationFailed("shared")), false);
+  assertEquals(isDataServiceFallback(notFound("Behavior", "x")), false);
+});
+
+Deno.test("isDataServiceFallback: the mark survives carrying model wording", () => {
+  const thrown = wordedError(wordedText((w) => `No ${w.noun} named x`));
+  const carried = carryModelWording(thrown, dataServiceError(thrown));
+  assertEquals(isDataServiceFallback(carried), true);
 });

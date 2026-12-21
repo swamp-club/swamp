@@ -26,10 +26,13 @@ import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
+import {
+  isDataServiceFallback,
+  type SwampError,
+} from "../../libswamp/errors.ts";
 
-// only the lifecycle reservation keeps its code; any other error carries none
-function reservedCode(code: string): string | undefined {
-  return code === "lifecycle_reserved" ? code : undefined;
+function cliCode(error: SwampError): string | undefined {
+  return isDataServiceFallback(error) ? undefined : error.code;
 }
 
 class LogDataDeleteRenderer implements Renderer<DataDeleteEvent> {
@@ -48,7 +51,7 @@ class LogDataDeleteRenderer implements Renderer<DataDeleteEvent> {
         }
       },
       error: (e) => {
-        throw new UserError(e.error.message, reservedCode(e.error.code));
+        throw new UserError(e.error.message, cliCode(e.error));
       },
     };
   }
@@ -62,7 +65,7 @@ class JsonDataDeleteRenderer implements Renderer<DataDeleteEvent> {
         console.log(JSON.stringify(e.data, null, 2));
       },
       error: (e) => {
-        throw new UserError(e.error.message, reservedCode(e.error.code));
+        throw new UserError(e.error.message, cliCode(e.error));
       },
     };
   }

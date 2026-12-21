@@ -66,16 +66,18 @@ Deno.test("findOwnerToLock: locks the owner of the asked type when another type 
 
     const typed = await findOwnerToLock(repo, "edge-1", "test/lock-other");
     assertEquals(typed.definition.id, other.id);
-    await assertRejects(
+    const missing = await assertRejects(
       () => findOwnerToLock(repo, "edge-1", "test/missing"),
       UserError,
       "edge-1 of type test/missing",
     );
-    await assertRejects(
+    assertEquals(missing.code, "not_found");
+    const invalid = await assertRejects(
       () => findOwnerToLock(repo, "edge-1", "//"),
       UserError,
       "Not a behavior type",
     );
+    assertEquals(invalid.code, "validation_failed");
   } finally {
     if (Deno.build.os === "windows") {
       await Deno.remove(dir, { recursive: true }).catch(() => {});

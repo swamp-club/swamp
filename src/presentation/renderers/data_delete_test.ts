@@ -269,3 +269,20 @@ Deno.test("createDataBatchDeleteRenderer: error handler throws UserError", () =>
     "batch failed",
   );
 });
+
+Deno.test("createDataDeleteRenderer: an error keeps its code in log and json mode", () => {
+  for (const mode of ["log", "json"] as const) {
+    const handlers = createDataDeleteRenderer(mode).handlers();
+    const throwFor = (error: DataDeleteEvent & { kind: "error" }) =>
+      assertThrows(() => handlers.error!(error), UserError);
+    assertEquals(
+      throwFor({ kind: "error", error: validationFailed("shared") }).code,
+      "validation_failed",
+    );
+    assertEquals(
+      throwFor({ kind: "error", error: { code: "not_found", message: "x" } })
+        .code,
+      "not_found",
+    );
+  }
+});

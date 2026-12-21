@@ -36,6 +36,7 @@ export {
   ambiguousBehavior,
   cancelled,
   invalidApiKey,
+  isDataServiceFallback,
   isSwampError,
   notAuthenticated,
   notFound,
