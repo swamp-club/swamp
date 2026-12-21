@@ -115,6 +115,7 @@ import {
 } from "../../serve/dashboard_assets.ts";
 import {
   hostedDashboardRedirect,
+  hostedPageUrl,
   hostRootDashboardWarning,
   rootDashboardOffResponder,
 } from "../../serve/hosted_dashboard_route.ts";
@@ -7439,11 +7440,21 @@ export const serveCommand = new Command()
       })
     );
 
+    const hostedAddress = options.hostedWorkspace === true &&
+        ownerAddress !== undefined
+      ? splitWorkspaceAddress(ownerAddress)
+      : null;
     if (dashboardEnabled && !isJson) {
-      const scheme = tlsEnabled ? "https" : "http";
-      logger.info("Dashboard enabled at {url}", {
-        url: `${scheme}://${host}:${port}/dashboard`,
-      });
+      if (hostedAddress !== null) {
+        logger.info("Dashboard served by the host's root at {url}", {
+          url: hostedPageUrl(hostedAddress),
+        });
+      } else {
+        const scheme = tlsEnabled ? "https" : "http";
+        logger.info("Dashboard enabled at {url}", {
+          url: `${scheme}://${host}:${port}/dashboard`,
+        });
+      }
     }
     if (mcpEnabled && !isJson) {
       logger.info("MCP endpoint enabled at {url}", {
@@ -8090,10 +8101,6 @@ export const serveCommand = new Command()
       ownerAddress,
       options.hostedWorkspace === true,
     );
-    const hostedAddress = options.hostedWorkspace === true &&
-        ownerAddress !== undefined
-      ? splitWorkspaceAddress(ownerAddress)
-      : null;
     // both reload appliers pass the same merged settings; warn once per reload
     let warnedFor: object | undefined;
     warnMcpOAuthClients = (settings) => {

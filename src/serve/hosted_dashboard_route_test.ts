@@ -20,6 +20,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   hostedDashboardRedirect,
+  hostedPageUrl,
   hostRootDashboardOff,
   hostRootDashboardWarning,
   rootDashboardOffResponder,
@@ -195,4 +196,37 @@ Deno.test("rootDashboardOffResponder: warns again after rearm", async () => {
   responder.rearm();
   await responder.respond(new Request("http://h/dashboard"))?.body?.cancel();
   assertEquals(warnings, 2);
+});
+
+Deno.test("hostedDashboardRedirect: on the workspace's own port, names the host's page instead of looping", async () => {
+  for (
+    const [path, page] of [
+      ["/dashboard/w/infra", "https://host.example/dashboard/w/infra/"],
+      ["/dashboard/w/infra/runs", "https://host.example/dashboard/w/infra/"],
+      ["/apps/w/infra", "https://host.example/apps/w/infra/"],
+    ]
+  ) {
+    const response = hostedDashboardRedirect(
+      new Request(`http://127.0.0.1:4100${path}`),
+      ADDRESS,
+    );
+    assertEquals(response?.status, 404, path);
+    assertEquals(response?.headers.get("location"), null, path);
+    assertStringIncludes(await response!.text(), page);
+  }
+});
+
+Deno.test("hostedPageUrl: the root's page for a workspace, under the host's path", () => {
+  assertEquals(
+    hostedPageUrl(ADDRESS),
+    "https://host.example/dashboard/w/infra/",
+  );
+  assertEquals(
+    hostedPageUrl({ hostAddress: "https://edge.example/swamp/", name: "a b" }),
+    "https://edge.example/swamp/dashboard/w/a%20b/",
+  );
+  assertEquals(
+    hostedPageUrl(ADDRESS, "/apps"),
+    "https://host.example/apps/w/infra/",
+  );
 });

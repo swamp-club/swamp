@@ -45,13 +45,35 @@ export function hostedDashboardRedirect(
   if (req.method !== "GET" && req.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405 });
   }
+  // reached on the workspace's own port, where a redirect would loop
+  if (page.rest === "/w" || page.rest.startsWith("/w/")) {
+    return new Response(
+      `This workspace's pages are served by its host at ${
+        hostedPageUrl(address, page.area)
+      }\n`,
+      { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } },
+    );
+  }
   const hostPath = new URL(address.hostAddress).pathname
     .replace(/^\/+/, "/")
     .replace(/\/+$/, "");
-  const location = `${hostPath}${page.area}/w/${
-    encodeURIComponent(address.name)
+  const location = `${hostPath}${
+    workspaceSegment(page.area, address)
   }${page.rest}${url.search}`;
   return new Response(null, { status: 302, headers: { location } });
+}
+
+function workspaceSegment(area: string, address: WorkspaceAddress): string {
+  return `${area}/w/${encodeURIComponent(address.name)}`;
+}
+
+export function hostedPageUrl(
+  address: WorkspaceAddress,
+  area: string = DASHBOARD_PAGE_PATH,
+): string {
+  return `${address.hostAddress.replace(/\/+$/, "")}${
+    workspaceSegment(area, address)
+  }/`;
 }
 
 export function hostRootDashboardOff(req: Request): Response | null {
@@ -61,7 +83,7 @@ export function hostRootDashboardOff(req: Request): Response | null {
     return new Response("Method not allowed", { status: 405 });
   }
   return new Response(
-    "This host serves its workspaces' dashboard from its root, and the root's dashboard is off. Set dashboard: true in the root workspace's serve.yaml.\n",
+    "The dashboard is off on this host's root, which serves the dashboard and apps pages of the root and every workspace. Set dashboard: true in the root workspace's serve.yaml.\n",
     { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } },
   );
 }
@@ -93,5 +115,5 @@ export function rootDashboardOffResponder(
 }
 
 export function hostRootDashboardWarning(configPath: string): string {
-  return `A dashboard page was refused: this host's root has its dashboard off, so its workspaces' pages at /dashboard/w/<name>/ answer 404. Set dashboard: true in ${configPath} to serve them.`;
+  return `A dashboard page was refused: this host's root has its dashboard off, so the dashboard and apps pages of the root and every workspace, such as /dashboard/w/<name>/, answer 404. Set dashboard: true in ${configPath} to serve them.`;
 }
