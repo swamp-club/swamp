@@ -452,3 +452,44 @@ Deno.test("startHeldSignals: a release that loses the race to one later refused 
   assertEquals(await startHeldSignals(deps, h.started[0].start), 1);
   assertEquals(h.started.length, 2);
 });
+
+Deno.test("workflowSignal: a copy sent at once whose idempotency lookup missed the start is answered duplicate, not held to start a second run", async () => {
+  const h = harness(triggered({ waits: false }));
+  const first = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
+  assert(first.kind === "started");
+  // the copy's lookup ran before the first one's claim was written
+  const real = h.waits.highestSignalStartRecord.bind(h.waits);
+  let stale = true;
+  h.waits.highestSignalStartRecord = (at) => {
+    if (!stale) return real(at);
+    stale = false;
+    return Promise.resolve({ kind: "none" });
+  };
+  const copy = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
+  assert(copy.kind === "started", `got ${copy.kind}`);
+  assertEquals(copy.data.duplicate, true);
+  assertEquals(copy.data.runId, first.data.runId);
+  assertEquals(h.started.length, 1);
+  assertEquals(await h.waits.listPendingAddresses(), []);
+});
+
+Deno.test("workflowSignal: while a signal held for an ended run cannot start its run, a newer signal is refused busy rather than starting past it", async () => {
+  const h = harness(triggered());
+  assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+  assertEquals(
+    (await signal(h, { scope: "PR-7", payload: { title: "Older" } })).kind,
+    "pending",
+  );
+  await endSignalStart(h.waits, h.started[0].start, NOW);
+
+  h.refuse.message = "at capacity";
+  const newer = await signal(h, { scope: "PR-7", payload: { title: "Newer" } });
+  assertEquals(refusal(newer), "busy");
+  assertEquals(h.started.length, 1);
+
+  h.refuse.message = undefined;
+  const later = await signal(h, { scope: "PR-7", payload: { title: "Later" } });
+  assertEquals(later.kind, "pending");
+  assertEquals(h.started.length, 2);
+  assertEquals(h.started[1].inputs, { title: "Older", pr: "PR-7" });
+});

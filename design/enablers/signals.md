@@ -351,7 +351,8 @@ about line 270); serve's `startRun` where it builds its signal deps
   starts the item's next run, once: the start records which hold it came from
   (`src/libswamp/workflows/signal_trigger_start.ts`). A signal for a free item
   starts such a hold first and is held for its run, so held signals start runs
-  in the order they came. The continuation sweep repeats both, in case a hook
+  in the order they came; while such a hold cannot start its run yet, the new
+  signal is refused `busy`. The continuation sweep repeats both, in case a hook
   was missed (`src/serve/signal_start.ts`).
 - **Whose grants.** Serve decides the run, and its vault and step access, as the
   service principal `service:signal-trigger`, the way a webhook run is decided

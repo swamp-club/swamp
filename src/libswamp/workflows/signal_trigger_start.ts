@@ -107,19 +107,28 @@ export async function startHeldSignals(
   deps: SignalTriggerStartDeps,
   ended: Pick<SignalStart, "workflowId" | "workflowName" | "key" | "scope">,
 ): Promise<number> {
+  return (await startHeldSignalsOf(deps, ended)).started;
+}
+
+/** as startHeldSignals, also counting the holds still waiting to start a run */
+export async function startHeldSignalsOf(
+  deps: SignalTriggerStartDeps,
+  ended: Pick<SignalStart, "workflowId" | "workflowName" | "key" | "scope">,
+): Promise<{ started: number; left: number }> {
   const { store } = deps;
   const at = scopedWaitKey(ended);
   const slots = new Set<number>();
   for (const address of await store.listPendingAddresses(at)) {
     if (sameScopedWaitKey(address, at)) slots.add(address.slot);
   }
-  if (slots.size === 0) return 0;
+  if (slots.size === 0) return { started: 0, left: 0 };
   // A start only ever moves forward, so a hold whose run is not the holder
   // was held for a run that has ended.
   const current = await currentSignalStart(store, ended);
-  if (current.kind === "unreadable") return 0;
+  if (current.kind === "unreadable") return { started: 0, left: slots.size };
   const holder = current.kind === "held" ? current.start.runId : undefined;
   let started = 0;
+  let left = 0;
   for (const slot of slots) {
     const head = await store.highestPendingRecord({ ...at, slot });
     if (head.kind !== "found" || head.record.kind !== "pending") continue;
@@ -127,9 +136,11 @@ export async function startHeldSignals(
     if (hold.forRun === undefined || hold.forRun === holder) continue;
     if (hold.scope !== ended.scope) continue;
     if (await findTakerOf(store, hold)) continue;
-    if (await startFromHold(deps, ended, hold, holder)) started++;
+    const outcome = await startFromHold(deps, ended, hold, holder);
+    if (outcome === "started") started++;
+    if (outcome === "left") left++;
   }
-  return started;
+  return { started, left };
 }
 
 async function startFromHold(
@@ -137,7 +148,7 @@ async function startFromHold(
   ended: Pick<SignalStart, "workflowId" | "workflowName" | "key" | "scope">,
   hold: PendingSignal,
   holder: string | undefined,
-): Promise<boolean> {
+): Promise<"started" | "dropped" | "left"> {
   const { store } = deps;
   const now = deps.now?.() ?? new Date();
   const already = await findSignalStart(
@@ -148,8 +159,9 @@ async function startFromHold(
   if (already) {
     // While its start holds the item, the release that made it may still be
     // refused and need the hold again: only that release lapses it.
-    if (already.runId !== holder) await lapse(store, hold, now);
-    return false;
+    if (already.runId === holder) return "left";
+    await lapse(store, hold, now);
+    return "dropped";
   }
   const workflow = await deps.findWorkflowById(ended.workflowId);
   const name = hold.authorizedFor ?? ended.workflowName;
@@ -163,7 +175,7 @@ async function startFromHold(
       { workflow: name, key: hold.key },
     );
     await lapse(store, hold, now);
-    return false;
+    return "dropped";
   }
   const mapped = await signalTriggerInputs(
     workflow,
@@ -180,7 +192,7 @@ async function startFromHold(
       { workflow: name },
     );
     await lapse(store, hold, now);
-    return false;
+    return "dropped";
   }
   const claim = await claimSignalStart(store, {
     workflowId: workflow.id,
@@ -198,8 +210,7 @@ async function startFromHold(
     fromHold: hold.receiptId,
   }, now);
   // another release of this hold, or another signal's run, holds the item
-  if (claim.kind === "held") return false;
-  if (claim.kind !== "acquired") return false;
+  if (claim.kind !== "acquired") return "left";
   const result = await deps.startRun({
     workflow,
     start: claim.start,
@@ -214,16 +225,16 @@ async function startFromHold(
         { workflow: workflow.name, reason: result.message },
       );
       await lapse(store, hold, now);
-      return false;
+      return "dropped";
     }
     logger.warn(
       "A signal held for an ended run of workflow {workflow} did not start the next run: {reason}. The sweep tries again.",
       { workflow: workflow.name, reason: result.message },
     );
-    return false;
+    return "left";
   }
   await lapse(store, hold, now);
-  return true;
+  return "started";
 }
 
 /** superseded at the next number, so no wait takes it and nothing restarts it */

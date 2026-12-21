@@ -51,6 +51,7 @@ import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
   type SignalRunStarter,
   startHeldSignals,
+  startHeldSignalsOf,
 } from "./signal_trigger_start.ts";
 import {
   decideSignal,
@@ -1309,6 +1310,19 @@ async function deliverToTrigger(
       return { error: unreadableRecord(`holding ${named}`) };
     }
     if (current.kind === "held") {
+      // a copy sent at once, whose idempotency lookup ran before this claim
+      if (
+        input.idempotencyKey !== undefined &&
+        current.start.idempotencyKey === input.idempotencyKey &&
+        current.start.submittedBy === submittedBy
+      ) {
+        return {
+          started: {
+            ...startedAnswer(workflow, current.start),
+            duplicate: true,
+          },
+        };
+      }
       if (input.holdEarly === false) {
         return {
           error: refused(
@@ -1349,13 +1363,21 @@ async function deliverToTrigger(
     }
     // An older signal held for an ended run goes first, or a newer one's run
     // would keep it from every run after.
-    if (
-      attempt === 0 &&
-      await startHeldSignals(heldStarts, {
-          ...item,
-          workflowName: workflow.name,
-        }) > 0
-    ) continue;
+    if (attempt === 0) {
+      const earlier = await startHeldSignalsOf(heldStarts, {
+        ...item,
+        workflowName: workflow.name,
+      });
+      if (earlier.started > 0) continue;
+      if (earlier.left > 0) {
+        return {
+          error: refused(
+            "busy",
+            `The signal for ${named} did not start a run: a signal sent earlier for it is waiting to start one first. Nothing was stored. Send it again later.`,
+          ),
+        };
+      }
+    }
     const mapped = await mapInputs();
     if ("error" in mapped) return mapped;
     if (
