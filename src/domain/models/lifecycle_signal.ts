@@ -24,7 +24,11 @@ import {
   expressionRoots,
   selfDataReads,
 } from "../expressions/swamp_namespaces.ts";
-import { isWaitKey, SIGNAL_PAYLOAD_MAX_DEPTH } from "../signal_form.ts";
+import {
+  isWaitKey,
+  RESERVED_PAYLOAD_KEYS,
+  SIGNAL_PAYLOAD_MAX_DEPTH,
+} from "../signal_form.ts";
 import type { LifecycleSignal } from "./lifecycle.ts";
 import type {
   LifecycleExpressionRoot,
@@ -123,6 +127,9 @@ function payloadProblem(
     for (const [key, item] of Object.entries(value)) {
       if (valueHoldsDelimiter(key)) {
         return `${path} has a key that holds an expression`;
+      }
+      if (RESERVED_PAYLOAD_KEYS.includes(key)) {
+        return `${path} uses the reserved key "${key}"`;
       }
       const problem = payloadProblem(item, `${path}.${key}`, depth + 1);
       if (problem !== undefined) return problem;

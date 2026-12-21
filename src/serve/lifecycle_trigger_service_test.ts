@@ -172,7 +172,7 @@ function harness(options: {
   authorize?: LifecycleTriggerServiceDeps["authorize"];
   records?: Map<string, VersionedLifecycleRead>;
   now?: Date;
-  leads?: boolean;
+  leads?: boolean | (() => boolean);
   claim?: LifecycleTriggerServiceDeps["claim"];
   fire?: (firing: TriggerFiring) => Promise<TriggerFireOutcome>;
   authorization?: BehaviorRunAuthorization;
@@ -208,7 +208,10 @@ function harness(options: {
     claims: 0,
   };
   const service = new LifecycleTriggerService({
-    leads: () => options.leads ?? true,
+    leads: () =>
+      typeof options.leads === "function"
+        ? options.leads()
+        : options.leads ?? true,
     now: () => state.now,
     watched: (includeSources) => {
       state.watchedCalls.push(includeSources);
@@ -1067,6 +1070,9 @@ Deno.test("LifecycleTriggerService: a send that throws releases its claim and is
   );
 });
 
+type Harness = ReturnType<typeof harness>;
+type Lead = { held: boolean };
+
 const BUSY: SignalSendOutcome = {
   outcome: "refused",
   code: "busy",
@@ -1098,6 +1104,46 @@ Deno.test("LifecycleTriggerService: a signal refused for a cause that may pass i
   await service.tick();
   assertEquals(sent.length, SIGNAL_RETRY_DELAYS_MS.length + 1);
 });
+
+for (
+  const [when, end] of [
+    ["serve stops", (h: Harness) => h.service.stop()],
+    ["the lead is lost", (h: Harness, lead: Lead) => {
+      lead.held = false;
+      return h.service.tick();
+    }],
+    ["the lead is taken again", (h: Harness) => h.service.atLead()],
+  ] as const
+) {
+  Deno.test(`LifecycleTriggerService: a scheduled signal still waiting when ${when} is audited as refused, since no leader offers its slot again`, async () => {
+    const lead: Lead = { held: true };
+    const { sent, fire } = fakeSender([BUSY]);
+    const h = harness({
+      watches: [
+        watch(
+          B1,
+          signalling({
+            on: { schedule: "0 9 * * *" },
+            signal: { workflow: "deploy", key: "daily" },
+          }),
+        ),
+      ],
+      records: new Map([["b1", read("review", 1)]]),
+      now: AT_0900,
+      leads: () => lead.held,
+      fire,
+    });
+    await h.service.atLead();
+    h.state.now = new Date(h.state.now.getTime() + 24 * 60 * MIN);
+    await h.service.tick();
+    assertEquals(sent.length, 1);
+    assertEquals(signalled(h.state.audits), []);
+    await end(h, lead);
+    await h.service.stop();
+    assertEquals(sent.length, 1);
+    assertEquals(signalled(h.state.audits).map((a) => a.result), [BUSY]);
+  });
+}
 
 Deno.test("LifecycleTriggerService: the waits before further sends stay inside the lookback, so a new leader offers no older signal", () => {
   assert(

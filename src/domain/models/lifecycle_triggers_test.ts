@@ -417,6 +417,8 @@ Deno.test("validateLifecycle: each signal trigger check reports its own code", (
       { v: { list: ["${{ self.data.x }}"] } },
       { v: "${{ vault.get('a', 'b') }}" },
       { "${{ self.name }}": 1 },
+      { constructor: 1 },
+      { v: [{ prototype: 1 }] },
       { v: Number.NaN },
       { v: () => 1 },
       { v: new Date(0) },

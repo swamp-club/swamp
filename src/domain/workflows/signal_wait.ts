@@ -26,11 +26,16 @@ import {
 import { InputValidationService } from "../inputs/input_validation_service.ts";
 import { extractExpressions } from "../expressions/expression_parser.ts";
 import { quoteShellWord } from "../shell_word.ts";
-import { isWaitKey, SIGNAL_PAYLOAD_MAX_DEPTH } from "../signal_form.ts";
+import {
+  isWaitKey,
+  RESERVED_PAYLOAD_KEYS,
+  SIGNAL_PAYLOAD_MAX_DEPTH,
+} from "../signal_form.ts";
 import { isWaitScope, WAIT_SCOPE_FORM } from "./wait_scope.ts";
 
 export {
   isWaitKey,
+  RESERVED_PAYLOAD_KEYS,
   SIGNAL_PAYLOAD_MAX_DEPTH,
   WAIT_KEY_PATTERN,
 } from "../signal_form.ts";
@@ -48,13 +53,6 @@ export const SIGNAL_WAIT_MAX_TIMEOUT_SECONDS = 365 * 24 * 60 * 60;
 export const SIGNAL_ACCEPT_EARLY_MAX_SECONDS = 60 * 60;
 
 export const SIGNAL_PAYLOAD_MAX_BYTES = 16 * 1024;
-
-/** the payload is read by guards, and these names are members of every object */
-export const RESERVED_PAYLOAD_KEYS: ReadonlyArray<string> = [
-  "__proto__",
-  "constructor",
-  "prototype",
-];
 
 export const SIGNAL_KEY_MAX_LENGTH = 64;
 

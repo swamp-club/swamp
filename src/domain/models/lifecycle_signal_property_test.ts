@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
 import { vaultlessRefusingEvaluate } from "../expressions/expression_evaluation_service.ts";
 import { valueHoldsDelimiter } from "../expressions/expression_parser.ts";
+import { RESERVED_PAYLOAD_KEYS } from "../signal_form.ts";
 import { lifecycleExpressionRoot } from "./lifecycle_requires.ts";
 import { evaluateSignal, signalIssues } from "./lifecycle_signal.ts";
 
@@ -111,9 +112,17 @@ const arbPayload = fc.dictionary(
   { maxKeys: 4 },
 );
 
+const holdsReservedKey = (value: unknown): boolean =>
+  value !== null && typeof value === "object" &&
+  Object.entries(value).some(([key, item]) =>
+    RESERVED_PAYLOAD_KEYS.includes(key) || holdsReservedKey(item)
+  );
+
 Deno.test("signalIssues: a payload it accepts evaluates to plain data, and one it refuses for its expressions never leaves", async () => {
   await fc.assert(fc.asyncProperty(arbPayload, async (value) => {
     const signal = { workflow: "w", key: "k", payload: value };
+    // delivery refuses these, not the evaluation
+    fc.pre(!holdsReservedKey(value));
     const accepted = signalIssues(signal).length === 0;
     const evaluated = await evaluateSignal(
       signal,
@@ -129,7 +138,7 @@ Deno.test("signalIssues: a payload it accepts evaluates to plain data, and one i
 
 Deno.test("signalIssues: a payload with no expression in it is accepted and sent as declared", async () => {
   await fc.assert(fc.asyncProperty(arbPayload, async (value) => {
-    fc.pre(!valueHoldsDelimiter(value));
+    fc.pre(!valueHoldsDelimiter(value) && !holdsReservedKey(value));
     const signal = { workflow: "w", key: "k", payload: value };
     assertEquals(signalIssues(signal), []);
     const evaluated = await evaluateSignal(

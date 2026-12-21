@@ -128,12 +128,13 @@ async function withFixture(
     arguments: z.object({}),
     execute: () => Promise.resolve({} as MethodResult),
   });
-  await initializeTestRepo(repoDir);
-  const repo = await requireInitializedRepoUnlocked({
-    repoDir,
-    outputMode: "json",
-  });
+  let repo: Fixture["repo"] | undefined;
   try {
+    await initializeTestRepo(repoDir);
+    repo = await requireInitializedRepoUnlocked({
+      repoDir,
+      outputMode: "json",
+    });
     modelRegistry.register({
       type,
       version: "2026.12.21.1",
@@ -163,7 +164,7 @@ async function withFixture(
     await fn({ repo, type, workflowName });
   } finally {
     modelRegistry.invalidateType(type);
-    repo.repoContext.catalogStore.close();
+    repo?.repoContext.catalogStore.close();
     await Deno.remove(repoDir, { recursive: true }).catch((error) => {
       if (Deno.build.os !== "windows") throw error;
     });

@@ -124,8 +124,8 @@ async function sendSignal(
     ...(scope === undefined ? {} : { scope }),
     result,
   });
-  const refused = (code: string, message: string) =>
-    signalled({ outcome: "refused", code, message });
+  const refused = (code: string, message: string, scope?: string) =>
+    signalled({ outcome: "refused", code, message }, scope);
 
   if (deps.sender === undefined) {
     return refused("unsupported", "This server does not send signals.");
@@ -157,7 +157,7 @@ async function sendSignal(
   const { scope, payload } = evaluated;
   const hold = await deps.fleetGuard?.();
   if (hold !== undefined) {
-    return signalled({ outcome: "refused", ...hold }, scope);
+    return refused(hold.code, hold.message, scope);
   }
   const result = await deps.sender.send({
     workflow: action.workflow,

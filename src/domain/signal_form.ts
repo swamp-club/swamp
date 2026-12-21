@@ -34,3 +34,10 @@ export function isWaitKey(key: string): boolean {
 }
 
 export const SIGNAL_PAYLOAD_MAX_DEPTH = 16;
+
+/** the payload is read by guards, and these names are members of every object */
+export const RESERVED_PAYLOAD_KEYS: ReadonlyArray<string> = [
+  "__proto__",
+  "constructor",
+  "prototype",
+];

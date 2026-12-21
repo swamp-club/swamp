@@ -176,7 +176,7 @@ const TriggerSchema = TriggerShapeSchema.transform(
     ctx.addIssue({
       code: "custom",
       message: run === undefined
-        ? "a trigger needs run, a method, or signal, a workflow signal (trigger_action_missing)"
+        ? "a trigger needs run (a method) or signal (a workflow signal) (trigger_action_missing)"
         : "a trigger takes run or signal, not both (trigger_action_both)",
     });
     return z.NEVER;
@@ -673,7 +673,7 @@ function triggerIssues(
       issues.push({
         code: "trigger_signal_cross_type",
         message:
-          `${label}: a signal trigger fires on its own behavior's transition; declare it on ${trigger.on.transition.type} without type.`,
+          `${label}: a signal trigger fires on its own behavior's transition; declare it in the lifecycle of ${trigger.on.transition.type}, with no type in its on.transition.`,
       });
     } else {
       const { target } = trigger.on.transition;

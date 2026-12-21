@@ -31,6 +31,8 @@ const ANSWER_TTL_MS = 15_000;
 export interface SignalHold {
   code: "instance_outdated" | "instance_check_failed";
   message: string;
+  /** the instances that are too old */
+  instances?: readonly string[];
 }
 
 /** undefined when a signal may be sent */
@@ -41,7 +43,9 @@ function logHold(hold: SignalHold | undefined): void {
     logger.info`Lifecycle signals are no longer held`;
   } else if (hold.code === "instance_outdated") {
     logger
-      .warn`Holding lifecycle signals: ${hold.message}. Upgrade or stop them; a signal held for about 15 minutes is refused`;
+      .warn`Holding lifecycle signals while serve instances too old to carry a signal's chain are live: ${
+      hold.instances?.join(", ")
+    }. Upgrade or stop those instances; a signal held for about 15 minutes is refused`;
   } else {
     logger.warn`Holding lifecycle signals: ${hold.message}`;
   }
@@ -74,6 +78,7 @@ export function createSignalFleetGuard(deps: {
       message: `Serve instances too old to carry a signal's chain are live: ${
         capability.instances.join(", ")
       }`,
+      instances: capability.instances,
     };
   };
 

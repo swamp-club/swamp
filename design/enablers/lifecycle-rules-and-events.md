@@ -657,7 +657,10 @@ rule. Only the action changes:
   Those release the claim and are sent again under the same key after 30
   seconds, then 1, 2, 4 and 7 minutes (`SIGNAL_RETRY_DELAYS_MS`). After the sixth
   try the claim is kept and the last refusal is audited. The waits fit inside
-  the lookback, so a new leader offers no signal the old one had given up on. A
+  the lookback, so a new leader takes over a transition's signal and offers none
+  the old one had given up on. No leader offers a past schedule slot, so a
+  scheduled signal still waiting when serve stops or loses the lead is audited as
+  refused. A
   send that serve's stop cancels releases its claim and uses up no try. A signal
   sent again can arrive after a newer one, and a burst past
   `--max-concurrent-signal-runs` whose runs outlast the tries loses the rest,

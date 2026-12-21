@@ -197,7 +197,9 @@ listing every issue:
   a failed firing to repair with `swamp behavior lifecycle set`.
 - A signal that meets a datastore fault, a cap on signal-started runs, a busy
   item that already holds one, or an outdated instance is sent again for about
-  15 minutes, then refused and audited. It can arrive after a newer one.
+  15 minutes, then refused and audited. It can arrive after a newer one. A
+  scheduled one still waiting when serve stops or loses the lead is refused
+  then.
 - No per-type pause yet; use the switches or a deny.
 - A transitioning method placed on a remote worker is refused, so a firing
   always runs on the serve.
