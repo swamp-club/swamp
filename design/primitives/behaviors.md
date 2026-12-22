@@ -661,7 +661,8 @@ own context, never from arguments, global arguments, tags or the `runModel`
 options, and freezes it. It names the immediate caller only, and is absent from
 a run that a person, a workflow step, a trigger or a timer starts. A method can
 use it to accept only some callers. It should refuse in its body, because a run
-flag can skip pre-flight checks. The field tells a method who called it; it does
+flag can skip pre-flight checks and `behavior validate` runs them with no
+caller. The field tells a method who called it; it does
 not contain extension code, which is trusted in the swamp process (see
 **Runtime authorization** above).
 

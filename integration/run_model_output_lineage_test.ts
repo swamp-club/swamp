@@ -474,6 +474,43 @@ Deno.test("runModel calledBy: a caller cannot set it through arguments, global a
   });
 });
 
+Deno.test("runModel calledBy: a pre-flight check of a nested run sees the caller", async () => {
+  await withFixture(async (fx) => {
+    const itemType = fx.type("called-by-item");
+    const ledgerType = fx.type("called-by-ledger");
+    const seen: Array<MethodContext["calledBy"]> = [];
+    modelRegistry.register({
+      type: itemType,
+      version: "2026.12.16.1",
+      checks: {
+        caller: {
+          description: "record who called",
+          execute: (context) => {
+            seen.push(context.calledBy);
+            return Promise.resolve({ pass: true });
+          },
+        },
+      },
+      methods: {
+        note: {
+          description: "do nothing",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({ dataHandles: [] }),
+        },
+      },
+    });
+    registerCaller(ledgerType, [
+      { definition: "item", method: "note", ok: true },
+    ]);
+    await fx.define(itemType, "item");
+    const ledger = await fx.define(ledgerType, "findings");
+
+    assertCompleted(await runLocked(fx, ledgerType, ledger, "go"));
+
+    assertEquals(seen.map((caller) => caller?.modelName), ["findings"]);
+  });
+});
+
 Deno.test("runModel calledBy: a workflow step has no caller", async () => {
   await withFixture(async (fx) => {
     const itemType = fx.type("called-by-item");

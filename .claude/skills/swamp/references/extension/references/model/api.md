@@ -618,7 +618,8 @@ const note = {
   behavior that calls its own method sees itself.
 - Arguments, global arguments, tags and `runModel` options cannot set it.
 - **Refuse in the method body, not in a pre-flight check:** `--skip-checks`
-  skips checks.
+  skips checks, and `swamp behavior validate` runs them with no caller, so a
+  check that requires one fails there.
 - **Any instance of a type passes a `modelType` check.** When the caller's own
   global arguments hold the rules (a threshold, a reviewer list), someone can
   create a laxer instance, so compare `modelName` too.
@@ -631,13 +632,13 @@ In a unit test, pass `calledBy` to `createModelTestContext`.
 
 ### Where each API is available
 
-| API             | Local method | Remote worker                                                    | Checks |
-| --------------- | ------------ | ---------------------------------------------------------------- | ------ |
-| `readModelData` | Yes          | Yes                                                              | No     |
-| `queryData`     | Yes          | Yes — no `select`; errors if it matches access or worker records | No     |
-| `findResource`  | Yes          | Yes                                                              | No     |
-| `runModel`      | Yes          | No — returns `{ ok: false }`                                     | No     |
-| `calledBy`      | Yes          | No — always `undefined`                                          | Yes    |
+| API             | Local method | Remote worker                                                    | Checks       |
+| --------------- | ------------ | ---------------------------------------------------------------- | ------------ |
+| `readModelData` | Yes          | Yes                                                              | No           |
+| `queryData`     | Yes          | Yes — no `select`; errors if it matches access or worker records | No           |
+| `findResource`  | Yes          | Yes                                                              | No           |
+| `runModel`      | Yes          | No — returns `{ ok: false }`                                     | No           |
+| `calledBy`      | Yes          | No — always `undefined`                                          | During a run |
 
 To orchestrate behaviors on workers, chain `model_method` steps in a workflow
 instead of calling `runModel` (see
