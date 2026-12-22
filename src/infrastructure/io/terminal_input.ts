@@ -23,7 +23,9 @@ import {
   type WindowsConsole,
 } from "./windows_console.ts";
 
-/** Returns the next typed text, "" when there is none yet, or null at the end. */
+const READ_SIZE = 4096;
+
+/** Returns all the text that is waiting, "" when there is none yet, or null at the end. */
 export type TerminalInput = () => Promise<string | null>;
 
 export function terminalInput(
@@ -35,10 +37,11 @@ export function terminalInput(
   if (console !== null) return () => readWindowsConsole(console);
 
   const decoder = new Utf8StreamDecoder();
-  // One byte at a time leaves whatever follows Enter for the next reader.
-  const byte = new Uint8Array(1);
-  return async () =>
-    await stdin.read(byte) === null
+  const buffer = new Uint8Array(READ_SIZE);
+  return async () => {
+    const count = await stdin.read(buffer);
+    return count === null
       ? decoder.end() || null
-      : decoder.decode(byte);
+      : decoder.decode(buffer.subarray(0, count));
+  };
 }

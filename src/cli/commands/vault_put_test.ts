@@ -19,6 +19,7 @@
 
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
+import { MultilineSecretError } from "../../infrastructure/io/stdin_reader.ts";
 import {
   parseKeyValue,
   promptForSecretValue,
@@ -302,83 +303,113 @@ Deno.test("vaultPutCommand: help advertises piping the value with --server", () 
   );
 });
 
-function scriptedPrompt(
-  answers: { confirm?: boolean; secret?: string | Error },
-) {
-  const asked: string[] = [];
+function scriptedPrompt(...answers: (string | Error)[]) {
+  const asked: { prompt: string; indicator: boolean }[] = [];
   return {
     asked,
     io: {
-      confirm: (message: string) => {
-        asked.push(message);
-        return Promise.resolve(answers.confirm ?? false);
-      },
-      readSecret: (prompt: string) => {
-        asked.push(prompt);
-        const secret = answers.secret ?? "";
-        return secret instanceof Error
-          ? Promise.reject(secret)
-          : Promise.resolve(secret);
+      readHidden: (prompt: string, { indicator }: { indicator: boolean }) => {
+        asked.push({ prompt, indicator });
+        const answer = answers.shift() ?? new Error("asked too often");
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve(answer);
       },
     },
   };
 }
 
-const OVERWRITE_QUESTION =
-  "Secret 'KEY' already exists in vault 'v'. Overwrite?";
-const VALUE_PROMPT = "Enter value for KEY: ";
+const NEW_KEY = { vaultName: "v", key: "KEY", confirmOverwrite: false };
+const EXISTING_KEY = { ...NEW_KEY, confirmOverwrite: true };
+const OVERWRITE_QUESTION = {
+  prompt:
+    "Secret 'KEY' already exists in vault 'v'. Overwrite? [y/N] (answer is hidden) ",
+  indicator: false,
+};
+const VALUE_PROMPT = { prompt: "Enter value for KEY: ", indicator: true };
 
 Deno.test("promptForSecretValue: asks to overwrite before asking for the value", async () => {
-  const { asked, io } = scriptedPrompt({ confirm: true, secret: "new" });
-  const value = await promptForSecretValue(
-    { vaultName: "v", key: "KEY", confirmOverwrite: true },
-    io,
-  );
-  assertEquals(value, "new");
-  assertEquals(asked, [OVERWRITE_QUESTION, VALUE_PROMPT]);
+  for (const yes of ["y", "Y", "yes", " YES "]) {
+    const { asked, io } = scriptedPrompt(yes, "new");
+    assertEquals(await promptForSecretValue(EXISTING_KEY, io), "new");
+    assertEquals(asked, [OVERWRITE_QUESTION, VALUE_PROMPT]);
+  }
 });
 
 Deno.test("promptForSecretValue: declining to overwrite never asks for a value", async () => {
-  const { asked, io } = scriptedPrompt({ confirm: false, secret: "new" });
-  const value = await promptForSecretValue(
-    { vaultName: "v", key: "KEY", confirmOverwrite: true },
-    io,
-  );
-  assertEquals(value, null);
-  assertEquals(asked, [OVERWRITE_QUESTION]);
+  for (const no of ["", "n", "No"]) {
+    const { asked, io } = scriptedPrompt(no);
+    assertEquals(await promptForSecretValue(EXISTING_KEY, io), null);
+    assertEquals(asked, [OVERWRITE_QUESTION]);
+  }
+});
+
+Deno.test("promptForSecretValue: a value given to the overwrite question is refused and not repeated", async () => {
+  for (const answer of ["hunter2", new MultilineSecretError()]) {
+    const { asked, io } = scriptedPrompt(answer);
+    const error = await assertRejects(
+      () => promptForSecretValue(EXISTING_KEY, io),
+      UserError,
+      "KEY was not changed",
+    );
+    assertEquals(error.message.includes("hunter2"), false);
+    assertEquals(asked, [OVERWRITE_QUESTION]);
+  }
 });
 
 Deno.test("promptForSecretValue: asks only for the value when no overwrite needs confirming", async () => {
-  const { asked, io } = scriptedPrompt({ secret: "new" });
-  const value = await promptForSecretValue(
-    { vaultName: "v", key: "KEY", confirmOverwrite: false },
-    io,
-  );
-  assertEquals(value, "new");
+  const { asked, io } = scriptedPrompt("new");
+  assertEquals(await promptForSecretValue(NEW_KEY, io), "new");
   assertEquals(asked, [VALUE_PROMPT]);
 });
 
 Deno.test("promptForSecretValue: refuses an empty value and names the KEY= form", async () => {
-  const { io } = scriptedPrompt({ secret: "" });
+  const { io } = scriptedPrompt("");
   const error = await assertRejects(
-    () =>
-      promptForSecretValue(
-        { vaultName: "v", key: "KEY", confirmOverwrite: false },
-        io,
-      ),
+    () => promptForSecretValue(NEW_KEY, io),
     UserError,
     "nothing was stored",
   );
   assertStringIncludes(error.message, "KEY=");
 });
 
-Deno.test("promptForSecretValue: Ctrl-C cancels, and any other failure is passed on", async () => {
-  const request = { vaultName: "v", key: "KEY", confirmOverwrite: false };
-  const cancelled = scriptedPrompt({ secret: new Error("Cancelled.") });
-  assertEquals(await promptForSecretValue(request, cancelled.io), null);
-  const broken = scriptedPrompt({ secret: new Error("terminal closed") });
+Deno.test("promptForSecretValue: refuses a value of several lines and shows how to pipe it", async () => {
+  const fresh = await assertRejects(
+    () =>
+      promptForSecretValue(
+        NEW_KEY,
+        scriptedPrompt(new MultilineSecretError()).io,
+      ),
+    UserError,
+    "nothing was stored",
+  );
+  assertEquals(
+    fresh.message.endsWith("cat <file> | swamp vault put v KEY"),
+    true,
+  );
+  const existing = await assertRejects(
+    () =>
+      promptForSecretValue(
+        EXISTING_KEY,
+        scriptedPrompt("y", new MultilineSecretError()).io,
+      ),
+    UserError,
+  );
+  assertEquals(
+    existing.message.endsWith("cat <file> | swamp vault put v KEY --yes"),
+    true,
+  );
+});
+
+Deno.test("promptForSecretValue: Ctrl-C cancels at either prompt, and any other failure is passed on", async () => {
+  const cancel = () => new Error("Cancelled.");
+  const atValue = scriptedPrompt(cancel());
+  assertEquals(await promptForSecretValue(NEW_KEY, atValue.io), null);
+  const atQuestion = scriptedPrompt(cancel());
+  assertEquals(await promptForSecretValue(EXISTING_KEY, atQuestion.io), null);
+  const broken = scriptedPrompt(new Error("terminal closed"));
   await assertRejects(
-    () => promptForSecretValue(request, broken.io),
+    () => promptForSecretValue(NEW_KEY, broken.io),
     Error,
     "terminal closed",
   );

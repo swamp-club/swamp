@@ -46,6 +46,7 @@ import {
 import { UserError } from "../../domain/errors.ts";
 import { vaultPreviewError } from "./vault_preview_error.ts";
 import {
+  MultilineSecretError,
   readSecretFromTty,
   readStdin,
 } from "../../infrastructure/io/stdin_reader.ts";
@@ -133,15 +134,20 @@ function usageLines(argument: string): string {
 }
 
 import { promptConfirmation } from "../prompt_helpers.ts";
+import { writeHeldOutput } from "../committed_output.ts";
 
 export interface SecretPromptIO {
-  confirm: (message: string) => Promise<boolean>;
-  readSecret: (prompt: string) => Promise<string>;
+  readHidden: (
+    prompt: string,
+    options: { indicator: boolean },
+  ) => Promise<string>;
 }
 
 const terminalSecretPrompt: SecretPromptIO = {
-  confirm: promptConfirmation,
-  readSecret: (prompt) => readSecretFromTty(prompt, { indicator: true }),
+  readHidden: (prompt, options) => {
+    writeHeldOutput();
+    return readSecretFromTty(prompt, options);
+  },
 };
 
 function overwriteQuestion(vaultName: string, key: string): string {
@@ -153,21 +159,69 @@ export async function promptForSecretValue(
   request: { vaultName: string; key: string; confirmOverwrite: boolean },
   io: SecretPromptIO = terminalSecretPrompt,
 ): Promise<string | null> {
-  const { vaultName, key } = request;
-  // Asked before the value, or the rest of a multi-line paste would answer it.
-  if (
-    request.confirmOverwrite &&
-    !(await io.confirm(overwriteQuestion(vaultName, key)))
-  ) {
-    return null;
-  }
-
-  let value: string;
   try {
-    value = await io.readSecret(`Enter value for ${key}: `);
+    // Asked before the value, or the rest of a multi-line paste would answer it.
+    if (request.confirmOverwrite && !(await confirmOverwrite(request, io))) {
+      return null;
+    }
+    return await readValue(request, io);
   } catch (err) {
     if (err instanceof Error && err.message === "Cancelled.") return null;
     throw err;
+  }
+}
+
+/** Reads the answer without echo, because a secret may be pasted too early. */
+async function confirmOverwrite(
+  { vaultName, key }: { vaultName: string; key: string },
+  io: SecretPromptIO,
+): Promise<boolean> {
+  let answer: string | undefined;
+  try {
+    answer = await io.readHidden(
+      `${overwriteQuestion(vaultName, key)} [y/N] (answer is hidden) `,
+      { indicator: false },
+    );
+  } catch (err) {
+    if (!(err instanceof MultilineSecretError)) throw err;
+  }
+  switch (answer?.trim().toLowerCase()) {
+    case "y":
+    case "yes":
+      return true;
+    case "":
+    case "n":
+    case "no":
+      return false;
+    default:
+      throw new UserError(
+        `The answer was neither yes nor no, so ${key} was not changed.\n` +
+          `Run the command again, answer y, then enter the value when asked for it.`,
+      );
+  }
+}
+
+async function readValue(
+  { vaultName, key, confirmOverwrite }: {
+    vaultName: string;
+    key: string;
+    confirmOverwrite: boolean;
+  },
+  io: SecretPromptIO,
+): Promise<string> {
+  let value: string;
+  try {
+    value = await io.readHidden(`Enter value for ${key}: `, {
+      indicator: true,
+    });
+  } catch (err) {
+    if (!(err instanceof MultilineSecretError)) throw err;
+    throw new UserError(
+      `The value for ${key} has more than one line, so nothing was stored.\n` +
+        `Pipe a multi-line value from a file instead:\n` +
+        `  cat <file> | swamp vault put ${vaultName} ${key}` +
+        (confirmOverwrite ? " --yes" : ""),
+    );
   }
   if (value.length === 0) {
     throw new UserError(

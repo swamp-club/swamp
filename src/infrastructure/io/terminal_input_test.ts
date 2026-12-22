@@ -34,6 +34,7 @@ function stdinOf(bytes: Uint8Array) {
 function fakeConsole(
   typed: string,
   clipboard: { text?: string; busyFor?: number; padding?: number } = {},
+  unitsPerRead = 1,
 ) {
   const units = typed.split("");
   const memory = Uint16Array.from(
@@ -46,11 +47,11 @@ function fakeConsole(
   const fake: WindowsConsole = {
     kernel32: {
       GetStdHandle: () => pointer,
-      ReadConsoleW: (_handle, buffer, _length, read) => {
-        const unit = units.shift();
-        if (unit === undefined) return Promise.resolve(0);
-        (buffer as Uint16Array)[0] = unit.charCodeAt(0);
-        (read as Uint32Array)[0] = 1;
+      ReadConsoleW: (_handle, buffer, length, read) => {
+        const next = units.splice(0, Math.min(length, unitsPerRead));
+        if (next.length === 0) return Promise.resolve(0);
+        (buffer as Uint16Array).set(next.map((unit) => unit.charCodeAt(0)));
+        (read as Uint32Array)[0] = next.length;
         return Promise.resolve(1);
       },
       GlobalLock: () => (calls.push("lock"), pointer),
@@ -93,6 +94,19 @@ Deno.test("terminalInput: decodes a character split across byte reads", async ()
   ]);
 });
 
+Deno.test("terminalInput: returns everything that is waiting", async () => {
+  const waiting = new TextEncoder().encode("one\r\u00e9two");
+  let reads = 0;
+  const read = terminalInput("linux", () => null, {
+    read(buffer) {
+      if (reads++ > 0) return Promise.resolve(null);
+      buffer.set(waiting);
+      return Promise.resolve(waiting.length);
+    },
+  });
+  assertEquals(await readAll(read), ["one\r\u00e9two"]);
+});
+
 Deno.test("terminalInput: never loads the Windows console elsewhere", () => {
   terminalInput("darwin", () => {
     throw new Error("loaded");
@@ -115,6 +129,17 @@ Deno.test("terminalInput: the Windows console delivers whole characters", async 
     [await read(), await read(), await read(), await read()],
     ["\u00e9", "\u4e2d", "\u{1f511}", "\r"],
   );
+});
+
+Deno.test("terminalInput: a Windows read that ends inside a character completes it", async () => {
+  const { fake } = fakeConsole("ab\u{1f511}c", {}, 3);
+  const read = terminalInput("windows", () => fake, noStdin);
+  assertEquals([await read(), await read()], ["ab\u{1f511}", "c"]);
+});
+
+Deno.test("terminalInput: Ctrl+V pastes in place among other waiting text", async () => {
+  const { fake } = fakeConsole("a\x16b", { text: "$&" }, 10);
+  assertEquals(await terminalInput("windows", () => fake, noStdin)(), "a$&b");
 });
 
 Deno.test("terminalInput: a failed Windows console read is an error, not an end", async () => {

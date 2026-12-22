@@ -17,12 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../../domain/errors.ts";
 import {
   indicatorSeparator,
   SecretInputIndicator,
 } from "./secret_input_indicator.ts";
 import { SecretLine } from "./secret_line.ts";
-import { terminalInput } from "./terminal_input.ts";
+import { type TerminalInput, terminalInput } from "./terminal_input.ts";
 
 /**
  * returns null on a TTY; callers gate on an explicit --stdin flag so they don't
@@ -64,8 +65,23 @@ export async function readStdin(): Promise<string | null> {
 
 const INDICATOR_TICK_MS = 250;
 const FALLBACK_COLUMNS = 80;
+const DISCARD_QUIET_MS = 100;
+const BRACKETED_PASTE_ON = "\x1b[?2004h";
+const BRACKETED_PASTE_OFF = "\x1b[?2004l";
 
-/** With `indicator`, shows whether anything was typed, never how much. */
+export class MultilineSecretError extends UserError {
+  constructor() {
+    super(
+      "The input had more than one line, so none of it was used. Run the command again and enter a single line.",
+    );
+    this.name = "MultilineSecretError";
+  }
+}
+
+/**
+ * With `indicator`, shows whether anything was typed, never how much. Refuses
+ * input of several lines with MultilineSecretError.
+ */
 export async function readSecretFromTty(
   prompt: string,
   options: { indicator?: boolean } = {},
@@ -85,11 +101,13 @@ export async function readSecretFromTty(
   const redraw = () => {
     if (indicator) write(indicator.draw());
   };
+  const bracketedPaste = supportsBracketedPaste();
   let timer: ReturnType<typeof setInterval> | undefined;
 
   // Raw before the prompt shows, so nothing typed early is echoed.
   Deno.stdin.setRaw(true);
   try {
+    if (bracketedPaste) write(BRACKETED_PASTE_ON);
     write(prompt);
     if (indicator) {
       write(indicatorSeparator(prompt, terminalColumns()) + indicator.draw());
@@ -108,13 +126,44 @@ export async function readSecretFromTty(
         write("\n");
         throw new Error("Cancelled.");
       }
+      if (status === "multiline") {
+        await discardWaitingInput(read);
+        write("\n");
+        throw new MultilineSecretError();
+      }
     }
     write("\n");
     return line.value;
   } finally {
     clearInterval(timer);
-    Deno.stdin.setRaw(false);
+    try {
+      if (bracketedPaste) write(BRACKETED_PASTE_OFF);
+    } finally {
+      Deno.stdin.setRaw(false);
+    }
   }
+}
+
+/** Without markers, a paste the terminal sends in pieces can look like Enter. */
+function supportsBracketedPaste(): boolean {
+  return Deno.build.os !== "windows" && Deno.stderr.isTerminal() &&
+    Deno.env.get("TERM") !== "dumb";
+}
+
+/** Keeps the rest of a refused paste from running in the shell. */
+async function discardWaitingInput(read: TerminalInput): Promise<void> {
+  let text: string | null;
+  do {
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    text = await Promise.race([
+      // The last read is abandoned; it only ends when the process does.
+      read().catch(() => null),
+      new Promise<null>((resolve) => {
+        quiet = setTimeout(() => resolve(null), DISCARD_QUIET_MS);
+      }),
+    ]);
+    clearTimeout(quiet);
+  } while (text !== null);
 }
 
 function terminalColumns(): number {

@@ -80,10 +80,55 @@ Deno.test("SecretLine: Enter and Ctrl-C work inside an escape sequence", () => {
   }
 });
 
-Deno.test("SecretLine: pasted text stops at its first line break", () => {
+Deno.test("SecretLine: Ctrl+U clears the line", () => {
+  assertEquals(typed("wrong pw\x15right"), "right");
   const line = new SecretLine();
-  assertEquals(line.push("first\r\nsecond"), "submitted");
-  assertEquals(line.value, "first");
+  assertEquals(type(line, "\x15a\x15"), ["unchanged", "edited", "edited"]);
+  assertEquals(line.isEmpty, true);
+});
+
+Deno.test("SecretLine: Ctrl+W erases the last word and the blanks after it", () => {
+  assertEquals(typed("one two\x17"), "one ");
+  assertEquals(typed("one two \t\x17"), "one ");
+  assertEquals(typed("one\x17"), "");
+  assertEquals(type(new SecretLine(), "\x17"), ["unchanged"]);
+});
+
+Deno.test("SecretLine: text after a line break in one push is multiline", () => {
+  assertEquals(new SecretLine().push("first\r\nsecond"), "multiline");
+  assertEquals(new SecretLine().push("first\rsecond\r"), "multiline");
+});
+
+Deno.test("SecretLine: line breaks alone after the text only submit it", () => {
+  for (const end of ["\r", "\n", "\r\n", "\r\r\n"]) {
+    const line = new SecretLine();
+    assertEquals(line.push(`tok${end}`), "submitted");
+    assertEquals(line.value, "tok");
+  }
+});
+
+Deno.test("SecretLine: a bracketed paste is submitted by Enter, not by its own line break", () => {
+  const line = new SecretLine();
+  assertEquals(line.push("\x1b[200~\ntok\r\n\x1b[201~"), "edited");
+  assertEquals(line.push("\r"), "submitted");
+  assertEquals(line.value, "tok");
+});
+
+Deno.test("SecretLine: a bracketed paste of several lines is multiline however it is split", () => {
+  const paste = "\x1b[200~one\rtwo\x1b[201~";
+  for (let at = 0; at <= paste.length; at++) {
+    const line = new SecretLine();
+    const statuses = [
+      line.push(paste.slice(0, at)),
+      line.push(paste.slice(at)),
+    ];
+    assertEquals(statuses.includes("multiline"), true, `split at ${at}`);
+    assertEquals(statuses.includes("submitted"), false, `split at ${at}`);
+  }
+});
+
+Deno.test("SecretLine: Ctrl-C cancels inside an unfinished paste", () => {
+  assertEquals(new SecretLine().push("\x1b[200~tok\r\x03"), "cancelled");
 });
 
 Deno.test("SecretLine: matches a list of characters under random edits", () => {

@@ -22,6 +22,7 @@ const logger = getLogger(["io", "windows-console"]);
 
 const STD_INPUT_HANDLE = -10;
 const CF_UNICODETEXT = 13;
+const READ_UNITS = 1024;
 const CTRL_V = "\x16";
 const CLIPBOARD_ATTEMPTS = 5;
 const CLIPBOARD_RETRY_MS = 20;
@@ -104,24 +105,30 @@ export async function readWindowsConsole(
   console: WindowsConsole,
 ): Promise<string> {
   const handle = console.kernel32.GetStdHandle(STD_INPUT_HANDLE);
-  const first = await readUnit(console.kernel32, handle);
-  if (first === CTRL_V) return await readClipboardText(console);
-  return isHighSurrogate(first)
-    ? first + await readUnit(console.kernel32, handle)
-    : first;
+  let text = await readUnits(console.kernel32, handle, READ_UNITS);
+  if (isHighSurrogate(text.slice(-1))) {
+    text += await readUnits(console.kernel32, handle, 1);
+  }
+  if (!text.includes(CTRL_V)) return text;
+  const pasted = await readClipboardText(console);
+  return text.replaceAll(CTRL_V, () => pasted);
 }
 
-async function readUnit(
+async function readUnits(
   kernel32: Kernel32Console,
   handle: Deno.PointerValue,
+  length: number,
 ): Promise<string> {
-  const unit = new Uint16Array(1);
+  const units = new Uint16Array(length);
   const read = new Uint32Array(1);
-  const ok = await kernel32.ReadConsoleW(handle, unit, 1, read, null);
+  const ok = await kernel32.ReadConsoleW(handle, units, length, read, null);
   if (ok === 0 || read[0] === 0) {
     throw new Error("Cannot read from the Windows console");
   }
-  return String.fromCharCode(unit[0]);
+  return Array.from(
+    units.subarray(0, read[0]),
+    (unit) => String.fromCharCode(unit),
+  ).join("");
 }
 
 function isHighSurrogate(unit: string): boolean {
