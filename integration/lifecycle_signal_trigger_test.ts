@@ -116,6 +116,7 @@ interface Fixture {
   repo: Opened;
   type: ModelType;
   workflowName: string;
+  registry: ActiveRunRegistry;
 }
 
 /** names the same item as the first trigger does, by an expression of its own */
@@ -145,6 +146,7 @@ async function withFixture(
     arguments: z.object({}),
     execute: () => Promise.resolve({} as MethodResult),
   });
+  const registry = new ActiveRunRegistry();
   let repo: Fixture["repo"] | undefined;
   try {
     await initializeTestRepo(repoDir);
@@ -178,14 +180,26 @@ async function withFixture(
         }, ...(options.second ? [secondTrigger(workflowName)] : [])],
       }),
     } as ModelDefinition);
-    await fn({ repo, type, workflowName });
+    await fn({ repo, type, workflowName, registry });
   } finally {
-    modelRegistry.invalidateType(type);
-    repo?.repoContext.catalogStore.close();
-    await Deno.remove(repoDir, { recursive: true }).catch((error) => {
-      if (Deno.build.os !== "windows") throw error;
-    });
+    try {
+      // a run still writing would recreate the directory after its removal
+      await settled(registry);
+    } finally {
+      modelRegistry.invalidateType(type);
+      repo?.repoContext.catalogStore.close();
+      await Deno.remove(repoDir, { recursive: true }).catch((error) => {
+        if (Deno.build.os !== "windows") throw error;
+      });
+    }
   }
+}
+
+function settled(registry: ActiveRunRegistry): Promise<void> {
+  return waitFor(
+    () => registry.list().length === 0,
+    "every run a signal moved has left the registry",
+  );
 }
 
 async function saveItem(
@@ -224,14 +238,15 @@ async function runMethod(
 
 /** the trigger service with the deps serve gives it, the sender included */
 function serveOf(fixture: Fixture, grants: Grant[]) {
-  const { repo, type } = fixture;
+  const { repo, type, registry } = fixture;
   const store = new FileSystemControlPlaneStore(swampPath(repo.repoDir));
-  const registry = new ActiveRunRegistry();
   const audit: AuditEvent[] = [];
   const events: LifecycleTriggerAuditEvent[] = [];
   const reports: Array<SignalHold | undefined> = [];
   const clock = { ahead: 0 };
-  const now = () => new Date(Date.now() + clock.ahead);
+  // frozen when the serve is built: only clock.ahead moves it
+  const startedAt = Date.now();
+  const now = () => new Date(startedAt + clock.ahead);
   const ctx = {
     ...createServeCtx(
       {
@@ -320,11 +335,7 @@ function serveOf(fixture: Fixture, grants: Grant[]) {
     clock,
     outcomes,
     skips,
-    settled: () =>
-      waitFor(
-        () => registry.list().length === 0,
-        "every run a signal moved has left the registry",
-      ),
+    settled: () => settled(registry),
   };
 }
 
