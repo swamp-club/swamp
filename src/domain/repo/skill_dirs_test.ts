@@ -22,6 +22,7 @@ import { assertPathStringIncludes } from "../../infrastructure/persistence/path_
 import { SEPARATOR } from "@std/path";
 import {
   GLOBAL_SKILL_DIRS,
+  ownSkillPaths,
   recordedSkillsDirs,
   resolveGlobalSkillsDir,
   resolveUniqueGlobalSkillsDirs,
@@ -184,4 +185,36 @@ Deno.test("recordedSkillsDirs: ignores source files and unknown roots", () => {
     ]),
     [],
   );
+});
+
+Deno.test("ownSkillPaths: moves another tool's skill path into each of this checkout's dirs", () => {
+  assertEquals(
+    ownSkillPaths(".claude/skills/foo/SKILL.md", [
+      ".kiro/skills",
+      ".agents/skills",
+    ]),
+    [".kiro/skills/foo/SKILL.md", ".agents/skills/foo/SKILL.md"],
+  );
+  assertEquals(
+    ownSkillPaths(".swamp/pulled-extensions/skills/foo", [".kiro/skills"]),
+    [".kiro/skills/foo"],
+  );
+});
+
+Deno.test("ownSkillPaths: reads backslashes in the path and the dirs", () => {
+  assertEquals(
+    ownSkillPaths(".claude\\skills\\foo", [".kiro\\skills"]),
+    [".kiro/skills/foo"],
+  );
+});
+
+Deno.test("ownSkillPaths: is empty for a path already in an own dir, a source file or no own dirs", () => {
+  assertEquals(ownSkillPaths(".kiro/skills/foo", [".kiro/skills"]), []);
+  assertEquals(
+    ownSkillPaths(".swamp/pulled-extensions/@x/y/models/a.ts", [
+      ".kiro/skills",
+    ]),
+    [],
+  );
+  assertEquals(ownSkillPaths(".claude/skills/foo", []), []);
 });

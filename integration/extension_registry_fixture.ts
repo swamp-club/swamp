@@ -28,6 +28,7 @@ export async function buildExtensionArchive(
   dependencies: readonly string[] = [],
   /** shipped as workflows/w.yaml */
   workflow?: string,
+  skill?: string,
 ): Promise<Uint8Array> {
   const dir = await Deno.makeTempDir({ prefix: "swamp_ext_arc_" });
   try {
@@ -37,11 +38,19 @@ export async function buildExtensionArchive(
       await ensureDir(join(extDir, "workflows"));
       await Deno.writeTextFile(join(extDir, "workflows", "w.yaml"), workflow);
     }
+    if (skill !== undefined) {
+      await ensureDir(join(extDir, "skills", skill));
+      await Deno.writeTextFile(
+        join(extDir, "skills", skill, "SKILL.md"),
+        `---\nname: ${skill}\ndescription: test skill\n---\n`,
+      );
+    }
     await Deno.writeTextFile(
       join(extDir, "manifest.yaml"),
       `manifestVersion: 1\nname: "${name}"\nversion: "${version}"\n` +
         `models:\n  - m.ts\n` +
         (workflow !== undefined ? `workflows:\n  - w.yaml\n` : "") +
+        (skill !== undefined ? `skills:\n  - ${skill}\n` : "") +
         (dependencies.length > 0
           ? `dependencies:\n${
             dependencies.map((dep) => `  - "${dep}"\n`).join("")
@@ -119,6 +128,9 @@ export function registryHandler(
           status: 302,
           headers: { location: `${archiveHost}/${encoded}/${download[1]}` },
         });
+      }
+      if (path.endsWith("/versions")) {
+        return new Response(null, { status: 404 });
       }
       if (path.endsWith("/checksum")) {
         return new Response(null, { status: 404 });

@@ -3203,6 +3203,27 @@ never reinstalls it: a partly present dependency, which may hold local edits, is
 left to the startup warning. A managed-config serve runs this at boot (see
 [Serve](serve.md)).
 
+**Keeping matching entries.** On a managed lockfile, the CLI's
+`extension install` and `repo upgrade` pass `keepMatchingLockfileEntries`. An
+entry that pins the installed version and archive checksum (or has no checksum)
+is not rewritten, so restoring the team's pins publishes nothing and needs no
+access to the lockfile. An entry that pins something else, records a legacy
+layout or does not exist is written as before. `extension install --server`
+rewrites entries, and an entry with no checksum gains one from it or from
+`extension pull`, not from a restore.
+
+An entry's `files` name paths of the checkout that wrote it: its skill dirs,
+which depend on its `tools`, and `.swamp/pulled-extensions/` when it pulled
+before managedConfig moved that root to `.swamp/config/pulled-extensions/`. A
+reader on a managed lockfile therefore counts a recorded path as present when
+this checkout holds it where it installs it (`ownCopyPaths` in
+`src/domain/extensions/own_copy_paths.ts`, `hasOwnCopies` in
+`src/infrastructure/persistence/own_copies.ts`). `extension rm` follows a listed
+source file to this checkout's pulled root, but only names the copies it leaves
+in this checkout's own skill dirs, which may be the user's. When an installed
+tree's digest differs from the kept entry's `filesChecksum`, install warns,
+since the next install repeats.
+
 ### Concurrency Safety
 
 All changes to `upstream_extensions.json` take an advisory lockfile with
@@ -3284,8 +3305,13 @@ swamp-club#2838). The command sets it up with `withManagedLockfileTransaction`.
 lock, never inside apply. A transaction takes the global lock, fetches the
 shared lockfile, replays any change an earlier transaction failed to publish,
 runs the section, then records the change as a `LockfileDelta` and publishes the
-lockfile. Nested sections, such as dependency installs, join the outer
-transaction. A dependency that the fetched lockfile lists but that is missing
+lockfile. A replayed entry older (by `pulledAt`) than the one the datastore holds
+is dropped with a warning, so an old pin does not replace a newer one; a
+replayed removal carries no time and still applies. A publish refused for
+lack of access (`LockfilePublishRefusedError`) is final: the record is cleared
+and the fetched entries are put back, so the refusal cannot block later
+commands. Any other failed publish stays recorded. Nested sections, such as
+dependency installs, join the outer transaction. A dependency that the fetched lockfile lists but that is missing
 from this checkout is installed at its pinned version, as a pending
 dependency of the parent, so a rollback restores the pinned entry it replaced.
 The files-present check applies only to a lockfile a transaction governs; an

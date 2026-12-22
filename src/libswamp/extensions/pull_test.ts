@@ -54,7 +54,10 @@ import {
 } from "./pull.ts";
 import { createLibSwampContext } from "../context.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
-import { canonicalLockfilePath } from "../../infrastructure/persistence/upstream_extensions.ts";
+import {
+  canonicalLockfilePath,
+  type UpstreamExtensionEntry,
+} from "../../infrastructure/persistence/upstream_extensions.ts";
 import { PulledExtensionsLock } from "../../infrastructure/persistence/pulled_extensions_lock.ts";
 import { errorPaths, UserError } from "../../domain/errors.ts";
 import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
@@ -4749,6 +4752,134 @@ Deno.test(
       assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
       assertEquals(await installedTree(repoDir), tree);
     });
+  },
+);
+
+Deno.test(
+  "installExtension: keepMatchingLockfileEntry installs into this checkout's skill dir and leaves another tool's entry byte for byte",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const pinned = await Deno.readTextFile(lockfile.lockfilePath);
+      const skills = (JSON.parse(pinned)[name].files as string[]).filter((f) =>
+        f.startsWith(".claude/skills/")
+      );
+      assertEquals(skills.length > 0, true);
+      await Deno.remove(join(repoDir, ".swamp"), { recursive: true });
+
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+          ),
+          skillsDirs: [join(repoDir, ".kiro", "skills")],
+          keepMatchingLockfileEntry: true,
+        },
+      );
+
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      for (const skill of skills) {
+        await Deno.stat(join(repoDir, skill.replace(".claude", ".kiro")));
+        await Deno.stat(join(repoDir, skill));
+      }
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepMatchingLockfileEntry deletes nothing from this checkout's own skill dirs, whatever the shared entry lists under another tool",
+  async () => {
+    for (const shape of ["matching", "no checksum", "other archive"]) {
+      await withSkillRepo(async (repoDir, lockfile) => {
+        const name = uniqueExtName();
+        const archives = {
+          [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+        };
+        await installArchive(repoDir, lockfile, archives, name);
+        const before = await LockfileRepository.create(lockfile.lockfilePath);
+        const { checksum, ...entry } = before.getEntry(name)!;
+        await before.restoreEntries({
+          [name]: {
+            ...entry,
+            files: [...entry.files!, ".claude/skills/dropped/SKILL.md"],
+            ...(shape === "matching" ? { checksum } : {}),
+            ...(shape === "other archive" ? { checksum: "sha256:0" } : {}),
+          },
+        });
+        const own = join(repoDir, ".kiro", "skills", "dropped", "SKILL.md");
+        await ensureDir(dirname(own));
+        await Deno.writeTextFile(own, "the user's own skill");
+
+        await installExtension(
+          { name, version: SKILL_VERSION },
+          {
+            ...skillInstallContext(
+              repoDir,
+              await LockfileRepository.create(lockfile.lockfilePath),
+              archives,
+            ),
+            skillsDirs: [join(repoDir, ".kiro", "skills")],
+            force: true,
+            keepMatchingLockfileEntry: true,
+          },
+        );
+
+        assertEquals(await Deno.readTextFile(own), "the user's own skill");
+      });
+    }
+  },
+);
+
+Deno.test(
+  "installExtension: keepMatchingLockfileEntry writes an entry that pins another archive or records an old layout",
+  async () => {
+    for (
+      const change of [
+        { checksum: "sha256:0000" },
+        { files: ["extensions/models/old.ts"] },
+      ] as Partial<UpstreamExtensionEntry>[]
+    ) {
+      await withSkillRepo(async (repoDir, lockfile) => {
+        const name = uniqueExtName();
+        const archives = {
+          [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+        };
+        await installArchive(repoDir, lockfile, archives, name);
+        const before = await LockfileRepository.create(lockfile.lockfilePath);
+        await before.restoreEntries({
+          [name]: { ...before.getEntry(name)!, ...change },
+        });
+
+        await installExtension(
+          { name, version: SKILL_VERSION },
+          {
+            ...skillInstallContext(
+              repoDir,
+              await LockfileRepository.create(lockfile.lockfilePath),
+              archives,
+            ),
+            force: true,
+            keepMatchingLockfileEntry: true,
+          },
+        );
+
+        const written = (await LockfileRepository.create(
+          lockfile.lockfilePath,
+        )).getEntry(name);
+        assertEquals(written?.checksum, await computeChecksum(archives[name]));
+        assertEquals(
+          written?.files?.includes("extensions/models/old.ts"),
+          false,
+        );
+      });
+    }
   },
 );
 

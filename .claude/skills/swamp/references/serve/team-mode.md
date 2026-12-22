@@ -172,6 +172,13 @@ minted, named `oauth-…`) is not revealable, even by an admin
 | `access token mint`, `rotate`, `reveal`                          | On serve |
 | Anything with `--server`, a trigger or a schedule                | On serve |
 
+`extension install` restores the versions the team pinned and needs no admin,
+unless the lockfile still lists an extension in an old layout or lacks one of
+its dependencies: an admin then runs it once. Changing a pin (`extension pull`,
+`update` or `rm`) needs `admin` on `access:*`: a refused change stays in that
+checkout only, and the next `extension install` goes back to the team's pins.
+Have an admin make the change instead of granting a member admin to install.
+
 Local runs write through serve: every commit is authorised against the member's
 grants and stamped with who wrote it.
 

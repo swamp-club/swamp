@@ -2231,7 +2231,7 @@ push:
 
 The pending record, the replay of an earlier unpublished change, the CLI's
 `throw` and serve's `defer` on a failed publish, and the errors and codes are
-the transaction's own and did not change. swamp-club#2865 has the reasoning.
+the transaction's own. swamp-club#2865 has the reasoning.
 
 **Serve handler obligation.** Serve code never calls a bare `markDirty()`.
 Mutations that go through repositories with per-path `markDirty` wired
@@ -6609,7 +6609,9 @@ model, catalog), catches the read model up whenever a context opens, and
 - The managed extension lockfile is committed as a typed `lockfile.write` put
   in `config--lockfile--upstream_extensions` at its transaction root's
   checkpoint (`v3_lockfile_sync.ts`), in the CLI and serve, under the global
-  lock as on v2. Managed config whose `directories` or `exclude` leave
+  lock as on v2. When serve refuses it as `forbidden`, the root discards the
+  staged put rather than sending it again at its end, and the transaction drops
+  the change. Managed config whose `directories` or `exclude` leave
   `config` out is refused when a context opens: nothing in it would be
   committed.
 

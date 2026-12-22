@@ -124,21 +124,28 @@ export const extensionInstallCommand = withRemoteOptions(
 
   const markerRepo = new RepoMarkerRepository();
   const marker = await markerRepo.read(RepoPath.create(repoDir));
-  // restores what the datastore's lockfile pins and publishes any rewritten
-  // entry as it lands; the guard already refused an unresolved base.
+  // restores what the datastore's lockfile pins, publishing only an entry that
+  // did not match; the guard already refused an unresolved base.
+  const transaction = createManagedLockfileTransaction(repoDir, marker, {
+    lockfilePath: deps.lockfilePath,
+    publish: true,
+  });
   await withManagedLockfileTransaction(
-    createManagedLockfileTransaction(repoDir, marker, {
-      lockfilePath: deps.lockfilePath,
-      publish: true,
-    }),
+    transaction,
     () =>
-      consumeStream(extensionInstall(ctx, deps), {
-        ...handlers,
-        completed: (e) => {
-          failed = e.data.failed;
-          return handlers.completed(e);
+      consumeStream(
+        extensionInstall(ctx, {
+          ...deps,
+          keepMatchingLockfileEntries: transaction !== undefined,
+        }),
+        {
+          ...handlers,
+          completed: (e) => {
+            failed = e.data.failed;
+            return handlers.completed(e);
+          },
         },
-      }),
+      ),
   );
 
   cliCtx.logger.debug("Extension install command completed");

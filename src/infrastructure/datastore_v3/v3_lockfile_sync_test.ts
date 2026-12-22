@@ -21,6 +21,8 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import type { MarkDirtyHook } from "../../domain/datastore/datastore_sync_service.ts";
 import { configEditConflictOf } from "../../domain/datastore_v3/config_edit_conflict.ts";
+import { LockfilePublishRefusedError } from "../../domain/extensions/lockfile_publish_refused_error.ts";
+import { ServeCommitRefusedError } from "./serve_upstream_errors.ts";
 import type { PutExpect } from "../../domain/datastore_v3/op.ts";
 import { MemoryStorage } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { runInCommitLogRoot } from "./commit_log_root.ts";
@@ -142,6 +144,41 @@ Deno.test("createV3LockfileSync: a publish over the lockfile the transaction sta
       2,
     );
     assertEquals(sink.landed.length, 3);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("createV3LockfileSync: only a refusal for lack of access becomes LockfilePublishRefusedError", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-v3-lockfile-" });
+  try {
+    const refusal = (reason: string) =>
+      new ServeCommitRefusedError("forbidden", reason, 0, "Not authorized");
+    for (
+      const { name, error, final } of [
+        { name: "forbidden", error: refusal("forbidden"), final: true },
+        { name: "content", error: refusal("content-refused"), final: false },
+        { name: "outage", error: new Error("unreachable"), final: false },
+      ]
+    ) {
+      const sink = new MemorySink();
+      sink.beforeAppend = () => {
+        throw error;
+      };
+      const side = await checkout(dir, name, sink);
+      const thrown = await assertRejects(() =>
+        transaction(side, "absent", () => Promise.resolve())
+      );
+      assertEquals(
+        thrown instanceof LockfilePublishRefusedError,
+        final,
+        `${name}: ${thrown}`,
+      );
+    }
   } finally {
     if (Deno.build.os === "windows") {
       await Deno.remove(dir, { recursive: true }).catch(() => {});
