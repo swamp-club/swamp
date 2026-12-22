@@ -27,6 +27,7 @@ import {
   newWorkspaceProblem,
   nextActionStep,
   nextCreateStep,
+  rowAction,
   settleWatch,
   type WorkspaceAction,
   workspaceActions,
@@ -359,5 +360,46 @@ Deno.test("workspaceActions: on a workspace a terminal holds, every action that 
         );
       }
     }
+  }
+});
+
+Deno.test("rowAction: Open when ready, Resume where the details panel offers it, else nothing", () => {
+  const cases: [string, Partial<ConsoleWorkspace>, "open" | "resume" | null][] =
+    [
+      ["ready", {}, "open"],
+      ["ready in a terminal", { heldBy: "terminal" }, "open"],
+      ["failed", { state: "failed" }, "resume"],
+      ["suspended", { state: "stopped", wanted: "suspended" }, "resume"],
+      ["terminal closed", {
+        state: "stopped",
+        heldBy: "terminal_closed",
+      }, "resume"],
+      ["created and never started", {
+        state: null,
+        wanted: "suspended",
+        heldBy: "not_running",
+      }, "resume"],
+      ["starting", { state: "starting" }, null],
+      ["backing off", { state: "backoff" }, null],
+      // only Keep running, which warns that the terminal's serve exits, may take it over
+      ["failed in a terminal", { state: "failed", heldBy: "terminal" }, null],
+      ["being removed", { state: "stopped", wanted: "deleted" }, null],
+    ];
+  for (const [label, fields, expected] of cases) {
+    assertEquals(rowAction(ws(fields))?.kind ?? null, expected, label);
+  }
+});
+
+Deno.test("rowAction: Resume is enabled only when allowed says so, with the reason when not", () => {
+  const resume = (allowed: ConsoleWorkspace["allowed"]) => {
+    const action = rowAction(ws({ state: "failed", allowed }));
+    assert(action?.kind === "resume");
+    return action.button;
+  };
+  assertEquals(resume(ALL).enabled, true);
+  assertEquals(resume(ALL).why, null);
+  for (const allowed of [NONE, null]) {
+    assertEquals(resume(allowed).enabled, false);
+    assert(resume(allowed).why);
   }
 });

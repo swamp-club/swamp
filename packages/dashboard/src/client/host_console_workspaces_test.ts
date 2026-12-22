@@ -45,7 +45,6 @@ import {
   wantedLabel,
   whoseLabel,
   type WorkspaceFilters,
-  workspacePath,
 } from "./host_console_workspaces.ts";
 
 const EDGE = {
@@ -429,10 +428,6 @@ const STOPPED: ConsoleWorkspace = {
   retryAt: null,
   allowed: null,
 };
-
-Deno.test("workspacePath: the path a workspace is served at, from its name", () => {
-  assertEquals(workspacePath("edge-dns"), "/w/edge-dns");
-});
 
 Deno.test("stoppedAt: the wanted file's time for a terminal's stop, the status file's for a closed terminal", () => {
   assertEquals(stoppedAt(STOPPED), "2026-11-17T09:00:00.000Z");

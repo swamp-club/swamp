@@ -307,10 +307,6 @@ export function stateLabel(state: ShownState): string {
   }
 }
 
-export function workspacePath(name: string): string {
-  return `/w/${name}`;
-}
-
 // changedAt is the wanted file's time, which for a closed terminal is when it started the workspace
 export function stoppedAt(workspace: ConsoleWorkspace): string | null {
   switch (workspace.heldBy) {

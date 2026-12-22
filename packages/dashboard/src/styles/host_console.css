@@ -26,9 +26,18 @@
     grid-template-columns: minmax(0, 1fr);
   }
   .host-console-layout.has-details .panel.host-console-details {
-    position: static;
+    /* Not static: the log's screen-reader text would escape .main and scroll the page. */
+    position: relative;
+    top: auto;
     max-height: none;
     overflow-y: hidden;
+  }
+}
+
+/* Clears the sticky mobile topbar when a tap on a row scrolls here. */
+@media (max-width: 768px) {
+  .host-console-details {
+    scroll-margin-top: 72px;
   }
 }
 
@@ -114,13 +123,181 @@
   background: var(--accent-subtle);
 }
 
-.host-console-name {
+/* The rows lay out by the width of the list, not of the window. */
+.host-console-list {
+  container: host-console-list / inline-size;
+  position: relative;
+}
+
+/* `.data-table.` outranks the shared `.data-table` rules whatever the sheet order. */
+.data-table.host-console-workspaces {
+  table-layout: fixed;
+}
+
+.data-table.host-console-workspaces td {
+  white-space: normal;
+}
+
+.data-table.host-console-workspaces tr[data-workspace] {
+  cursor: pointer;
+}
+
+.host-console-workspaces th.host-console-held-by-cell {
+  width: 220px;
+}
+
+.host-console-workspaces th.host-console-row-action {
+  width: 116px;
+}
+
+.host-console-workspaces td.host-console-row-action {
+  cursor: default;
+  text-align: right;
+}
+
+.data-table.host-console-workspaces td a.host-console-name {
   color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+.data-table.host-console-workspaces td a.btn-sm {
+  display: inline-block;
+  color: var(--text-2);
   text-decoration: none;
 }
 
-.host-console-name:hover {
-  text-decoration: underline;
+.host-console-workspaces .host-console-state {
+  display: flex;
+  gap: 2px 8px;
+}
+
+.host-console-workspaces .host-console-reason {
+  order: 1;
+  flex: 0 0 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-console-row-refusal {
+  margin-top: 4px;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.host-console-held-by-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+
+.host-console-held-by-toggle:hover {
+  color: var(--text-1);
+}
+
+.host-console-held-by-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.host-console-held-by-mark {
+  width: 16px;
+  height: 16px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  line-height: 14px;
+  text-align: center;
+}
+
+.host-console-legend {
+  padding: 12px 16px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.host-console-legend ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+@container host-console-list (max-width: 760px) {
+  .host-console-workspaces,
+  .host-console-workspaces :is(thead, tbody) {
+    display: block;
+  }
+
+  .host-console-workspaces tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 0;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .host-console-workspaces tr:is(:hover, .is-selected) {
+    background: var(--surface-hover);
+  }
+
+  .host-console-workspaces tr.is-selected {
+    background: var(--accent-subtle);
+  }
+
+  .data-table.host-console-workspaces tr :is(th, td) {
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: none;
+  }
+
+  .host-console-workspaces thead tr {
+    justify-content: flex-end;
+  }
+
+  /* Only Held by has something to press; the rest stay for a screen reader. */
+  .host-console-workspaces thead th:not(.host-console-held-by-cell) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  .host-console-workspaces th.host-console-held-by-cell {
+    width: auto;
+  }
+
+  .host-console-workspaces .host-console-name-cell {
+    flex: 0 0 calc(100% - 92px);
+  }
+
+  .host-console-workspaces td.host-console-row-action {
+    flex: 0 0 92px;
+  }
+
+  .host-console-workspaces .host-console-state-cell {
+    order: 1;
+    flex: 0 0 62%;
+  }
+
+  .host-console-workspaces td.host-console-held-by-cell {
+    order: 1;
+    flex: 0 0 38%;
+    padding-left: 12px;
+    text-align: right;
+  }
 }
 
 .host-console-state {
@@ -145,7 +322,6 @@
   gap: 2px;
 }
 
-.host-console-path,
 .host-console-since,
 .host-console-stopped {
   color: var(--text-3);

@@ -202,9 +202,28 @@ Both filters are in the URL, as `q` and `state`, so Back, a reload and a shared
 link keep them, as does selecting a workspace. They are the view's own: opening
 it from another view starts with none.
 
-The columns are Name, State, Held by, Whose and Restarts. Under each name is the
-path it is served at, `/w/<name>`, built from the name rather than read from the
-address the root sends.
+The columns are Name, State and Held by, and each row ends in its one
+[action](#actions). Whose, Restarts and the address are in the details panel.
+
+A click anywhere on a row opens its details, except on a link or a button,
+anywhere in the action's cell, or when it ends a text selection (`opensDetails`
+in `packages/dashboard/src/client/workspace_row_click.ts`). The action's cell is
+left out whole because Resume sends with no confirmation, so a near miss does
+nothing. The name is a real link to the details, so it opens in a new tab and is
+the keyboard's way in.
+
+The table always fits its panel: the columns have fixed shares, a long name
+wraps, and a reason is cut to one line with its full text in the details panel.
+The layout goes by the width of the list, not of the window. At 760px or less,
+as with details open on most screens and on a phone, each row is two lines: name
+and action, then state and Held by.
+
+Opening or closing details changes the height of every row, so the page scrolls
+to keep the chosen row where it was on screen. A selection whose row was not on
+screen, such as a deep link or a workspace just created, scrolls to the row once
+the list has it. Where the details panel sits below the list, choosing a row
+scrolls to the panel instead (`useRowInView` in
+`packages/dashboard/src/hooks/useRowInView.ts`).
 
 **State** shows `HostWorkspaceState`
 (`packages/dashboard/src/client/host_workspace_list.ts`) as words: Ready,
@@ -265,12 +284,15 @@ status write: the host writes only the status file when a terminal closes, so
 is rewritten when the host stops and starts again, so after a host restart
 `observedAt` is the new host's first write, not the moment the terminal closed.
 
-**Restarts** is the summary's `restarts`, and a dash when the host has written no
-status. It is red when the workspace is failed, and amber above 0 while it is
-starting or backing off. The count lasts until the host restarts, so on a
-workspace that has settled it is history and has no colour.
+Beside the state is the restart count, the summary's `restarts`, when it is above
+0 and says something about the state now: red when the workspace is failed, and
+amber while it is starting or backing off. The count lasts until the host
+restarts, so on a workspace that has settled it is history, and only the details
+panel shows it. There it is a dash when the host has written no status.
 
-A legend under the table gives each Held by value a line in its own words, not
+The Held by column's header is a button that opens a legend above the table. It
+is a block in the page, not a popover, so the panel cannot clip it and Escape
+keeps its one meaning, closing the details. The legend gives each Held by value a line in its own words, not
 the Held by table's (Terminal says it stops when that terminal exits). It says
 Unknown is a workspace whose wanted or status file the host could not read, and
 that Keep running turns a terminal workspace into a background one
@@ -282,7 +304,7 @@ the operator registered (`operator`). "Created here" is one a request created
 (`host`). "Unknown" is one whose owner could not be read because the registry
 was unreadable.
 
-The two columns use different words on purpose. "Owner" already names both the
+Whose and Held by use different words on purpose. "Owner" already names both the
 summary's `owner` field and the owner lock, so the console and this doc say
 Whose for the first and Held by for the second, and never "owner" alone.
 
@@ -301,7 +323,16 @@ grants allow it.
 | Delete                      | `workspace.delete`                                     | Created here                     | Needs the name typed to confirm. Not shown for Your repo or Unknown. For Your repo, the panel names `swamp workspace remove <name>`, which keeps the folder                                                              |
 | New workspace               | `workspace.create`, then optionally `workspace.resume` | The toolbar                      | The name is checked with the rule `parseWorkspaceName` applies, and a valid, unused name previews its `<host>/w/<name>` address from `host.get`. The dialog names the creator its first admin except under auth mode `none`, where `workspace.create` grants none. "Start it now" is ticked by default                                                                                                                      |
 
-The actions sit in the details panel, and New workspace in the page header.
+The actions sit in the details panel, and New workspace in the page header. Each
+row of the table also ends in Open when the workspace is ready, else in Resume
+where the panel offers it (`rowAction` in
+`packages/dashboard/src/client/workspace_actions.ts`). A Resume sent from a row
+and from the panel is the same request, so neither can send it twice, and a
+refusal is shown in the row unless the panel is showing it. Any other row ends in
+nothing: one that is starting or backing off, and a failed or stopped one that a
+terminal still holds, whose only way on is Keep running. Keep running, Suspend
+and Delete stay in the panel with their confirmations.
+
 Resume is also shown for a workspace created without starting it, which has no
 status yet, and never while a terminal holds the workspace: a resume clears
 `start`, so the terminal's `swamp serve` exits, and only Keep running, whose

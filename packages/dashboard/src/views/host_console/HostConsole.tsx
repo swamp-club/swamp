@@ -53,6 +53,7 @@ import {
   ACTION_REQUEST,
   type ActionEvent,
   type ActionStep,
+  type ActionSteps,
   type CreateEvent,
   type CreateStep,
   IDLE,
@@ -213,23 +214,17 @@ function hurryFor(
 
 /** each workspace keeps its own step, so a request still out or refused survives a change of selection */
 function useWorkspaceAction(
-  selected: string | null,
   request: (
     type: string,
     payload?: Record<string, unknown>,
   ) => Promise<unknown>,
   reader: { readonly current: ConsoleReader | null },
   list: { readonly current: readonly ConsoleWorkspace[] | null },
-): [ActionStep, (event: ActionEvent) => void] {
-  const [steps, setSteps] = useState<Readonly<Record<string, ActionStep>>>(
-    {},
-  );
+): [ActionSteps, (name: string, event: ActionEvent) => void] {
+  const [steps, setSteps] = useState<ActionSteps>({});
   const current = useRef(steps);
   current.current = steps;
-  const step = selected === null ? IDLE : steps[selected] ?? IDLE;
-  const onEvent = useCallback((event: ActionEvent) => {
-    if (selected === null) return;
-    const name = selected;
+  const onEvent = useCallback((name: string, event: ActionEvent) => {
     const move = (to: ActionEvent): [ActionStep, ActionStep] => {
       const was = current.current[name] ?? IDLE;
       const next = nextActionStep(was, to, name);
@@ -250,8 +245,8 @@ function useWorkspaceAction(
       },
       (error) => move({ type: "failed", message: messageOf(error) }),
     );
-  }, [selected, request, reader, list]);
-  return [step, onEvent];
+  }, [request, reader, list]);
+  return [steps, onEvent];
 }
 
 /** the host's address from host.get while the dialog is open; null until read, or when the host has none */
@@ -410,8 +405,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     chrome.closeDrawer();
     go(view);
   }, [go, chrome.closeDrawer]);
-  const [actionStep, onAction] = useWorkspaceAction(
-    selected,
+  const [actionSteps, onAction] = useWorkspaceAction(
     request,
     readerRef,
     listRef,
@@ -486,7 +480,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               host={hostRead}
               onSelect={onSelect}
               copy={copyText}
-              actionStep={actionStep}
+              actionSteps={actionSteps}
               onAction={onAction}
               onNewWorkspace={() => setCreating(true)}
               log={log}

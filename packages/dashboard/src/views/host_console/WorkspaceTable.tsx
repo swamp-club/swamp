@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import type { ReactNode } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import {
   type ConsoleWorkspace,
@@ -30,14 +30,25 @@ import {
   stateLabel,
   stateSince,
   stoppedAt,
-  whoseLabel,
   type WorkspaceArrangement,
   type WorkspaceFilters,
-  workspacePath,
 } from "../../client/host_console_workspaces.ts";
-import { consolePath } from "../../client/console_route.ts";
+import { consolePath, workspaceViewHref } from "../../client/console_route.ts";
+import {
+  actionConfirmation,
+  type ActionEvent,
+  type ActionStep,
+  type ActionSteps,
+  IDLE,
+  rowAction,
+} from "../../client/workspace_actions.ts";
+import {
+  opensDetails,
+  ROW_ACTION_CELL,
+} from "../../client/workspace_row_click.ts";
 import { isPlainLeftClick } from "../../routes.ts";
 import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
+import { HeldByLegend } from "./ConsoleNotices.tsx";
 
 /** The pill's colour for a workspace; the text is always its state. */
 export function statePill(workspace: ConsoleWorkspace): string {
@@ -81,7 +92,9 @@ export function WorkspaceState(
         </span>
       )}
       {workspace.reason !== null && (
-        <span className="host-console-reason">{workspace.reason}</span>
+        <span className="host-console-reason" title={workspace.reason}>
+          {workspace.reason}
+        </span>
       )}
       {children}
     </span>
@@ -105,111 +118,217 @@ function HeldBy({ workspace }: { workspace: ConsoleWorkspace }) {
   );
 }
 
+/** the count while it says something about the state now; the details always have it */
 function Restarts({ workspace }: { workspace: ConsoleWorkspace }) {
   const tone = restartsTone(workspace);
+  const { restarts } = workspace;
+  if (tone === null || restarts === null || restarts === 0) return null;
   return (
-    <span
-      className={tone === null
-        ? "host-console-restarts"
-        : `host-console-restarts is-${tone}`}
-    >
-      {workspace.restarts === null ? "—" : workspace.restarts}
+    <span className={`host-console-restarts is-${tone}`}>
+      {restarts === 1 ? "1 restart" : `${restarts} restarts`}
     </span>
   );
 }
 
+function RowAction(
+  { workspace, step, onAction }: {
+    workspace: ConsoleWorkspace;
+    step: ActionStep;
+    onAction: (name: string, event: ActionEvent) => void;
+  },
+) {
+  const { name } = workspace;
+  const action = rowAction(workspace);
+  if (action === null) return null;
+  if (action.kind === "open") {
+    return (
+      <a
+        className="btn-sm"
+        href={workspaceViewHref(name, "")}
+        aria-label={`Open ${name}`}
+      >
+        Open
+      </a>
+    );
+  }
+  const { button } = action;
+  const busy = step.kind === "sending";
+  return (
+    <button
+      type="button"
+      className="btn-sm"
+      aria-label={`${button.label} ${name}`}
+      disabled={!button.enabled || busy}
+      title={button.why ?? undefined}
+      onClick={() =>
+        onAction(name, {
+          type: "ask",
+          action: button.action,
+          confirmation: actionConfirmation(button.action, workspace),
+        })}
+    >
+      {busy && step.action === button.action
+        ? `${button.label}…`
+        : button.label}
+    </button>
+  );
+}
+
+/** a Resume the host refused, until it no longer applies */
+function refusalOf(
+  workspace: ConsoleWorkspace,
+  step: ActionStep,
+): string | null {
+  return step.kind === "refused" && step.action === "resume" &&
+      rowAction(workspace)?.kind === "resume"
+    ? step.message
+    : null;
+}
+
+// display: flex on a narrow list's rows drops the table's own roles, so each is named
 function GroupHeading({ label, count }: { label: string; count: number }) {
   return (
-    <tr className="host-console-group">
-      <th colSpan={5} scope="rowgroup">
+    <tr className="host-console-group" role="row">
+      <th colSpan={4} scope="rowgroup" role="rowheader">
         {label} <span className="panel-count">{count}</span>
       </th>
     </tr>
   );
 }
 
+function HeldByHeader(
+  { open, controls, onToggle }: {
+    open: boolean;
+    controls: string;
+    onToggle: () => void;
+  },
+) {
+  return (
+    <button
+      type="button"
+      className="host-console-held-by-toggle"
+      aria-expanded={open}
+      aria-controls={controls}
+      title="What each Held by value means"
+      onClick={onToggle}
+    >
+      <span>Held by</span>
+      <span className="host-console-held-by-mark" aria-hidden="true">?</span>
+    </button>
+  );
+}
+
 export function WorkspaceTable(
-  { arrangement, filters, selected, onSelect, now }: {
+  { arrangement, filters, selected, onSelect, actionSteps, onAction, now }: {
     arrangement: WorkspaceArrangement;
     /** kept in each row's link */
     filters: WorkspaceFilters;
     selected: string | null;
     onSelect: (name: string) => void;
+    actionSteps: ActionSteps;
+    onAction: (name: string, event: ActionEvent) => void;
     /** epoch ms the next try is counted from */
     now: number;
   },
 ) {
+  const [explains, setExplains] = useState(false);
+  const legendId = useId();
   const { attention, rest } = arrangement;
   const row = (workspace: ConsoleWorkspace) => {
+    const { name } = workspace;
     const nextTry = nextTryText(workspace, now);
+    const step = actionSteps[name] ?? IDLE;
+    // the details panel shows the selected workspace's own refusal
+    const refusal = name === selected ? null : refusalOf(workspace, step);
     return (
       <tr
-        key={workspace.name}
-        className={workspace.name === selected ? "is-selected" : ""}
-        aria-selected={workspace.name === selected}
+        key={name}
+        role="row"
+        data-workspace={name}
+        className={name === selected ? "is-selected" : ""}
+        aria-selected={name === selected}
+        onClick={(e) => {
+          const text = globalThis.getSelection?.()?.toString() ?? "";
+          if (opensDetails(e, e.target as Element, text)) onSelect(name);
+        }}
       >
-        <td>
-          <div className="host-console-cell">
-            <a
-              className="host-console-name mono"
-              href={consolePath(workspace.name, filters)}
-              onClick={(e) => {
-                if (!isPlainLeftClick(e)) return;
-                e.preventDefault();
-                onSelect(workspace.name);
-              }}
-            >
-              {workspace.name}
-            </a>
-            <span className="host-console-path mono">
-              {workspacePath(workspace.name)}
-            </span>
-          </div>
+        <td role="cell" className="host-console-name-cell">
+          <a
+            className="host-console-name mono"
+            href={consolePath(name, filters)}
+            onClick={(e) => {
+              if (!isPlainLeftClick(e)) return;
+              e.preventDefault();
+              onSelect(name);
+            }}
+          >
+            {name}
+          </a>
         </td>
-        <td>
+        <td role="cell" className="host-console-state-cell">
           <WorkspaceState workspace={workspace}>
             {nextTry !== null && (
               <span className="host-console-since">{nextTry}</span>
             )}
+            <Restarts workspace={workspace} />
           </WorkspaceState>
+          {refusal !== null && (
+            <div className="host-console-row-refusal" role="alert">
+              {refusal}
+            </div>
+          )}
         </td>
-        <td>
+        <td role="cell" className="host-console-held-by-cell">
           <HeldBy workspace={workspace} />
         </td>
-        <td>{whoseLabel(workspace.whose)}</td>
-        <td>
-          <Restarts workspace={workspace} />
+        <td role="cell" className={ROW_ACTION_CELL}>
+          <RowAction workspace={workspace} step={step} onAction={onAction} />
         </td>
       </tr>
     );
   };
   return (
-    <div className="table-wrap">
-      <table className="data-table host-console-table">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>State</th>
-            <th>Held by</th>
-            <th>Whose</th>
-            <th>Restarts</th>
-          </tr>
-        </thead>
-        {attention.length > 0 && (
-          <tbody>
-            <GroupHeading label="Needs attention" count={attention.length} />
-            {attention.map(row)}
-          </tbody>
-        )}
-        {rest.length > 0 && (
-          <tbody>
-            {attention.length > 0 && (
-              <GroupHeading label="Everything else" count={rest.length} />
-            )}
-            {rest.map(row)}
-          </tbody>
-        )}
-      </table>
-    </div>
+    <>
+      <div id={legendId} className="host-console-legend" hidden={!explains}>
+        <HeldByLegend />
+      </div>
+      <div className="table-wrap">
+        <table
+          className="data-table host-console-table host-console-workspaces"
+          role="table"
+        >
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader">Name</th>
+              <th role="columnheader">State</th>
+              <th role="columnheader" className="host-console-held-by-cell">
+                <HeldByHeader
+                  open={explains}
+                  controls={legendId}
+                  onToggle={() => setExplains(!explains)}
+                />
+              </th>
+              <th role="columnheader" className={ROW_ACTION_CELL}>
+                <span className="visually-hidden">Action</span>
+              </th>
+            </tr>
+          </thead>
+          {attention.length > 0 && (
+            <tbody role="rowgroup">
+              <GroupHeading label="Needs attention" count={attention.length} />
+              {attention.map(row)}
+            </tbody>
+          )}
+          {rest.length > 0 && (
+            <tbody role="rowgroup">
+              {attention.length > 0 && (
+                <GroupHeading label="Everything else" count={rest.length} />
+              )}
+              {rest.map(row)}
+            </tbody>
+          )}
+        </table>
+      </div>
+    </>
   );
 }

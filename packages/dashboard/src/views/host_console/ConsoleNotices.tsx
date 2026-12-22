@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { Fragment, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import {
   type ConsoleHeldBy,
   heldByLabel,
@@ -88,16 +88,14 @@ export function HeldByLegend() {
     [null, UNKNOWN_MEANING],
   ];
   return (
-    <p className="host-console-note">
+    <ul>
       {lines.map(([heldBy, meaning]) => (
-        <Fragment key={heldBy ?? "unknown"}>
-          {`${heldByLabel(heldBy)}: `}
-          {meaning}
-          {" "}
-        </Fragment>
+        <li key={heldBy ?? "unknown"}>
+          <strong>{`${heldByLabel(heldBy)}:`}</strong> {meaning}
+        </li>
       ))}
-      Keep running turns a terminal workspace into a background one.
-    </p>
+      <li>Keep running turns a terminal workspace into a background one.</li>
+    </ul>
   );
 }
 

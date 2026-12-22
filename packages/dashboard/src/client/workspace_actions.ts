@@ -111,6 +111,18 @@ export function workspaceActions(
   };
 }
 
+export type RowAction =
+  | { readonly kind: "open" }
+  | { readonly kind: "resume"; readonly button: ActionButton };
+
+/** The one action a workspace's row ends in; null leaves it to the details panel. */
+export function rowAction(workspace: ConsoleWorkspace): RowAction | null {
+  const { open, buttons } = workspaceActions(workspace);
+  if (open) return { kind: "open" };
+  const resume = buttons.find((b) => b.action === "resume");
+  return resume === undefined ? null : { kind: "resume", button: resume };
+}
+
 export interface ActionConfirmation {
   readonly title: string;
   readonly body: readonly string[];
@@ -176,6 +188,9 @@ export type ActionStep =
     readonly action: WorkspaceAction;
     readonly message: string;
   };
+
+/** each workspace's step by name; one that is idle has none */
+export type ActionSteps = Readonly<Record<string, ActionStep>>;
 
 export type ActionEvent =
   | {
