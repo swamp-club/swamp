@@ -19,7 +19,9 @@
 
 import { basename } from "@std/path";
 import {
-  activeRunsFrom,
+  type ActiveRunRow,
+  activeRunRowsFrom,
+  timedRuns,
   type WorkspaceActiveRun,
 } from "../../domain/start/active_run.ts";
 
@@ -41,9 +43,10 @@ export function createActiveRunsQuery(
   execPath: string = Deno.execPath(),
   now: () => number = Date.now,
 ): ActiveRunsQuery {
+  // rows are kept with their start times, and timed on each answer
   const cache = new Map<
     string,
-    { done: number | null; runs: Promise<WorkspaceActiveRun[]> }
+    { done: number | null; rows: Promise<ActiveRunRow[]> }
   >();
   const stop = new AbortController();
   const run = async (workspacePath: string) => {
@@ -67,9 +70,8 @@ export function createActiveRunsQuery(
       ]),
     }).output();
     if (!output.success) return [];
-    return activeRunsFrom(
+    return activeRunRowsFrom(
       JSON.parse(new TextDecoder().decode(output.stdout)),
-      now(),
     );
   };
   return {
@@ -78,22 +80,22 @@ export function createActiveRunsQuery(
       if (stop.signal.aborted) return Promise.resolve([]);
       const hit = cache.get(workspacePath);
       if (hit && (hit.done === null || now() - hit.done < FRESH_FOR_MS)) {
-        return hit.runs;
+        return hit.rows.then((rows) => timedRuns(rows, now()));
       }
       const entry: {
         done: number | null;
-        runs: Promise<WorkspaceActiveRun[]>;
-      } = { done: null, runs: Promise.resolve([]) };
-      entry.runs = run(workspacePath).catch(() => []).then((runs) => {
+        rows: Promise<ActiveRunRow[]>;
+      } = { done: null, rows: Promise.resolve([]) };
+      entry.rows = run(workspacePath).catch(() => []).then((rows) => {
         entry.done = now();
-        return runs;
+        return rows;
       });
       cache.set(workspacePath, entry);
-      return entry.runs;
+      return entry.rows.then((rows) => timedRuns(rows, now()));
     },
     close: async () => {
       stop.abort();
-      await Promise.allSettled([...cache.values()].map((e) => e.runs));
+      await Promise.allSettled([...cache.values()].map((e) => e.rows));
     },
   };
 }

@@ -109,3 +109,25 @@ Deno.test("createActiveRunsQuery: under deno run there is no swamp binary, so no
   assertEquals(result, []);
   assertEquals(calls, 0);
 });
+
+Deno.test("createActiveRunsQuery: a kept answer is timed when it is asked for, so it still counts up", async () => {
+  let clock = NOW;
+  let calls = 0;
+  const query = createActiveRunsQuery(SWAMP, () => clock);
+  await withMockedCommand(
+    () => {
+      calls++;
+      return Promise.resolve({
+        stdout: JSON.stringify({ runs: [RUNNING] }),
+        stderr: "",
+        code: 0,
+      });
+    },
+    async () => {
+      assertEquals((await query.runs("/ws/one"))[0].elapsedMs, 30_000);
+      clock += 3_000;
+      assertEquals((await query.runs("/ws/one"))[0].elapsedMs, 33_000);
+    },
+  );
+  assertEquals(calls, 1);
+});

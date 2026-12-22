@@ -26,19 +26,21 @@ export interface WorkspaceActiveRun {
   readonly elapsedMs: number;
 }
 
+/** a running run as read, before it is timed */
+export interface ActiveRunRow extends Omit<WorkspaceActiveRun, "elapsedMs"> {
+  readonly startedAt: number;
+}
+
 /**
  * The running, live rows of `swamp run history --active --json`, newest
  * first; anything else in the answer is dropped.
  */
-export function activeRunsFrom(
-  parsed: unknown,
-  now: number,
-): WorkspaceActiveRun[] {
+export function activeRunRowsFrom(parsed: unknown): ActiveRunRow[] {
   const rows = typeof parsed === "object" && parsed !== null &&
       "runs" in parsed && Array.isArray(parsed.runs)
     ? parsed.runs as unknown[]
     : [];
-  const runs: Array<WorkspaceActiveRun & { startedAt: number }> = [];
+  const runs: ActiveRunRow[] = [];
   for (const row of rows) {
     if (typeof row !== "object" || row === null) continue;
     const r = row as Record<string, unknown>;
@@ -54,10 +56,26 @@ export function activeRunsFrom(
       modelType: text(r.modelType),
       methodName: text(r.methodName),
       workflowName: text(r.workflowName),
-      elapsedMs: Math.max(0, now - startedAt),
       startedAt,
     });
   }
-  runs.sort((a, b) => b.startedAt - a.startedAt);
-  return runs.map(({ startedAt: _startedAt, ...run }) => run);
+  return runs.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+/** timed at `now`, so a read kept for a while still counts up */
+export function timedRuns(
+  rows: readonly ActiveRunRow[],
+  now: number,
+): WorkspaceActiveRun[] {
+  return rows.map(({ startedAt, ...run }) => ({
+    ...run,
+    elapsedMs: Math.max(0, now - startedAt),
+  }));
+}
+
+export function activeRunsFrom(
+  parsed: unknown,
+  now: number,
+): WorkspaceActiveRun[] {
+  return timedRuns(activeRunRowsFrom(parsed), now);
 }

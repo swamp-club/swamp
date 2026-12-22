@@ -87,14 +87,19 @@ export function EmbeddedTerminal(
   useEffect(() => {
     if (state !== "running") return;
     let live = true;
+    // a late reply to an earlier poll never replaces a newer one
+    let asked = 0;
+    let shown = 0;
     const read = () => {
+      const ask = ++asked;
+      const take = (found: readonly ActiveRun[]) => {
+        if (!live || ask < shown) return;
+        shown = ask;
+        setRuns({ runs: found, readAt: Date.now() });
+      };
       client.request<{ runs?: ActiveRun[] }>("start.activity")
-        .then((reply) => {
-          if (live) setRuns({ runs: reply?.runs ?? [], readAt: Date.now() });
-        })
-        .catch(() => {
-          if (live) setRuns({ runs: [], readAt: Date.now() });
-        });
+        .then((reply) => take(reply?.runs ?? []))
+        .catch(() => take([]));
     };
     read();
     const poll = setInterval(read, ACTIVITY_POLL_MS);
