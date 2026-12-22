@@ -1903,6 +1903,7 @@ export {
   type AuthLoginInput,
   CLI_CLIENT_ID,
   createAuthLoginDeps,
+  DeviceAuthRefusedError,
 } from "./auth/login.ts";
 
 export {

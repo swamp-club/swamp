@@ -39,7 +39,10 @@ import type {
 } from "../src/libswamp/start/start.ts";
 import type { HarnessLaunchSpec } from "../src/domain/start/harness.ts";
 import { IN_PAGE_LAUNCH_LINE } from "../src/domain/start/harness.ts";
-import type { BrowserSignInDeps } from "../src/libswamp/start/browser_sign_in.ts";
+import {
+  type BrowserSignInDeps,
+  createBrowserSignInDeps,
+} from "../src/libswamp/start/browser_sign_in.ts";
 import { DeviceAuthPendingError } from "../src/libswamp/auth/login.ts";
 import type { LaunchOutcome } from "../src/domain/start/terminal_launcher.ts";
 import { CodexSessionFinder } from "../src/infrastructure/process/agent_sessions/codex_session_finder.ts";
@@ -1195,7 +1198,12 @@ Deno.test("startStartServer: a network error while polling keeps the code, and t
   const signIn: BrowserSignInDeps = {
     ...fakeBrowserSignIn(),
     pollDeviceToken: () => {
-      if (failures-- > 0) return Promise.reject(new TypeError("network down"));
+      // the real client wraps a lost connection in a UserError
+      if (failures-- > 0) {
+        return Promise.reject(
+          new UserError("Could not connect to swamp-club: network down"),
+        );
+      }
       return Promise.resolve({ accessToken: "browser-session" });
     },
   };
@@ -1230,6 +1238,80 @@ Deno.test("startStartServer: a page from elsewhere cannot sign this machine in, 
     undefined,
     proxiedServing(fakeBrowserSignIn()),
   );
+});
+
+Deno.test("startStartServer: with the real device-code client, a swamp-club gateway error keeps the code and only its refusal ends it", async () => {
+  const answers = [
+    () => new Response("Bad gateway", { status: 502 }),
+    () =>
+      new Response(JSON.stringify({ error: "access_denied" }), {
+        status: 403,
+      }),
+  ];
+  let polls = 0;
+  const club = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen: () => {} },
+    (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/api/auth/device/code") {
+        return Response.json({
+          device_code: "dev",
+          user_code: "ABCD-EFGH",
+          verification_uri: "https://swamp-club.example/device",
+          expires_in: 600,
+          interval: 0.001,
+        });
+      }
+      if (path === "/api/auth/device/token") {
+        return answers[Math.min(polls++, answers.length - 1)]();
+      }
+      return new Response("Not found", { status: 404 });
+    },
+  );
+  try {
+    await withStartServer(
+      async ({ handle }) => {
+        const begun = await rawRequest(handle.port, {
+          method: "POST",
+          path: "/start/auth/begin",
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          token: TOKEN,
+        });
+        const { pendingId } = begun.body as { pendingId: string };
+        const poll = () =>
+          rawRequest(handle.port, {
+            method: "POST",
+            path: "/start/auth/poll",
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            token: TOKEN,
+            body: { pendingId },
+          });
+        // polls before the interval ask nothing; poll until the 502 is served
+        let after502: unknown = null;
+        await waitFor(async () => {
+          after502 = (await poll()).body;
+          return polls >= 1;
+        }, "swamp-club to answer 502");
+        assertEquals((after502 as { kind: string }).kind, "pending");
+        let last: { kind: string } = { kind: "pending" };
+        await waitFor(async () => {
+          last = (await poll()).body as { kind: string };
+          return last.kind !== "pending";
+        }, "swamp-club's refusal");
+        assertEquals(last.kind, "refused");
+      },
+      LONG,
+      undefined,
+      undefined,
+      proxiedServing(
+        createBrowserSignInDeps(`http://127.0.0.1:${club.addr.port}`),
+      ),
+    );
+  } finally {
+    await club.shutdown();
+  }
 });
 
 Deno.test("startStartServer: the sign-in routes need the page token", async () => {

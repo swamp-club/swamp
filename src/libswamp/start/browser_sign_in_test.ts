@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
-import { DeviceAuthPendingError } from "../auth/login.ts";
+import {
+  DeviceAuthPendingError,
+  DeviceAuthRefusedError,
+} from "../auth/login.ts";
 import {
   beginBrowserSignIn,
   type BrowserSignInDeps,
@@ -137,13 +140,18 @@ Deno.test("pollBrowserSignIn: an expired code says so without asking", async () 
 
 Deno.test("pollBrowserSignIn: a refused code is an error", async () => {
   const { deps, advance } = fakes({
-    pollDeviceToken: () => Promise.reject(new Error("access_denied")),
+    pollDeviceToken: () =>
+      Promise.reject(
+        new DeviceAuthRefusedError(
+          "Device authorization failed: access_denied",
+        ),
+      ),
   });
   const pending = await beginBrowserSignIn(deps);
   advance(5_000);
   await assertRejects(
     () => pollBrowserSignIn(deps, pending),
-    Error,
+    DeviceAuthRefusedError,
     "access_denied",
   );
 });

@@ -81,6 +81,7 @@ import { classifyPageConnection } from "../../domain/start/page_connection.ts";
 import type { PageConnection } from "../../domain/start/page_connection.ts";
 import { PageSessions } from "../../domain/start/page_sessions.ts";
 import type { PageAccount } from "../../domain/start/page_sessions.ts";
+import { DeviceAuthRefusedError } from "../../libswamp/auth/login.ts";
 import {
   beginBrowserSignIn,
   type BrowserSignInDeps,
@@ -1834,8 +1835,9 @@ export function startStartServer(
       try {
         result = await pollBrowserSignIn(signIn, pending);
       } catch (error) {
-        // a network blip keeps the code; only swamp-club's refusal ends it
-        if (!(error instanceof UserError)) {
+        // a network blip or a swamp-club error keeps the code; only its
+        // refusal of the code ends it
+        if (!(error instanceof DeviceAuthRefusedError)) {
           ctx.logger.warn`start page sign-in poll failed, will retry: ${error}`;
           return Response.json({ kind: "pending" });
         }

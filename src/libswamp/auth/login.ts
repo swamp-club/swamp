@@ -96,6 +96,15 @@ export interface DeviceTokenResponse {
   readonly accessToken: string;
 }
 
+/** swamp-club refused the code for good; any other failure may pass */
+export class DeviceAuthRefusedError extends UserError {}
+
+const REFUSED_GRANT_ERRORS = new Set([
+  "access_denied",
+  "expired_token",
+  "invalid_grant",
+]);
+
 export class DeviceAuthPendingError extends Error {
   readonly slowDown: boolean;
   constructor(slowDown = false) {
@@ -303,7 +312,7 @@ export function createAuthLoginDeps(
       );
       const body = resp.text;
       if (resp.status === 403 || resp.status === 410) {
-        throw new UserError(
+        throw new DeviceAuthRefusedError(
           `Device authorization failed: ${body || resp.statusText}`,
         );
       }
@@ -320,6 +329,13 @@ export function createAuthLoginDeps(
       }
       if (data.error === "slow_down") {
         throw new DeviceAuthPendingError(true);
+      }
+      if (
+        typeof data.error === "string" && REFUSED_GRANT_ERRORS.has(data.error)
+      ) {
+        throw new DeviceAuthRefusedError(
+          `Device authorization failed: ${data.error}`,
+        );
       }
       if (!resp.ok) {
         throw new UserError(
