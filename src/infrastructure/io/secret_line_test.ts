@@ -23,13 +23,13 @@ import { SecretLine, type SecretLineStatus } from "./secret_line.ts";
 const BACKSPACE = "\x7f";
 
 function type(line: SecretLine, text: string): SecretLineStatus[] {
-  return [...new TextEncoder().encode(text)].map((byte) => line.push(byte));
+  return [...text].map((character) => line.push(character));
 }
 
 function typed(text: string): string {
   const line = new SecretLine();
   type(line, text);
-  return line.finish();
+  return line.value;
 }
 
 Deno.test("SecretLine: keeps typed characters, tabs included", () => {
@@ -80,8 +80,10 @@ Deno.test("SecretLine: Enter and Ctrl-C work inside an escape sequence", () => {
   }
 });
 
-Deno.test("SecretLine: a character reports an edit once its last byte arrives", () => {
-  assertEquals(type(new SecretLine(), "\u00e9"), ["unchanged", "edited"]);
+Deno.test("SecretLine: pasted text stops at its first line break", () => {
+  const line = new SecretLine();
+  assertEquals(line.push("first\r\nsecond"), "submitted");
+  assertEquals(line.value, "first");
 });
 
 Deno.test("SecretLine: matches a list of characters under random edits", () => {
@@ -100,7 +102,7 @@ Deno.test("SecretLine: matches a list of characters under random edits", () => {
         else model.push(k);
         assertEquals(line.isEmpty, model.length === 0);
       }
-      assertEquals(line.finish(), model.join(""));
+      assertEquals(line.value, model.join(""));
     }),
   );
 });

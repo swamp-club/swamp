@@ -22,6 +22,7 @@ import {
   SecretInputIndicator,
 } from "./secret_input_indicator.ts";
 import { SecretLine } from "./secret_line.ts";
+import { terminalInput } from "./terminal_input.ts";
 
 /**
  * returns null on a TTY; callers gate on an explicit --stdin flag so they don't
@@ -97,19 +98,19 @@ export async function readSecretFromTty(
       }, INDICATOR_TICK_MS);
     }
 
-    // One byte at a time leaves whatever follows Enter for the next reader.
-    const buf = new Uint8Array(1);
-    while (await Deno.stdin.read(buf) !== null) {
-      const status = line.push(buf[0]);
+    const read = terminalInput();
+    let text: string | null;
+    while ((text = await read()) !== null) {
+      const status = line.push(text);
+      if (status !== "unchanged" && indicator?.edited(line.isEmpty)) redraw();
       if (status === "submitted") break;
       if (status === "cancelled") {
         write("\n");
         throw new Error("Cancelled.");
       }
-      if (status === "edited" && indicator?.edited(line.isEmpty)) redraw();
     }
     write("\n");
-    return line.finish();
+    return line.value;
   } finally {
     clearInterval(timer);
     Deno.stdin.setRaw(false);

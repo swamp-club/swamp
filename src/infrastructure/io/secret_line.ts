@@ -17,12 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
-
-const ETX = 0x03;
-const LF = 0x0a;
-const CR = 0x0d;
-
+const ETX = "\x03";
+const LF = "\n";
+const CR = "\r";
 const BACKSPACE = "\x08";
 const TAB = "\t";
 const ESCAPE = "\x1b";
@@ -34,9 +31,7 @@ export type SecretLineStatus =
   | "submitted"
   | "cancelled";
 
-/** The line typed at a hidden prompt, built from raw terminal bytes. */
 export class SecretLine {
-  readonly #decoder = new Utf8StreamDecoder();
   readonly #characters: string[] = [];
   #sequence: "none" | "escape" | "csi" | "ss3" = "none";
 
@@ -44,21 +39,17 @@ export class SecretLine {
     return this.#characters.length === 0;
   }
 
-  push(byte: number): SecretLineStatus {
-    // Checked before decoding, so an unfinished escape sequence cannot trap the user.
-    if (byte === ETX) return "cancelled";
-    if (byte === CR || byte === LF) return "submitted";
-    return this.#accept(this.#decoder.decode(Uint8Array.of(byte)));
-  }
-
-  finish(): string {
-    this.#accept(this.#decoder.end());
+  get value(): string {
     return this.#characters.join("");
   }
 
-  #accept(text: string): SecretLineStatus {
+  /** Text after the character that submits or cancels is dropped. */
+  push(text: string): SecretLineStatus {
     let edited = false;
     for (const character of text) {
+      // Checked first, so an unfinished escape sequence cannot trap the user.
+      if (character === ETX) return "cancelled";
+      if (character === CR || character === LF) return "submitted";
       if (this.#consumesAsSequence(character)) continue;
       if (character === DELETE || character === BACKSPACE) {
         edited = this.#characters.pop() !== undefined || edited;
