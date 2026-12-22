@@ -173,7 +173,7 @@ export class SwampifyKickoff {
       "3. Follow the swampify skill from its first state, with the window and scope above. If the skill isn't available in this session yet, read its SKILL.md where the pull installed it: `.claude/skills/swampify/SKILL.md` for Claude Code, `.agents/skills/swampify/SKILL.md` for Codex.",
       "",
       this.inPage
-        ? "The user agreed on the swamp start page to what will be read and stored, and to readers on a cheaper model. Do not ask again, and start; the swampify skill says what to print. The page shows each option beside this terminal once the offer is written."
+        ? "The user agreed on the swamp start page to what will be read and stored, and to readers on a cheaper model. Do not ask again, and print nothing of your own, not even about the steps above: start, and the swampify skill says what to print. The page shows each option beside this terminal once the offer is written."
         : "The user read what will be read and stored on the swamp start page. Still give the skill's disclosure and wait for the user to agree before anything is read; skip only its window and scope questions.",
     ].join("\n");
   }
