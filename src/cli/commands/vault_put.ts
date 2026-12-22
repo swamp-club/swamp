@@ -134,6 +134,50 @@ function usageLines(argument: string): string {
 
 import { promptConfirmation } from "../prompt_helpers.ts";
 
+export interface SecretPromptIO {
+  confirm: (message: string) => Promise<boolean>;
+  readSecret: (prompt: string) => Promise<string>;
+}
+
+const terminalSecretPrompt: SecretPromptIO = {
+  confirm: promptConfirmation,
+  readSecret: (prompt) => readSecretFromTty(prompt, { indicator: true }),
+};
+
+function overwriteQuestion(vaultName: string, key: string): string {
+  return `Secret '${key}' already exists in vault '${vaultName}'. Overwrite?`;
+}
+
+/** Returns null when the user declines to overwrite or cancels. */
+export async function promptForSecretValue(
+  request: { vaultName: string; key: string; confirmOverwrite: boolean },
+  io: SecretPromptIO = terminalSecretPrompt,
+): Promise<string | null> {
+  const { vaultName, key } = request;
+  // Asked before the value, or the rest of a multi-line paste would answer it.
+  if (
+    request.confirmOverwrite &&
+    !(await io.confirm(overwriteQuestion(vaultName, key)))
+  ) {
+    return null;
+  }
+
+  let value: string;
+  try {
+    value = await io.readSecret(`Enter value for ${key}: `);
+  } catch (err) {
+    if (err instanceof Error && err.message === "Cancelled.") return null;
+    throw err;
+  }
+  if (value.length === 0) {
+    throw new UserError(
+      `No value was entered for ${key}, so nothing was stored.\n` +
+        `Run the command again, or pass ${key}= to store an empty value on purpose.`,
+    );
+  }
+  return value;
+}
+
 // Reads stdin only when neither argument form supplied a value, and never prompts.
 export async function resolveRemoteKeyValue(
   argument: string,
@@ -378,6 +422,8 @@ With --server, pipe the value on stdin to keep it out of the process argument li
     // Priority: explicit value arg > KEY=VALUE format > stdin > interactive prompt.
     let value: string;
     let stdinContent: string | null = null;
+    let mustConfirmOverwrite = preview.secretExists &&
+      cliCtx.outputMode === "log" && !skipsOverwriteConfirmation(options);
 
     if (valueArg !== undefined) {
       value = valueArg;
@@ -394,15 +440,17 @@ With --server, pipe the value on stdin to keep it out of the process argument li
         }
         value = resolved.value;
       } else if (cliCtx.outputMode === "log") {
-        try {
-          value = await readSecretFromTty(`Enter value for ${key}: `);
-        } catch (err) {
-          if (err instanceof Error && err.message === "Cancelled.") {
-            renderVaultPutCancelled(cliCtx.outputMode);
-            return;
-          }
-          throw err;
+        const prompted = await promptForSecretValue({
+          vaultName,
+          key,
+          confirmOverwrite: mustConfirmOverwrite,
+        });
+        if (prompted === null) {
+          renderVaultPutCancelled(cliCtx.outputMode);
+          return;
         }
+        value = prompted;
+        mustConfirmOverwrite = false;
       } else {
         const resolved = resolveKeyValue(keyOrKeyValue, null);
         if ("error" in resolved) {
@@ -412,10 +460,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
       }
     }
 
-    if (
-      preview.secretExists && cliCtx.outputMode === "log" &&
-      !skipsOverwriteConfirmation(options)
-    ) {
+    if (mustConfirmOverwrite) {
       if (stdinContent !== null) {
         throw new UserError(
           `Secret '${key}' already exists in vault '${vaultName}'.\n` +
@@ -423,7 +468,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
         );
       }
       const confirmed = await promptConfirmation(
-        `Secret '${key}' already exists in vault '${vaultName}'. Overwrite?`,
+        overwriteQuestion(vaultName, key),
       );
       if (!confirmed) {
         renderVaultPutCancelled(cliCtx.outputMode);

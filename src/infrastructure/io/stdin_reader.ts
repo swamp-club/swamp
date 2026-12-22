@@ -17,6 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  INDICATOR_WIDTH,
+  indicatorSeparator,
+  SecretInputIndicator,
+} from "./secret_input_indicator.ts";
+import { SecretLine } from "./secret_line.ts";
+
 /**
  * returns null on a TTY; callers gate on an explicit --stdin flag so they don't
  * block on pipes that never close
@@ -55,37 +62,65 @@ export async function readStdin(): Promise<string | null> {
   return decoder.decode(result);
 }
 
-export async function readSecretFromTty(prompt: string): Promise<string> {
+const INDICATOR_TICK_MS = 250;
+const FALLBACK_COLUMNS = 80;
+
+/** With `indicator`, shows whether anything was typed, never how much. */
+export async function readSecretFromTty(
+  prompt: string,
+  options: { indicator?: boolean } = {},
+): Promise<string> {
   if (!Deno.stdin.isTerminal()) {
     throw new Error("Cannot read secret: stdin is not a TTY");
   }
 
   const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
+  const write = (text: string) => {
+    Deno.stderr.writeSync(encoder.encode(text));
+  };
+  const line = new SecretLine();
+  const indicator = options.indicator && Deno.stderr.isTerminal()
+    ? new SecretInputIndicator()
+    : undefined;
+  const redraw = () => {
+    if (indicator) write("\b".repeat(INDICATOR_WIDTH) + indicator.text);
+  };
+  let timer: ReturnType<typeof setInterval> | undefined;
 
-  await Deno.stdout.write(encoder.encode(prompt));
-
+  // Raw before the prompt shows, so nothing typed early is echoed.
   Deno.stdin.setRaw(true);
   try {
-    const chars: number[] = [];
+    write(prompt);
+    if (indicator) {
+      write(indicatorSeparator(prompt, terminalColumns()) + indicator.text);
+      timer = setInterval(() => {
+        if (indicator.tick()) redraw();
+      }, INDICATOR_TICK_MS);
+    }
+
+    // One byte at a time leaves whatever follows Enter for the next reader.
     const buf = new Uint8Array(1);
-    while (true) {
-      const n = await Deno.stdin.read(buf);
-      if (n === null) break;
-      if (buf[0] === 13 || buf[0] === 10) break;
-      if (buf[0] === 127 || buf[0] === 8) {
-        chars.pop();
-        continue;
-      }
-      if (buf[0] === 3) {
-        await Deno.stdout.write(encoder.encode("\n"));
+    while (await Deno.stdin.read(buf) !== null) {
+      const status = line.push(buf[0]);
+      if (status === "submitted") break;
+      if (status === "cancelled") {
+        write("\n");
         throw new Error("Cancelled.");
       }
-      chars.push(buf[0]);
+      if (status === "edited" && indicator?.edited(line.isEmpty)) redraw();
     }
-    await Deno.stdout.write(encoder.encode("\n"));
-    return decoder.decode(new Uint8Array(chars));
+    write("\n");
+    return line.finish();
   } finally {
+    clearInterval(timer);
     Deno.stdin.setRaw(false);
+  }
+}
+
+function terminalColumns(): number {
+  try {
+    return Deno.consoleSize().columns || FALLBACK_COLUMNS;
+  } catch {
+    return FALLBACK_COLUMNS;
   }
 }
