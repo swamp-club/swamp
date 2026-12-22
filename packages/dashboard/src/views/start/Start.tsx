@@ -66,6 +66,12 @@ import {
   takePastSessionsReopen,
 } from "./PastSessions.tsx";
 import { StartClient } from "./client.ts";
+import { EmbeddedLaunched } from "./EmbeddedTerminal.tsx";
+import {
+  FlowHomeScreen,
+  FlowTaskScreen,
+  FlowWorkspaceScreen,
+} from "./Flow.tsx";
 import {
   dashboardBaseFor,
   forgetLocalToken,
@@ -241,6 +247,7 @@ function StartSession({ token }: { token: string }) {
   const [phase, setPhase] = useState<Phase>("connecting");
   const [status, setStatus] = useState<StartStatus | null>(null);
   const [client, setClient] = useState<StartClient | null>(null);
+  const [classic, setClassic] = useState(true);
 
   useEffect(() => {
     let active = true;
@@ -275,9 +282,17 @@ function StartSession({ token }: { token: string }) {
         if (active) forgetLocalToken(token);
         throw err;
       })
-      .then(() => c.request<StartStatus>("start.status"))
-      .then((s) => {
+      .then(() =>
+        Promise.all([
+          c.request<StartStatus>("start.status"),
+          // no answer keeps the previous pages, the default; only an explicit
+          // `classic: false` (SWAMP_EXPERIMENTAL_FLOW=1) shows the guided flow
+          c.request<{ classic?: boolean }>("start.ui").catch(() => null),
+        ])
+      )
+      .then(([s, ui]) => {
         if (!active) return;
+        setClassic(ui?.classic !== false);
         setStatus(s);
         setClient(c);
         setPhase("ready");
@@ -345,7 +360,9 @@ function StartSession({ token }: { token: string }) {
 
   return (
     <StartFrame>
-      <ScreenView status={status} client={client} onStatus={setStatus} />
+      <ClassicFlow.Provider value={classic}>
+        <ScreenView status={status} client={client} onStatus={setStatus} />
+      </ClassicFlow.Provider>
     </StartFrame>
   );
 }
@@ -418,11 +435,17 @@ const RAIL_STEPS = [
   { label: "Launch", screens: ["agent", "trust", "launched", "handed_off"] },
 ] as const;
 
+const GUIDED_RAIL_STEPS = [
+  { label: "Workspace", screens: ["workspace"] },
+  { label: "Your task", screens: ["task", "agent", "trust"] },
+  { label: "Agent builds it", screens: ["launched", "handed_off"] },
+] as const;
+
+type RailSteps = typeof RAIL_STEPS | typeof GUIDED_RAIL_STEPS;
+
 /** The step a screen belongs to, or -1 for screens outside the steps. */
-function railStep(key: string): number {
-  return RAIL_STEPS.findIndex((s) =>
-    (s.screens as readonly string[]).includes(key)
-  );
+function railStep(key: string, steps: RailSteps = RAIL_STEPS): number {
+  return steps.findIndex((s) => (s.screens as readonly string[]).includes(key));
 }
 
 /** The step each rail entry leads back to, in rail order. */
@@ -433,7 +456,8 @@ const RAIL_TARGETS = ["workspace", "task", null] as const;
  * done step is a link when `linkFor` has somewhere to send it.
  */
 function StepRail(
-  { current, linkFor, disabled }: {
+  { current, linkFor, disabled, steps = RAIL_STEPS }: {
+    steps?: RailSteps;
     current: number;
     linkFor: (i: number) => (() => void) | null;
     disabled: boolean;
@@ -442,7 +466,7 @@ function StepRail(
   return (
     <nav className="start-rail" aria-label="Getting started">
       <ol>
-        {RAIL_STEPS.map((step, i) => {
+        {steps.map((step, i) => {
           const state = i < current
             ? "done"
             : i === current
@@ -703,6 +727,7 @@ function useStartNav(
 }
 
 function ScreenView(props: ScreenProps) {
+  const classic = useContext(ClassicFlow);
   const key = screenComponentKey(props.status.screen);
   const root = useRef<HTMLDivElement>(null);
   const shown = useRef<string | null>(null);
@@ -766,26 +791,31 @@ function ScreenView(props: ScreenProps) {
     return request ? () => void nav.go(request) : null;
   };
 
-  const step = nav.launchStep ? RAIL_STEPS.length - 1 : railStep(key);
+  const railSteps = classic ? RAIL_STEPS : GUIDED_RAIL_STEPS;
+  const step = nav.launchStep ? railSteps.length - 1 : railStep(key, railSteps);
+  // An agent running in the page needs the width more than the step rail.
+  const terminalWide = key === "launched" &&
+    props.status.launch?.method === "embedded_terminal";
   return (
     <NavReportContext.Provider value={nav.setReport}>
-      {step < 0
+      {step < 0 || terminalWide
         ? (
           <div ref={root} className="start-content start-content-wide">
             {navNotice}
-            {renderScreen(key, props)}
+            {renderScreen(key, props, classic)}
           </div>
         )
         : (
           <div className="start-layout">
             <StepRail
+              steps={railSteps}
               current={step}
               linkFor={linkFor}
               disabled={nav.busy || pending !== null}
             />
             <div ref={root} className="start-content">
               {navNotice}
-              {renderScreen(key, props)}
+              {renderScreen(key, props, classic)}
             </div>
           </div>
         )}
@@ -793,7 +823,8 @@ function ScreenView(props: ScreenProps) {
   );
 }
 
-function renderScreen(
+/** The previous start pages, unchanged: the default until the guided flow is. */
+function renderClassicScreen(
   key: ReturnType<typeof screenComponentKey>,
   props: ScreenProps,
 ): ReactNode {
@@ -806,8 +837,6 @@ function renderScreen(
       return <SignInScreen {...props} />;
     case "blocked":
       return <BlockedScreen {...props} />;
-    // One element for both, so a choose that moves agent to trust keeps the
-    // screen's state mid-launch.
     case "agent":
     case "trust":
       return <AgentScreen {...props} />;
@@ -817,6 +846,59 @@ function renderScreen(
       return <HandedOffScreen {...props} />;
     case "home":
       return <HomeScreen {...props} />;
+    case "unknown":
+      return renderScreen(key, props);
+  }
+}
+
+/** True unless SWAMP_EXPERIMENTAL_FLOW=1: the previous pages, unchanged. */
+const ClassicFlow = createContext(false);
+
+function renderScreen(
+  key: ReturnType<typeof screenComponentKey>,
+  props: ScreenProps,
+  classic = false,
+): ReactNode {
+  if (classic) return renderClassicScreen(key, props);
+  switch (key) {
+    case "workspace":
+      return <FlowWorkspaceScreen {...props} Chips={StatusChips} />;
+    // keyed by workspace, so another workspace starts with an empty problem
+    case "task":
+      return (
+        <FlowTaskScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
+    case "sign_in":
+      return <SignInScreen {...props} />;
+    case "blocked":
+      return <BlockedScreen {...props} />;
+    // One element for both, so a choose that moves agent to trust keeps the
+    // screen's state mid-launch.
+    case "agent":
+    case "trust":
+      return (
+        <FlowTaskScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
+    case "launched":
+      return <LaunchedScreen {...props} />;
+    case "handed_off":
+      return <HandedOffScreen {...props} />;
+    case "home":
+      return (
+        <FlowHomeScreen
+          key={props.status.workspacePath ?? ""}
+          {...props}
+          Chips={StatusChips}
+        />
+      );
     case "unknown":
       return (
         <div className="login-card start-card">
@@ -3197,6 +3279,24 @@ function LaunchedScreen({ status, client, onStatus }: ScreenProps) {
     !opened,
   );
   const [showCommand, setShowCommand] = useState(false);
+  const embedded = status.launch?.method === "embedded_terminal";
+  if (embedded) {
+    return (
+      <EmbeddedLaunched
+        status={status}
+        client={client}
+        onStatus={onStatus}
+        chips={
+          <StatusChips status={status} client={client} onStatus={onStatus} />
+        }
+        name={name}
+        dashboardHref={taskDashboardHref(status)}
+        dashboardName={taskDashboardName(status)}
+        relaunch={() => launch()}
+        running={running}
+      />
+    );
+  }
   const failure = !opened && status.launch
     ? launchFailureLine(status.launch, repeated)
     : undefined;

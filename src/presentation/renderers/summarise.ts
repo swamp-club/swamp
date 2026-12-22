@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import { bold, dim, green, red } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { SummariseEvent } from "../../libswamp/summary/summarise.ts";
@@ -290,6 +291,11 @@ class LogSummariseRenderer implements Renderer<SummariseEvent> {
         const data = e.data;
         if (data.status === "no_activity") {
           logger.info(`No activity found in the last ${data.sinceLabel}.`);
+          if (isExperimentalFlowEnabled((name) => Deno.env.get(name))) {
+            logger.info(
+              "Run `swamp start` and tell your agent what to automate, or widen the window with --since.",
+            );
+          }
         } else {
           renderLogSummary(data.summary, data.sinceLabel, this.#verbosity);
         }

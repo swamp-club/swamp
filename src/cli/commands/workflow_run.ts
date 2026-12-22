@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
+import { showNextStepOnce } from "../next_step_hints.ts";
 import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
 import { findWorkflowByIdOrName } from "../../domain/workflows/workflow_lookup.ts";
@@ -840,6 +842,15 @@ export const workflowRunCommand = new Command()
     const lapsed = stepLeaseLost.signal.reason;
     if (lapsed instanceof ServeLeaseLapsedError && Deno.exitCode === 1) {
       throw lapsed;
+    }
+    if (
+      !Deno.exitCode && isExperimentalFlowEnabled((name) => Deno.env.get(name))
+    ) {
+      await showNextStepOnce("workflow_run", {
+        interactive: Deno.stdout.isTerminal(),
+        logMode: ctx.outputMode === "log",
+        quiet: ctx.verbosity === "quiet",
+      });
     }
   })
   .command("search", workflowRunSearchCommand);

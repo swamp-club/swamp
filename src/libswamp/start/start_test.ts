@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WORK_PROFILE_FILE } from "../../domain/start/work_profile.ts";
 import {
   assert,
   assertEquals,
@@ -32,6 +33,7 @@ import type { AuthLoginEvent } from "../auth/login.ts";
 import { BRIEF_HEADER, renderBrief } from "../../domain/start/brief.ts";
 import { UserError } from "../../domain/errors.ts";
 import type { HarnessLaunchSpec } from "../../domain/start/harness.ts";
+import { IN_PAGE_LAUNCH_LINE } from "../../domain/start/harness.ts";
 import { StartSession } from "../../domain/start/start_session.ts";
 import type { StartSessionRepository } from "../../domain/start/start_session_repository.ts";
 import { StartTask } from "../../domain/start/start_task.ts";
@@ -76,6 +78,7 @@ import {
   startResume,
   startSaveSwampifyKickoff,
   startSaveTask,
+  startSaveWorkProfile,
   type StartSignals,
   startSignIn,
   type StartSignInEvent,
@@ -2793,6 +2796,47 @@ Deno.test("startSaveSwampifyKickoff: launching it writes the swampify brief and 
   });
 });
 
+Deno.test("startLaunch: only a launch the server marks in-page, through the page's terminal, says so in its prompt", async () => {
+  for (const inPage of [true, false]) {
+    await withTempDir(async (dir) => {
+      const f = makeFakes(dir);
+      f.signals = { ...SIGNALS, codexSessions: true };
+      f.onPath = { codex: ["/usr/local/bin/codex"] };
+      const launcher = f.deps.terminalLauncher;
+      Object.assign(f.deps, {
+        terminalLauncher: { inPage, open: launcher.open },
+      });
+      const ws = await kickoffWorkspace(f);
+      await f.deps.registry.update((r) =>
+        r.register({
+          name: "swampify",
+          path: ws,
+          createdAt: "2026-10-11T00:00:00.000Z",
+        })
+      );
+      const s = await status(
+        startSaveSwampifyKickoff(ctx, f.deps, {
+          workspacePath: ws,
+          windowDays: 30,
+          harness: "codex",
+          ...(inPage ? { inPage: true } : {}),
+        }),
+      );
+      await collect(
+        startLaunch(ctx, f.deps, {
+          workspacePath: ws,
+          taskId: s.taskId!,
+          ...(inPage ? { inPage: true } : {}),
+        }),
+      );
+      assertEquals(
+        f.opened[0].spec.args.join(" ").includes(IN_PAGE_LAUNCH_LINE),
+        inPage,
+      );
+    });
+  }
+});
+
 Deno.test("startSaveSwampifyKickoff: refuses without writing anything", async () => {
   await withTempDir(async (dir) => {
     const cases: Array<{
@@ -3634,5 +3678,62 @@ Deno.test("startOpenWorkspace: opens the newest open task, else the newest task"
     const second = await open();
     assert(second.kind === "completed");
     assertEquals(second.data.taskId, newer);
+  });
+});
+
+Deno.test("startSaveWorkProfile: keeps what you do for work in a private file, and an empty text removes it", async () => {
+  await withTempDir(async (dir) => {
+    await withMockedEnv({ SWAMP_CONFIG_DIR: dir }, async () => {
+      const deps = createStartDeps({
+        version: "0.0.0-test",
+        checkSignedIn: () => Promise.resolve(SIGNED_IN),
+        serverUrl: "http://127.0.0.1:1",
+        isRunning: () => Promise.resolve(false),
+      });
+      const file = join(dir, WORK_PROFILE_FILE);
+      await startSaveWorkProfile(deps, "  platform engineer, Kubernetes  \n");
+      assertEquals(
+        await deps.workProfile?.load(),
+        "platform engineer, Kubernetes",
+      );
+      if (Deno.build.os !== "windows") {
+        assertEquals((await Deno.stat(file)).mode! & 0o777, 0o600);
+      }
+      await startSaveWorkProfile(deps, "   ");
+      assertEquals(await deps.workProfile?.load(), null);
+      assertEquals(await Deno.stat(file).then(() => true, () => false), false);
+    });
+  });
+});
+
+Deno.test("startLaunch: a swampify task in the page says nothing of the page unless the server marked it", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    f.signals = { ...SIGNALS, codexSessions: true };
+    f.onPath = { codex: ["/usr/local/bin/codex"] };
+    const launcher = f.deps.terminalLauncher;
+    Object.assign(f.deps, {
+      terminalLauncher: { inPage: true, open: launcher.open },
+    });
+    const ws = await kickoffWorkspace(f);
+    await f.deps.registry.update((r) =>
+      r.register({
+        name: "swampify",
+        path: ws,
+        createdAt: "2026-10-11T00:00:00.000Z",
+      })
+    );
+    const s = await status(
+      startSaveSwampifyKickoff(ctx, f.deps, {
+        workspacePath: ws,
+        windowDays: 30,
+        harness: "codex",
+        inPage: true,
+      }),
+    );
+    await collect(
+      startLaunch(ctx, f.deps, { workspacePath: ws, taskId: s.taskId! }),
+    );
+    assert(!f.opened[0].spec.args.join(" ").includes(IN_PAGE_LAUNCH_LINE));
   });
 });

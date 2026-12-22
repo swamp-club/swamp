@@ -38,10 +38,12 @@ import type {
   StartWorkspaceSummary,
 } from "../src/libswamp/start/start.ts";
 import type { HarnessLaunchSpec } from "../src/domain/start/harness.ts";
+import { IN_PAGE_LAUNCH_LINE } from "../src/domain/start/harness.ts";
 import type { LaunchOutcome } from "../src/domain/start/terminal_launcher.ts";
 import { CodexSessionFinder } from "../src/infrastructure/process/agent_sessions/codex_session_finder.ts";
 import type { WorkspaceHub } from "../src/serve/local/workspace_hub.ts";
 import { TrustedHosts } from "../src/serve/local/trusted_hosts.ts";
+import { EmbeddedTerminals } from "../src/infrastructure/process/terminal/embedded_terminal.ts";
 import { ListenHost } from "../src/serve/local/listen_host.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { StartSessionFileRepository } from "../src/infrastructure/persistence/start_session_file_repository.ts";
@@ -245,7 +247,13 @@ async function withStartServer(
   startPage?: boolean,
   serving: Pick<
     StartServerOptions,
-    "port" | "listenHost" | "trustedHosts" | "idleStop" | "behaviorSearch"
+    | "port"
+    | "listenHost"
+    | "trustedHosts"
+    | "idleStop"
+    | "behaviorSearch"
+    | "newFlow"
+    | "embeddedTerminals"
   > = {},
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-start-server-" });
@@ -358,10 +366,10 @@ async function rawStatus(
 
 function upgradeHeaders(
   port: number,
-  options: { origin?: string; protocol?: string; host?: string },
+  options: { origin?: string; protocol?: string; host?: string; path?: string },
 ): string[] {
   return [
-    "GET /start/ws HTTP/1.1",
+    `GET ${options.path ?? "/start/ws"} HTTP/1.1`,
     `Host: ${options.host ?? `127.0.0.1:${port}`}`,
     "Upgrade: websocket",
     "Connection: Upgrade",
@@ -379,6 +387,7 @@ type Payload = Partial<StartStatus> & {
   readonly workspaces?: readonly StartWorkspaceSummary[];
   readonly suggestedName?: string;
   readonly defaultLocation?: string;
+  readonly classic?: boolean;
   readonly field?: string;
   readonly message?: string;
   readonly path?: string | null;
@@ -578,6 +587,375 @@ Deno.test("startStartServer: echoes the bearer subprotocol for the right token",
       await client.close();
     }
   });
+});
+
+Deno.test("startStartServer: the new flow shows home for a workspace that has built something but has no task", async () => {
+  for (
+    const [serving, screen] of [[{}, "task"], [
+      { newFlow: true },
+      "home",
+    ]] as const
+  ) {
+    await withStartServer(
+      async ({ handle, dataDir }) => {
+        const client = await Client.open(handle.port);
+        try {
+          await client.request("start.workspace.choose", {
+            name: "built-here",
+          });
+          const dir = join(
+            workspaceDir(dataDir, "built-here"),
+            "models",
+            "command",
+            "shell",
+          );
+          await Deno.mkdir(dir, { recursive: true });
+          await Deno.writeTextFile(
+            join(dir, "probe.yaml"),
+            [
+              "type: command/shell",
+              "typeVersion: 2026.02.09.1",
+              `id: ${crypto.randomUUID()}`,
+              "name: probe",
+              "version: 1",
+              "tags: {}",
+              "globalArguments: {}",
+              "methods: {}",
+              "",
+            ].join("\n"),
+          );
+          const shown = await client.request("start.tasks.show");
+          assertEquals(shown.contents?.models, 1);
+          assertEquals(shown.screen, screen);
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      serving,
+    );
+  }
+});
+
+Deno.test("startStartServer: /start/pty answers 404 when no terminal is offered in the page", async () => {
+  await withStartServer(async ({ handle }) => {
+    assertEquals(
+      await rawStatus(
+        handle.port,
+        upgradeHeaders(handle.port, {
+          path: "/start/pty",
+          origin: `http://127.0.0.1:${handle.port}`,
+          protocol: "bearer." + TOKEN,
+        }),
+      ),
+      404,
+    );
+  });
+});
+
+Deno.test("startStartServer: /start/pty refuses a wrong token and a foreign Origin", async () => {
+  const embeddedTerminals = new EmbeddedTerminals();
+  await withStartServer(
+    async ({ handle }) => {
+      const pty = (origin: string, token: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/pty",
+            origin,
+            protocol: "bearer." + token,
+          }),
+        );
+      assertEquals(await pty(`http://127.0.0.1:${handle.port}`, "wrong"), 401);
+      assertEquals(await pty("https://evil.example", TOKEN), 403);
+    },
+    LONG,
+    undefined,
+    undefined,
+    { embeddedTerminals },
+  );
+});
+
+Deno.test("startStartServer: /start/pty refuses a page reached through a trusted proxy name that the start socket accepts", async () => {
+  const embeddedTerminals = new EmbeddedTerminals();
+  await withStartServer(
+    async ({ handle }) => {
+      const through = (path: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: "proxy.example",
+            origin: "https://proxy.example",
+            protocol: "bearer." + TOKEN,
+          }),
+        );
+      assertEquals(await through("/start/ws"), 101);
+      assertEquals(await through("/start/pty"), 403);
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      embeddedTerminals,
+      trustedHosts: TrustedHosts.parse("proxy.example"),
+    },
+  );
+});
+
+Deno.test("startStartServer: saving what you do for work is only for the new flow", async () => {
+  await withStartServer(async ({ handle }) => {
+    const client = await Client.open(handle.port);
+    try {
+      const refused = await client.requestError("start.profile.save", {
+        text: "platform engineer",
+      });
+      assertEquals(refused.code, "not_available");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+Deno.test("startStartServer: a kick-off says it is in the page only when the page has a terminal", async () => {
+  const cases = [
+    [{ newFlow: true, embeddedTerminals: new EmbeddedTerminals() }, true],
+    [{ newFlow: true }, false],
+    [{ embeddedTerminals: new EmbeddedTerminals() }, false],
+  ] as const;
+  for (const [serving, inPage] of cases) {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        const client = await Client.open(handle.port);
+        try {
+          const saved = await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+            inPage: true,
+          });
+          assertEquals(
+            saved.task?.text.includes(
+              "Run: in the swamp start page, with the user's consent",
+            ),
+            inPage,
+          );
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      serving,
+    );
+  }
+});
+
+Deno.test("startStartServer: only the page's own in-page kick-off launches with the page line", async () => {
+  for (const inPage of [true, false]) {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        Object.assign(fakes.deps.terminalLauncher, { inPage: true });
+        const client = await Client.open(handle.port);
+        try {
+          await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+            ...(inPage ? { inPage: true } : {}),
+          });
+          await client.request("start.launch", { trustConfirmed: true });
+          assertEquals(fakes.opened.length, 1);
+          assertEquals(
+            fakes.opened[0].args.at(-1)!.endsWith(IN_PAGE_LAUNCH_LINE),
+            inPage,
+          );
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      { newFlow: true, embeddedTerminals: new EmbeddedTerminals() },
+    );
+  }
+});
+
+Deno.test("startStartServer: a slow extension pull before an in-page kick-off holds up no other request", async () => {
+  await withStartServer(
+    async ({ handle, fakes, dataDir }) => {
+      fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => release = resolve);
+      let prepared = 0;
+      // the server holds this deps object, so it is changed in place
+      Object.assign(fakes.deps, {
+        prepareExtension: async () => {
+          prepared++;
+          await gate;
+          return true;
+        },
+      });
+      const client = await Client.open(handle.port);
+      try {
+        await client.request("start.workspace.choose", { name: "looked" });
+        await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+          .update((r) =>
+            r.markTrusted(
+              workspaceDir(dataDir, "looked"),
+              "2026-12-21T10:00:00.000Z",
+            )
+          );
+        const kickoff = client.request("start.swampify.kickoff", {
+          name: "looked",
+          windowDays: 30,
+          harness: "claude",
+          inPage: true,
+        });
+        await waitFor(() => prepared === 1, "the extension pull to start");
+        // answered while the pull is still running
+        const status = await client.request("start.status");
+        assertEquals(status.workspaceName, "looked");
+        release();
+        assertEquals((await kickoff).screen, "trust");
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+    },
+  );
+});
+
+async function writeBehaviors(ws: string, names: readonly string[]) {
+  const dir = join(ws, "models", "command", "shell");
+  await Deno.mkdir(dir, { recursive: true });
+  for (const name of names) {
+    await Deno.writeTextFile(
+      join(dir, `${name}.yaml`),
+      [
+        "type: command/shell",
+        "typeVersion: 2026.02.09.1",
+        `id: ${crypto.randomUUID()}`,
+        `name: ${name}`,
+        "version: 1",
+        "tags: {}",
+        "globalArguments: {}",
+        "methods: {}",
+        "",
+      ].join("\n"),
+    );
+  }
+}
+
+Deno.test("startStartServer: workspace data is read only once the workspace is trusted, and swampify shows past the listing cap", async () => {
+  await withStartServer(async ({ handle, fakes, dataDir }) => {
+    const reads: string[] = [];
+    // the server holds this deps object, so it is changed in place
+    Object.assign(fakes.deps, {
+      workspaceRows: (path: string) => {
+        reads.push(path);
+        return Promise.resolve([{
+          name: "swampify-candidates",
+          modelName: "swampify",
+          tags: { type: "swampify-candidates" },
+          content: {},
+        }]);
+      },
+    });
+    const client = await Client.open(handle.port);
+    try {
+      await client.request("start.workspace.choose", { name: "looked" });
+      const ws = workspaceDir(dataDir, "looked");
+      // nine behaviors that sort before swampify, so it is past the cap of 8
+      await writeBehaviors(ws, [
+        ..."abcdefghi".split("").map((c) => `a-${c}`),
+        "swampify",
+      ]);
+      const untrusted = await client.request("start.status");
+      assertEquals(untrusted.trusted, false);
+      assertEquals(reads.length, 0);
+      await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+        .update((r) => r.markTrusted(ws, "2026-12-21T10:00:00.000Z"));
+      const trusted = await client.request("start.status");
+      assertEquals(trusted.trusted, true);
+      assertEquals(reads.length, 1);
+      assertEquals(trusted.contents?.models, 10);
+      assert(trusted.swampify !== undefined, "swampify progress shows");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+Deno.test("startStartServer: an in-page kick-off in a workspace not yet trusted runs no swamp command there", async () => {
+  await withStartServer(
+    async ({ handle, fakes }) => {
+      fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+      let prepared = 0;
+      Object.assign(fakes.deps, {
+        prepareExtension: () => {
+          prepared++;
+          return Promise.resolve(true);
+        },
+      });
+      const client = await Client.open(handle.port);
+      try {
+        const saved = await client.request("start.swampify.kickoff", {
+          name: "untrusted",
+          windowDays: 30,
+          harness: "claude",
+          inPage: true,
+        });
+        assertEquals(saved.trusted, false);
+        assertEquals(prepared, 0);
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+    },
+  );
+});
+
+Deno.test("startStartServer: serves the previous start pages unless asked for the new flow", async () => {
+  for (
+    const [serving, classic] of [[{}, true], [
+      { newFlow: true },
+      false,
+    ]] as const
+  ) {
+    await withStartServer(
+      async ({ handle }) => {
+        const client = await Client.open(handle.port);
+        try {
+          assertEquals((await client.request("start.ui")).classic, classic);
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      serving,
+    );
+  }
 });
 
 Deno.test("startStartServer: runs workspace choice, task, harness list, choose and launch to the launched screen", async () => {
@@ -2746,6 +3124,7 @@ Deno.test("startStartServer: start.behaviors.search returns results, scanned and
         assertEquals(Object.keys(web ?? {}).sort(), [
           "description",
           "id",
+          "methodOverrides",
           "name",
           "tags",
           "trusted",

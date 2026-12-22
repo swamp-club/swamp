@@ -22,6 +22,7 @@ import { UserError } from "../errors.ts";
 import {
   SWAMPIFY_KICKOFF_ALL_HISTORY_LINE,
   SWAMPIFY_KICKOFF_EXCLUDE_MAX,
+  SWAMPIFY_KICKOFF_IN_PAGE_LINE,
   SWAMPIFY_KICKOFF_MARKER,
   SWAMPIFY_KICKOFF_PATH_MAX,
   SWAMPIFY_KICKOFF_TITLE,
@@ -51,6 +52,26 @@ Deno.test("SwampifyKickoff.render: the default kick-off is the pinned text", () 
     SwampifyKickoff.create({ windowDays: 30 }, "linux").render(),
     PINNED_NO_EXCLUDE,
   );
+});
+
+Deno.test("SwampifyKickoff.render: an in-page kick-off carries the pinned line and asks nothing again", () => {
+  assertEquals(
+    SWAMPIFY_KICKOFF_IN_PAGE_LINE,
+    "Run: in the swamp start page, with the user's consent",
+  );
+  const text = SwampifyKickoff.create({ windowDays: 30, inPage: true }, "linux")
+    .render();
+  const lines = text.split("\n");
+  assertEquals(lines[6], SWAMPIFY_KICKOFF_IN_PAGE_LINE);
+  assert(text.endsWith(
+    "The user agreed on the swamp start page to what will be read and stored, and to readers on a cheaper model. Do not ask again: say in one line what you are starting, and start. The page shows each option beside this terminal once the offer is written.",
+  ));
+  assert(!text.includes("Still give the skill's disclosure"));
+});
+
+Deno.test("SwampifyKickoff.render: a kick-off from elsewhere has no in-page line", () => {
+  const text = SwampifyKickoff.create({ windowDays: 30 }, "linux").render();
+  assert(!text.includes(SWAMPIFY_KICKOFF_IN_PAGE_LINE));
 });
 
 Deno.test("SwampifyKickoff.render: fills the window", () => {

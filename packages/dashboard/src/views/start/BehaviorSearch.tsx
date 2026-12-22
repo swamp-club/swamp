@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { shellWord } from "./shell_word.ts";
 import {
   type FormEvent,
   useCallback,
@@ -25,6 +26,7 @@ import {
   useState,
 } from "react";
 import type { StartClient } from "./client.ts";
+import { copyText } from "../../components/clipboard.ts";
 import {
   brokenFileLines,
   canOpenWorkspace,
@@ -49,11 +51,14 @@ const SEARCH_PAUSE_MS = 400;
 
 /** One search's reply: results grouped by workspace, then the footer. */
 export function BehaviorSearchResults(
-  { reply, registered, disabled, onOpen }: {
+  { reply, registered, disabled, onOpen, plain = false }: {
     reply: SearchReply;
     registered: readonly string[];
     disabled: boolean;
-    onOpen: (workspace: string) => void;
+    /** opens a workspace, and names the behavior when one row asked */
+    onOpen: (workspace: string, behavior?: string) => void;
+    /** the guided flow: no folders or trust badges, and each row can be used */
+    plain?: boolean;
   },
 ) {
   const groups = groupByWorkspace(reply.results);
@@ -92,10 +97,12 @@ export function BehaviorSearchResults(
         >
           <div className="start-search-group-head">
             <b className="start-search-ws">{group.workspace}</b>
-            {!group.trusted && (
+            {!plain && !group.trusted && (
               <span className="start-search-untrusted">untrusted</span>
             )}
-            <span className="start-search-folder">{group.folder}</span>
+            {!plain && (
+              <span className="start-search-folder">{group.folder}</span>
+            )}
             {canOpenWorkspace(group.workspace, registered)
               ? (
                 <button
@@ -105,7 +112,7 @@ export function BehaviorSearchResults(
                   disabled={disabled}
                   onClick={() => onOpen(group.workspace)}
                 >
-                  Open
+                  {plain ? "Open workspace" : "Open"}
                 </button>
               )
               : (
@@ -116,7 +123,17 @@ export function BehaviorSearchResults(
           </div>
           <ul className="start-search-rows">
             {group.results.map((result) => (
-              <ResultRow key={result.id} result={result} />
+              plain
+                ? (
+                  <PlainRow
+                    key={result.id}
+                    result={result}
+                    canOpen={canOpenWorkspace(group.workspace, registered)}
+                    disabled={disabled}
+                    onOpen={() => onOpen(group.workspace, result.name)}
+                  />
+                )
+                : <ResultRow key={result.id} result={result} />
             ))}
           </ul>
         </section>
@@ -163,6 +180,74 @@ function ResultRow({ result }: { result: SearchResult }) {
   );
 }
 
+/** the rerun command for a behavior, run from anywhere */
+export function rerunCommand(
+  result: SearchResult,
+): { shown: string; copied: string } | null {
+  // a method the definition configures is the one it was built to run
+  const method = result.methodOverrides[0] ?? result.methods?.[0];
+  if (!method) return null;
+  const shown = `swamp behavior run ${result.name} ${method}`;
+  return {
+    shown,
+    copied: `swamp behavior run ${shellWord(result.name)} ${
+      shellWord(method)
+    } --repo-dir ${shellWord(result.workspace.folder)}`,
+  };
+}
+
+export function CopyCommand(
+  { command }: { command: { shown: string; copied: string } },
+) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <span className="start-search-cmd">
+      <code>{command.shown}</code>
+      <button
+        type="button"
+        className="start-link"
+        onClick={() =>
+          void copyText(command.copied).then(() => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          })}
+      >
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </span>
+  );
+}
+
+function PlainRow(
+  { result, canOpen, disabled, onOpen }: {
+    result: SearchResult;
+    canOpen: boolean;
+    disabled: boolean;
+    onOpen: () => void;
+  },
+) {
+  const command = rerunCommand(result);
+  return (
+    <li className="start-search-row">
+      <span className="start-search-name">{result.name}</span>
+      {result.description && (
+        <p className="start-search-desc">{result.description}</p>
+      )}
+      {command && <CopyCommand command={command} />}
+      {canOpen && (
+        <button
+          type="button"
+          className="start-link start-search-see"
+          disabled={disabled}
+          onClick={onOpen}
+        >
+          See it in its workspace
+        </button>
+      )}
+    </li>
+  );
+}
+
 function FooterList({ title, lines }: { title: string; lines: string[] }) {
   return (
     <div>
@@ -179,12 +264,14 @@ function FooterList({ title, lines }: { title: string; lines: string[] }) {
  * `start.behaviors.search`, on submit and once typing pauses.
  */
 export function BehaviorSearchPanel(
-  { client, workspaces, disabled, onOpen }: {
+  { client, workspaces, disabled, onOpen, plain = false }: {
     client: StartClient;
     /** The registered workspace names the screen already loaded. */
     workspaces: readonly string[];
     disabled: boolean;
-    onOpen: (workspace: string) => void;
+    onOpen: (workspace: string, behavior?: string) => void;
+    /** the guided flow's plainer wording */
+    plain?: boolean;
   },
 ) {
   const [query, setQuery] = useState("");
@@ -247,7 +334,9 @@ export function BehaviorSearchPanel(
           aria-describedby="start-search-hint"
           value={query}
           maxLength={SEARCH_QUERY_MAX}
-          placeholder="aws type:command/shell tag:env=prod"
+          placeholder={plain
+            ? "e.g. certificates, disk, staging"
+            : "aws type:command/shell tag:env=prod"}
           onChange={(e) => setQuery(e.target.value)}
           autoComplete="off"
           spellCheck={false}
@@ -273,8 +362,12 @@ export function BehaviorSearchPanel(
         </button>
       </form>
       <p id="start-search-hint" className="start-hint">
-        Free text, plus <code>type:</code>, <code>tag:</code> and{" "}
-        <code>workspace:</code> filters.
+        {plain ? "Matches behavior names, descriptions and tags." : (
+          <>
+            Free text, plus <code>type:</code>, <code>tag:</code> and{" "}
+            <code>workspace:</code> filters.
+          </>
+        )}
       </p>
       <ErrorBox message={error} />
       {searching && (
@@ -290,6 +383,7 @@ export function BehaviorSearchPanel(
             registered={workspaces}
             disabled={disabled}
             onOpen={onOpen}
+            plain={plain}
           />
         )
         : !searching && !error && (

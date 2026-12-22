@@ -19,6 +19,7 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import { Box, Text } from "ink";
 import { dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
@@ -262,6 +263,11 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
           renderModelScrollback,
           labels.itemLabel,
           {
+            // a --state filter that matched nothing is not an empty repo
+            ...(isExperimentalFlowEnabled((name) => Deno.env.get(name)) &&
+                (e.data.state?.length ?? 0) === 0
+              ? { noneYet: noneYetLines(labels.itemLabel) }
+              : {}),
             fetchPreview: this.fetchPreview,
             previewKeyFn: (item) => item.id,
             commandName: labels.commandName,
@@ -1007,3 +1013,13 @@ export function createCrossWorkspaceSearchRenderer(
 }
 
 export type { PickerResult };
+
+/** what to try when a repo has nothing to list yet */
+export function noneYetLines(itemLabel: string): string[] {
+  return [
+    yellow(`No ${itemLabel} in this repo yet.`),
+    dim(
+      "Run `swamp start` and tell your agent what you want automated; it builds them here.",
+    ),
+  ];
+}

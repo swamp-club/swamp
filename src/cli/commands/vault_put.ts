@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
+import { showNextStepOnce } from "../next_step_hints.ts";
 import { VaultPutReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -443,6 +445,15 @@ With --server, pipe the value on stdin to keep it out of the process argument li
       }),
       renderer.handlers(),
     );
+    if (
+      !Deno.exitCode && isExperimentalFlowEnabled((name) => Deno.env.get(name))
+    ) {
+      await showNextStepOnce("vault_put", {
+        interactive: Deno.stdout.isTerminal(),
+        logMode: cliCtx.outputMode === "log",
+        quiet: cliCtx.verbosity === "quiet",
+      });
+    }
 
     cliCtx.logger.debug("Vault put command completed");
   } finally {

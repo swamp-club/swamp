@@ -38,6 +38,8 @@ export interface StartBehaviorSearchResult {
   readonly description?: string;
   readonly tags: Readonly<Record<string, string>>;
   readonly methods?: readonly string[];
+  /** the methods the definition configures, names only, never arguments */
+  readonly methodOverrides: readonly string[];
 }
 
 export interface StartBehaviorSearchReply {
@@ -77,6 +79,7 @@ function toResult(
       : {}),
     tags: Object.fromEntries(Object.entries(result.tags)),
     ...(result.methods !== undefined ? { methods: [...result.methods] } : {}),
+    methodOverrides: [...result.methodOverrides],
   };
 }
 

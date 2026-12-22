@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import { Command } from "@cliffy/command";
 import type { AnyCommand } from "../cli_schema.ts";
 import { loadGroupRoutes } from "../command_routes.ts";
@@ -36,6 +37,8 @@ export async function createModelCommand(
     )
     .error(unknownCommandErrorHandler)
     .action(groupCommandAction);
+  // hidden from root help under SWAMP_EXPERIMENTAL_FLOW; still routable
+  if (isExperimentalFlowEnabled((name) => Deno.env.get(name))) group.hidden();
   const loaded = await loadGroupRoutes("model", MODEL_ROUTES, rest);
   for (const { name, command } of loaded) group.command(name, command);
   return recordDefiningModule(group, import.meta.url);

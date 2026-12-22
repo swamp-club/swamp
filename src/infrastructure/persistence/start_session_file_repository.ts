@@ -155,6 +155,7 @@ const TaskDataSchema = z.object({
       "windows_terminal",
       "linux_terminal",
       "copy_command",
+      "embedded_terminal",
     ]),
     at: z.string(),
     command: z.string(),

@@ -43,6 +43,8 @@ export interface SearchResult {
   readonly description?: string;
   readonly tags: Readonly<Record<string, string>>;
   readonly methods?: readonly string[];
+  /** the methods the definition configures, names only */
+  readonly methodOverrides: readonly string[];
 }
 
 /** a copy of `StartBehaviorSearchReply` in core's `start_behavior_search.ts` */

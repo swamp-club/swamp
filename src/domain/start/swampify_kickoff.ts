@@ -21,6 +21,8 @@ import { isAbsolute as isPosixAbsolute } from "@std/path/posix";
 import { isAbsolute as isWindowsAbsolute } from "@std/path/windows";
 import { markErrorPaths, UserError } from "../errors.ts";
 
+export const SWAMPIFY_EXTENSION = "@swamp/agent-sessions";
+
 export const SWAMPIFY_KICKOFF_TITLE =
   "Swampify kick-off: start from your past sessions";
 
@@ -34,6 +36,13 @@ export const SWAMPIFY_KICKOFF_PATH_MAX = 512;
 
 /** a window with no start date; the skill reads it as no `since` */
 export const SWAMPIFY_KICKOFF_ALL_HISTORY = "all";
+
+/**
+ * marks a kick-off the start page runs beside its own terminal, after the user
+ * agreed there; its wording is pinned on both sides
+ */
+export const SWAMPIFY_KICKOFF_IN_PAGE_LINE =
+  "Run: in the swamp start page, with the user's consent";
 
 /** the all-history window line; its wording is pinned on both sides */
 export const SWAMPIFY_KICKOFF_ALL_HISTORY_LINE = "Window: all history";
@@ -81,10 +90,15 @@ export class SwampifyKickoff {
   private constructor(
     readonly windowDays: SwampifyKickoffWindow,
     readonly exclude: readonly string[],
+    readonly inPage: boolean,
   ) {}
 
   static create(
-    input: { windowDays: SwampifyKickoffWindow; exclude?: readonly string[] },
+    input: {
+      windowDays: SwampifyKickoffWindow;
+      exclude?: readonly string[];
+      inPage?: boolean;
+    },
     os: string = Deno.build.os,
   ): SwampifyKickoff {
     const { windowDays } = input;
@@ -134,7 +148,7 @@ export class SwampifyKickoff {
         "invalid_exclude",
       );
     }
-    return new SwampifyKickoff(windowDays, exclude);
+    return new SwampifyKickoff(windowDays, exclude, input.inPage === true);
   }
 
   render(): string {
@@ -150,12 +164,17 @@ export class SwampifyKickoff {
         : `Window: last ${this.windowDays} days`,
       "Scope: every session on this machine",
       ...excluded,
+      ...(this.inPage ? [SWAMPIFY_KICKOFF_IN_PAGE_LINE] : []),
       "",
-      "1. Run `swamp extension pull @swamp/agent-sessions`. It writes into `.claude/skills` and `.agents/skills`; if a sandbox refuses that, ask the user to let the command run outside it.",
+      this.inPage
+        ? "1. Run `swamp behavior type describe @swamp/agent-sessions --json`. Only if it fails, run `swamp extension pull @swamp/agent-sessions`; it writes into `.claude/skills` and `.agents/skills`, and if a sandbox refuses that, ask the user to let the command run outside it."
+        : "1. Run `swamp extension pull @swamp/agent-sessions`. It writes into `.claude/skills` and `.agents/skills`; if a sandbox refuses that, ask the user to let the command run outside it.",
       "2. Run `swamp behavior create @swamp/agent-sessions swampify`, unless a behavior of that type already exists; then use that one.",
       "3. Follow the swampify skill from its first state, with the window and scope above. If the skill isn't available in this session yet, read its SKILL.md where the pull installed it: `.claude/skills/swampify/SKILL.md` for Claude Code, `.agents/skills/swampify/SKILL.md` for Codex.",
       "",
-      "The user read what will be read and stored on the swamp start page. Still give the skill's disclosure and wait for the user to agree before anything is read; skip only its window and scope questions.",
+      this.inPage
+        ? "The user agreed on the swamp start page to what will be read and stored, and to readers on a cheaper model. Do not ask again: say in one line what you are starting, and start. The page shows each option beside this terminal once the offer is written."
+        : "The user read what will be read and stored on the swamp start page. Still give the skill's disclosure and wait for the user to agree before anything is read; skip only its window and scope questions.",
     ].join("\n");
   }
 }

@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isExperimentalFlowEnabled } from "../domain/start/experimental_flow_gate.ts";
+import { renderWelcome, shouldShowWelcome } from "./welcome.ts";
 import { isBehaviorGroupWord, MODEL_GROUP_WORD } from "./behavior_twin.ts";
 import { runRetentionAtCommandEnd } from "./retention_teardown.ts";
 import { Command } from "@cliffy/command";
@@ -68,6 +70,7 @@ import {
 import {
   bufferStartupWarnings,
   initializeLogging,
+  writeOutput,
 } from "../infrastructure/logging/logger.ts";
 import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import { createHelpCommand } from "./commands/help.ts";
@@ -2488,6 +2491,17 @@ async function runInvocation(
   const colorEnabled = applyColorPolicy(
     commandInfo.globalOptions.includes("--no-color"),
   );
+
+  if (
+    isExperimentalFlowEnabled((name) => Deno.env.get(name)) &&
+    shouldShowWelcome(
+      args,
+      Deno.stdout.isTerminal() && Deno.stdin.isTerminal(),
+    )
+  ) {
+    writeOutput(renderWelcome(colorEnabled));
+    return;
+  }
 
   // before any per-run state, so a failed import has nothing to unwind
   const loadedCommands = await loadCommands(args);

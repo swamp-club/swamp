@@ -370,6 +370,17 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/process/process_kill.ts: runPs": TOOLING,
     "src/infrastructure/process/resolve_command.ts: defaultLookupRunner":
       TOOLING,
+    // the agent terminal of swamp start, as the system terminal launcher: no
+    // expression value reaches it, and its environment is SWAMP_*-stripped
+    "src/infrastructure/process/terminal/embedded_terminal.ts: EmbeddedTerminalSession":
+      TOOLING,
+    // swamp start reads a workspace's swampify items and run summaries with
+    // this binary's own data query; no expression value or secret reaches it
+    "src/infrastructure/process/swampify_progress_query.ts: createWorkspaceActivityQuery":
+      TOOLING,
+    // swamp start makes the swampify extension available with this binary's
+    // own describe and pull; no expression value or secret reaches it
+    "src/infrastructure/process/extension_preparer.ts: succeeds": TOOLING,
     "src/infrastructure/process/terminal/process_list.ts: readMacProcesses":
       TOOLING,
     "src/infrastructure/process/terminal/terminal_launcher.ts: createSystemTerminalLauncher":
@@ -402,6 +413,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/libswamp/extensions/fmt.ts: createExtensionFmtDeps": TOOLING,
   },
   "temp": {
+    "src/infrastructure/process/terminal/embedded_terminal.ts: EmbeddedTerminalSession":
+      "A private folder holding only the in-page terminal's device path, written by tty and removed when the session ends; no expression value reaches it.",
     "src/cli/commands/datastore_migrate_v3.ts: refuseRootData":
       "An empty cache directory for two bucket index reads, which write nothing to it; removed after.",
     "src/infrastructure/datastore_v3/migration/migration_runner.ts: defaultMigrationVerify":

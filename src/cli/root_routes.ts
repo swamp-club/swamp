@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { AnyCommand } from "./cli_schema.ts";
+import { isExperimentalFlowEnabled } from "../domain/start/experimental_flow_gate.ts";
 import type { RootRoute } from "./command_routes.ts";
 
 // each load is a literal import(): deno compile embeds only literal specifiers,
@@ -67,7 +68,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     shortDescription:
       "Manage models (legacy spelling of 'behavior'; kept, no removal planned)",
     aliases: [],
-    hidden: false,
+    hidden: isExperimentalFlowEnabled((name) => Deno.env.get(name)),
     module: "src/cli/commands/model.ts",
     needsFullTree: false,
     load: async (rest) =>

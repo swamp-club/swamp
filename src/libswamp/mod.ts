@@ -2404,6 +2404,7 @@ export {
   startResume,
   startSaveSwampifyKickoff,
   startSaveTask,
+  startSaveWorkProfile,
   type StartScreen,
   type StartSignals,
   startSignIn,
