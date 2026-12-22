@@ -30,6 +30,8 @@ import {
   createAuditEvent,
 } from "../src/domain/serve_audit/audit_event.ts";
 import type { AuditSink } from "../src/domain/serve_audit/audit_sink.ts";
+import { AuditSinkHotReloader } from "../src/domain/serve_audit/audit_sink_hot_reloader.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
 import {
   generateHmacKeyBytes,
   type HmacContext,
@@ -418,5 +420,61 @@ Deno.test("SyslogSink: filters events over TCP", async () => {
     try {
       listener.close();
     } catch { /* already closed */ }
+  }
+});
+
+Deno.test("Integration: an event recorded while audit sinks reload reaches the syslog server", async () => {
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const port = (listener.addr as Deno.NetAddr).port;
+  let received = "";
+  const readers: Promise<void>[] = [];
+  const accepting = (async () => {
+    for await (const conn of listener) {
+      readers.push((async () => {
+        const decoder = new TextDecoder();
+        for await (const chunk of conn.readable) {
+          received += decoder.decode(chunk, { stream: true });
+        }
+      })());
+    }
+  })();
+  const syslog = () =>
+    new SyslogSink({ host: "127.0.0.1", port, filter: { tier: "all" } });
+
+  const running = syslog();
+  const emitter = new AuditEmitter([running]);
+  const reloader = new AuditSinkHotReloader(
+    {
+      flush: () => {
+        emitter.emit(makeEvent({ resourceName: "during-reload" }));
+        return emitter.flush();
+      },
+      replaceSinks: (sinks) => emitter.replaceSinks(sinks),
+    },
+    [],
+    [running],
+  );
+
+  try {
+    emitter.emit(makeEvent({ resourceName: "before-reload" }));
+    await emitter.flush();
+    await reloader.reload(() => Promise.resolve([syslog()]));
+    emitter.emit(makeEvent({ resourceName: "after-reload" }));
+    await emitter.flush();
+
+    await waitFor(
+      () => received.includes("after-reload"),
+      "the after-reload event",
+    );
+    await waitFor(
+      () => received.includes("during-reload"),
+      "the during-reload event",
+    );
+    assertStringIncludes(received, "before-reload");
+  } finally {
+    await emitter.close();
+    listener.close();
+    await accepting;
+    await Promise.all(readers);
   }
 });

@@ -2900,14 +2900,8 @@ export async function handleServeReload(
         webhookContext,
         trustedCollectivesUpdater: ctx.trustedCollectivesUpdater,
         configPath: ctx.serveConfigPath,
-        ...(ctx.auditEmitter && ctx.auditSinkRebuilder
-          ? {
-            auditSinkReloader: async () => {
-              const sinks = await ctx.auditSinkRebuilder!();
-              ctx.auditEmitter!.replaceSinks(sinks);
-              return sinks.length;
-            },
-          }
+        ...(ctx.auditSinkReloader
+          ? { auditSinkReloader: ctx.auditSinkReloader }
           : {}),
       };
     const result = await performServeReload(

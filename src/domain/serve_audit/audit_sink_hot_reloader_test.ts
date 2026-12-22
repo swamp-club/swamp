@@ -16,132 +16,121 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { AuditSinkHotReloader } from "./audit_sink_hot_reloader.ts";
 import type { AuditSink } from "./audit_sink.ts";
 
-interface MockSinkLog {
-  readonly action: "write" | "flush" | "close";
-  readonly sink: string;
-}
-
-function createMockSink(
+function mockSink(
   name: string,
-  log: MockSinkLog[],
+  log: string[],
   opts?: { flushError?: Error; closeError?: Error },
 ): AuditSink {
   return {
     name,
     durable: false,
-    write: (_events) => {
-      log.push({ action: "write", sink: name });
-      return Promise.resolve();
-    },
+    write: () => Promise.resolve(),
     flush: () => {
-      log.push({ action: "flush", sink: name });
-      if (opts?.flushError) return Promise.reject(opts.flushError);
-      return Promise.resolve();
+      log.push(`flush ${name}`);
+      return opts?.flushError
+        ? Promise.reject(opts.flushError)
+        : Promise.resolve();
     },
     close: () => {
-      log.push({ action: "close", sink: name });
-      if (opts?.closeError) return Promise.reject(opts.closeError);
-      return Promise.resolve();
+      log.push(`close ${name}`);
+      return opts?.closeError
+        ? Promise.reject(opts.closeError)
+        : Promise.resolve();
     },
   };
 }
 
-Deno.test("AuditSinkHotReloader: successful reload returns new sinks and closes old ones", async () => {
-  const log: MockSinkLog[] = [];
-  const oldSink = createMockSink("old-sink", log);
-  const newSink = createMockSink("new-sink", log);
+function mockHost(log: string[]) {
+  return {
+    flush: () => {
+      log.push("flush emitter");
+      return Promise.resolve();
+    },
+    replaceSinks: (sinks: AuditSink[]) => {
+      log.push(`swap ${sinks.map((sink) => sink.name).join(",")}`);
+    },
+  };
+}
 
-  const reloader = new AuditSinkHotReloader();
-  const result = await reloader.reload(
-    [oldSink],
-    () => Promise.resolve([newSink]),
+Deno.test("AuditSinkHotReloader: flushes the emitter and swaps before closing the old sinks", async () => {
+  const log: string[] = [];
+  const reloader = new AuditSinkHotReloader(
+    mockHost(log),
+    [mockSink("wal", log)],
+    [mockSink("old-1", log), mockSink("old-2", log)],
   );
 
-  assertEquals(result.length, 1);
-  assertEquals(result[0].name, "new-sink");
+  const count = await reloader.reload(() => {
+    log.push("build");
+    return Promise.resolve([mockSink("new", log)]);
+  });
+
+  assertEquals(count, 2);
   assertEquals(log, [
-    { action: "flush", sink: "old-sink" },
-    { action: "close", sink: "old-sink" },
+    "build",
+    "flush emitter",
+    "swap wal,new",
+    "flush old-1",
+    "close old-1",
+    "flush old-2",
+    "close old-2",
   ]);
 });
 
-Deno.test("AuditSinkHotReloader: failed rebuild returns old sinks unchanged", async () => {
-  const log: MockSinkLog[] = [];
-  const oldSink = createMockSink("old-sink", log);
-
-  const reloader = new AuditSinkHotReloader();
-  const result = await reloader.reload(
-    [oldSink],
-    () => Promise.reject(new Error("config invalid")),
+Deno.test("AuditSinkHotReloader: a failed build throws and touches no running sink", async () => {
+  const log: string[] = [];
+  const reloader = new AuditSinkHotReloader(
+    mockHost(log),
+    [],
+    [mockSink("old", log)],
   );
 
-  assertEquals(result.length, 1);
-  assertEquals(result[0].name, "old-sink");
+  await assertRejects(
+    () => reloader.reload(() => Promise.reject(new Error("config invalid"))),
+    Error,
+    "config invalid",
+  );
   assertEquals(log, []);
+
+  await reloader.reload(() => Promise.resolve([]));
+  assertEquals(log, ["flush emitter", "swap ", "flush old", "close old"]);
 });
 
-Deno.test("AuditSinkHotReloader: old sink flush error does not block close", async () => {
-  const log: MockSinkLog[] = [];
-  const oldSink = createMockSink("old-sink", log, {
-    flushError: new Error("flush boom"),
-  });
-  const newSink = createMockSink("new-sink", log);
+Deno.test("AuditSinkHotReloader: a sink failing to flush or close does not stop the others closing", async () => {
+  const log: string[] = [];
+  const reloader = new AuditSinkHotReloader(mockHost(log), [], [
+    mockSink("bad", log, {
+      flushError: new Error("flush boom"),
+      closeError: new Error("close boom"),
+    }),
+    mockSink("good", log),
+  ]);
 
-  const reloader = new AuditSinkHotReloader();
-  const result = await reloader.reload(
-    [oldSink],
-    () => Promise.resolve([newSink]),
-  );
-
-  assertEquals(result[0].name, "new-sink");
-  assertEquals(log, [
-    { action: "flush", sink: "old-sink" },
-    { action: "close", sink: "old-sink" },
+  assertEquals(await reloader.reload(() => Promise.resolve([])), 0);
+  assertEquals(log.slice(2), [
+    "flush bad",
+    "close bad",
+    "flush good",
+    "close good",
   ]);
 });
 
-Deno.test("AuditSinkHotReloader: old sink close error does not prevent returning new sinks", async () => {
-  const log: MockSinkLog[] = [];
-  const oldSink = createMockSink("old-sink", log, {
-    closeError: new Error("close boom"),
-  });
-  const newSink = createMockSink("new-sink", log);
+Deno.test("AuditSinkHotReloader: a second reload closes the first reload's sinks", async () => {
+  const log: string[] = [];
+  const reloader = new AuditSinkHotReloader(mockHost(log), [], []);
+  await reloader.reload(() => Promise.resolve([mockSink("first", log)]));
+  log.length = 0;
 
-  const reloader = new AuditSinkHotReloader();
-  const result = await reloader.reload(
-    [oldSink],
-    () => Promise.resolve([newSink]),
-  );
+  await reloader.reload(() => Promise.resolve([mockSink("second", log)]));
 
-  assertEquals(result[0].name, "new-sink");
   assertEquals(log, [
-    { action: "flush", sink: "old-sink" },
-    { action: "close", sink: "old-sink" },
-  ]);
-});
-
-Deno.test("AuditSinkHotReloader: multiple old sinks are all flushed then closed in order", async () => {
-  const log: MockSinkLog[] = [];
-  const old1 = createMockSink("old-1", log);
-  const old2 = createMockSink("old-2", log);
-  const newSink = createMockSink("new-sink", log);
-
-  const reloader = new AuditSinkHotReloader();
-  const result = await reloader.reload(
-    [old1, old2],
-    () => Promise.resolve([newSink]),
-  );
-
-  assertEquals(result.length, 1);
-  assertEquals(log, [
-    { action: "flush", sink: "old-1" },
-    { action: "flush", sink: "old-2" },
-    { action: "close", sink: "old-1" },
-    { action: "close", sink: "old-2" },
+    "flush emitter",
+    "swap second",
+    "flush first",
+    "close first",
   ]);
 });
