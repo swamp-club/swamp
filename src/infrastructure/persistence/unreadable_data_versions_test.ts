@@ -104,6 +104,7 @@ Deno.test("scanUnreadableVersions: a zero-byte latest version is reported as lat
       reason: "metadata_empty",
       latest: true,
       readableVersion: 2,
+      rawSurvives: false,
     }]);
   });
 });
@@ -118,11 +119,13 @@ Deno.test("scanUnreadableVersions: missing metadata, missing raw and short raw e
     await Deno.writeTextFile(join(f.versionDir("c", 2), "raw"), "{");
     const found = await f.scan();
     assertEquals(
-      found.map((x) => [x.dataName, x.version, x.reason, x.readableVersion]),
+      found.map((
+        x,
+      ) => [x.dataName, x.version, x.reason, x.readableVersion, x.rawSurvives]),
       [
-        ["a", 2, "metadata_missing", 1],
-        ["b", 2, "content_missing", 1],
-        ["c", 2, "content_short", 1],
+        ["a", 2, "metadata_missing", 1, true],
+        ["b", 2, "content_missing", 1, false],
+        ["c", 2, "content_short", 1, true],
       ],
     );
   });
@@ -250,6 +253,7 @@ Deno.test("scanUnreadableVersions: an empty marker is its own finding and never 
       reason: "marker_unreadable",
       latest: true,
       readableVersion: 2,
+      rawSurvives: false,
     }]);
   });
 });

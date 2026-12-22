@@ -1038,6 +1038,12 @@ pending deferred write, is not published, so it is never unreadable.
   on disk is removed. One left with only unpublished versions has its marker set
   to `NO_PROMOTED_VERSION` and reads as absent. A version that became readable
   again before the locks were taken is kept.
+- **Salvage comes first.** With `--salvage`, each version the rollback is about
+  to remove whose `raw` holds bytes (`rawSurvives` on the finding) is copied
+  aside with a manifest and its number held, through the same code as the v2
+  index damage repair (`salvageUnreadableV2Versions`). The versions are taken
+  from the scan under the locks, and a copy that fails leaves the record as it
+  was. Without the flag the preview counts the raws that would go.
 
 ### Remote Datastores (S3)
 

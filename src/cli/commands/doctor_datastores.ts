@@ -189,10 +189,12 @@ import {
   liveServeRefusal,
   readLocalMarker,
   repairV2DataName,
+  salvageUnreadableV2Versions,
   scanV2BucketIndex,
   scanV2LocalData,
   v2BucketWriteRefusal,
   v2SalvageRunName,
+  type V2SalvageTarget,
 } from "../../infrastructure/persistence/v2_index_damage_scan.ts";
 import {
   repairV2IndexDamage,
@@ -738,6 +740,7 @@ async function scanRepoOrphanedLogs(repoDir: string): Promise<OrphanedLog[]> {
 function createUnreadableVersionsRepairDeps(
   repoDir: string,
   cliCtx: CommandContext,
+  salvageDir?: string,
 ): RepairUnreadableVersionsDeps {
   return {
     scan: () => scanRepoUnreadableVersions(repoDir),
@@ -792,6 +795,14 @@ function createUnreadableVersionsRepairDeps(
                   record.dataName,
                   versions,
                 ),
+              ...(salvageDir !== undefined
+                ? {
+                  salvage: salvageUnreadableV2Versions(dataRepo, {
+                    root: v2DataRoot(repoDir, datastoreConfig),
+                    target: salvageTarget(salvageDir, datastoreConfig),
+                  }),
+                }
+                : {}),
             });
           },
         );
@@ -803,17 +814,33 @@ function createUnreadableVersionsRepairDeps(
   };
 }
 
+/** the directory holding data/, namespace included */
+function v2DataRoot(repoDir: string, config: DatastoreConfig): string {
+  const resolver = new DefaultDatastorePathResolver(repoDir, config);
+  return dirname(resolver.resolvePath(SWAMP_SUBDIRS.data));
+}
+
+function salvageTarget(dir: string, config: DatastoreConfig): V2SalvageTarget {
+  return {
+    dir,
+    datastore: {
+      type: config.type,
+      ...(config.namespace ? { namespace: config.namespace } : {}),
+    },
+  };
+}
+
 export async function createV2IndexDamageRepairDeps(
   repoDir: string,
   cliCtx: CommandContext,
-  options: { readonly salvage?: boolean } = {},
+  /** where salvaged versions go; given only when salvage was asked for */
+  salvageDir?: string,
 ): Promise<RepairV2IndexDamageDeps> {
   const marker = await new RepoMarkerRepository().read(
     RepoPath.create(repoDir),
   );
   const config = await resolveDatastoreConfig(marker, undefined, repoDir);
-  const resolver = new DefaultDatastorePathResolver(repoDir, config);
-  const localRoot = dirname(resolver.resolvePath(SWAMP_SUBDIRS.data));
+  const localRoot = v2DataRoot(repoDir, config);
   const namespace = config.namespace || undefined;
   let bucket:
     | {
@@ -830,12 +857,8 @@ export async function createV2IndexDamageRepairDeps(
     const service = provider.createSyncService?.(repoDir, cacheRoot);
     if (service) bucket = { service, cacheRoot, provider };
   }
-  const salvage = options.salvage === true;
-  const salvageDir = salvage
-    ? swampPath(repoDir, SALVAGED_V2_DATA_DIR, v2SalvageRunName(new Date()))
-    : undefined;
   const plan = (views: V2DataNameView[]) =>
-    planV2IndexDamageRepairs(views, { salvage });
+    planV2IndexDamageRepairs(views, { salvage: salvageDir !== undefined });
   // every remote call is bounded: with -y one runs under the datastore lock, which a hung call would hold
   const timeoutMs = resolveSyncTimeoutMs(config);
   const bounded = <T>(op: (signal: AbortSignal) => Promise<T>) =>
@@ -970,15 +993,7 @@ export async function createV2IndexDamageRepairDeps(
               repair: repairV2DataName(dataRepo, {
                 root: localRoot,
                 ...(salvageDir !== undefined
-                  ? {
-                    salvage: {
-                      dir: salvageDir,
-                      datastore: {
-                        type: config.type,
-                        ...(namespace !== undefined ? { namespace } : {}),
-                      },
-                    },
-                  }
+                  ? { salvage: salvageTarget(salvageDir, config) }
                   : {}),
                 ...(service?.hydrateFile && bucket !== undefined
                   ? {
@@ -1313,6 +1328,10 @@ async function runDatastoreRepairs(
 ): Promise<boolean> {
   let failed = false;
   let unmigratedFailed = false;
+  // one directory for the run, shared by both stages that remove versions
+  const salvageDir = salvage
+    ? swampPath(repoDir, SALVAGED_V2_DATA_DIR, v2SalvageRunName(new Date()))
+    : undefined;
 
   let unmigratedDeps: RepairUnmigratedDataDeps | null = null;
   try {
@@ -1363,12 +1382,15 @@ async function runDatastoreRepairs(
   const indexDamageRenderer = createV2IndexDamageRepairRenderer(
     cliCtx.outputMode,
     report,
+    { unreadableVersionsFollow: v2Filesystem },
   );
   let indexDamageDeps: RepairV2IndexDamageDeps;
   try {
-    indexDamageDeps = await createV2IndexDamageRepairDeps(repoDir, cliCtx, {
-      salvage,
-    });
+    indexDamageDeps = await createV2IndexDamageRepairDeps(
+      repoDir,
+      cliCtx,
+      salvageDir,
+    );
   } catch (error) {
     const fail = () => Promise.reject(error);
     indexDamageDeps = {
@@ -1395,8 +1417,8 @@ async function runDatastoreRepairs(
     await consumeStream(
       repairUnreadableVersions(
         libCtx,
-        createUnreadableVersionsRepairDeps(repoDir, cliCtx),
-        { confirm },
+        createUnreadableVersionsRepairDeps(repoDir, cliCtx, salvageDir),
+        { confirm, salvage },
       ),
       unreadableRenderer.handlers(),
     );

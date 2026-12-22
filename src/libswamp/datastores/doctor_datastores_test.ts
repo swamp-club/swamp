@@ -2133,6 +2133,7 @@ function unreadable(
     reason: "metadata_empty",
     latest: true,
     readableVersion: 2,
+    rawSurvives: false,
     ...overrides,
   };
 }
@@ -2348,6 +2349,143 @@ Deno.test("repairUnreadableVersions: a delete that throws yields an error, and t
   assertEquals(error.error.code, "unreadable_versions_repair_failed");
   assertStringIncludes(error.error.message, "disk full");
   assertEquals(calls, ["lock", "release"]);
+});
+
+function salvagingDeps(
+  first: UnreadableDataVersion[],
+  underLock: UnreadableDataVersion[] = first,
+  failSalvageOf?: string,
+) {
+  const fake = fakeUnreadableRepairDeps(first, underLock);
+  const deps: RepairUnreadableVersionsDeps = {
+    ...fake.deps,
+    underModelLocks: (models, fn) =>
+      fake.deps.underModelLocks(models, (ops) =>
+        fn({
+          ...ops,
+          salvage: (record, versions) => {
+            if (record.dataName === failSalvageOf) {
+              return Promise.reject(new Error("disk full"));
+            }
+            fake.calls.push(`salvage ${record.dataName}@${versions.join(",")}`);
+            return Promise.resolve(
+              versions.map((version) => ({
+                version,
+                destination: `aside/${record.dataName}/${version}`,
+              })),
+            );
+          },
+        })),
+  };
+  return { deps, calls: fake.calls };
+}
+
+Deno.test("repairUnreadableVersions: the preview lists the raws a removal would delete, or with salvage the versions copied aside (swamp-club#6228)", async () => {
+  const { deps } = salvagingDeps([
+    unreadable({ version: 2, rawSurvives: true }),
+    unreadable({ version: 3 }),
+    unreadable({ version: 4, rawSurvives: true }),
+  ]);
+  const previewed = async (salvage: boolean) => {
+    const events = await collect<RepairUnreadableVersionsEvent>(
+      repairUnreadableVersions(createLibSwampContext(), deps, {
+        confirm: false,
+        salvage,
+      }),
+    );
+    const preview = events.at(-1);
+    assert(preview?.kind === "preview");
+    const { removeVersions, salvageVersions, unsalvagedVersions } =
+      preview.records[0];
+    return { removeVersions, salvageVersions, unsalvagedVersions };
+  };
+  assertEquals(await previewed(false), {
+    removeVersions: [4, 3, 2],
+    salvageVersions: undefined,
+    unsalvagedVersions: [4, 2],
+  });
+  assertEquals(await previewed(true), {
+    removeVersions: [4, 3, 2],
+    salvageVersions: [4, 2],
+    unsalvagedVersions: undefined,
+  });
+});
+
+Deno.test("repairUnreadableVersions: salvage copies every raw the locked scan finds before anything of the record is removed (swamp-club#6228)", async () => {
+  const { deps, calls } = salvagingDeps(
+    [unreadable({ version: 2, rawSurvives: true }), unreadable({ version: 3 })],
+    [
+      unreadable({ version: 2, rawSurvives: true }),
+      unreadable({ version: 3, rawSurvives: true }),
+      unreadable({ version: 4, rawSurvives: true }),
+    ],
+  );
+  const events = await collect<RepairUnreadableVersionsEvent>(
+    repairUnreadableVersions(createLibSwampContext(), deps, {
+      confirm: true,
+      salvage: true,
+    }),
+  );
+  assertEquals(calls, [
+    "lock",
+    "salvage state@3,2",
+    "remove state@3",
+    "remove state@2",
+    "reset state",
+    "release",
+  ]);
+  const completed = events.at(-1);
+  assert(completed?.kind === "completed");
+  assertEquals(completed.result.records[0].salvageVersions, [3, 2]);
+  assertEquals(
+    completed.result.salvaged.map((s) => [
+      s.dataName,
+      s.version,
+      s.destination,
+    ]),
+    [["state", 3, "aside/state/3"], ["state", 2, "aside/state/2"]],
+  );
+});
+
+Deno.test("repairUnreadableVersions: a failed salvage removes nothing of its record and reports only what earlier records lost (swamp-club#6228)", async () => {
+  const { deps, calls } = salvagingDeps(
+    [
+      unreadable({ dataName: "a", rawSurvives: true }),
+      unreadable({ dataName: "b", rawSurvives: true }),
+    ],
+    undefined,
+    "b",
+  );
+  const events = await collect<RepairUnreadableVersionsEvent>(
+    repairUnreadableVersions(createLibSwampContext(), deps, {
+      confirm: true,
+      salvage: true,
+    }),
+  );
+  assertEquals(calls, [
+    "lock",
+    "salvage a@3",
+    "remove a@3",
+    "reset a",
+    "release",
+  ]);
+  const error = events.at(-1);
+  assert(error?.kind === "error");
+  assertStringIncludes(error.error.message, "disk full");
+  assertStringIncludes(error.error.message, "1 unreadable version(s)");
+  assertStringIncludes(error.error.message, ".swamp/salvaged-v2-data");
+});
+
+Deno.test("repairUnreadableVersions: without salvage nothing is copied, even when the port is there (swamp-club#6228)", async () => {
+  const { deps, calls } = salvagingDeps([unreadable({ rawSurvives: true })]);
+  const events = await collect<RepairUnreadableVersionsEvent>(
+    repairUnreadableVersions(createLibSwampContext(), deps, { confirm: true }),
+  );
+  assertEquals(calls, ["lock", "remove state@3", "reset state", "release"]);
+  const completed = events.at(-1);
+  assert(completed?.kind === "completed");
+  assertEquals(completed.result.salvaged, []);
+  assertEquals(completed.result.records[0].unsalvagedVersions, [3]);
 });
 
 function unpushedSummary(

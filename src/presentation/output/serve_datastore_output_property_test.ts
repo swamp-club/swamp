@@ -563,6 +563,7 @@ Deno.test("doctor datastores: findings read from a shared datastore are escaped,
                   reason: "metadata_empty",
                   latest: false,
                   readableVersion: null,
+                  rawSurvives: false,
                 }],
               },
               retentionFinding: {

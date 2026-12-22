@@ -27,6 +27,7 @@ import {
   keyOfV2DataName,
   parseLatestMarker,
   parseV2DataPath,
+  type V2DataNameKey,
   type V2DataNameView,
   V2DataNameViewBuilder,
   type V2IndexDamageRepair,
@@ -197,12 +198,17 @@ async function writeDurably(path: string, bytes: Uint8Array): Promise<void> {
   }
 }
 
+interface V2SalvagedName extends V2DataNameKey {
+  /** what the latest marker names before anything is removed */
+  readonly latestFrom?: number | "unreadable";
+}
+
 /**
  * copies what survives of a version aside with a manifest; the version is
  * removed only after this returns, so a failure here removes nothing
  */
 async function salvageV2Version(
-  repair: V2IndexDamageRepair,
+  name: V2SalvagedName,
   salvage: V2SalvageVersion,
   options: {
     readonly root: string;
@@ -212,9 +218,9 @@ async function salvageV2Version(
 ): Promise<string> {
   const versionRel = [
     "data",
-    ...repair.modelType.split("/"),
-    repair.modelId,
-    repair.dataName,
+    ...name.modelType.split("/"),
+    name.modelId,
+    name.dataName,
     String(salvage.version),
   ].join("/");
   assertContainedPath(versionRel, options.root);
@@ -247,7 +253,7 @@ async function salvageV2Version(
   }
   const dest = v2SalvageDestination(
     options.target.dir,
-    repair,
+    name,
     salvage.version,
   );
   assertContainedPath(relative(options.target.dir, dest), options.target.dir);
@@ -257,11 +263,11 @@ async function salvageV2Version(
   }
   const manifest = {
     v: 1,
-    modelType: repair.modelType,
-    modelId: repair.modelId,
-    dataName: repair.dataName,
+    modelType: name.modelType,
+    modelId: name.modelId,
+    dataName: name.dataName,
     version: salvage.version,
-    latestAtSalvage: repair.latestFrom ?? null,
+    latestAtSalvage: name.latestFrom ?? null,
     datastore: options.target.datastore,
     files: files.map(({ file, bytes }) => ({
       file,
@@ -279,6 +285,70 @@ async function salvageV2Version(
     encode(JSON.stringify(manifest, null, 2) + "\n"),
   );
   return dest;
+}
+
+/** copies each version aside, then holds its number: its bytes still exist, so it is never given out again */
+async function salvageV2Versions(
+  dataRepo: FileSystemUnifiedDataRepository,
+  name: V2SalvagedName,
+  versions: readonly V2SalvageVersion[],
+  options: {
+    readonly root: string;
+    readonly target: V2SalvageTarget;
+    readonly hydrate?: (absPath: string) => Promise<void>;
+  },
+): Promise<Array<{ version: number; destination: string }>> {
+  const salvaged: Array<{ version: number; destination: string }> = [];
+  for (const version of versions) {
+    salvaged.push({
+      version: version.version,
+      destination: await salvageV2Version(name, version, options),
+    });
+  }
+  const top = maxOf(salvaged.map((s) => s.version));
+  if (top !== undefined) {
+    await dataRepo.raiseVersionFloor(
+      ModelType.create(name.modelType),
+      name.modelId,
+      name.dataName,
+      top,
+    );
+  }
+  return salvaged;
+}
+
+/** for the unreadable-versions repair, which has no index: call it under the model's lock, before the rollback */
+export function salvageUnreadableV2Versions(
+  dataRepo: FileSystemUnifiedDataRepository,
+  options: {
+    /** the directory holding data/ */
+    readonly root: string;
+    readonly target: V2SalvageTarget;
+  },
+): (
+  name: V2DataNameKey,
+  versions: readonly number[],
+) => Promise<Array<{ version: number; destination: string }>> {
+  return async (name, versions) => {
+    const marker = await dataRepo.latestMarkerState(
+      ModelType.create(name.modelType),
+      name.modelId,
+      name.dataName,
+    );
+    return await salvageV2Versions(
+      dataRepo,
+      {
+        modelType: name.modelType,
+        modelId: name.modelId,
+        dataName: name.dataName,
+        ...(marker.kind === "absent" ? {} : {
+          latestFrom: marker.kind === "version" ? marker.version : "unreadable",
+        }),
+      },
+      versions.map((version) => ({ version })),
+      options,
+    );
+  };
 }
 
 /** through the repository, so the catalog follows; the target caps the reset, which may land lower */
@@ -315,22 +385,12 @@ export function repairV2DataName(
         "Internal error: a repair names versions to salvage, but no salvage directory was given",
       );
     }
-    for (const version of salvaged) {
-      await salvageV2Version(repair, version, {
+    if (salvaged.length > 0) {
+      await salvageV2Versions(dataRepo, repair, salvaged, {
         root: options.root,
         target: options.salvage!,
         ...(options.hydrate !== undefined ? { hydrate: options.hydrate } : {}),
       });
-    }
-    // a salvaged number is never given out again: its bytes still exist
-    const top = maxOf(salvaged.map((s) => s.version));
-    if (top !== undefined) {
-      await dataRepo.raiseVersionFloor(
-        type,
-        repair.modelId,
-        repair.dataName,
-        top,
-      );
     }
     for (const version of repair.removeVersions) {
       await dataRepo.delete(type, repair.modelId, repair.dataName, version);
