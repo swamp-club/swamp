@@ -17,22 +17,28 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import {
   type FollowFn,
   followWorkspaceLog,
   LOG_KEEP_CHARS,
   LOG_KEEP_LINES,
   LOG_LOADING,
+  LOG_TAIL_LINES,
+  logAnchorIndex,
+  logCopyText,
   logEndText,
   logFollowing,
   logFollowKey,
+  type LogLine,
   logRetryable,
   type LogTail,
   logTailFor,
   logText,
   nextLogTail,
+  NO_LOG_FILTER,
   parseWorkspaceLogReply,
+  shownLogLines,
 } from "./host_console_log.ts";
 import {
   FOLLOW_CLOSED_MESSAGE,
@@ -355,7 +361,7 @@ Deno.test("followWorkspaceLog: asks for the tail with follow and reports each ta
   followWorkspaceLog(fake.follow, "edge-dns", (tail) => tails.push(tail));
   assertEquals(fake.calls, [{
     type: "workspace.log",
-    payload: { name: "edge-dns", lines: 200, follow: true },
+    payload: { name: "edge-dns", lines: LOG_TAIL_LINES, follow: true },
   }]);
   fake.handlers().onReply(reply(["a"]));
   fake.handlers().onReply(reply(["b"]));
@@ -403,4 +409,84 @@ Deno.test("logTailFor: shows a held tail only under the key it was held for", ()
   assertEquals(logTailFor(held, "1:edge-dns"), LOG_LOADING);
   assertEquals(logTailFor(held, null), LOG_LOADING);
   assertEquals(logTailFor(null, "0:edge-dns"), LOG_LOADING);
+});
+
+const LINES: readonly LogLine[] = ([
+  ["record", "info", "Listening on 8080"],
+  ["stderr", "info", "error: cannot bind"],
+  ["record", "WARN", "disk nearly full"],
+  ["record", "fatal", "gave up listening"],
+  ["host", "warning", "3 lines were not logged"],
+] as const).map(([source, level, message], seq) => ({
+  seq,
+  time: "2026-12-17T10:00:00.000Z",
+  source,
+  level,
+  message,
+}));
+
+const seqs = (find: string, problems: boolean) =>
+  shownLogLines(LINES, { find, problems }).map((l) => l.seq);
+
+Deno.test("shownLogLines: problems are errors, warnings and all of stderr, whatever its level", () => {
+  assertEquals(seqs("", true), [1, 2, 3, 4]);
+});
+
+Deno.test("shownLogLines: find ignores case and joins with problems, keeping the same line objects", () => {
+  assertEquals(seqs(" LISTENING ", false), [0, 3]);
+  assertEquals(seqs("listening", true), [3]);
+  assertEquals(seqs("zebra", false), []);
+  assertStrictEquals(
+    shownLogLines(LINES, { find: "bind", problems: false })[0],
+    LINES[1],
+  );
+});
+
+Deno.test("shownLogLines: no filter, or only spaces to find, is the same list", () => {
+  assertStrictEquals(shownLogLines(LINES, NO_LOG_FILTER), LINES);
+  assertStrictEquals(
+    shownLogLines(LINES, { find: "  ", problems: false }),
+    LINES,
+  );
+});
+
+Deno.test("logCopyText: one line each, with no terminal escape in any field", () => {
+  const tail = lines(apply({
+    type: "reply",
+    payload: {
+      data: {
+        ...reply([]).data,
+        lines: [{
+          time: "2026-12-17T10:00:00.000Z",
+          source: "std\x1b[1merr",
+          level: "in\x07fo",
+          message: "\x1b[31mred\x1b[0m",
+        }],
+      },
+    },
+  }));
+  assertEquals(
+    logCopyText(tail.lines),
+    "2026-12-17T10:00:00.000Z info stderr red\n",
+  );
+  assertEquals(logCopyText([]), "");
+});
+
+Deno.test("logAnchorIndex: the line itself, else the next one kept, else the last", () => {
+  const kept = [LINES[1], LINES[3]];
+  assertEquals(logAnchorIndex(kept, 3), 1);
+  assertEquals(logAnchorIndex(kept, 2), 1);
+  assertEquals(logAnchorIndex(kept, 0), 0);
+  assertEquals(logAnchorIndex(kept, 4), 1);
+  assertEquals(logAnchorIndex([], 4), -1);
+});
+
+Deno.test("nextLogTail: a full first tail loses no line to the ones that follow it", () => {
+  const first = Array.from({ length: LOG_TAIL_LINES }, (_, i) => `m${i}`);
+  const tail = lines(apply(
+    { type: "reply", payload: reply(first) },
+    { type: "reply", payload: reply(["x"]) },
+  ));
+  assertEquals(tail.dropped, 0);
+  assertEquals(tail.lines[0].message, "m0");
 });

@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-18 @ 0681e1eed
+last-verified: 2026-12-22 @ 1545f3713
 ---
 
 # Host console
@@ -77,8 +77,8 @@ is then enough.
 The sidebar has four views in place of the repo views. Each entry arrives with
 its view, so the sidebar never links to one that is not built:
 
-1. **Workspaces**, the default. A strip, then a table, and a details panel for
-   the selected workspace. The strip shows the host's state, address, version,
+1. **Workspaces**, the default. A strip, then a table, and an inspector for the
+   selected workspace. The strip shows the host's state, address, version,
    how it was started and its uptime from `host.get`, and the root's auth mode.
    It reads `host.get` when the view opens and on each read of the list, with
    no timer of its own, keeps at most one read out, and says the record could
@@ -185,7 +185,7 @@ selected (`holdArrangement` in
 `packages/dashboard/src/client/workspace_arrangement.ts`).
 A held row keeps its place, its group and its match with the filter while its
 state goes on updating; a workspace that goes is dropped, and a new one joins
-the end of its group. So with a details panel open a new failure does not rise
+the end of its group. So with the inspector open a new failure does not rise
 to the top, but its pill, the chips and the tab title show it. Changing a filter
 arranges the rows afresh.
 
@@ -196,34 +196,33 @@ again shows all. The chosen chip stays when its state empties. Beside New
 workspace, a Filter by name field narrows the table to names that contain the
 text, case ignored. The two combine, and the table says so when nothing matches.
 The chips count the whole host whatever the filters, and the panel count reads
-"N of M". A selected workspace the filters hide keeps its details panel open.
+"N of M". A selected workspace the filters hide keeps its inspector open.
 
 Both filters are in the URL, as `q` and `state`, so Back, a reload and a shared
 link keep them, as does selecting a workspace. They are the view's own: opening
 it from another view starts with none.
 
 The columns are Name, State and Held by, and each row ends in its one
-[action](#actions). Whose, Restarts and the address are in the details panel.
+[action](#actions). Whose, Restarts and the address are in the inspector.
 
-A click anywhere on a row opens its details, except on a link or a button,
+A click anywhere on a row opens the inspector, except on a link or a button,
 anywhere in the action's cell, or when it ends a text selection (`opensDetails`
 in `packages/dashboard/src/client/workspace_row_click.ts`). The action's cell is
 left out whole because Resume sends with no confirmation, so a near miss does
-nothing. The name is a real link to the details, so it opens in a new tab and is
-the keyboard's way in.
+nothing. The name is a real link to it, so it opens in a new tab and is the
+keyboard's way in.
 
 The table always fits its panel: the columns have fixed shares, a long name
-wraps, and a reason is cut to one line with its full text in the details panel.
-The layout goes by the width of the list, not of the window. At 760px or less,
-as with details open on most screens and on a phone, each row is two lines: name
-and action, then state and Held by.
+wraps, and a reason is cut to one line with its full text in the inspector. The
+layout goes by the width of the list, not of the window. At 760px or less, as
+with the inspector open on most screens and on a phone, each row is two lines:
+name and action, then state and Held by.
 
-Opening or closing details changes the height of every row, so the page scrolls
-to keep the chosen row where it was on screen. A selection whose row was not on
-screen, such as a deep link or a workspace just created, scrolls to the row once
-the list has it. Where the details panel sits below the list, choosing a row
-scrolls to the panel instead (`useRowInView` in
-`packages/dashboard/src/hooks/useRowInView.ts`).
+Opening or closing the inspector changes the height of every row, so the page
+scrolls to keep the chosen row where it was on screen. A selection whose row was
+not on screen, such as a deep link or a workspace just created, scrolls to the
+row once the list has it, as does closing an inspector that took the list's
+place (`useRowInView` in `packages/dashboard/src/hooks/useRowInView.ts`).
 
 **State** shows `HostWorkspaceState`
 (`packages/dashboard/src/client/host_workspace_list.ts`) as words: Ready,
@@ -246,10 +245,13 @@ try is, or how long ago it was suspended. A failure's and a refusal's is
 that restarts writes it again, as does a terminal closing on a workspace that
 had already failed. A suspend's is `changedAt`, which for a workspace created
 without starting it is when it was created. A terminal's stop has its time under
-Held by instead. The details panel's State uses the same words, colours and
-times. After them is the fixed reason text that `workspace.get` already gives.
+Held by instead. The inspector uses the same words, colours and times. After
+them is the fixed reason text that `workspace.get` already gives.
 The host's own reason stays in the status file, since it can hold host paths and
-stderr (`reasonShown` in `src/libswamp/hosted_workspace/deps.ts`).
+stderr (`reasonShown` in `src/libswamp/hosted_workspace/deps.ts`). The fixed
+text points to `swamp serve host status`, and to the workspace's log where the
+reader has one, which only a console root does. A failed removal is the host's
+own error, which that log never holds, so its text names only the command.
 
 **Held by** says whether a terminal holds the workspace. The root works it out
 from what it already reads: the wanted file's `start` field and the status
@@ -284,20 +286,20 @@ status write: the host writes only the status file when a terminal closes, so
 is rewritten when the host stops and starts again, so after a host restart
 `observedAt` is the new host's first write, not the moment the terminal closed.
 
-Beside the state is the restart count, the summary's `restarts`, when it is above
-0 and says something about the state now: red when the workspace is failed, and
-amber while it is starting or backing off. The count lasts until the host
-restarts, so on a workspace that has settled it is history, and only the details
-panel shows it. There it is a dash when the host has written no status.
+Beside the state is the restart count, the summary's `restarts`, when it is
+above 0 and says something about the state now: red when the workspace is
+failed, and amber while it is starting or backing off. The count lasts until the
+host restarts, so on a workspace that has settled it is history, and only the
+inspector shows it. There it is a dash when the host has written no status.
 
 The Held by column's header is a button that opens a legend above the table. It
 is a block in the page, not a popover, so the panel cannot clip it and Escape
-keeps its one meaning, closing the details. The legend gives each Held by value a line in its own words, not
-the Held by table's (Terminal says it stops when that terminal exits). It says
-Unknown is a workspace whose wanted or status file the host could not read, and
-that Keep running turns a terminal workspace into a background one
-(`HeldByLegend`, which takes each label from `heldByLabel`). It shows only with
-the table, so not when the filters match nothing.
+still closes the inspector. The legend gives each Held by value a line in its
+own words, not the Held by table's (Terminal says it stops when that terminal
+exits). It says Unknown is a workspace whose wanted or status file the host
+could not read, and that Keep running turns a terminal workspace into a
+background one (`HeldByLegend`, which takes each label from `heldByLabel`). It
+shows only with the table, so not when the filters match nothing.
 
 **Whose** comes from the summary's existing `owner` field. "Your repo" is one
 the operator registered (`operator`). "Created here" is one a request created
@@ -320,18 +322,24 @@ grants allow it.
 | Keep running                | `workspace.resume`                                     | Held by Terminal                 | A resume writes no `start`, so the workspace keeps running after its terminal closes. It also replaces the terminal's record, so that `swamp serve` says who changed the workspace and exits 0. The confirmation says so |
 | Suspend                     | `workspace.suspend`                                    | Ready, starting or backing off   | For a workspace a terminal holds, the confirmation says its `swamp serve` will exit                                                                                                                                      |
 | Resume                      | `workspace.resume`                                     | Stopped, failed, Terminal closed |                                                                                                                                                                                                                          |
-| Delete                      | `workspace.delete`                                     | Created here                     | Needs the name typed to confirm. Not shown for Your repo or Unknown. For Your repo, the panel names `swamp workspace remove <name>`, which keeps the folder                                                              |
+| Delete                      | `workspace.delete`                                     | Created here                     | Needs the name typed to confirm. Not shown for Your repo or Unknown. For Your repo, the More menu names `swamp workspace remove <name>`, which keeps the folder                                                              |
 | New workspace               | `workspace.create`, then optionally `workspace.resume` | The toolbar                      | The name is checked with the rule `parseWorkspaceName` applies, and a valid, unused name previews its `<host>/w/<name>` address from `host.get`. The dialog names the creator its first admin except under auth mode `none`, where `workspace.create` grants none. "Start it now" is ticked by default                                                                                                                      |
 
-The actions sit in the details panel, and New workspace in the page header. Each
-row of the table also ends in Open when the workspace is ready, else in Resume
-where the panel offers it (`rowAction` in
+The actions sit in the inspector's header, and New workspace in the page header.
+One action leads as the primary button: Open when ready, else Resume when it is
+offered, and none while a workspace starts or backs off. Suspend, Keep running
+and a Resume beside Open are secondary. Copy address, Copy CLI flag, Delete and
+the remove command sit in a More menu (`inspectorActions` in
+`packages/dashboard/src/client/workspace_actions.ts`).
+
+Each row of the table also ends in Open when the workspace is ready, else in Resume
+where the inspector offers it (`rowAction` in
 `packages/dashboard/src/client/workspace_actions.ts`). A Resume sent from a row
-and from the panel is the same request, so neither can send it twice, and a
-refusal is shown in the row unless the panel is showing it. Any other row ends in
+and from the inspector is the same request, so neither can send it twice, and a
+refusal is shown in the row unless the inspector is showing it. Any other row ends in
 nothing: one that is starting or backing off, and a failed or stopped one that a
 terminal still holds, whose only way on is Keep running. Keep running, Suspend
-and Delete stay in the panel with their confirmations.
+and Delete stay in the inspector with their confirmations.
 
 Resume is also shown for a workspace created without starting it, which has no
 status yet, and never while a terminal holds the workspace: a resume clears
@@ -343,7 +351,7 @@ Whether an action is enabled comes from the root: a console root's
 `workspace.list` sends, on each workspace, `allowed`, saying whether this
 caller may suspend, resume or delete it. Keep running reads `resume`. The
 page never works out grants for itself. A disabled action says why in its
-tooltip, and a refusal the server still sends is shown in the panel. New
+tooltip, and a refusal the server still sends is shown in the inspector. New
 workspace is always enabled, since `write` on `workspace:<name>` depends on the
 name typed; a refused create is shown beside the name, and a create whose
 start is refused says the workspace was created.
@@ -358,17 +366,31 @@ almost always Your repo, so Keep running is in practice a root admin's action. A
 terminal's own Ctrl-C does not undo it
 ([The attached start](./serve-via-host.md#the-attached-start)).
 
-## The details panel
+## The inspector
 
-The panel shows the observed state, what the host should keep it at ("Should
-be"), restarts, the last change, Held by, Whose, the creator of a workspace
-created here, the address and a log tail.
+The inspector is there to say why a workspace is failing, so it fills the
+window's height and gives the log all that its header leaves. The header holds
+the name, the state, the reason and the actions. Below it, a line or two of
+facts: restarts, the last change, Held by, Whose, the creator of a workspace
+created here and the address. "Should be", what the host should keep the
+workspace at, shows only when the state differs from it (`wantedDiffers` in
+`packages/dashboard/src/client/host_console_workspaces.ts`).
 
-Beside the table, the panel stays in view as the workspace list scrolls, and
-scrolls on its own when it is taller than the window, so its actions and log
-tail stay reachable. Under 900px wide it follows the list instead.
+It is a column beside the whole page, not only the list, so it needs no
+scrolling to fit, and it stays in view as the page scrolls. In a window too short for the log's least height
+the inspector scrolls. At 900px wide and under it takes the page's place, with
+Back to workspaces to return, and only the notice that the list is stale stays
+above it. It covers nothing, so it needs no focus trap.
 
-For a workspace in backoff, the State row also counts down to the host's next
+Choosing a workspace moves focus to the inspector's heading. Closing it, by its
+button, Escape or Back, returns focus to that workspace's row without scrolling
+the list, or to the name filter when the row is gone or filtered out. A page
+load or a reconnect moves no focus. Cancelling a confirmation returns focus to
+the button that asked, and sending an action moves it to the heading, since the
+button is then disabled or gone. Escape in the log's find, the More menu or a
+dialog acts on that alone.
+
+For a workspace in backoff, the reason also counts down to the host's next
 try, "The host tries again in 8s.", from `retryAt` on the list, ticking each
 second, and says "The host is trying again now." once that time has passed,
 until a list read shows the new state (`retryText` in
@@ -383,29 +405,35 @@ authenticated principal may list, while `get` needs `read` on
 `workspace:<name>`. A refused `get` leaves the creator out. In `oauth` mode the
 creator is a subject, so `get` also sends `creatorName`, the username serve has
 learned for that subject from its access lists, OAuth logins or server tokens,
-or null when it has none; the panel then shows the subject.
+or null when it has none; the inspector then shows the subject.
 
 No host path, folder or raw stderr reaches the page except through the log. The
-log has its own permission: `read` on `workspace-log:<name>`
-([Reading a workspace's log](#reading-a-workspaces-log)). The log's header says
-so, that the root's admins pass unless a deny refuses them, and that each read
-is audited; in auth mode `none` it says instead that anyone who can reach the
-host may read it.
+log has its own permission: `read` on `workspace-log:<name>` ([Reading a
+workspace's log](#reading-a-workspaces-log)). Who can read this, in the log's
+toolbar, says so, that the root's admins pass unless a deny refuses them, and
+that each read is audited; in auth mode `none` it says instead that anyone who
+can reach the host may read it.
 
-The log tail follows `workspace.log` for the selected workspace while the panel
-is open and the workspace is listed, asking for the last 200 lines. Choosing
-another workspace cancels the follow and starts one for it. The page keeps the
-newest 1000 lines and 1 Mi characters of messages, and says how many earlier
-lines it no longer keeps, how many lines were not the host's JSON, and when a
-limit on the host cut lines. Each message is shown as text, never as a link,
-with terminal escapes and control characters other than tab and newline
-removed. A caller refused `read` is told the grant it needs. An unavailable log,
-a failed read and a follow that ended `lagged`, `session_ended` or `access` offer
-Follow again, which reads a fresh tail; one ended by `deleted` or
-`owner_changed` does not. A dropped connection remounts the console, which
-follows afresh once it reconnects. The page holds one follow, so it never meets
-the limit of 4 (`host_console_log.ts` in `packages/dashboard/src/client/`
-and `WorkspaceLog.tsx`).
+The log tail follows `workspace.log` for the selected workspace while the
+inspector is open and the workspace is listed, asking for the last 1000 lines,
+the most the request allows. Choosing another workspace cancels the follow and
+starts one for it. The page keeps the newest 2000 lines and 1 Mi characters of
+messages, and says how many earlier lines it no longer keeps, how many lines
+were not the host's JSON, and when a limit on the host cut lines. Each message
+is shown as text, never as a link, with terminal escapes and control characters
+other than tab and newline removed. A caller refused `read` is told the grant it
+needs. An unavailable log, a failed read and a follow that ended `lagged`,
+`session_ended` or `access` offer Follow again, which reads a fresh tail; one
+ended by `deleted` or `owner_changed` does not. A dropped connection remounts
+the console, which follows afresh once it reconnects. The page holds one follow,
+so it never meets the limit of 4 (`host_console_log.ts` in
+`packages/dashboard/src/client/` and `WorkspaceLog.tsx`).
+
+Find narrows the log to lines whose message contains the text, case ignored.
+Problems only keeps errors, warnings and every line from stderr, which the host
+records at level `info`. Clearing them leaves the line being read in place, so
+the lines around a match can be read. Copy takes the lines shown, as the cleaned
+text on the page, so no terminal escape reaches the clipboard.
 
 ## Server-side additions
 
@@ -562,7 +590,7 @@ failed one resumed, settles only after a read shows it leave it
 (`settleWatch` in `packages/dashboard/src/client/workspace_actions.ts`). A pushed
 `workspace.watch` stream can come later if polling proves heavy.
 
-The details panel's log follow keeps running while the tab is hidden: a quiet
+The inspector's log follow keeps running while the tab is hidden: a quiet
 log costs nothing, the host ends a follow that falls 4 MiB behind as `lagged`,
 and pausing would lose lines, since a new follow starts from a fresh tail.
 
@@ -600,7 +628,7 @@ Each item is its own issue, filed once this doc merges.
 5. `host.get` and the Host view. The request can come after 1, the view after 3.
 6. The console's Activity and Access views, after 3.
 7. `workspace.log`.
-8. The log tail in the details panel, after 3 and 7.
+8. The log tail in the inspector, after 3 and 7.
 
 Items 1, 2, 5's request and 7 can be worked in parallel. Items 3 to 6 deliver
 the console without logs, so the log policy blocks none of them. User journeys
@@ -608,7 +636,7 @@ that run the binary belong in `swamp-uat`.
 
 ## Open questions
 
-1. **Should the details panel show the repo folder?** It answers "which repo is
+1. **Should the inspector show the repo folder?** It answers "which repo is
    this?" best, but the workspace requests deliberately return no host paths.
    One option shows it only when the root is in auth mode `none` on loopback.
 2. **Should Access edit `workspace:*` grants, or stay read-only and point to

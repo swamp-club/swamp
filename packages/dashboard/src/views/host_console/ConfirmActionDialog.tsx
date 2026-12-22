@@ -52,7 +52,7 @@ export function ConfirmActionDialog(
         onKeep();
       }}
       onKeyDown={(e) => {
-        // Escape closes the dialog, not the details panel behind it.
+        // Escape closes the dialog, not the inspector behind it.
         if (e.key === "Escape") e.stopPropagation();
       }}
     >

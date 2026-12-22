@@ -19,10 +19,10 @@
 
 import { type FollowHandlers, requestErrorInfo } from "./stream.ts";
 
-/** the lines the first reply asks for */
-export const LOG_TAIL_LINES = 200;
+/** the lines the first reply asks for, the most serve's MAX_LOG_LINES allows */
+export const LOG_TAIL_LINES = 1000;
 /** the page keeps the newest lines within both limits, since a message runs to 16 KiB */
-export const LOG_KEEP_LINES = 1000;
+export const LOG_KEEP_LINES = 2000;
 export const LOG_KEEP_CHARS = 1024 * 1024;
 
 export interface LogLine {
@@ -87,7 +87,13 @@ function lineOf(value: unknown): Omit<LogLine, "seq"> | null {
     typeof time !== "string" || typeof source !== "string" ||
     typeof level !== "string" || typeof message !== "string"
   ) return null;
-  return { time, source, level, message };
+  // cleaned here so what the page shows, finds and copies is the same text
+  return {
+    time: logText(time),
+    source: logText(source),
+    level: logText(level),
+    message: logText(message),
+  };
 }
 
 /** null for anything that is not a workspace.log reply; malformed lines are dropped */
@@ -261,6 +267,62 @@ const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 /** the message as text to show: escapes and control characters removed, tabs and newlines kept */
 export function logText(message: string): string {
   return message.replace(ANSI_ESCAPE, "").replace(CONTROL, "");
+}
+
+export type LogTone = "error" | "warning" | null;
+
+export function logTone(level: string): LogTone {
+  switch (level.toLowerCase()) {
+    case "error":
+    case "fatal":
+      return "error";
+    case "warning":
+    case "warn":
+      return "warning";
+    default:
+      return null;
+  }
+}
+
+/** the host records a serve's stderr at level info, so its source counts too */
+export function isProblemLine(line: LogLine): boolean {
+  return line.source === "stderr" || logTone(line.level) !== null;
+}
+
+export interface LogFilter {
+  readonly find: string;
+  readonly problems: boolean;
+}
+
+export const NO_LOG_FILTER: LogFilter = { find: "", problems: false };
+
+export function logFiltering(filter: LogFilter): boolean {
+  return filter.problems || filter.find.trim() !== "";
+}
+
+/** the lines the filter keeps, as the same objects; find ignores case */
+export function shownLogLines(
+  lines: readonly LogLine[],
+  filter: LogFilter,
+): readonly LogLine[] {
+  if (!logFiltering(filter)) return lines;
+  const find = filter.find.trim().toLowerCase();
+  return lines.filter((line) =>
+    (!filter.problems || isProblemLine(line)) &&
+    (find === "" || line.message.toLowerCase().includes(find))
+  );
+}
+
+export function logCopyText(lines: readonly LogLine[]): string {
+  return lines.map((line) =>
+    `${line.time} ${line.level} ${line.source} ${line.message}\n`
+  ).join("");
+}
+
+/** the line to keep in place when the filter changes: the one with this seq, else the next, else the last */
+export function logAnchorIndex(lines: readonly LogLine[], seq: number): number {
+  const at = lines.findIndex((line) => line.seq >= seq);
+  return at === -1 ? lines.length - 1 : at;
 }
 
 export type FollowFn = (

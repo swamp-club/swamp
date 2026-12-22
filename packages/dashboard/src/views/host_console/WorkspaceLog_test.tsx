@@ -24,19 +24,26 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   LOG_LOADING,
   type LogEvent,
+  type LogFilter,
   type LogTail,
   nextLogTail,
 } from "../../client/host_console_log.ts";
 import { RequestError } from "../../client/stream.ts";
 import { WorkspaceLog } from "./WorkspaceLog.tsx";
 
-function render(tail: LogTail, authMode: string | null = "oauth"): string {
+function render(
+  tail: LogTail,
+  authMode: string | null = "oauth",
+  initialFilter?: LogFilter,
+): string {
   return renderToStaticMarkup(
     <WorkspaceLog
       name="edge-dns"
       tail={tail}
       onRetry={() => {}}
       authMode={authMode}
+      copy={() => Promise.resolve(true)}
+      initialFilter={initialFilter}
     />,
   );
 }
@@ -46,7 +53,7 @@ function text(html: string): string {
 }
 
 function reply(
-  messages: { message: string; level?: string }[],
+  messages: { message: string; level?: string; source?: string }[],
   extra: { skipped?: number; truncated?: boolean } = {},
 ): LogEvent {
   return {
@@ -54,9 +61,9 @@ function reply(
     payload: {
       data: {
         name: "edge-dns",
-        lines: messages.map(({ message, level }) => ({
+        lines: messages.map(({ message, level, source }) => ({
           time: "2026-12-17T10:00:00.000Z",
-          source: "stderr",
+          source: source ?? "stderr",
           level: level ?? "info",
           message,
         })),
@@ -228,4 +235,44 @@ Deno.test("WorkspaceLog: a dropped connection after lines says so", () => {
     error: new Error("WebSocket closed"),
   }));
   assertStringIncludes(html, "The connection to the host dropped.");
+});
+
+const MIXED = tailOf(reply([
+  { message: "listening", source: "record" },
+  { message: "cannot bind port", source: "stderr" },
+  { message: "disk is nearly full", source: "record", level: "warning" },
+]));
+
+Deno.test("WorkspaceLog: Problems only keeps stderr and warnings, and says how many lines it shows", () => {
+  const html = render(MIXED, "oauth", { find: "", problems: true });
+  assert(!html.includes("listening"));
+  assertStringIncludes(html, "cannot bind port");
+  assertStringIncludes(html, "disk is nearly full");
+  assertStringIncludes(text(html), "2 of 3 lines");
+  assertStringIncludes(html, "Copy shown lines");
+});
+
+Deno.test("WorkspaceLog: a filter that keeps nothing says so, not that there is no log", () => {
+  const found = render(MIXED, "oauth", { find: "zebra", problems: false });
+  assertStringIncludes(found, "No lines match.");
+  assert(!found.includes("No log lines yet"));
+  assert(!found.includes("Copy shown lines"));
+  const quiet = tailOf(reply([{ message: "up", source: "record" }]));
+  assertStringIncludes(
+    render(quiet, "oauth", { find: "", problems: true }),
+    "No problems in these lines.",
+  );
+});
+
+Deno.test("WorkspaceLog: find, the filter and copy show only with lines to use them on", () => {
+  assertStringIncludes(render(MIXED), 'aria-label="Find in log"');
+  assertStringIncludes(render(MIXED), "Copy log");
+  assert(!text(render(MIXED)).includes("of 3 lines"));
+  for (
+    const tail of [LOG_LOADING, tailOf(reply([])), tailOf(failed("forbidden"))]
+  ) {
+    const html = render(tail);
+    assert(!html.includes("Find in log"));
+    assert(!html.includes("Copy log"));
+  }
 });

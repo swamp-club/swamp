@@ -23,6 +23,7 @@ import {
   actionConfirmation,
   type ActionStep,
   IDLE,
+  inspectorActions,
   newCreateStep,
   newWorkspaceProblem,
   nextActionStep,
@@ -363,7 +364,7 @@ Deno.test("workspaceActions: on a workspace a terminal holds, every action that 
   }
 });
 
-Deno.test("rowAction: Open when ready, Resume where the details panel offers it, else nothing", () => {
+Deno.test("rowAction: Open when ready, Resume where the inspector offers it, else nothing", () => {
   const cases: [string, Partial<ConsoleWorkspace>, "open" | "resume" | null][] =
     [
       ["ready", {}, "open"],
@@ -401,5 +402,78 @@ Deno.test("rowAction: Resume is enabled only when allowed says so, with the reas
   for (const allowed of [NONE, null]) {
     assertEquals(resume(allowed).enabled, false);
     assert(resume(allowed).why);
+  }
+});
+
+Deno.test("inspectorActions: the primary, secondary and removed actions for each state and holder", () => {
+  const of = (fields: Partial<ConsoleWorkspace>) => {
+    const { primary, secondary, remove } = inspectorActions(
+      workspaceActions(ws(fields)),
+    );
+    return [
+      primary === null || primary === "open" ? primary : primary.action,
+      secondary.map((b) => b.action),
+      remove?.action ?? null,
+    ];
+  };
+  assertEquals(of({}), ["open", ["suspend"], "delete"]);
+  assertEquals(of({ heldBy: "terminal" }), [
+    "open",
+    ["keep-running", "suspend"],
+    "delete",
+  ]);
+  assertEquals(of({ heldBy: "terminal_closed" }), [
+    "open",
+    ["suspend", "resume"],
+    "delete",
+  ]);
+  for (const state of ["failed", "stopped"] as const) {
+    assertEquals(of({ state }), ["resume", [], "delete"], state);
+  }
+  for (const state of ["starting", "backoff"] as const) {
+    assertEquals(of({ state }), [null, ["suspend"], "delete"], state);
+  }
+  assertEquals(of({ state: "failed", whose: "operator" }), [
+    "resume",
+    [],
+    null,
+  ]);
+  assertEquals(of({ state: "stopped", wanted: "deleted" }), [null, [], null]);
+});
+
+Deno.test("inspectorActions: every action offered is placed once", () => {
+  for (
+    const state of [
+      "ready",
+      "starting",
+      "backoff",
+      "failed",
+      "stopped",
+      null,
+    ] as const
+  ) {
+    for (
+      const heldBy of [
+        "terminal",
+        "terminal_closed",
+        "background",
+        null,
+      ] as const
+    ) {
+      for (const wanted of ["active", "suspended", "deleted", null] as const) {
+        const set = workspaceActions(ws({ state, heldBy, wanted }));
+        const { primary, secondary, remove } = inspectorActions(set);
+        const placed = [
+          ...(primary === null || primary === "open" ? [] : [primary]),
+          ...secondary,
+          ...(remove === null ? [] : [remove]),
+        ];
+        assertEquals(
+          placed.map((b) => b.action).sort(),
+          set.buttons.map((b) => b.action).sort(),
+        );
+        assertEquals(primary === "open", set.open);
+      }
+    }
   }
 });

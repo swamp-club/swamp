@@ -115,12 +115,32 @@ export type RowAction =
   | { readonly kind: "open" }
   | { readonly kind: "resume"; readonly button: ActionButton };
 
-/** The one action a workspace's row ends in; null leaves it to the details panel. */
+/** The one action a workspace's row ends in; null leaves it to the inspector. */
 export function rowAction(workspace: ConsoleWorkspace): RowAction | null {
   const { open, buttons } = workspaceActions(workspace);
   if (open) return { kind: "open" };
   const resume = buttons.find((b) => b.action === "resume");
   return resume === undefined ? null : { kind: "resume", button: resume };
+}
+
+export interface InspectorActions {
+  /** null while no action leads, as when starting or backing off */
+  readonly primary: "open" | ActionButton | null;
+  readonly secondary: readonly ActionButton[];
+  readonly remove: ActionButton | null;
+}
+
+/** Which of a workspace's actions leads; it neither adds an action nor drops one. */
+export function inspectorActions(set: WorkspaceActionSet): InspectorActions {
+  const resume = set.buttons.find((b) => b.action === "resume") ?? null;
+  const primary = set.open ? "open" : resume;
+  return {
+    primary,
+    secondary: set.buttons.filter((b) =>
+      b !== primary && b.action !== "delete"
+    ),
+    remove: set.buttons.find((b) => b.action === "delete") ?? null,
+  };
 }
 
 export interface ActionConfirmation {

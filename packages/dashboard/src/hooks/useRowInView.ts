@@ -18,13 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { type RefObject, useLayoutEffect, useRef } from "react";
-import {
-  placeRow,
-  prefersReducedMotion,
-  revealScrollTop,
-  scrollBehavior,
-  scrollParent,
-} from "../lib/jump.ts";
+import { placeRow, revealScrollTop, scrollParent } from "../lib/jump.ts";
 
 interface Seen {
   readonly name: string;
@@ -45,12 +39,12 @@ function viewOf(box: HTMLElement) {
   };
 }
 
-function isBelow(details: HTMLElement | null, list: HTMLElement | null) {
-  return details !== null && list !== null &&
-    details.getBoundingClientRect().top >= list.getBoundingClientRect().bottom;
+/** a narrow window shows the inspector in the list's place */
+function isHidden(list: HTMLElement | null): boolean {
+  return list !== null && list.getClientRects().length === 0;
 }
 
-/** the named row if it is fully on screen, else, for a closing panel, the first row that is */
+/** the named row if it is fully on screen, else, when closing, the first row that is */
 function seenRow(
   list: HTMLElement | null,
   name: string,
@@ -70,21 +64,16 @@ function seenRow(
 }
 
 /**
- * Keeps the reader's place when the details panel opens or closes, which
- * changes the height of every row: a row on screen stays put, and one that was
- * not is scrolled to once the list has it. Where the panel sits below the list,
- * choosing a row on screen scrolls to the panel instead.
+ * Keeps the reader's place when the inspector opens or closes, which changes
+ * the height of every row: a row on screen stays put, and one that was not is
+ * scrolled to once the list has it.
  */
 export function useRowInView(
   selected: string | null,
   /** the list has the selected workspace, whatever the filters */
   listed: boolean,
-): {
-  listRef: RefObject<HTMLDivElement | null>;
-  detailsRef: RefObject<HTMLElement | null>;
-} {
+): RefObject<HTMLDivElement | null> {
   const listRef = useRef<HTMLDivElement>(null);
-  const detailsRef = useRef<HTMLElement>(null);
   const shown = useRef<string | null>(null);
   const seen = useRef<Seen | null>(null);
 
@@ -92,8 +81,8 @@ export function useRowInView(
   const target = selected ?? shown.current;
   if (selected !== shown.current && target !== null) {
     const closing = selected === null;
-    // a panel below the list filled the screen, so closing it goes back to its row
-    seen.current = closing && isBelow(detailsRef.current, listRef.current)
+    // no row was on screen beside an inspector in the list's place
+    seen.current = isHidden(listRef.current)
       ? null
       : seenRow(listRef.current, target, closing);
   }
@@ -108,15 +97,7 @@ export function useRowInView(
     );
     // from the list, not the row: the table's own wrap also counts as a scroll box
     const box = scrollParent(listRef.current);
-    if (row === undefined || box === null) return;
-    const details = detailsRef.current;
-    if (was !== null && isBelow(details, listRef.current)) {
-      details?.scrollIntoView({
-        block: "start",
-        behavior: scrollBehavior(prefersReducedMotion()),
-      });
-      return;
-    }
+    if (row === undefined || box === null || isHidden(listRef.current)) return;
     const top = placeRow(
       viewOf(box),
       row.getBoundingClientRect(),
@@ -125,5 +106,5 @@ export function useRowInView(
     if (top !== null) box.scrollTop = top;
   }, [selected, listed]);
 
-  return { listRef, detailsRef };
+  return listRef;
 }

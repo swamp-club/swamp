@@ -19,11 +19,12 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import type { ReactNode, Ref } from "react";
+import type { ReactNode, RefObject } from "react";
 import {
   type ConsoleWorkspace,
   heldByLabel,
   retryText,
+  wantedDiffers,
   wantedLabel,
   whoseLabel,
 } from "../../client/host_console_workspaces.ts";
@@ -36,24 +37,63 @@ import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { WorkspaceActions } from "./WorkspaceActions.tsx";
 import { WorkspaceLog } from "./WorkspaceLog.tsx";
-import { WorkspaceState } from "./WorkspaceTable.tsx";
+import { WorkspaceStatus } from "./WorkspaceTable.tsx";
 
-function Row({ term, children }: { term: string; children: ReactNode }) {
+function Fact({ term, children }: { term: string; children: ReactNode }) {
   return (
-    <>
-      <dt>{term}</dt>
-      <dd>{children}</dd>
-    </>
+    <div>
+      <dt>{term}</dt> <dd>{children}</dd>
+    </div>
+  );
+}
+
+function Facts(
+  { workspace, creator }: {
+    workspace: ConsoleWorkspace;
+    creator: string | null;
+  },
+) {
+  return (
+    <dl className="host-console-facts">
+      {wantedDiffers(workspace) && (
+        <Fact term="Should be">{wantedLabel(workspace.wanted)}</Fact>
+      )}
+      <Fact term="Restarts">
+        {workspace.restarts === null ? "—" : workspace.restarts}
+      </Fact>
+      <Fact term="Last change">
+        {workspace.changedAt === null ? "Not recorded" : (
+          <time
+            dateTime={workspace.changedAt}
+            title={formatAbsoluteTime(workspace.changedAt)}
+          >
+            {formatRelativeTime(workspace.changedAt)}
+          </time>
+        )}
+      </Fact>
+      <Fact term="Held by">{heldByLabel(workspace.heldBy)}</Fact>
+      <Fact term="Whose">{whoseLabel(workspace.whose)}</Fact>
+      {workspace.whose === "host" && creator !== null && (
+        <Fact term="Created by">
+          <span className="mono">{creator}</span>
+        </Fact>
+      )}
+      {workspace.address !== null && (
+        <Fact term="Address">
+          <span className="mono">{workspace.address}</span>
+        </Fact>
+      )}
+    </dl>
   );
 }
 
 /** creator is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
   {
-    ref,
     name,
     workspace,
     creator,
+    heading,
     onClose,
     copy,
     actionStep,
@@ -63,11 +103,11 @@ export function WorkspaceDetails(
     authMode,
     now,
   }: {
-    ref?: Ref<HTMLElement>;
     name: string;
     /** null once the list no longer has the selected name */
     workspace: ConsoleWorkspace | null;
     creator: string | null;
+    heading: RefObject<HTMLHeadingElement | null>;
     onClose: () => void;
     copy: CopyFn;
     actionStep: ActionStep;
@@ -85,21 +125,40 @@ export function WorkspaceDetails(
     : retryText(workspace.state, workspace.retryAt, now);
   return (
     <section
-      ref={ref}
-      className="panel host-console-details"
+      className="panel host-console-inspector"
       aria-label={`Workspace ${name}`}
     >
-      <div className="panel-header">
-        <div className="panel-title mono">{name}</div>
-        <button
-          type="button"
-          className="panel-action"
-          onClick={onClose}
-          aria-label="Close details"
-        >
-          Close
-        </button>
-      </div>
+      <header className="host-console-inspector-head">
+        <div className="host-console-inspector-title">
+          <h2 ref={heading} tabIndex={-1} className="mono">{name}</h2>
+          {workspace !== null && <WorkspaceStatus workspace={workspace} />}
+          <button
+            type="button"
+            className="panel-action host-console-inspector-close"
+            onClick={onClose}
+          >
+            <span className="host-console-wide">Close</span>
+            <span className="host-console-narrow">← Back to workspaces</span>
+          </button>
+        </div>
+        {workspace !== null && (
+          <>
+            {(workspace.reason !== null || retry !== null) && (
+              <p className="host-console-inspector-reason">
+                {workspace.reason} {retry}
+              </p>
+            )}
+            <WorkspaceActions
+              key={name}
+              workspace={workspace}
+              step={actionStep}
+              onEvent={onAction}
+              copy={copy}
+              heading={heading}
+            />
+          </>
+        )}
+      </header>
       {workspace === null
         ? (
           <p className="host-console-gone">
@@ -108,52 +167,14 @@ export function WorkspaceDetails(
         )
         : (
           <>
-            <dl className="host-console-facts">
-              <Row term="State">
-                <WorkspaceState workspace={workspace}>
-                  {retry !== null && (
-                    <span className="host-console-reason">{retry}</span>
-                  )}
-                </WorkspaceState>
-              </Row>
-              <Row term="Should be">{wantedLabel(workspace.wanted)}</Row>
-              <Row term="Restarts">
-                {workspace.restarts === null ? "—" : workspace.restarts}
-              </Row>
-              <Row term="Last change">
-                {workspace.changedAt === null ? "Not recorded" : (
-                  <time
-                    dateTime={workspace.changedAt}
-                    title={formatAbsoluteTime(workspace.changedAt)}
-                  >
-                    {formatRelativeTime(workspace.changedAt)}
-                  </time>
-                )}
-              </Row>
-              <Row term="Held by">{heldByLabel(workspace.heldBy)}</Row>
-              <Row term="Whose">{whoseLabel(workspace.whose)}</Row>
-              {workspace.address !== null && (
-                <Row term="Address">
-                  <span className="mono">{workspace.address}</span>
-                </Row>
-              )}
-              {workspace.whose === "host" && creator !== null && (
-                <Row term="Created by">
-                  <span className="mono">{creator}</span>
-                </Row>
-              )}
-            </dl>
-            <WorkspaceActions
-              workspace={workspace}
-              step={actionStep}
-              onEvent={onAction}
-              copy={copy}
-            />
+            <Facts workspace={workspace} creator={creator} />
             <WorkspaceLog
+              key={name}
               name={name}
               tail={log}
               onRetry={onLogRetry}
               authMode={authMode}
+              copy={copy}
             />
           </>
         )}

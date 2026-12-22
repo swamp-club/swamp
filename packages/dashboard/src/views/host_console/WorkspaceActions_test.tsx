@@ -53,6 +53,7 @@ function render(workspace: ConsoleWorkspace, step: ActionStep = IDLE): string {
       step={step}
       onEvent={() => {}}
       copy={copy}
+      heading={{ current: null }}
     />,
   );
 }
@@ -141,4 +142,42 @@ Deno.test("WorkspaceActions: Keep running's confirmation says the terminal's swa
   assertStringIncludes(html, "Keep edge-dns running?");
   assertStringIncludes(html, "and exits");
   assert(!html.includes("to confirm."));
+});
+
+Deno.test("WorkspaceActions: one primary action, by state, and none while backing off", () => {
+  const primary = (html: string) =>
+    [...html.matchAll(/<(?:a|button)[^>]*host-console-primary[^>]*>([^<]*)</g)]
+      .map((m) => m[1]);
+  assertEquals(primary(render(EDGE)), ["Open"]);
+  for (const state of ["failed", "stopped"] as const) {
+    assertEquals(
+      primary(render({ ...EDGE, state, heldBy: "background" })),
+      ["Resume"],
+      state,
+    );
+  }
+  assertEquals(
+    primary(render({ ...EDGE, state: "backoff", heldBy: "background" })),
+    [],
+  );
+});
+
+Deno.test("WorkspaceActions: Delete and the copies sit in a closed menu, and its dialog does not", () => {
+  const html = render(EDGE, {
+    kind: "confirming",
+    action: "delete",
+    typeName: true,
+    typed: "",
+  });
+  const menu = html.match(
+    /<div[^>]*host-console-more-items"[^>]*hidden=""[^>]*>(.*?)<\/div>/,
+  );
+  assert(menu, html);
+  for (const label of ["Copy address", "Copy CLI flag", "Delete"]) {
+    assertStringIncludes(menu[1], `>${label}</button>`);
+  }
+  assert(!menu[1].includes("Suspend"));
+  assert(!menu[1].includes("<dialog"));
+  assertStringIncludes(html, "<dialog");
+  assertStringIncludes(html, 'aria-expanded="false"');
 });

@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, type RefObject, useId, useState } from "react";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import {
   type ConsoleWorkspace,
@@ -70,15 +70,13 @@ export function statePill(workspace: ConsoleWorkspace): string {
   }
 }
 
-export function WorkspaceState(
-  { workspace, children }: {
-    workspace: ConsoleWorkspace;
-    children?: ReactNode;
-  },
+/** the state's pill, and how long ago it failed, was refused or was suspended */
+export function WorkspaceStatus(
+  { workspace }: { workspace: ConsoleWorkspace },
 ) {
   const since = stateSince(workspace);
   return (
-    <span className="host-console-state">
+    <>
       <StatusPill
         status={statePill(workspace)}
         label={stateLabel(shownState(workspace))}
@@ -91,6 +89,19 @@ export function WorkspaceState(
           </time>
         </span>
       )}
+    </>
+  );
+}
+
+function WorkspaceState(
+  { workspace, children }: {
+    workspace: ConsoleWorkspace;
+    children?: ReactNode;
+  },
+) {
+  return (
+    <span className="host-console-state">
+      <WorkspaceStatus workspace={workspace} />
       {workspace.reason !== null && (
         <span className="host-console-reason" title={workspace.reason}>
           {workspace.reason}
@@ -118,7 +129,7 @@ function HeldBy({ workspace }: { workspace: ConsoleWorkspace }) {
   );
 }
 
-/** the count while it says something about the state now; the details always have it */
+/** the count while it says something about the state now; the inspector always has it */
 function Restarts({ workspace }: { workspace: ConsoleWorkspace }) {
   const tone = restartsTone(workspace);
   const { restarts } = workspace;
@@ -219,12 +230,23 @@ function HeldByHeader(
 }
 
 export function WorkspaceTable(
-  { arrangement, filters, selected, onSelect, actionSteps, onAction, now }: {
+  {
+    arrangement,
+    filters,
+    selected,
+    onSelect,
+    links,
+    actionSteps,
+    onAction,
+    now,
+  }: {
     arrangement: WorkspaceArrangement;
     /** kept in each row's link */
     filters: WorkspaceFilters;
     selected: string | null;
     onSelect: (name: string) => void;
+    /** each listed workspace's link, by name */
+    links: RefObject<Map<string, HTMLAnchorElement>>;
     actionSteps: ActionSteps;
     onAction: (name: string, event: ActionEvent) => void;
     /** epoch ms the next try is counted from */
@@ -238,7 +260,7 @@ export function WorkspaceTable(
     const { name } = workspace;
     const nextTry = nextTryText(workspace, now);
     const step = actionSteps[name] ?? IDLE;
-    // the details panel shows the selected workspace's own refusal
+    // the inspector shows the selected workspace's own refusal
     const refusal = name === selected ? null : refusalOf(workspace, step);
     return (
       <tr
@@ -254,6 +276,13 @@ export function WorkspaceTable(
       >
         <td role="cell" className="host-console-name-cell">
           <a
+            ref={(link) => {
+              if (link === null) return;
+              links.current.set(name, link);
+              return () => {
+                links.current.delete(name);
+              };
+            }}
             className="host-console-name mono"
             href={consolePath(name, filters)}
             onClick={(e) => {

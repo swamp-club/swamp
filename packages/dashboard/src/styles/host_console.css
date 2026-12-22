@@ -1,43 +1,74 @@
 /* Host console: the root page of a gated serve host. */
 
-.host-console-layout {
+.host-console-layout.has-details {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
   gap: 16px;
   align-items: start;
+  /* .main pads 48px below; this leaves 24px, so a short list does not scroll. */
+  margin-bottom: -24px;
 }
 
-.host-console-layout.has-details {
-  grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
+.host-console-page {
+  min-width: 0;
 }
 
 /* `.panel.` outranks the shared `.panel { overflow: hidden }` whatever the sheet order. */
-.host-console-layout.has-details .panel.host-console-details {
+.panel.host-console-inspector {
   position: sticky;
   /* `top` counts from inside .main's 24px padding: a gap of 24px above and below. */
   top: 0;
-  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 48px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
 
+.host-console-narrow {
+  display: none;
+}
+
 @media (max-width: 900px) {
   .host-console-layout.has-details {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    height: calc(100dvh - 48px);
   }
-  .host-console-layout.has-details .panel.host-console-details {
+
+  .has-details .host-console-page > :not(.host-console-stale) {
+    display: none;
+  }
+
+  .panel.host-console-inspector {
     /* Not static: the log's screen-reader text would escape .main and scroll the page. */
     position: relative;
-    top: auto;
-    max-height: none;
-    overflow-y: hidden;
+    flex: 1 1 0;
+    min-height: 0;
+    height: auto;
+  }
+
+  .host-console-wide {
+    display: none;
+  }
+
+  .host-console-narrow {
+    display: inline;
+  }
+
+  .host-console-inspector-title .host-console-inspector-close {
+    order: -1;
+    flex-basis: 100%;
+    text-align: left;
   }
 }
 
-/* Clears the sticky mobile topbar when a tap on a row scrolls here. */
+/* Keep 768px in sync with styles.css, whose top bar is 57px with 16px below. */
 @media (max-width: 768px) {
-  .host-console-details {
-    scroll-margin-top: 72px;
+  .host-console-layout.has-details {
+    height: calc(100dvh - 89px);
+    margin-bottom: -16px;
   }
 }
 
@@ -338,16 +369,64 @@
   font-weight: 600;
 }
 
-.host-console-details {
-  padding-bottom: 16px;
+.host-console-inspector-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px 12px;
+}
+
+.host-console-inspector-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.host-console-inspector-title h2 {
+  min-width: 0;
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.host-console-inspector-title h2:focus {
+  outline: none;
+}
+
+.host-console-inspector-title h2:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.host-console-inspector-title .status-pill {
+  text-transform: none;
+}
+
+.host-console-inspector-close {
+  margin-left: auto;
+}
+
+.host-console-inspector-reason {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
 }
 
 .host-console-facts {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 8px 16px;
-  margin: 0 0 16px;
-  padding: 0 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin: 0;
+  padding: 0 16px 12px;
+  font-size: 12px;
+}
+
+.host-console-facts dt,
+.host-console-facts dd {
+  display: inline;
+  margin: 0;
 }
 
 .host-console-facts dt {
@@ -355,7 +434,7 @@
 }
 
 .host-console-facts dd {
-  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .host-console-warn {
@@ -398,7 +477,6 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin: 0 16px 16px;
 }
 
 .host-console-action-row {
@@ -409,6 +487,34 @@
 
 .host-console-action-row a.btn-sm {
   text-decoration: none;
+}
+
+.host-console-more {
+  position: relative;
+}
+
+.host-console-more-items:not([hidden]) {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 64px));
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface);
+  box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.35);
+}
+
+.host-console-more-items p {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .btn-sm.host-console-primary {
@@ -531,18 +637,56 @@
   color: var(--danger);
 }
 
+/* Grows into the height left; below its own least height the inspector scrolls. */
 .host-console-log {
-  margin: 0 16px;
-  padding-top: 12px;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  padding: 10px 16px 16px;
   border-top: 1px solid var(--border-subtle);
 }
 
 .host-console-log-header {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
   margin-bottom: 8px;
+}
+
+.host-console-log-header .host-console-filter {
+  height: 28px;
+}
+
+.host-console-log-problems {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.host-console-log-access {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-access[open] {
+  flex-basis: 100%;
+}
+
+.host-console-log-access summary {
+  width: max-content;
+  cursor: pointer;
+}
+
+.host-console-log-access p {
+  margin: 4px 0 0;
+}
+
+.host-console-log-empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
 }
 
 .host-console-log-title {
@@ -557,7 +701,10 @@
 }
 
 .host-console-log-lines {
-  max-height: 360px;
+  /* the offset parent of its lines, which the scroll position is worked out from */
+  position: relative;
+  flex: 1 1 0px;
+  min-height: 160px;
   overflow: auto;
   padding: 6px 8px;
   border: 1px solid var(--border);
@@ -566,12 +713,6 @@
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
-}
-
-.host-console-log-line {
-  display: grid;
-  grid-template-columns: max-content max-content max-content minmax(0, 1fr);
-  gap: 8px;
 }
 
 .host-console-log-line time,
@@ -599,6 +740,12 @@
 .host-console-log-notes {
   margin: 8px 0 0;
   padding-left: 18px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-problem p {
+  margin: 0;
   color: var(--text-3);
   font-size: 12px;
 }

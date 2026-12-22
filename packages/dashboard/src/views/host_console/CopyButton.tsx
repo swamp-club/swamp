@@ -23,7 +23,12 @@ import { useState } from "react";
 import type { CopyFn } from "../AuditStates.tsx";
 
 export function CopyButton(
-  { text, label, copy }: { text: string; label: string; copy: CopyFn },
+  { text, label, copy }: {
+    /** a function is called on the click, for text worth building only then */
+    text: string | (() => string);
+    label: string;
+    copy: CopyFn;
+  },
 ) {
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
   return (
@@ -31,7 +36,7 @@ export function CopyButton(
       type="button"
       className="btn-sm"
       onClick={() => {
-        copy(text).then(
+        copy(typeof text === "string" ? text : text()).then(
           (ok) => setCopied(ok ? "copied" : "failed"),
           () => setCopied("failed"),
         );
