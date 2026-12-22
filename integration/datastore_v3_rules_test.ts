@@ -523,6 +523,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // checkout lists serve's leases in lock status, adopts an explicit lease
   // when it takes a behavior's lock, and holds one across commands with
   // `model lease`.
+  "src/serve/datastore_locks.ts -> src/domain/datastore_v3/command_lease_handover.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/commit_store.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/partition_key.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/persisted_lease.ts",

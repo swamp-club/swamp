@@ -26,6 +26,10 @@ import {
   type TryLock,
 } from "./datastore_locks.ts";
 import {
+  ControlPlaneCommandLeaseTtlStore,
+  ControlPlaneLeaseStore,
+} from "../infrastructure/datastore_v3/control_plane_lease_store.ts";
+import {
   type CommandLeaseTtlRecord,
   type CommandLeaseTtlStore,
   SWAMP_COMMAND_LEASE_TTL_MS,
@@ -419,5 +423,175 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
         [EXPIRED_BESIDE_A_LIVE_LEASE],
       ],
     },
+  );
+});
+
+type Step =
+  | { readonly kind: "acquire"; readonly key: number; readonly ttlMs: number }
+  | {
+    readonly kind: "renew";
+    readonly key: number;
+    readonly ttlMs: number;
+    /** its reply never reached the holder */
+    readonly replyLost: boolean;
+  }
+  | { readonly kind: "release"; readonly key: number }
+  | { readonly kind: "wait"; readonly ms: number }
+  /** the next leader takes over, after a clean stop or a crash */
+  | { readonly kind: "lead"; readonly clean: boolean; readonly gapMs: number };
+
+const keyArb = fc.integer({ min: 0, max: TARGETS.length - 1 });
+const ttlArb = fc.oneof(
+  fc.constant(SWAMP_COMMAND_LEASE_TTL_MS),
+  fc.integer({ min: MIN_TTL_MS, max: MAX_TTL_MS }),
+);
+const stepArb: fc.Arbitrary<Step> = fc.oneof(
+  fc.record({
+    kind: fc.constant("acquire" as const),
+    key: keyArb,
+    ttlMs: ttlArb,
+  }),
+  fc.record({
+    kind: fc.constant("renew" as const),
+    key: keyArb,
+    ttlMs: ttlArb,
+    replyLost: fc.boolean(),
+  }),
+  fc.record({ kind: fc.constant("release" as const), key: keyArb }),
+  fc.record({
+    kind: fc.constant("wait" as const),
+    ms: fc.integer({ min: 0, max: 20_000 }),
+  }),
+  fc.record({
+    kind: fc.constant("lead" as const),
+    clean: fc.boolean(),
+    gapMs: fc.integer({ min: 0, max: 15_000 }),
+  }),
+);
+
+function memoryRecords() {
+  const records = new Map<string, Uint8Array>();
+  return {
+    put: (key: string, data: Uint8Array) => {
+      records.set(key, data);
+      return Promise.resolve();
+    },
+    get: (key: string) => Promise.resolve(records.get(key) ?? null),
+    delete: (key: string) => {
+      records.delete(key);
+      return Promise.resolve();
+    },
+    list: (prefix: string) =>
+      Promise.resolve(
+        [...records.keys()].filter((key) => key.startsWith(prefix)).sort(),
+      ),
+  };
+}
+
+Deno.test("command lease handover: over any run of clean stops and crashes, no key is granted while its holder counts on it, and a clean stop loses no live lease", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(stepArb, { minLength: 4, maxLength: 30 }),
+      async (steps) => {
+        const clock = { now: 1_000_000 };
+        const shared = memoryRecords();
+        const nodes: DatastoreLockLeases[] = [];
+        const crashed = new Set<number>();
+        const lead = async () => {
+          const at = nodes.length;
+          const store = new ControlPlaneLeaseStore(shared);
+          const node = new DatastoreLockLeases({
+            createLock: nodeLocks(),
+            now: () => clock.now,
+            minTtlMs: MIN_TTL_MS,
+            maxTtlMs: MAX_TTL_MS,
+            retryIntervalMs: 5,
+            persistence: {
+              store,
+              leaderFence: () => at + 1,
+              handover: { store, leads: () => !crashed.has(at) },
+            },
+            takeoverGrace: {
+              store: new ControlPlaneCommandLeaseTtlStore(shared),
+              leads: () => !crashed.has(at),
+              address: `https://serve-${at}:9090`,
+            },
+          });
+          nodes.push(node);
+          await node.adopt({ takeover: at > 0 });
+          assert(!node.adopting, "adopted at once");
+        };
+        /** what each key's holder counts on, by the replies it got */
+        const holders = new Map<
+          number,
+          { leaseId: string; until: number; mayBeLost: boolean }
+        >();
+        await lead();
+        try {
+          for (const step of steps) {
+            const node = nodes[nodes.length - 1];
+            if (step.kind === "wait") {
+              clock.now += step.ms;
+              await node.expireDueForTesting();
+              continue;
+            }
+            if (step.kind === "lead") {
+              if (step.clean) await node.dispose();
+              else crashed.add(nodes.length - 1);
+              clock.now += step.gapMs;
+              await lead();
+              if (!step.clean) {
+                for (const held of holders.values()) held.mayBeLost = true;
+              }
+              continue;
+            }
+            const held = holders.get(step.key);
+            if (step.kind === "acquire") {
+              if (node.takeoverGraceRemainingMs() > 0) continue;
+              const outcome = await node.acquire({
+                principal: PRINCIPAL,
+                target: TARGETS[step.key],
+                ttlMs: step.ttlMs,
+                waitMs: 0,
+                signal: new AbortController().signal,
+                fenced: () =>
+                  Promise.resolve({ leaseFence: undefined, names: [] }),
+              });
+              if (outcome.kind !== "acquired") continue;
+              assert(
+                held === undefined || clock.now >= held.until,
+                `key ${step.key} granted at ${clock.now}, held until ${held?.until}`,
+              );
+              holders.set(step.key, {
+                leaseId: outcome.lease.leaseId,
+                until: clock.now + step.ttlMs,
+                mayBeLost: false,
+              });
+              continue;
+            }
+            if (held === undefined) continue;
+            if (step.kind === "release") {
+              await node.release(PRINCIPAL, held.leaseId);
+              holders.delete(step.key);
+              continue;
+            }
+            const live = clock.now < held.until;
+            const view = await node.renew(PRINCIPAL, held.leaseId, step.ttlMs);
+            if (typeof view === "object") {
+              if (!step.replyLost) held.until = clock.now + step.ttlMs;
+            } else {
+              assert(
+                !live || held.mayBeLost,
+                `key ${step.key}'s live lease was lost over a clean stop`,
+              );
+              holders.delete(step.key);
+            }
+          }
+        } finally {
+          await Promise.all(nodes.map((node) => node.dispose()));
+        }
+      },
+    ),
+    { numRuns: 1_000 },
   );
 });

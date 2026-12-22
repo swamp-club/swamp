@@ -69,7 +69,10 @@ import {
 } from "./serve_command_leases.ts";
 import {
   latchServeUnreachable,
+  noteServeReleaseAnswered,
   serveDatastoreClientFor,
+  serveReleaseRetryUntil,
+  serveUnreachableLatched,
 } from "./serve_datastore_client.ts";
 
 const logger = getSwampLogger(["datastore", "lock", "serve"]);
@@ -121,6 +124,8 @@ const MAX_BACKOFF_MS = 1_000;
 const MAX_DEADLINE_MARGIN_MS = 2_000;
 /** serve frees an unreleased lease at its TTL, so a release never waits long */
 const RELEASE_DEADLINE_MS = 5_000;
+/** a planned restart or takeover may answer again before the next interval */
+const FAILED_REQUEST_RETRY_MS = 500;
 
 /**
  * the work under a lapsed fenced lease does not hold the lock, so it is
@@ -243,6 +248,8 @@ export class ServeLock implements DistributedLock {
   #heartbeat: (() => void) | undefined;
   /** one renewal ahead of the interval, for a lease granted late in its window */
   #earlyRenewal: (() => void) | undefined;
+  #renewalRetry: (() => void) | undefined;
+  #renewalFailing = false;
   /** moves on every stop, so a renewal scheduled before it never runs */
   #heartbeatGeneration = 0;
   #renewing: Promise<void> | undefined;
@@ -875,28 +882,59 @@ export class ServeLock implements DistributedLock {
       return;
     }
     if (lease === undefined || client === undefined) return;
-    await this.#options.commandLeases?.forget(lease.leaseId).catch(
-      (error) =>
-        logger
-          .debug`Could not remove the record of the lease on ${this.#displayKey()}: ${error}`,
-    );
     const releasedByCommit = serveLeaseReleasedByCommit(lease.leaseId);
     withdrawServeLeaseRelease(lease.leaseId);
     if (releasedByCommit) {
+      await this.#forgetCommandLease(lease.leaseId);
       client.close?.();
       return;
     }
     try {
-      await client.releaseLock(
-        lease.leaseId,
-        AbortSignal.timeout(RELEASE_DEADLINE_MS),
-      );
+      await this.#releaseAtServe(client, lease.leaseId);
+      // only now: one serve was not told of is the next command's to release
+      await this.#forgetCommandLease(lease.leaseId);
     } catch (error) {
       // Serve frees it once its TTL passes without a renewal.
       logger
         .warn`Could not release the lock ${this.#displayKey()} at serve, which frees it within ${lease.ttlMs}ms: ${error}`;
     } finally {
       client.close?.();
+    }
+  }
+
+  async #forgetCommandLease(leaseId: string): Promise<void> {
+    await this.#options.commandLeases?.forget(leaseId).catch(
+      (error) =>
+        logger
+          .debug`Could not remove the record of the lease on ${this.#displayKey()}: ${error}`,
+    );
+  }
+
+  /** a leader stopping hands the lease on, so the next one is told instead */
+  async #releaseAtServe(
+    client: ServeLockClient,
+    leaseId: string,
+  ): Promise<void> {
+    const deadline = AbortSignal.timeout(RELEASE_DEADLINE_MS);
+    while (true) {
+      try {
+        await client.releaseLock(leaseId, deadline);
+        noteServeReleaseAnswered(client.baseUrl);
+        return;
+      } catch (error) {
+        const refused = error instanceof ServeUpstreamError &&
+          error.status >= 400 && error.status < 500;
+        const now = this.#monotonic();
+        if (
+          refused || deadline.aborted ||
+          serveUnreachableLatched(client.baseUrl) ||
+          now + FAILED_REQUEST_RETRY_MS >=
+            serveReleaseRetryUntil(client.baseUrl, now, RELEASE_DEADLINE_MS)
+        ) {
+          throw error;
+        }
+        await sleepUnlessAborted(FAILED_REQUEST_RETRY_MS, deadline);
+      }
     }
   }
 
@@ -996,6 +1034,27 @@ export class ServeLock implements DistributedLock {
       this.#earlyRenewal();
       this.#earlyRenewal = undefined;
     }
+    if (this.#renewalRetry !== undefined) {
+      this.#renewalRetry();
+      this.#renewalRetry = undefined;
+    }
+  }
+
+  /**
+   * its own timer, never a loop in the renewal in flight, which a commit that
+   * closes the hold waits for. An explicit lease's long hold needs no hurry
+   */
+  #retryRenewalSoon(): void {
+    if (
+      this.#heartbeat === undefined || this.#renewalRetry !== undefined ||
+      this.#lease?.holdMs !== undefined
+    ) {
+      return;
+    }
+    this.#renewalRetry = this.#timers.setTimeout(() => {
+      this.#renewalRetry = undefined;
+      this.#tick();
+    }, FAILED_REQUEST_RETRY_MS);
   }
 
   async #renew(): Promise<void> {
@@ -1031,6 +1090,7 @@ export class ServeLock implements DistributedLock {
         this.#lapse("serve no longer holds it");
         return;
       }
+      this.#renewalFailing = false;
       // A renewal keeps the fence and floor serve granted with the lease.
       this.#lease = { ...lease, ...renewed };
       this.#armDeadline(asked);
@@ -1044,8 +1104,15 @@ export class ServeLock implements DistributedLock {
         this.#lapse("serve refused its renewal");
         return;
       }
-      logger
-        .warn`Could not renew the lock ${this.#displayKey()} at serve; trying again: ${error}`;
+      if (this.#renewalFailing) {
+        logger
+          .debug`Could not renew the lock ${this.#displayKey()} at serve again: ${error}`;
+      } else {
+        this.#renewalFailing = true;
+        logger
+          .warn`Could not renew the lock ${this.#displayKey()} at serve; trying again: ${error}`;
+      }
+      this.#retryRenewalSoon();
     }
   }
 

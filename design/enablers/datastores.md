@@ -9677,8 +9677,9 @@ which behaves as above.
   is compared without it. Anything else is `409 commit_lease-lost`, which
   never says whose lease holds the partition. Partitions no fenced lease
   covers keep the rules above. A command's lease is the leader's memory, so
-  a takeover ends it; an explicit lease is kept across one ("Leases kept
-  across a takeover" below). The partition's lease fence is the durable
+  a crashed leader's end with it, while one that stops cleanly hands them to
+  the next; an explicit lease is kept across either ("Leases kept across a
+  takeover" below). The partition's lease fence is the durable
   backstop.
 - **Older readers.** A swamp before #4121 judges a lease op's fence against
   the writer fence and would refuse the commit. Every request names what the
@@ -9733,7 +9734,8 @@ which behaves as above.
 - **Leases kept across a takeover** (swamp-club#4195). The leader keeps
   every explicit lease in the shared control plane
   (`control_plane_lease_store.ts`, `persisted_lease.ts`); a command's lease
-  is never kept. Each leader writes under its own prefix,
+  is recorded only when its leader stops cleanly ("Command leases handed
+  over" below). Each leader writes under its own prefix,
   `leases/<leaderFence>/<sha256 of the lock key>`, named by its writer-lease
   fence. A record holds the lease's id, lock key, principal, fence and
   hold, the hold left when it was written and the writing leader's time:
@@ -9741,8 +9743,8 @@ which behaves as above.
   - Written on acquire (a record that cannot be written refuses the lease,
     `503 lease_not_kept`), rewritten on renew (a failed write keeps the
     lease and is logged), deleted on release, expiry and forced release.
-    Shutdown (`dispose`, a lost lead) never writes or deletes one, so a
-    leader stopping after a takeover leaves its successor's records alone.
+    Shutdown (`dispose`, a lost lead) never writes or deletes one of these
+    records, so a leader stopping after a takeover leaves its successor's records alone.
   - A leader adopts (`DatastoreLockLeases.adopt`) at boot, before serve
     listens, and on every later takeover in `onLead`. It reads the highest
     complete prefix at or below its own fence (prefixes compared as
@@ -9785,9 +9787,42 @@ which behaves as above.
     leave out the leases not adopted yet. A commit is judged again under
     the forwarded-commit lock, where its lease is decided, and so is an
     accepted quarantined change.
-  - **Takeover grace** (swamp-club#5237). A command lease is never kept, so
-    a leader deposed while partitioned could still have a holder working
-    under one. Only a serve node peers can reach (one with an advertised or
+  - **Command leases handed over.** A planned restart or takeover does not
+    cancel a member's running method. A leader that stops writes one record,
+    `leases/<leaderFence>/handover` (`command_lease_handover.ts`), naming
+    every fenced command lease it holds: id, lock key, principal, fence,
+    TTL, time left and the lock request it was granted for.
+    - Stopping has two steps. When the drain ends, no lease is granted or
+      adopted any more, but members go on renewing and releasing. Once the
+      listener has closed, and with the writer lease still held, the record
+      is written and the leases end here. A node whose writer lease is not
+      confirmed writes nothing: a successor may lead already. The record
+      goes under the fence the node adopted at, since a fence moved in place
+      has no `complete` marker. A failed write is logged, and those commands
+      are cancelled as after a crash.
+    - The next leader copies the record with the explicit leases, before its
+      marker, and reads it once per lead, so a retry never brings back a
+      lease that ended meanwhile. A lease keeps its id, principal and fence,
+      and ends when its time left passes, with `WRITER_LEASE_CLOCK_SKEW_MS`
+      allowed. That allowance is never written to a record, so it does not
+      add up over several restarts. An explicit lease on the same key wins.
+    - The first pass tries each local lock once, so one busy lock costs no
+      other lease its few seconds. The record is removed only when every
+      lease in it is settled and a TTL record covers those adopted, so a
+      crash at any point leaves the next leader one of the two. A leader
+      stopping before then hands the unsettled ones on.
+    - A node from before this skips the record, and cancels the runs as it
+      always did.
+    - The member sends a failed renewal again after 500 ms instead of at the
+      next interval, up to its unchanged local deadline, about 9 s after its
+      last granted renewal with a 10 s lease. A restart or takeover longer
+      than that still cancels the run. It sends a failed release again for
+      up to 5 s, shared by all of a command's locks, and drops its record of
+      the lease only once serve confirms, so the checkout's next command
+      frees one left behind.
+  - **Takeover grace** (swamp-club#5237). A crashed leader hands no command
+    lease over, and a leader deposed while partitioned could still have a
+    holder working under one. Only a serve node peers can reach (one with an advertised or
     reachable listener address, which a team needs to forward writes) takes
     part; a node bound to a wildcard or loopback address serves alone and
     is unchanged. Before it grants or renews a command lease, such a leader
@@ -10218,7 +10253,9 @@ request id, the lease granted for it or that it was cancelled, for
 (10,000) of them and `MAX_REMEMBERED_LOCK_REQUESTS_PER_PRINCIPAL` (1,000) a
 principal, so one caller's requests push out only its own; they are keyed by
 principal, so no caller can cancel another's. The record lives on the node
-that saw it. An older serve answers the cancel 404.
+that saw it; a lease handed over takes its request id along, and until such
+leases are settled the next leader answers a cancel `503 serve_not_leader`. An
+older serve answers the cancel 404.
 
 **A lock request lost in a takeover is asked for again once its cancel is
 confirmed** (swamp-club#5236). The same applies to a `serve_not_leader` reply
@@ -10236,7 +10273,8 @@ local lease deadline runs from the send of the request serve granted, not
 from the first ask, since serve's TTL starts no earlier.
 
 A command grant made elsewhere stays unusable. A `POST locks` lease without
-`holdMs` is never kept, so no new leader adopts it. A leader checks its lease
+`holdMs` is handed over only by a leader that stops with its lead confirmed, so
+no new leader adopts one granted while the lead was not. A leader checks its lease
 again before answering a grant or a renewal. A command grant made while its
 lead went unconfirmed (a process stopped past its lease, perhaps taken over) is
 released and answered as `serve_not_leader`, so no caller learns it. A grant
@@ -10712,9 +10750,9 @@ an admin": kept, never sent again.
   records it now allows only through a reset of the copy (swamp-club#4089,
   "Reset when the caller's read access changes" above): the second command
   after the change, or later within the cooldown.
-- A command's lease lives in the leader's memory: a takeover ends it and
-  cancels its run. Explicit leases are kept ("Leases kept across a
-  takeover").
+- A command's lease lives in the leader's memory: a leader that crashes, or a
+  restart or takeover longer than the lease, ends it and cancels its run.
+  Explicit leases are kept ("Leases kept across a takeover").
 - Recovering an explicit lease from a member who never came back is an
   admin's forced release; nothing ends it sooner than its hold of up to
   24 h.

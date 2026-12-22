@@ -143,6 +143,7 @@ export function serveResponseDeadlineMs(
 const serveClientState = processRuntimeSlot<{
   /** when serve began refusing reads, per serve, so a rebuild waits it out once */
   readonly refusalStreaks: Map<string, number>;
+  readonly releaseRetryUntil: Map<string, number>;
   /**
    * once a write found serve unreachable, the rest of the command fails at once
    * instead of waiting out a request timeout per call; requests in flight end too
@@ -154,6 +155,7 @@ const serveClientState = processRuntimeSlot<{
   readonly heardFeatures: Map<string, readonly string[]>;
 }>(() => ({
   refusalStreaks: new Map(),
+  releaseRetryUntil: new Map(),
   unreachableLatches: new Map(),
   heardInitiators: new Map(),
   heardFeatures: new Map(),
@@ -231,10 +233,30 @@ export function serveUnreachableLatched(baseUrl: string): boolean {
     true;
 }
 
+/**
+ * when a command stops retrying releases at this serve: one limit for all its
+ * locks, set by the first that fails and lifted by the next that serve answers
+ */
+export function serveReleaseRetryUntil(
+  baseUrl: string,
+  now: number,
+  budgetMs: number,
+): number {
+  const until = serveClientState().releaseRetryUntil;
+  const set = until.get(baseUrl) ?? now + budgetMs;
+  until.set(baseUrl, set);
+  return set;
+}
+
+export function noteServeReleaseAnswered(baseUrl: string): void {
+  serveClientState().releaseRetryUntil.delete(baseUrl);
+}
+
 /** the command's end: the next command asks serve afresh */
 export function clearServeUnreachableLatches(): void {
   const state = serveClientState();
   state.unreachableLatches.clear();
+  state.releaseRetryUntil.clear();
   state.refusalStreaks.clear();
 }
 
