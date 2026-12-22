@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import {
   type BehaviorQuery,
+  behaviorQueryTextOf,
   emptyBehaviorQuery,
   parseBehaviorQuery,
   printBehaviorQuery,
@@ -189,4 +190,47 @@ Deno.test("printBehaviorQuery: quotes only where the text needs it", () => {
 
 Deno.test("printBehaviorQuery: the empty query prints as an empty string", () => {
   assertEquals(printBehaviorQuery(emptyBehaviorQuery), "");
+});
+
+function fromArgs(args: string[]): BehaviorQuery {
+  return parseBehaviorQuery(behaviorQueryTextOf(args));
+}
+
+Deno.test("behaviorQueryTextOf: a filter value or phrase with a space survives however it was quoted", () => {
+  const tier = query({
+    terms: ["aws"],
+    tags: [{ key: "tier", value: "web tier" }],
+  });
+  // aws tag:tier="web tier", after the shell strips the quotes
+  assertEquals(fromArgs(["aws", "tag:tier=web tier"]), tier);
+  // aws 'tag:tier="web tier"'
+  assertEquals(fromArgs(["aws", 'tag:tier="web tier"']), tier);
+  const phrase = query({ terms: ["aws", "web tier"] });
+  assertEquals(fromArgs(["aws", "web tier"]), phrase);
+  assertEquals(fromArgs(["aws", '"web tier"']), phrase);
+});
+
+Deno.test("behaviorQueryTextOf: a split type: or workspace: part stays a filter", () => {
+  assertEquals(
+    fromArgs(["aws", "type:x y", "workspace:my infra"]),
+    query({ terms: ["aws"], types: ["x y"], workspaces: ["my infra"] }),
+  );
+});
+
+Deno.test("behaviorQueryTextOf: a stray double quote in one argument stays in that argument", () => {
+  assertEquals(
+    fromArgs(['say"hi', "aws", "tag:env=prod"]),
+    query({
+      terms: ['say"hi', "aws"],
+      tags: [{ key: "env", value: "prod" }],
+    }),
+  );
+});
+
+Deno.test("behaviorQueryTextOf: one argument is the whole query, unchanged", () => {
+  assertEquals(behaviorQueryTextOf(["web tier"]), "web tier");
+  assertEquals(
+    behaviorQueryTextOf(['aws tag:tier="web tier"']),
+    'aws tag:tier="web tier"',
+  );
 });

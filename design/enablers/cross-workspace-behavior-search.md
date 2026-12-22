@@ -127,6 +127,12 @@ other backslash is kept, so a quoted Windows path reads as typed. A quote left
 open runs to the end of the query, so a half-typed query in the
 picker still parses. Parsing never fails.
 
+On the command line the query may span several arguments
+(`behaviorQueryTextOf`), joined by the rule workflow search uses: a `type:`,
+`tag:` or `workspace:` argument that holds a space stays a filter, and any other
+becomes one phrase. A single argument is the whole query, unchanged, so
+`swamp behavior search "web tier"` is two terms.
+
 A token that starts with an unquoted `type:`, `tag:` or `workspace:` is a
 filter, in any letter case: `TAG:env=prod` is the filter `tag:env=prod`. Only
 ASCII letters fold, so no other character can spell a prefix. The rest of the

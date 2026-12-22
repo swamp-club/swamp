@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  joinQueryArguments,
   printQueryFilter,
   printQueryTerm,
   printTagFilter,
@@ -69,4 +70,9 @@ export function printBehaviorQuery(query: BehaviorQuery): string {
     ...query.tags.map(printTagFilter),
     ...query.workspaces.map((w) => printQueryFilter(WORKSPACE_PREFIX, w)),
   ].join(" ");
+}
+
+/** Rebuilds the query text from CLI arguments the shell has already split. */
+export function behaviorQueryTextOf(args: readonly string[]): string {
+  return joinQueryArguments(args, FILTER_PREFIXES);
 }
