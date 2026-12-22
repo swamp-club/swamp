@@ -177,7 +177,7 @@ Deno.test("trust add saves the collective and reports when the registry shows no
   });
 });
 
-Deno.test("trust add saves the collective when the registry cannot be reached", async () => {
+Deno.test("trust add saves the collective when the registry check fails", async () => {
   const result = await addWithRegistry(() =>
     Promise.reject(new Error("connection refused"))
   );
@@ -211,3 +211,23 @@ Deno.test("createTrustAddDeps: counts extensions of the collective in every chan
     "beta",
   ]);
 });
+
+for (
+  const [name, response] of [
+    ["an error", () => Response.json({ error: "expired" }, { status: 401 })],
+    ["no total", () => Response.json({ extensions: [], meta: {} })],
+  ] as const
+) {
+  Deno.test(`trust add reports the check as unavailable when the registry answers with ${name}`, async () => {
+    const { countVisibleExtensions } = createTrustAddDeps("/nonexistent", {});
+    const { result } = await withMockedFetch(
+      response,
+      () => addWithRegistry(countVisibleExtensions),
+    );
+
+    assertEquals(result, {
+      written: ["swamp", "dougshaefer"],
+      registryCheck: "unavailable",
+    });
+  });
+}

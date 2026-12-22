@@ -60,6 +60,9 @@ export function createTrustAddDeps(
         identity.bearerToken,
         signal,
       );
+      if (!Number.isFinite(meta.total)) {
+        throw new Error("The registry search reply has no total");
+      }
       return meta.total;
     },
   };

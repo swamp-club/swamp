@@ -173,10 +173,10 @@ Deno.test("LogTrustModifyRenderer - warns when the registry shows no extensions"
   ]);
 });
 
-Deno.test("LogTrustModifyRenderer - says when the registry could not be reached", async () => {
+Deno.test("LogTrustModifyRenderer - says when the registry check failed", async () => {
   assertEquals(await renderAdded("log", "unavailable"), [
     ...ADDED_LINES,
-    "⚠ Could not reach the registry to check that dougshaefer exists.",
+    "⚠ Could not check dougshaefer with the registry, so a misspelling would go unnoticed.",
   ]);
 });
 

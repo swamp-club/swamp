@@ -53,7 +53,7 @@ class LogTrustModifyRenderer implements Renderer<TrustModifyEvent> {
           writeOutput(
             `${
               yellow("⚠")
-            } Could not reach the registry to check that ${e.data.collective} exists.`,
+            } Could not check ${e.data.collective} with the registry, so a misspelling would go unnoticed.`,
           );
         }
       },

@@ -2368,9 +2368,10 @@ swamp extension trust auto-trust <on|off> # Opt in/out of trusting all membershi
 `trust add` saves the name, then asks the registry for up to five seconds
 whether it shows any extensions from that collective, so a misspelled name is
 noticed. Finding none is a warning, not a refusal: the registry does not reveal
-private collectives, and a new one may have published nothing. An unreachable
-registry is reported and does not fail the command either. `--json` carries the
-answer as `registryCheck`: `found`, `no_extensions` or `unavailable`.
+private collectives, and a new one may have published nothing. A check that
+fails, because the registry is unreachable or answers with an error, is reported
+and does not fail the command either. `--json` carries the answer as
+`registryCheck`: `found`, `no_extensions` or `unavailable`.
 
 `auto-trust` also accepts `true`/`enable` and `false`/`disable`
 (`src/cli/commands/extension_trust_auto_trust.ts`).
