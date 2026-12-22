@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertFalse } from "@std/assert";
+import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { LOCK_QUEUES_DIR } from "../../domain/datastore/datastore_config.ts";
@@ -334,6 +334,97 @@ Deno.test("LockQueue: enqueue retries when the directory vanishes before the tic
     } finally {
       await queue.leave();
     }
+  });
+});
+
+function invalidArgument(): Error {
+  return Object.assign(new TypeError("Invalid argument (os error 22)"), {
+    code: "EINVAL",
+  });
+}
+
+Deno.test("LockQueue: enqueue retries when creating the ticket fails with EINVAL", async () => {
+  await withTempDir(async (base) => {
+    const dir = join(base, LOCK_QUEUES_DIR, "q");
+    let creates = 0;
+    const queue = new LockQueue(dir, DEFAULT_TICKET_TTL_MS, {
+      ...fsLockQueueOps,
+      createExclusive: async (path) => {
+        if (++creates === 1) {
+          await Deno.remove(dir);
+          throw invalidArgument();
+        }
+        return await fsLockQueueOps.createExclusive(path);
+      },
+    });
+    await queue.enqueue();
+    try {
+      assertEquals(creates, 2);
+      assertEquals((await fsLockQueueOps.list(dir))!.length, 1);
+    } finally {
+      await queue.leave();
+    }
+  });
+});
+
+Deno.test("LockQueue: enqueue retries when the directory vanishes while it is being ensured", async () => {
+  await withTempDir(async (base) => {
+    const dir = join(base, LOCK_QUEUES_DIR, "q");
+    let ensures = 0;
+    const queue = new LockQueue(dir, DEFAULT_TICKET_TTL_MS, {
+      ...fsLockQueueOps,
+      ensureDir: async (path) => {
+        if (++ensures === 1) throw new Deno.errors.NotFound("vanished");
+        await fsLockQueueOps.ensureDir(path);
+      },
+    });
+    await queue.enqueue();
+    try {
+      assertEquals(ensures, 2);
+      assertEquals((await fsLockQueueOps.list(dir))!.length, 1);
+    } finally {
+      await queue.leave();
+    }
+  });
+});
+
+Deno.test("LockQueue: enqueue gives up on a persistent EINVAL with the original error", async () => {
+  await withTempDir(async (base) => {
+    const failure = invalidArgument();
+    let creates = 0;
+    const queue = new LockQueue(
+      join(base, LOCK_QUEUES_DIR, "q"),
+      DEFAULT_TICKET_TTL_MS,
+      {
+        ...fsLockQueueOps,
+        createExclusive: () => {
+          creates++;
+          return Promise.reject(failure);
+        },
+      },
+    );
+    const thrown = await assertRejects(() => queue.enqueue());
+    assert(thrown === failure);
+    assertEquals(creates, 16);
+  });
+});
+
+Deno.test("LockQueue: enqueue does not retry an unrelated error", async () => {
+  await withTempDir(async (base) => {
+    let creates = 0;
+    const queue = new LockQueue(
+      join(base, LOCK_QUEUES_DIR, "q"),
+      DEFAULT_TICKET_TTL_MS,
+      {
+        ...fsLockQueueOps,
+        createExclusive: () => {
+          creates++;
+          return Promise.reject(new Deno.errors.PermissionDenied("denied"));
+        },
+      },
+    );
+    await assertRejects(() => queue.enqueue(), Deno.errors.PermissionDenied);
+    assertEquals(creates, 1);
   });
 });
 

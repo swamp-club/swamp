@@ -92,10 +92,12 @@ cache can delay a ticket or its heartbeat. The queue directory name,
 `data/` and never end in `.lock`, so `datastore lock status` and the structural
 commands' drain never see them. Every exit from the wait, a timeout or an abort
 included, removes the waiter's ticket, and the `LockTimeoutError` is unchanged.
-`tryAcquire` never queues. v2, bucket datastores, the global and workflow-run
-locks and the v3 writer lease keep the unordered retry. In serve mode the
-behavior's lock is serve's, and its lock routes already queue callers in arrival
-order ("Waiting order" under "Team mode: serve's datastore API").
+The last waiter to leave removes the queue directory; one arriving at that
+moment creates it again and retries. `tryAcquire` never queues. v2, bucket
+datastores, the global and workflow-run locks and the v3 writer lease keep the
+unordered retry. In serve mode the behavior's lock is serve's, and its lock
+routes already queue callers in arrival order ("Waiting order" under "Team mode:
+serve's datastore API").
 
 A failed sync fails the write before anything publishes the version, with a
 `SyncFailedError` naming the file or directory (`Could not sync <path> to

@@ -208,6 +208,12 @@ export function overrideTicketTtlForTesting(ttlMs: number): Disposable {
   };
 }
 
+/** macOS can answer EINVAL for a create in a directory that is being removed */
+function isDirectoryGone(error: unknown): boolean {
+  return error instanceof Deno.errors.NotFound ||
+    (error as { code?: unknown } | null)?.code === "EINVAL";
+}
+
 export type QueuePosition =
   | { readonly head: true }
   | { readonly head: false; readonly ahead: number };
@@ -243,26 +249,23 @@ export class LockQueue {
     await this.touching;
     const hostIdHash = await ownHostIdHash();
     for (let attempt = 1;; attempt++) {
-      await this.ops.ensureDir(this.dir);
-      const listed = await this.ops.list(this.dir) ?? [];
-      const ticket: WaitTicket = {
-        seq: nextSeq(this.parsed(listed).map(({ ticket }) => ticket)),
-        hostIdHash,
-        pid: Deno.pid,
-        nonce: crypto.randomUUID().replaceAll("-", ""),
-      };
-      const path = join(this.dir, formatTicketName(ticket));
+      let ticket: WaitTicket;
+      let path: string;
       let created: boolean;
       try {
+        await this.ops.ensureDir(this.dir);
+        const listed = await this.ops.list(this.dir) ?? [];
+        ticket = {
+          seq: nextSeq(this.parsed(listed).map(({ ticket }) => ticket)),
+          hostIdHash,
+          pid: Deno.pid,
+          nonce: crypto.randomUUID().replaceAll("-", ""),
+        };
+        path = join(this.dir, formatTicketName(ticket));
         created = await this.ops.createExclusive(path);
       } catch (error) {
-        // the last waiter to leave removed the directory between our ensure and create
-        if (
-          error instanceof Deno.errors.NotFound &&
-          attempt < MAX_ENQUEUE_ATTEMPTS
-        ) {
-          continue;
-        }
+        // the last waiter to leave can remove the directory at any point above
+        if (isDirectoryGone(error) && attempt < MAX_ENQUEUE_ATTEMPTS) continue;
         throw error;
       }
       if (!created) {
