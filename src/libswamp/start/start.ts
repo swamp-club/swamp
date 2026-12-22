@@ -1759,7 +1759,13 @@ async function* prepareBrief(
 export async function* startLaunch(
   _ctx: LibSwampContext,
   deps: StartDeps,
-  input: { workspacePath: string; taskId: string; page?: StartPageAddress },
+  input: {
+    workspacePath: string;
+    taskId: string;
+    page?: StartPageAddress;
+    /** saved by this server's in-page kick-off, never read from the task */
+    inPage?: boolean;
+  },
 ): AsyncIterable<StartLaunchEvent> {
   try {
     yield { kind: "checking" };
@@ -1791,7 +1797,7 @@ export async function* startLaunch(
         session.task!.kind,
         sessionId,
         await sandboxWritableRoots(deps, harness, input.workspacePath),
-        deps.terminalLauncher.inPage === true,
+        input.inPage === true && deps.terminalLauncher.inPage === true,
       ),
       input.workspacePath,
     );

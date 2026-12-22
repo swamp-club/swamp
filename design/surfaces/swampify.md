@@ -68,8 +68,10 @@ the type does not already load. A skill older than this line reads the
 kick-off as before. A brief is a file in the workspace, which a repo could
 carry, so start also says it on the command line that launches the agent in
 the page: the launch prompt ends `You run in the swamp start page, with the
-user's consent.` only for a swampify task whose launcher is the page's own
-terminal. The skill takes the page's consent only when both say so.
+user's consent.` only for a swampify task that this start server's own
+in-page kick-off saved, launched in the page's own terminal; a task read
+from the workspace's files, even one marked swampify, never gets it. The
+skill takes the page's consent only when both say so.
 
 Every swampify brief, the kick-off and the build, ends its `# Context` with
 `- Swampify page: <url>` when start knows the page's address, pinned on both

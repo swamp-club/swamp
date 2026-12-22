@@ -2796,7 +2796,7 @@ Deno.test("startSaveSwampifyKickoff: launching it writes the swampify brief and 
   });
 });
 
-Deno.test("startLaunch: a swampify launch in the page says so in its prompt; one in a window does not", async () => {
+Deno.test("startLaunch: only a launch the server marks in-page, through the page's terminal, says so in its prompt", async () => {
   for (const inPage of [true, false]) {
     await withTempDir(async (dir) => {
       const f = makeFakes(dir);
@@ -2823,7 +2823,11 @@ Deno.test("startLaunch: a swampify launch in the page says so in its prompt; one
         }),
       );
       await collect(
-        startLaunch(ctx, f.deps, { workspacePath: ws, taskId: s.taskId! }),
+        startLaunch(ctx, f.deps, {
+          workspacePath: ws,
+          taskId: s.taskId!,
+          ...(inPage ? { inPage: true } : {}),
+        }),
       );
       assertEquals(
         f.opened[0].spec.args.join(" ").includes(IN_PAGE_LAUNCH_LINE),
@@ -3699,5 +3703,37 @@ Deno.test("startSaveWorkProfile: keeps what you do for work in a private file, a
       assertEquals(await deps.workProfile?.load(), null);
       assertEquals(await Deno.stat(file).then(() => true, () => false), false);
     });
+  });
+});
+
+Deno.test("startLaunch: a swampify task in the page says nothing of the page unless the server marked it", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    f.signals = { ...SIGNALS, codexSessions: true };
+    f.onPath = { codex: ["/usr/local/bin/codex"] };
+    const launcher = f.deps.terminalLauncher;
+    Object.assign(f.deps, {
+      terminalLauncher: { inPage: true, open: launcher.open },
+    });
+    const ws = await kickoffWorkspace(f);
+    await f.deps.registry.update((r) =>
+      r.register({
+        name: "swampify",
+        path: ws,
+        createdAt: "2026-10-11T00:00:00.000Z",
+      })
+    );
+    const s = await status(
+      startSaveSwampifyKickoff(ctx, f.deps, {
+        workspacePath: ws,
+        windowDays: 30,
+        harness: "codex",
+        inPage: true,
+      }),
+    );
+    await collect(
+      startLaunch(ctx, f.deps, { workspacePath: ws, taskId: s.taskId! }),
+    );
+    assert(!f.opened[0].spec.args.join(" ").includes(IN_PAGE_LAUNCH_LINE));
   });
 });

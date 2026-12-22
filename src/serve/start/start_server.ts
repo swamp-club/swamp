@@ -537,6 +537,9 @@ export function startStartServer(
   // Tasks this process handed to the user's own agent; they show the prompt
   // until launched, since a hand-off records no launch.
   const handedOffHere = new Set<string>();
+  // Swampify tasks this process's own in-page kick-off saved: only their
+  // launch may tell the agent it runs in the page, which no task file can
+  const inPageKickoffs = new Set<string>();
   // Where a task's launch step was reached from when that wasn't its own
   // editor, so the page's Back returns there.
   const reachedFrom = new Map<string, "kickoff" | "home">();
@@ -1040,6 +1043,9 @@ export function startStartServer(
           reevaluate();
           selectedTask = status.taskId ?? null;
           if (selectedTask !== null) reachedFrom.set(selectedTask, "kickoff");
+          if (selectedTask !== null && "inPage" in kickoff) {
+            inPageKickoffs.add(selectedTask);
+          }
           previousTask = null;
           view = "flow";
           return {
@@ -1346,6 +1352,7 @@ export function startStartServer(
               workspacePath: path,
               taskId,
               ...(page ? { page } : {}),
+              ...(inPageKickoffs.has(taskId) ? { inPage: true } : {}),
             }),
             forward,
             "Launch",

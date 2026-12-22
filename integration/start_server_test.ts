@@ -38,6 +38,7 @@ import type {
   StartWorkspaceSummary,
 } from "../src/libswamp/start/start.ts";
 import type { HarnessLaunchSpec } from "../src/domain/start/harness.ts";
+import { IN_PAGE_LAUNCH_LINE } from "../src/domain/start/harness.ts";
 import type { LaunchOutcome } from "../src/domain/start/terminal_launcher.ts";
 import { CodexSessionFinder } from "../src/infrastructure/process/agent_sessions/codex_session_finder.ts";
 import type { WorkspaceHub } from "../src/serve/local/workspace_hub.ts";
@@ -750,6 +751,38 @@ Deno.test("startStartServer: a kick-off says it is in the page only when the pag
       undefined,
       undefined,
       serving,
+    );
+  }
+});
+
+Deno.test("startStartServer: only the page's own in-page kick-off launches with the page line", async () => {
+  for (const inPage of [true, false]) {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        Object.assign(fakes.deps.terminalLauncher, { inPage: true });
+        const client = await Client.open(handle.port);
+        try {
+          await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+            ...(inPage ? { inPage: true } : {}),
+          });
+          await client.request("start.launch", { trustConfirmed: true });
+          assertEquals(fakes.opened.length, 1);
+          assertEquals(
+            fakes.opened[0].args.at(-1)!.endsWith(IN_PAGE_LAUNCH_LINE),
+            inPage,
+          );
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      { newFlow: true, embeddedTerminals: new EmbeddedTerminals() },
     );
   }
 });
