@@ -25,7 +25,7 @@ import {
   type ModelMethodResolver,
   WorkflowValidationResult,
 } from "./validation_service.ts";
-import { Workflow } from "./workflow.ts";
+import { Workflow, type WorkflowInput } from "./workflow.ts";
 import { Job } from "./job.ts";
 import { Step } from "./step.ts";
 import { StepTask } from "./step_task.ts";
@@ -4901,4 +4901,56 @@ Deno.test("Workflow: a signal trigger refuses a key that is not a wait key and a
     }
     assertEquals(threw, true, JSON.stringify(signal));
   }
+});
+
+Deno.test("validate: an unknown task key is a warning naming its path, and the workflow still passes", async () => {
+  const workflow = Workflow.fromData({
+    id: crypto.randomUUID(),
+    name: "ignored-task-keys",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "behavior",
+          behavior: "probe-shell",
+          methodName: "execute",
+          tags: { team: "alpha" },
+          bogusKey: 1,
+        },
+      }],
+    }],
+  } as unknown as WorkflowInput);
+
+  const results = await service.validate(workflow);
+  const ignored = results.filter((r) =>
+    r.name === "Task keys for 's' in job 'main'"
+  );
+
+  assertEquals(ignored.map((r) => [r.passed, r.warning]), [
+    [true, true],
+    [true, true],
+  ]);
+  assertStringIncludes(ignored[0].error ?? "", "jobs[0].steps[0].task.tags");
+  assertStringIncludes(ignored[0].error ?? "", "the step runs without it");
+  assertStringIncludes(
+    ignored[1].error ?? "",
+    "jobs[0].steps[0].task.bogusKey",
+  );
+  assertEquals(results.every((r) => r.passed), true);
+});
+
+Deno.test("validate: a workflow whose tasks hold only their own keys has no task key warning", async () => {
+  const results = await service.validate(Workflow.fromData({
+    id: crypto.randomUUID(),
+    name: "clean-task-keys",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: { type: "behavior", behavior: "probe", methodName: "execute" },
+      }],
+    }],
+  } as unknown as WorkflowInput));
+  assertEquals(results.filter((r) => r.name.startsWith("Task keys")), []);
 });

@@ -110,6 +110,19 @@ const StepTaskRawSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+/** read from the schemas, so a field added to a task type is never unknown */
+export const STEP_TASK_KEYS: Readonly<Record<string, readonly string[]>> =
+  Object.freeze(Object.fromEntries([
+    ...StepTaskRawSchema.options.map((option) => [
+      option.shape.type.value,
+      Object.freeze(Object.keys(option.shape)),
+    ]),
+    [
+      BEHAVIOR_STEP_TASK_TYPE,
+      Object.freeze(Object.keys(BehaviorTaskDocSchema.shape)),
+    ],
+  ]));
+
 const MODEL_SPECIFIC_KEYS: readonly string[] = Object.values(
   BEHAVIOR_STEP_TASK_FIELDS,
 );

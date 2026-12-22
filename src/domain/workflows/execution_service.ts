@@ -512,6 +512,21 @@ import {
 // the run's own logger reaches only its log file; this warning must be seen
 const resourceSizeLogger = getSwampLogger(["swamp", "data", "resource-size"]);
 
+// a warning, never a refusal: a workflow that runs today must keep running;
+// logged outside the workflow run category, which reaches only the run's file
+function warnIgnoredTaskKeys(workflow: Workflow): void {
+  const logger = getSwampLogger(["swamp", "workflow", "run"]);
+  for (const ignored of workflow.ignoredTaskKeys) {
+    if (ignored.suggestion === undefined) {
+      logger
+        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it. Run swamp workflow validate ${workflow.name} to see the valid keys`;
+    } else {
+      logger
+        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it. Did you mean ${ignored.suggestion}? Run swamp workflow validate ${workflow.name} to see the valid keys`;
+    }
+  }
+}
+
 const SCOPED_REFERENCE = /\b(inputs|self|run|steps)\b/;
 const RUN_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -4103,6 +4118,7 @@ export class WorkflowExecutionService {
           throw new Error(`Workflow not found: ${idOrName}`);
         }
         workflow = found;
+        warnIgnoredTaskKeys(found);
         refuseFanOutRun(found, getWorkerPoolReader() !== null);
         // Refused before anything runs: a wait opened where its records
         // cannot be shared would accept a signal nothing ever applies.

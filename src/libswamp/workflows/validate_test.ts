@@ -1777,3 +1777,66 @@ Deno.test("createWorkflowValidateDeps: primes the definition repository with the
     }
   }
 });
+
+Deno.test("createWorkflowValidateDeps: a file whose step task holds an unknown key passes with a warning naming the key's path, single and all", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  try {
+    const workflowsDir = join(dir, "workflows");
+    await Deno.mkdir(workflowsDir, { recursive: true });
+    await Deno.writeTextFile(
+      join(workflowsDir, "workflow-probe.yaml"),
+      stringifyYaml({
+        id: crypto.randomUUID(),
+        name: "probe",
+        jobs: [{
+          name: "main",
+          steps: [{
+            name: "s",
+            task: {
+              type: "model_method",
+              modelIdOrName: "example-behavior",
+              methodName: "run",
+              tags: { team: "alpha" },
+            },
+          }],
+        }],
+      }),
+    );
+    const deps = createWorkflowValidateDeps(
+      new YamlWorkflowRepository(dir),
+      undefined,
+      workflowsDir,
+    );
+
+    for (const workflowIdOrName of ["probe", undefined]) {
+      const events = await collect<WorkflowValidateEvent>(
+        workflowValidate(createLibSwampContext(), deps, { workflowIdOrName }),
+      );
+      const completed = events[1] as Extract<
+        WorkflowValidateEvent,
+        { kind: "completed" }
+      >;
+      assertEquals(completed.kind, "completed");
+      const report = isWorkflowValidateAllData(completed.data)
+        ? completed.data.workflows[0]
+        : completed.data;
+      const warning = report.validations.find((v) =>
+        v.name === "Task keys for 's' in job 'main'"
+      );
+      assertEquals(report.passed, true, String(workflowIdOrName));
+      assertEquals(report.totalWarnings, 1, String(workflowIdOrName));
+      assertEquals(warning?.warning, true);
+      assertStringIncludes(
+        warning?.error ?? "",
+        "Unknown key 'tags' in the task of step 's' in job 'main' " +
+          "(jobs[0].steps[0].task.tags) is ignored",
+      );
+    }
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});

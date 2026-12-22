@@ -25,7 +25,11 @@ import {
   InputsSchemaSchema,
 } from "../definitions/definition.ts";
 import { addRemovedDriverFieldIssues } from "../removed_driver_fields.ts";
-import { rejectUnknownKeys } from "./unknown_keys.ts";
+import {
+  ignoredStepTaskKeys,
+  type IgnoredTaskKey,
+  rejectUnknownKeys,
+} from "./unknown_keys.ts";
 import { fanOutJobRefusals } from "./fan_out_job.ts";
 import { deepMerge } from "../inputs/input_merge.ts";
 import {
@@ -210,9 +214,13 @@ export type WorkflowInput = z.input<typeof WorkflowObjectSchema>;
 declare const workflowSnapshot: unique symbol;
 
 /** produced only by Workflow.snapshot */
-export type WorkflowSnapshot = WorkflowData & {
+export type WorkflowSnapshot = {
+  readonly data: WorkflowData;
+  readonly ignoredTaskKeys: readonly IgnoredTaskKey[];
   readonly [workflowSnapshot]: true;
 };
+
+const NO_IGNORED_TASK_KEYS: readonly IgnoredTaskKey[] = Object.freeze([]);
 
 export interface WorkflowTrigger {
   schedule?: string;
@@ -270,6 +278,8 @@ export class Workflow {
     readonly garbageCollection: string | undefined,
     readonly vaults: readonly string[] | undefined,
     readonly guidance: Readonly<WorkflowGuidance> | undefined,
+    // seen in the raw document a workflow was parsed from; never persisted
+    readonly ignoredTaskKeys: readonly IgnoredTaskKey[] = NO_IGNORED_TASK_KEYS,
   ) {}
 
   static create(props: CreateWorkflowProps): Workflow {
@@ -357,12 +367,16 @@ export class Workflow {
     return Workflow.assemble(
       validated,
       validated.jobs.map((j) => Job.fromData(j)),
+      Object.freeze(ignoredStepTaskKeys(data)),
     );
   }
 
   /** a copy of this workflow's data that fromSnapshot rebuilds unvalidated */
   snapshot(): WorkflowSnapshot {
-    return structuredClone(this.toData()) as WorkflowSnapshot;
+    return {
+      data: structuredClone(this.toData()),
+      ignoredTaskKeys: this.ignoredTaskKeys,
+    } as WorkflowSnapshot;
   }
 
   /**
@@ -370,14 +384,19 @@ export class Workflow {
    * them; each call builds from its own copy, so no two workflows share data
    */
   static fromSnapshot(snapshot: WorkflowSnapshot): Workflow {
-    const data: WorkflowData = structuredClone(snapshot);
+    const data: WorkflowData = structuredClone(snapshot.data);
     return Workflow.assemble(
       data,
       data.jobs.map((j) => Job.fromValidData(j)),
+      snapshot.ignoredTaskKeys,
     );
   }
 
-  private static assemble(validated: WorkflowData, jobs: Job[]): Workflow {
+  private static assemble(
+    validated: WorkflowData,
+    jobs: Job[],
+    ignoredTaskKeys: readonly IgnoredTaskKey[],
+  ): Workflow {
     return new Workflow(
       createWorkflowId(validated.id),
       validated.name,
@@ -400,6 +419,7 @@ export class Workflow {
       validated.garbageCollection,
       validated.vaults,
       frozenGuidance(validated.guidance),
+      ignoredTaskKeys,
     );
   }
 
@@ -525,6 +545,7 @@ export class Workflow {
       this.garbageCollection,
       this.vaults,
       undefined,
+      this.ignoredTaskKeys,
     );
   }
 

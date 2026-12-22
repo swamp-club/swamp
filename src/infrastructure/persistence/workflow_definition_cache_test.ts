@@ -24,7 +24,10 @@ import {
   workflowDefinitionCacheStatsForTesting,
 } from "./workflow_definition_cache.ts";
 import { ProcessRuntime } from "../runtime/process_runtime.ts";
-import { Workflow } from "../../domain/workflows/workflow.ts";
+import {
+  Workflow,
+  type WorkflowInput,
+} from "../../domain/workflows/workflow.ts";
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
@@ -131,5 +134,29 @@ Deno.test("keepWorkflow: past the text budget the least recently used file goes 
     assertEquals(cachedWorkflow("/w/2.yaml", text(2)), null);
     assertEquals(cachedWorkflow("/w/0.yaml", text(0))?.name, "budget");
     assertEquals(cachedWorkflow("/w/17.yaml", text(17))?.name, "budget");
+  });
+});
+
+Deno.test("cachedWorkflow: a cache hit keeps the task keys the file held but its schema dropped", () => {
+  inFreshProcess(() => {
+    const workflow = Workflow.fromData({
+      id: crypto.randomUUID(),
+      name: "ignored-keys",
+      jobs: [{
+        name: "main",
+        steps: [{
+          name: "s",
+          task: {
+            type: "model_method",
+            modelIdOrName: "m",
+            methodName: "run",
+            bogusKey: 1,
+          },
+        }],
+      }],
+    } as unknown as WorkflowInput);
+    keepWorkflow("/w/workflow-ignored-keys.yaml", "text", workflow);
+    const hit = cachedWorkflow("/w/workflow-ignored-keys.yaml", "text");
+    assertEquals(hit?.ignoredTaskKeys.map((k) => k.key), ["bogusKey"]);
   });
 });
