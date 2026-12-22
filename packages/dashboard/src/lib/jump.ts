@@ -62,6 +62,30 @@ export function centerScrollTop(
   );
 }
 
+/**
+ * The scrollTop that keeps a row where it was on screen after a layout change
+ * (`wasTop`), or centres one that was not on screen; null when nothing moves.
+ */
+export function placeRow(
+  view: { top: number; height: number; scrollTop: number },
+  row: { top: number; height: number },
+  wasTop: number | null,
+): number | null {
+  if (wasTop === null) {
+    if (revealScrollTop({ ...view, header: 0 }, row) === null) return null;
+    return centerScrollTop({ clientHeight: view.height, header: 0 }, {
+      offset: row.top - view.top + view.scrollTop,
+      height: row.height,
+    });
+  }
+  const scrollTop = Math.max(0, view.scrollTop + row.top - wasTop);
+  const placed = revealScrollTop({ ...view, scrollTop, header: 0 }, {
+    top: wasTop,
+    height: row.height,
+  }) ?? scrollTop;
+  return placed === view.scrollTop ? null : placed;
+}
+
 interface FrameApi {
   requestAnimationFrame(cb: () => void): number;
   cancelAnimationFrame(id: number): void;

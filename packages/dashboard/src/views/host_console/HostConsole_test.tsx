@@ -30,7 +30,6 @@ import {
   NO_FILTERS,
   type WorkspaceFilters,
 } from "../../client/host_console_workspaces.ts";
-import { IDLE } from "../../client/workspace_actions.ts";
 import { LOG_LOADING } from "../../client/host_console_log.ts";
 import { WorkspacesView } from "./WorkspacesView.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
@@ -114,7 +113,7 @@ function render(
       host={{ kind: "loading" }}
       onSelect={() => {}}
       copy={copy}
-      actionStep={IDLE}
+      actionSteps={{}}
       onAction={() => {}}
       onNewWorkspace={() => {}}
       log={LOG_LOADING}
@@ -146,29 +145,31 @@ function text(html: string): string {
   return html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
 }
 
-Deno.test("WorkspacesView: the table shows each workspace's state with its reason, Held by and Whose", () => {
+Deno.test("WorkspacesView: the table has a name, a state with its reason, Held by and an action, and leaves Whose and the path to the details", () => {
   const html = render();
   for (
     const expected of [
       ">Name<",
       ">State<",
       ">Held by<",
-      ">Whose<",
-      ">Restarts<",
-      ">/w/cost<",
-      ">/w/edge-dns<",
+      ">Action<",
       ">Ready<",
       ">Stopped<",
       "Terminal closed",
       "Its terminal closed, so the host stopped it.",
-      "Your repo",
-      "Created here",
       "Terminal",
       'href="/dashboard/workspaces/edge-dns"',
     ]
   ) {
     assertStringIncludes(html, expected);
   }
+  assertEquals((html.match(/role="columnheader"/g) ?? []).length, 4);
+  for (const gone of ["Whose", "Your repo", "Created here", "/w/cost<"]) {
+    assert(!html.includes(gone), gone);
+  }
+  const details = text(render({ selected: "cost" }));
+  assertStringIncludes(details, "Whose Your repo");
+  assertStringIncludes(details, "Restarts 0");
 });
 
 Deno.test("WorkspacesView: the page never says owner on its own", () => {
@@ -228,7 +229,7 @@ const EVERY_HELD_BY: Record<ConsoleHeldBy, true> = {
   terminal: true,
 };
 
-Deno.test("WorkspacesView: a legend under the table explains every Held by label and Keep running", () => {
+Deno.test("WorkspacesView: a legend behind the Held by header explains every Held by label and Keep running", () => {
   const labels = [
     ...(Object.keys(EVERY_HELD_BY) as ConsoleHeldBy[]).map(heldByLabel),
     heldByLabel(null),
@@ -556,24 +557,121 @@ Deno.test("WorkspacesView: the stopped line reads the status file's time for a c
   assert(!terminal.includes("host-console-stopped"));
 });
 
-Deno.test("WorkspacesView: restarts are amber while a workspace is coming up, red for a failed one, and a dash when unknown", () => {
-  const cell = (workspace: ConsoleWorkspace) => {
+Deno.test("WorkspacesView: a restart count joins the state while a workspace is coming up or failed, and never says none", () => {
+  const count = (workspace: ConsoleWorkspace) => {
     const match = render({ list: [workspace] }).match(
-      /<span class="(host-console-restarts[^"]*)">([^<]*)<\/span>/,
+      /<span class="host-console-restarts ([^"]*)">([^<]*)<\/span>/,
     );
     return match === null ? null : [match[1], match[2]];
   };
-  assertEquals(cell(COST), ["host-console-restarts", "0"]);
-  assertEquals(cell(EDGE), ["host-console-restarts", "1"]);
-  assertEquals(cell(INFRA), ["host-console-restarts is-warning", "4"]);
-  assertEquals(cell({ ...EDGE, state: "failed", restarts: 5 }), [
-    "host-console-restarts is-failed",
-    "5",
+  assertEquals(count(INFRA), ["is-warning", "4 restarts"]);
+  assertEquals(count({ ...INFRA, restarts: 1 }), ["is-warning", "1 restart"]);
+  assertEquals(count({ ...EDGE, state: "failed", restarts: 5 }), [
+    "is-failed",
+    "5 restarts",
   ]);
-  assertEquals(cell({ ...COST, restarts: null }), [
-    "host-console-restarts",
-    "—",
-  ]);
+  for (
+    const quiet of [
+      EDGE,
+      COST,
+      { ...EDGE, state: "failed", restarts: 0 } as const,
+      { ...EDGE, state: "failed", restarts: null } as const,
+    ]
+  ) {
+    assertEquals(count(quiet), null);
+  }
+});
+
+function rowOf(html: string, name: string): string {
+  const row = html.match(
+    new RegExp(`<tr[^>]*data-workspace="${name}".*?</tr>`),
+  );
+  assert(row, `no row for ${name}`);
+  return row[0];
+}
+
+const FAILED: ConsoleWorkspace = {
+  ...EDGE,
+  name: "lake",
+  state: "failed",
+  heldBy: "background",
+};
+
+Deno.test("WorkspacesView: a ready row ends in a link that opens the workspace", () => {
+  const row = rowOf(render(), "edge-dns");
+  assertStringIncludes(
+    row,
+    '<a class="btn-sm" href="/dashboard/w/edge-dns/" aria-label="Open edge-dns">Open</a>',
+  );
+  assert(!row.includes("<button"), row);
+});
+
+Deno.test("WorkspacesView: a failed or stopped row ends in Resume, disabled with a reason when not allowed", () => {
+  const html = render({ list: [COST, FAILED] });
+  const allowed = rowOf(html, "lake");
+  assertStringIncludes(allowed, ">Resume</button>");
+  assert(!allowed.includes("disabled"), allowed);
+  const refused = rowOf(html, "cost");
+  assertStringIncludes(refused, 'disabled=""');
+  assertStringIncludes(refused, "root&#x27;s admins");
+});
+
+Deno.test("WorkspacesView: a row with nothing to offer has an empty action cell", () => {
+  const held: ConsoleWorkspace = { ...FAILED, heldBy: "terminal" };
+  for (const workspace of [INFRA, held]) {
+    assertStringIncludes(
+      rowOf(render({ list: [workspace] }), workspace.name),
+      '<td role="cell" class="host-console-row-action"></td>',
+    );
+  }
+});
+
+Deno.test("WorkspacesView: only the row being resumed is busy", () => {
+  const html = render({
+    list: [FAILED, { ...FAILED, name: "pond" }],
+    actionSteps: { lake: { kind: "sending", action: "resume" } },
+  });
+  assertStringIncludes(rowOf(html, "lake"), ">Resume…</button>");
+  assertStringIncludes(rowOf(html, "lake"), 'disabled=""');
+  assertStringIncludes(rowOf(html, "pond"), ">Resume</button>");
+  assert(!rowOf(html, "pond").includes("disabled"));
+});
+
+Deno.test("WorkspacesView: a refused Resume says why once, in the row or in the open details, until it no longer applies", () => {
+  const message = "You may not resume lake.";
+  const actionSteps = {
+    lake: { kind: "refused", action: "resume", message },
+  } as const;
+  assertStringIncludes(
+    rowOf(render({ list: [FAILED], actionSteps }), "lake"),
+    `role="alert">${message}`,
+  );
+  const open = render({ list: [FAILED], actionSteps, selected: "lake" });
+  assert(!rowOf(open, "lake").includes(message));
+  assertEquals(open.split(message).length, 2);
+  assert(
+    !render({ list: [{ ...FAILED, state: "ready" }], actionSteps })
+      .includes(message),
+  );
+});
+
+Deno.test("WorkspacesView: a row's reason carries its full text in a title", () => {
+  assertStringIncludes(
+    rowOf(render(), "cost"),
+    'title="Its terminal closed, so the host stopped it."',
+  );
+});
+
+Deno.test("WorkspacesView: the Held by header is a button for definitions that start hidden", () => {
+  const html = render();
+  const button = html.match(
+    /<button type="button" class="host-console-held-by-toggle" aria-expanded="false" aria-controls="([^"]*)"/,
+  );
+  assert(button, html);
+  assertStringIncludes(
+    html,
+    `<div id="${button[1]}" class="host-console-legend" hidden="">`,
+  );
 });
 
 Deno.test("WorkspacesView: the details of a workspace in backoff count down to the host's next try", () => {

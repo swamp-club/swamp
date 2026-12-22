@@ -31,16 +31,17 @@ import {
 } from "../../client/host_console_workspaces.ts";
 import type { LogTail } from "../../client/host_console_log.ts";
 import type { HostRead } from "../../client/host_strip_read.ts";
-import type {
-  ActionEvent,
-  ActionStep,
+import {
+  type ActionEvent,
+  type ActionSteps,
+  IDLE,
 } from "../../client/workspace_actions.ts";
 import { useNowUntil } from "../../hooks/useNowUntil.ts";
+import { useRowInView } from "../../hooks/useRowInView.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import {
   AuthNoneBanner,
   EmptyWorkspaces,
-  HeldByLegend,
   ListStale,
   ListUnreadable,
 } from "./ConsoleNotices.tsx";
@@ -108,8 +109,8 @@ export interface WorkspacesViewProps {
   host: HostRead;
   onSelect: (name: string | null) => void;
   copy: CopyFn;
-  actionStep: ActionStep;
-  onAction: (event: ActionEvent) => void;
+  actionSteps: ActionSteps;
+  onAction: (name: string, event: ActionEvent) => void;
   onNewWorkspace: () => void;
   /** the selected workspace's log */
   log: LogTail;
@@ -132,7 +133,7 @@ export function WorkspacesView(
     host,
     onSelect,
     copy,
-    actionStep,
+    actionSteps,
     onAction,
     onNewWorkspace,
     log,
@@ -146,6 +147,10 @@ export function WorkspacesView(
   const selectedWorkspace = selected === null || !list
     ? null
     : list.find((w) => w.name === selected) ?? null;
+  const { listRef, detailsRef } = useRowInView(
+    selected,
+    selectedWorkspace !== null,
+  );
   const showsTable = !!list && (list.length > 0 || selected !== null);
   const filtering = isFiltering(filters);
   const shown = [...arrangement.attention, ...arrangement.rest];
@@ -212,6 +217,7 @@ export function WorkspacesView(
             }`}
           >
             <div
+              ref={listRef}
               className="panel host-console-list"
               // a touch enters and never leaves
               onPointerEnter={(e) => onHover(e.pointerType === "mouse")}
@@ -234,27 +240,27 @@ export function WorkspacesView(
                   </p>
                 )
                 : (
-                  <>
-                    <WorkspaceTable
-                      arrangement={arrangement}
-                      filters={filters}
-                      selected={selected}
-                      onSelect={onSelect}
-                      now={now}
-                    />
-                    <HeldByLegend />
-                  </>
+                  <WorkspaceTable
+                    arrangement={arrangement}
+                    filters={filters}
+                    selected={selected}
+                    onSelect={onSelect}
+                    actionSteps={actionSteps}
+                    onAction={onAction}
+                    now={now}
+                  />
                 )}
             </div>
             {selected !== null && (
               <WorkspaceDetails
+                ref={detailsRef}
                 name={selected}
                 workspace={selectedWorkspace}
                 creator={selectedCreator}
                 onClose={() => onSelect(null)}
                 copy={copy}
-                actionStep={actionStep}
-                onAction={onAction}
+                actionStep={actionSteps[selected] ?? IDLE}
+                onAction={(event) => onAction(selected, event)}
                 log={log}
                 onLogRetry={onLogRetry}
                 authMode={authMode}

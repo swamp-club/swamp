@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import {
   type ConsoleWorkspace,
   heldByLabel,
@@ -50,6 +50,7 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
 /** creator is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
   {
+    ref,
     name,
     workspace,
     creator,
@@ -62,6 +63,7 @@ export function WorkspaceDetails(
     authMode,
     now,
   }: {
+    ref?: Ref<HTMLElement>;
     name: string;
     /** null once the list no longer has the selected name */
     workspace: ConsoleWorkspace | null;
@@ -83,6 +85,7 @@ export function WorkspaceDetails(
     : retryText(workspace.state, workspace.retryAt, now);
   return (
     <section
+      ref={ref}
       className="panel host-console-details"
       aria-label={`Workspace ${name}`}
     >
