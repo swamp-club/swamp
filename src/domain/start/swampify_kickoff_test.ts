@@ -64,9 +64,11 @@ Deno.test("SwampifyKickoff.render: an in-page kick-off carries the pinned line a
   const lines = text.split("\n");
   assertEquals(lines[6], SWAMPIFY_KICKOFF_IN_PAGE_LINE);
   assert(text.endsWith(
-    "The user agreed on the swamp start page to what will be read and stored, and to readers on a cheaper model. Do not ask again: say in one line what you are starting, and start. The page shows each option beside this terminal once the offer is written.",
+    "The user agreed on the swamp start page to what will be read and stored, and to readers on a cheaper model. Do not ask again, and start; the swampify skill says what to print. The page shows each option beside this terminal once the offer is written.",
   ));
   assert(!text.includes("Still give the skill's disclosure"));
+  // the skill owns the opening line; the brief asking for one too printed two
+  assert(!text.includes("say in one line"));
 });
 
 Deno.test("SwampifyKickoff.render: a kick-off from elsewhere has no in-page line", () => {
