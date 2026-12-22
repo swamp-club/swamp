@@ -99,9 +99,11 @@ export interface TriggerFiring {
 /** a signal nobody received, or one still unsent as serve stopped */
 export interface LifecycleSignalLostEvent {
   kind: "lifecycle_signal_lost";
-  behavior: string;
+  behaviorName: string;
   trigger: string;
   event: string;
+  workflow: string;
+  key: string;
   code: string;
   message?: string;
   /** set while a serve that leads before this time can still send it */
@@ -1007,11 +1009,15 @@ export class LifecycleTriggerService {
     code: string,
     detail: Pick<LifecycleSignalLostEvent, "message" | "sendableUntil">,
   ): void {
+    const { signal } = firing.trigger;
+    if (signal === undefined) return;
     this.deps.onSignalLost?.({
       kind: "lifecycle_signal_lost",
-      behavior: firing.behavior.name,
+      behaviorName: firing.behavior.name,
       trigger: triggerLabel(firing.trigger),
       event: firing.event,
+      workflow: signal.workflow,
+      key: signal.key,
       code,
       ...detail,
     });

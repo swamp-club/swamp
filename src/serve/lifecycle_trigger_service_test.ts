@@ -1306,7 +1306,7 @@ Deno.test("LifecycleTriggerService: every scheduled signal serve stops before se
     FIVE.map((b) => [b.name, SLOT.toISOString(), "deploy", "daily", "aborted"]),
   );
   assertEquals(
-    state.lost.map((l) => [l.behavior, l.code, l.sendableUntil]).sort(),
+    state.lost.map((l) => [l.behaviorName, l.code, l.sendableUntil]).sort(),
     FIVE.map((b) => [b.name, "aborted", undefined]),
   );
   assertEquals(store.records.size, 0);
@@ -1318,12 +1318,14 @@ Deno.test("LifecycleTriggerService: a transition's signals serve stops before se
   const until = new Date(AT_0859.getTime() + LIFECYCLE_TRIGGER_LOOKBACK_MS)
     .toISOString();
   assertEquals(
-    state.lost.toSorted((a, b) => a.behavior.localeCompare(b.behavior)),
+    state.lost.toSorted((a, b) => a.behaviorName.localeCompare(b.behaviorName)),
     FIVE.map((b) => ({
       kind: "lifecycle_signal_lost",
-      behavior: b.name,
+      behaviorName: b.name,
       trigger: "self reaching review -> signal deploy/change-ready",
       event: "v1",
+      workflow: "deploy",
+      key: "change-ready",
       code: "aborted",
       sendableUntil: until,
     })),
@@ -1347,7 +1349,7 @@ Deno.test("LifecycleTriggerService: at stop, a signal already claimed is not tol
         : Promise.resolve(!key.includes("/b4/")),
   });
   assertEquals(
-    claimed.state.lost.map((l) => l.behavior).sort(),
+    claimed.state.lost.map((l) => l.behaviorName).sort(),
     ["change-3", "change-4"],
   );
 });

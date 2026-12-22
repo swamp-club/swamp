@@ -123,9 +123,9 @@ triggers: [
 - A signal that is lost is a warning in serve's log, `Lifecycle signal lost`,
   with the reason. The audit log has it too, when serve audit is on.
   `serve --json` prints a `{"kind":"lifecycle_signal_lost",...}` line instead,
-  with `behavior`, `trigger`, `event` and `code`. One still unsent when serve
-  stops is reported with the time by which serve must lead again
-  (`sendableUntil`).
+  with `behaviorName`, `trigger`, `event`, `workflow`, `key` and `code`. One
+  still unsent when serve stops is reported with the time by which serve must
+  lead again (`sendableUntil`).
 - Two signal triggers on one event send two signals. A run that waits once takes
   the first and refuses the second as `no_open_wait`.
 - Editing `payload` sends nothing again. A new `workflow`, `key` or `scope`
