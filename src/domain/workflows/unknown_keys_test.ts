@@ -270,6 +270,11 @@ Deno.test("ignoredStepTaskKeys: skips what the schema refuses or cannot hold a t
       rawWithTask({ type: "shell", bogusKey: 1 }),
       rawWithTask({ type: "constructor", bogusKey: 1 }),
       rawWithTask(["type"]),
+      rawWithTask({
+        type: "workflow",
+        workflowIdOrName: "w",
+        bogusKey: undefined,
+      }),
     ]
   ) {
     assertEquals(ignoredStepTaskKeys(raw), [], JSON.stringify(raw));

@@ -519,10 +519,10 @@ function warnIgnoredTaskKeys(workflow: Workflow): void {
   for (const ignored of workflow.ignoredTaskKeys) {
     if (ignored.suggestion === undefined) {
       logger
-        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it`;
+        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it. Run swamp workflow validate ${workflow.name} to see the valid keys`;
     } else {
       logger
-        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it. Did you mean ${ignored.suggestion}?`;
+        .warn`Workflow ${workflow.name}: unknown key ${ignored.key} in the task of step ${ignored.stepName} in job ${ignored.jobName} (${ignored.path}) is ignored, so the step runs without it. Did you mean ${ignored.suggestion}? Run swamp workflow validate ${workflow.name} to see the valid keys`;
     }
   }
 }

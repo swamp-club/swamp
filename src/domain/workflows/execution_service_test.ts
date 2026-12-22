@@ -30412,6 +30412,12 @@ Deno.test("WorkflowExecutionService.run: warns once per ignored task key and run
   assertStringIncludes(warnings[1], "inptus");
   assertStringIncludes(warnings[1], "Did you mean");
   assertStringIncludes(warnings[1], "inputs");
+  for (const warning of warnings) {
+    assertStringIncludes(
+      warning,
+      "Run swamp workflow validate ignored-task-keys to see the valid keys",
+    );
+  }
 });
 
 Deno.test("WorkflowExecutionService.run: a workflow with no ignored task keys logs no warning", async () => {

@@ -2941,7 +2941,8 @@ and the step runs untagged, so anything that relied on the tag never applies.
   surface that always shows it, in log and JSON mode.
 - `WorkflowExecutionService.run` logs one warning per key when any run starts:
   from the CLI, from serve (schedule, signal, webhook, `--server`) or as a
-  nested child. The run then goes ahead unchanged. JSON mode does not show the
+  nested child. The warning points to `workflow validate` for the valid keys,
+  and the run then goes ahead unchanged. JSON mode does not show the
   warning. A run on serve logs it on the serve side, and a scheduled workflow
   repeats it on every run. Resume and recover do not log it again.
 

@@ -124,7 +124,8 @@ export function ignoredStepTaskKeys(raw: unknown): IgnoredTaskKey[] {
       }
       const validKeys = STEP_TASK_KEYS[task.type];
       for (const key of Object.keys(task)) {
-        if (validKeys.includes(key)) continue;
+        // a key left undefined holds nothing, as the task refusals also read it
+        if (validKeys.includes(key) || task[key] === undefined) continue;
         found.push(Object.freeze({
           jobName: String(job.name),
           stepName: String(step.name),
