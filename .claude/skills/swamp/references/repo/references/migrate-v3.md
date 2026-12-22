@@ -81,10 +81,11 @@ and keep v2 until they've checked v3.
   files instead of dropping them: each goes to `.swamp/salvaged-v2-data/<run>/`
   with a `manifest.json` (metadata `unknown`), its number is held, then it is
   removed from v2. On a filesystem datastore this covers every version the
-  repair removes, the latest one included, and `latest` moves to the newest
-  readable version. On a bucket, a name whose marker names the version is left
-  alone. If a model has no version left afterwards, rehearse warns that its
-  version floors cannot be carried and cutover needs `--accept-dropped-floors`.
+  repair removes whose raw is not empty, the latest one included, and `latest`
+  moves to the newest readable version. On a bucket, a name whose marker names
+  the version is left alone. If a model has no version left afterwards, rehearse
+  warns that its version floors cannot be carried and cutover needs
+  `--accept-dropped-floors`.
 - A version whose `metadata.yaml` names another name or version than its path
   refuses as `metadata_name_mismatch`, naming both and any path it collides
   with. Fix the directory name or the `name:`/`version:` field, then rehearse

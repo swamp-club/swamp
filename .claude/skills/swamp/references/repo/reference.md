@@ -315,8 +315,8 @@ it refuses while a serve heartbeat is fresh, the cache holds unpushed writes, or
 a migration is in progress. An extension that cannot list its remote index
 records `v2_index_damage_skipped`. `unreadableVersions` lists per record the
 versions to remove, with `salvageVersions` under `--salvage` or, without it,
-`rawSurvives`: versions whose raw content is deleted with them. Each key holds
-that stage's `status` object, or `null` when the stage did not run (no
+`unsalvagedVersions`: versions whose raw content is deleted with them. Each key
+holds that stage's `status` object, or `null` when the stage did not run (no
 namespace, or the datastore has no contamination repair). A `warnings` array
 appears when something about the run itself went wrong, such as a datastore lock
 it could not release.

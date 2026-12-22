@@ -620,6 +620,7 @@ Deno.test("createUnreadableVersionsRepairRenderer: log mode previews each record
         versionsRemoved: 2,
         recordsRemoved: 1,
         versionsKept: 1,
+        salvaged: [],
       },
     })
   ));
@@ -640,6 +641,7 @@ Deno.test("createUnreadableVersionsRepairRenderer: log mode previews each record
           versionsRemoved: 1,
           recordsRemoved: 0,
           versionsKept: 0,
+          salvaged: [],
         },
       })
     ),
@@ -683,7 +685,7 @@ Deno.test("createUnreadableVersionsRepairRenderer: a preview without salvage cou
         records: [{ ...REPAIRS[0], removeVersions: [3, 2], ...record }],
       })
     ));
-  const losing = previewOf({ rawSurvives: [3, 2] });
+  const losing = previewOf({ unsalvagedVersions: [3, 2] });
   assertStringIncludes(losing, "2 of these version(s) still have their raw");
   assertStringIncludes(losing, "Add --salvage");
   const salvaging = previewOf({ salvageVersions: [3] });

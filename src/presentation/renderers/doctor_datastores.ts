@@ -1137,7 +1137,7 @@ class LogUnreadableVersionsRepairRenderer
           ),
         );
         const rawsLost = e.records.reduce(
-          (n, record) => n + (record.rawSurvives?.length ?? 0),
+          (n, record) => n + (record.unsalvagedVersions?.length ?? 0),
           0,
         );
         if (rawsLost > 0) {
@@ -1170,7 +1170,7 @@ class LogUnreadableVersionsRepairRenderer
         writeOutput(
           `  Removed ${result.versionsRemoved} version(s); ${result.recordsRemoved} record(s) had no readable version left`,
         );
-        for (const salvaged of result.salvaged ?? []) {
+        for (const salvaged of result.salvaged) {
           writeOutput(
             `  Salvaged ${
               v2DataNameLabel(salvaged)

@@ -53,14 +53,15 @@ interface Repo {
 async function withRepo(fn: (r: Repo) => Promise<void>): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-doctor-unreadable-" });
   const catalog = new CatalogStore(join(dir, "_catalog.db"));
-  const repo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const repo = new FileSystemUnifiedDataRepository(
+    dir,
+    join(dir, "data"),
+    catalog,
+  );
   const modelId = crypto.randomUUID();
   try {
     await fn({
-      root: join(
-        repo.getDataNameDir(type, modelId, "x"),
-        ...["..", "..", ...type.normalized.split("/").map(() => ".."), ".."],
-      ),
+      root: dir,
       catalog,
       repo,
       modelId,
@@ -440,7 +441,7 @@ for (const { shape, damage, versions, latest, files } of SALVAGE_SHAPES) {
       const completed = events.at(-1);
       assert(completed?.kind === "completed", JSON.stringify(events));
       assertEquals(completed.result.versionsRemoved, versions.length);
-      const salvaged = completed.result.salvaged ?? [];
+      const salvaged = completed.result.salvaged;
       assertEquals(salvaged.map((s) => s.version).sort(), versions);
       for (const { version, destination } of salvaged) {
         assertEquals(

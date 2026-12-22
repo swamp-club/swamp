@@ -2395,18 +2395,19 @@ Deno.test("repairUnreadableVersions: the preview lists the raws a removal would 
     );
     const preview = events.at(-1);
     assert(preview?.kind === "preview");
-    const { removeVersions, salvageVersions, rawSurvives } = preview.records[0];
-    return { removeVersions, salvageVersions, rawSurvives };
+    const { removeVersions, salvageVersions, unsalvagedVersions } =
+      preview.records[0];
+    return { removeVersions, salvageVersions, unsalvagedVersions };
   };
   assertEquals(await previewed(false), {
     removeVersions: [4, 3, 2],
     salvageVersions: undefined,
-    rawSurvives: [4, 2],
+    unsalvagedVersions: [4, 2],
   });
   assertEquals(await previewed(true), {
     removeVersions: [4, 3, 2],
     salvageVersions: [4, 2],
-    rawSurvives: undefined,
+    unsalvagedVersions: undefined,
   });
 });
 
@@ -2437,7 +2438,7 @@ Deno.test("repairUnreadableVersions: salvage copies every raw the locked scan fi
   assert(completed?.kind === "completed");
   assertEquals(completed.result.records[0].salvageVersions, [3, 2]);
   assertEquals(
-    completed.result.salvaged?.map((s) => [
+    completed.result.salvaged.map((s) => [
       s.dataName,
       s.version,
       s.destination,
@@ -2472,6 +2473,7 @@ Deno.test("repairUnreadableVersions: a failed salvage removes nothing of its rec
   assert(error?.kind === "error");
   assertStringIncludes(error.error.message, "disk full");
   assertStringIncludes(error.error.message, "1 unreadable version(s)");
+  assertStringIncludes(error.error.message, ".swamp/salvaged-v2-data");
 });
 
 Deno.test("repairUnreadableVersions: without salvage nothing is copied, even when the port is there (swamp-club#6228)", async () => {
@@ -2482,8 +2484,8 @@ Deno.test("repairUnreadableVersions: without salvage nothing is copied, even whe
   assertEquals(calls, ["lock", "remove state@3", "reset state", "release"]);
   const completed = events.at(-1);
   assert(completed?.kind === "completed");
-  assertEquals("salvaged" in completed.result, false);
-  assertEquals(completed.result.records[0].rawSurvives, [3]);
+  assertEquals(completed.result.salvaged, []);
+  assertEquals(completed.result.records[0].unsalvagedVersions, [3]);
 });
 
 function unpushedSummary(

@@ -1132,7 +1132,11 @@ Deno.test("doctor datastores --repair -y --salvage: a name whose every version l
       const salvageRoot = swampPath(repoDir, "salvaged-v2-data");
 
       const losing = JSON.parse(await repair(repoDir, "--json"));
-      assertEquals(losing.unreadableVersions.records[0].rawSurvives, [3, 2, 1]);
+      assertEquals(losing.unreadableVersions.records[0].unsalvagedVersions, [
+        3,
+        2,
+        1,
+      ]);
       const preview = JSON.parse(
         await repair(repoDir, "--salvage", "--json"),
       );

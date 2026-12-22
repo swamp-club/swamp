@@ -633,7 +633,7 @@ Deno.test("v2 index damage: a newest version that lost its metadata is left by t
   await Deno.remove(catalogPath).catch(() => {});
   const completed = events.at(-1);
   assert(completed?.kind === "completed", JSON.stringify(completed));
-  const [salvaged] = completed.result.salvaged ?? [];
+  const [salvaged] = completed.result.salvaged;
   assertEquals(salvaged.version, 2);
   assertEquals(
     await Deno.readFile(join(salvaged.destination, "raw")),
