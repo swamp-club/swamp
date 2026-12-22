@@ -69,3 +69,16 @@ Deno.test("PageSessions: at the limit the least recently used session gives way"
   assertEquals(store.accountFor(first), ADA);
   assertEquals(store.accountFor(third), ADA);
 });
+
+Deno.test("PageSessions: isLive and peek look without counting as use", () => {
+  const { store, advance } = sessions();
+  const id = store.open(ADA);
+  advance(600);
+  assertEquals(store.isLive(id), true);
+  assertEquals(store.peek(id), ADA);
+  advance(600);
+  // looking did not keep it alive
+  assertEquals(store.isLive(id), false);
+  assertEquals(store.peek(id), null);
+  assertEquals(store.isLive("unknown"), false);
+});

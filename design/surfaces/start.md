@@ -524,7 +524,13 @@ this machine is signed in as (`whoami` with its own key). A collective key has
 no person to match, so it refuses everyone. A match opens a session held in
 memory, ended by twelve idle hours or by the process ending, and sets a
 `HttpOnly`, `Secure`, `SameSite=Strict` cookie named for the port. Until then
-`/start/ws` and `/start/pty` answer 401. The sign-in routes
+`/start/ws` and `/start/pty` answer 401. Each request on a signed-in page's
+socket, and each key typed in its terminal, counts as use. Every new socket
+re-checks that the session's account is still this machine's, which is looked
+up at most every five minutes and kept as last known through an outage; a
+sweep each minute closes the sockets of a session that has idled out or whose
+account no longer matches, with close code 4401. A code still being polled
+survives a network error; only swamp-club's refusal ends it. The sign-in routes
 (`/start/auth/status`, `begin`, `poll`) need the start token in a header, so
 another site cannot drive one; at most eight codes wait at once.
 

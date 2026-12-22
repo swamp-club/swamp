@@ -259,6 +259,7 @@ async function withStartServer(
     | "browserSignIn"
     | "windowLauncher"
     | "proxyHosts"
+    | "signInTimings"
   > = {},
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-start-server-" });
@@ -460,6 +461,50 @@ async function rawRequest(
   } finally {
     conn.close();
   }
+}
+
+/**
+ * opens a WebSocket by hand and resolves with the close code the server
+ * sends, or null if the connection simply ends
+ */
+async function heldUpgrade(
+  port: number,
+  headers: string[],
+): Promise<{ status: number; closed: Promise<number | null> }> {
+  const conn = await Deno.connect({ hostname: "127.0.0.1", port });
+  await conn.write(new TextEncoder().encode([...headers, "", ""].join("\r\n")));
+  const buf = new Uint8Array(4096);
+  let head = "";
+  let rest = new Uint8Array();
+  while (!head.includes("\r\n\r\n")) {
+    const n = await conn.read(buf);
+    if (n === null) break;
+    head += new TextDecoder().decode(buf.subarray(0, n));
+    const end = head.indexOf("\r\n\r\n");
+    if (end !== -1) {
+      rest = buf.slice(
+        new TextEncoder().encode(head.slice(0, end + 4)).length,
+        n,
+      );
+    }
+  }
+  const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(head)![1]);
+  // a server close frame is 0x88, a length, then the two-byte code
+  const codeOf = (frame: Uint8Array) =>
+    frame.length >= 4 ? (frame[2] << 8) | frame[3] : null;
+  const closed = (async () => {
+    try {
+      if (rest.length > 0 && rest[0] === 0x88) return codeOf(rest);
+      for (;;) {
+        const n = await conn.read(buf);
+        if (n === null) return null;
+        if (buf[0] === 0x88) return codeOf(buf.subarray(0, n));
+      }
+    } finally {
+      conn.close();
+    }
+  })();
+  return { status, closed };
 }
 
 const ADA = { id: "user-1", username: "ada" };
@@ -1052,6 +1097,87 @@ Deno.test("startStartServer: this machine's own names are not a proxy, so its ow
       proxyHosts: TrustedHosts.NONE,
       browserSignIn: fakeBrowserSignIn(),
     },
+  );
+});
+
+Deno.test("startStartServer: a browser signed in as this machine's account loses its next socket once the machine's account changes", async () => {
+  const signIn = fakeBrowserSignIn();
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie } = await signInThroughProxy(handle.port);
+      assert(cookie !== null, "signed in");
+      const through = () =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/ws",
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            cookie,
+          }),
+        );
+      assertEquals(await through(), 101);
+      Object.assign(signIn, {
+        machineAccount: () =>
+          Promise.resolve({ id: "user-2", username: "eve" }),
+      });
+      assertEquals(await through(), 401);
+    },
+    LONG,
+    undefined,
+    undefined,
+    { ...proxiedServing(signIn), signInTimings: { machineCheckMs: 0 } },
+  );
+});
+
+Deno.test("startStartServer: a socket a signed-in browser holds open is closed once its session idles out", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie } = await signInThroughProxy(handle.port);
+      assert(cookie !== null, "signed in");
+      const held = await heldUpgrade(
+        handle.port,
+        upgradeHeaders(handle.port, {
+          path: "/start/ws",
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          protocol: "bearer." + TOKEN,
+          cookie,
+        }),
+      );
+      assertEquals(held.status, 101);
+      // nothing is sent, so the session idles out and the sweep closes it
+      assertEquals(await held.closed, 4401);
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      ...proxiedServing(fakeBrowserSignIn()),
+      signInTimings: { sessionIdleMs: 300, sweepMs: 50 },
+    },
+  );
+});
+
+Deno.test("startStartServer: a network error while polling keeps the code, and the next poll signs in", async () => {
+  let failures = 1;
+  const signIn: BrowserSignInDeps = {
+    ...fakeBrowserSignIn(),
+    pollDeviceToken: () => {
+      if (failures-- > 0) return Promise.reject(new TypeError("network down"));
+      return Promise.resolve({ accessToken: "browser-session" });
+    },
+  };
+  await withStartServer(
+    async ({ handle }) => {
+      const { result } = await signInThroughProxy(handle.port);
+      assertEquals(result, { kind: "signed_in", username: "ada" });
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
   );
 });
 

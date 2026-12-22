@@ -183,6 +183,14 @@ export interface StartServerOptions {
    * swamp-club account this machine is signed in as
    */
   readonly browserSignIn?: BrowserSignInDeps;
+  /** shorter in tests; the defaults suit a person */
+  readonly signInTimings?: {
+    readonly sessionIdleMs?: number;
+    /** how often sockets of ended sessions are closed */
+    readonly sweepMs?: number;
+    /** how long the machine's own account is taken as known */
+    readonly machineCheckMs?: number;
+  };
 }
 
 export interface StartServerHandle {
@@ -520,10 +528,70 @@ export function startStartServer(
   // a trusted name may be a proxy on this machine, even one in front of
   // start's own certificate, so with any no peer counts as this machine
   const proxied = proxyHosts.entries.length > 0;
+  const timings = options.signInTimings ?? {};
   const pageSessions = new PageSessions(
     () => Date.now(),
     () => generateOpaqueToken(),
+    timings.sessionIdleMs,
   );
+  // sockets a signed-in browser opened, with the session that opened them
+  const remoteSockets = new Map<WebSocket, string>();
+  let machine: { account: PageAccount | null; at: number } | null = null;
+  // the account this machine is signed in as now; a failed look keeps the
+  // last known, so an outage neither locks a signed-in browser out nor lets
+  // a changed account in
+  const machineAccountNow = async (): Promise<PageAccount | null> => {
+    const signIn = options.browserSignIn;
+    if (signIn === undefined) return null;
+    const ttl = timings.machineCheckMs ?? 5 * 60_000;
+    if (machine !== null && Date.now() - machine.at < ttl) {
+      return machine.account;
+    }
+    try {
+      const account = await signIn.machineAccount(AbortSignal.timeout(10_000));
+      machine = { account, at: Date.now() };
+      return account;
+    } catch {
+      return machine?.account ?? null;
+    }
+  };
+  /** the session a remote HTTPS page holds, if it is still this machine's */
+  const liveSession = async (req: Request): Promise<string | null> => {
+    const id = readCookie(req, sessionCookieName());
+    const account = pageSessions.accountFor(id);
+    if (id === null || account === null) return null;
+    const now = await machineAccountNow();
+    if (now === null || now.id !== account.id) {
+      pageSessions.end(id);
+      return null;
+    }
+    return id;
+  };
+  const holdRemote = (socket: WebSocket, sessionId: string) => {
+    remoteSockets.set(socket, sessionId);
+    socket.addEventListener("close", () => remoteSockets.delete(socket));
+  };
+  let sweeping: Promise<void> | null = null;
+  const sweep = options.browserSignIn === undefined ? undefined : setInterval(
+    () => {
+      if (sweeping !== null) return;
+      sweeping = machineAccountNow().then((now) => {
+        for (const [socket, id] of remoteSockets) {
+          const account = pageSessions.peek(id);
+          if (account !== null && (now === null || now.id === account.id)) {
+            continue;
+          }
+          pageSessions.end(id);
+          remoteSockets.delete(socket);
+          socket.close(4401, "Signed out: sign in again.");
+        }
+      }).catch(() => {}).finally(() => {
+        sweeping = null;
+      });
+    },
+    timings.sweepMs ?? 60_000,
+  );
+  if (sweep !== undefined) Deno.unrefTimer(sweep);
   const pendingSignIns = new Map<string, PendingBrowserSignIn>();
   // sockets whose page may hold the terminal; any other launches a window
   const terminalSockets = new WeakSet<WebSocket>();
@@ -1053,6 +1121,9 @@ export function startStartServer(
     socket: WebSocket,
     request: StartRequest,
   ): Promise<void> {
+    // a signed-in page asking anything is use of its session
+    const heldBy = remoteSockets.get(socket);
+    if (heldBy !== undefined) pageSessions.accountFor(heldBy);
     const send = (frame: unknown) => {
       if (socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify(frame));
@@ -1615,7 +1686,10 @@ export function startStartServer(
           return new Response("Unauthorized", { status: 401 });
         }
         const connection = connectionOf(req, info);
-        if (needsSignIn(connection) && signedInAs(req) === null) {
+        const sessionId = needsSignIn(connection)
+          ? await liveSession(req)
+          : null;
+        if (needsSignIn(connection) && sessionId === null) {
           return new Response("Sign in first", { status: 401 });
         }
         const holdsTerminal = mayHoldTerminal(connection, req);
@@ -1631,11 +1705,12 @@ export function startStartServer(
           return new Response("Malformed WebSocket upgrade", { status: 400 });
         }
         if (holdsTerminal) terminalSockets.add(upgraded.socket);
+        if (sessionId !== null) holdRemote(upgraded.socket, sessionId);
         onSocket(upgraded.socket, pageOrigin);
         return upgraded.response;
       }
       if (url.pathname === "/start/pty") {
-        return embeddedTerminalUpgrade(req, host, info);
+        return await embeddedTerminalUpgrade(req, host, info);
       }
       const hubAnswer = await options.hub?.handle(req, trackDashboardSocket);
       if (hubAnswer) return hubAnswer;
@@ -1732,6 +1807,11 @@ export function startStartServer(
       try {
         result = await pollBrowserSignIn(signIn, pending);
       } catch (error) {
+        // a network blip keeps the code; only swamp-club's refusal ends it
+        if (!(error instanceof UserError)) {
+          ctx.logger.warn`start page sign-in poll failed, will retry: ${error}`;
+          return Response.json({ kind: "pending" });
+        }
         pendingSignIns.delete(pendingId as string);
         ctx.logger.warn`start page sign-in failed: ${error}`;
         return Response.json({
@@ -1757,11 +1837,11 @@ export function startStartServer(
     return new Response("Not found", { status: 404 });
   }
 
-  function embeddedTerminalUpgrade(
+  async function embeddedTerminalUpgrade(
     req: Request,
     host: string | null,
     info: Deno.ServeHandlerInfo<Deno.NetAddr>,
-  ): Response {
+  ): Promise<Response> {
     const terminals = options.embeddedTerminals;
     // A terminal in the page is a shell as this user: only a page on this
     // machine, or a browser that signed in as its account over HTTPS.
@@ -1773,6 +1853,10 @@ export function startStartServer(
       return needsSignIn(connection)
         ? new Response("Sign in first", { status: 401 })
         : new Response("Not found", { status: 404 });
+    }
+    const sessionId = needsSignIn(connection) ? await liveSession(req) : null;
+    if (needsSignIn(connection) && sessionId === null) {
+      return new Response("Sign in first", { status: 401 });
     }
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected a WebSocket", { status: 426 });
@@ -1803,6 +1887,7 @@ export function startStartServer(
     }
     const socket = upgraded.socket;
     trackDashboardSocket(socket);
+    if (sessionId !== null) holdRemote(socket, sessionId);
     let detach = () => {};
     const encoder = new TextEncoder();
     socket.addEventListener("open", () => {
@@ -1831,6 +1916,10 @@ export function startStartServer(
         const parsed = PtyFrameSchema.safeParse(frame);
         if (!parsed.success) return;
         const f = parsed.data;
+        // typing in the terminal is use of the session that opened it
+        if (f.type === "input" && sessionId !== null) {
+          pageSessions.accountFor(sessionId);
+        }
         const done = f.type === "input"
           ? session.write(encoder.encode(f.data))
           : session.resize(f.cols, f.rows);
@@ -1864,6 +1953,8 @@ export function startStartServer(
       // Queued work from here on bails, so nothing claims after the
       // release below.
       stopping = true;
+      if (sweep !== undefined) clearInterval(sweep);
+      await sweeping;
       finish({ kind: "paused" });
       searchesStopped.abort();
       for (const socket of sockets) socket.close(1001, "swamp start stopped");

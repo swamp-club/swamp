@@ -78,6 +78,17 @@ export class PageSessions {
     return held.account;
   }
 
+  /** whether a session is still live, without counting the look as a use */
+  isLive(id: string): boolean {
+    const held = this.#held.get(id);
+    return held !== undefined && this.now() - held.lastUsed < this.idleMs;
+  }
+
+  /** the account behind a session, without counting the look as a use */
+  peek(id: string): PageAccount | null {
+    return this.isLive(id) ? this.#held.get(id)!.account : null;
+  }
+
   end(id: string | null): void {
     if (id !== null) this.#held.delete(id);
   }

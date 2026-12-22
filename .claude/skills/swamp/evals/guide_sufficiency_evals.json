@@ -411,7 +411,7 @@
     "query": "I want to use swamp start from my laptop while it runs on my Mac Studio over tailscale",
     "guide": "start",
     "answerable_from_guide": true,
-    "note": "both routes with exact tailscale serve and tailscale cert commands"
+    "note": "Route 1 has the exact tailscale cert and swamp start commands"
   },
   {
     "query": "Why does my remote swamp start page open agents in a window on the host instead of in the page?",

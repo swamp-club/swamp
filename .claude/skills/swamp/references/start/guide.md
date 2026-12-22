@@ -29,43 +29,12 @@ browse to the HTTPS name and sign in, even on the host.
 
 ## Pick a route
 
-- **A proxy in front** (Tailscale Serve, Caddy): start stays on loopback and the
-  proxy renews the certificate. Prefer this.
-- **start holds the certificate** (`--cert-file`, `--key-file`): no extra
-  process, but you renew the certificate and restart start.
+- **start holds the certificate** (`--cert-file`, `--key-file`): the default. No
+  extra process; you renew the certificate and restart start.
+- **Caddy in front**: start stays on loopback and Caddy serves HTTPS and renews
+  the certificate. Use it when Caddy already fronts the machine.
 
-## Route 1: a TLS proxy in front
-
-Start on loopback on a fixed port, and name the address the browser will use:
-
-```sh
-SWAMP_EXPERIMENTAL_FLOW=1 swamp start --no-browser --port 8765 \
-  --trusted-hosts studio.tail1234.ts.net
-```
-
-Then put HTTPS in front of that port.
-
-**Tailscale Serve** (the tailnet only; needs HTTPS certificates turned on in the
-tailnet's admin console):
-
-```sh
-tailscale serve --bg 8765
-tailscale serve status   # shows https://studio.tail1234.ts.net/ -> 127.0.0.1:8765
-```
-
-**Caddy** (a public or LAN name Caddy can get a certificate for):
-
-```text
-studio.example.com {
-  reverse_proxy 127.0.0.1:8765
-}
-```
-
-Open the `https://` link start prints for the trusted host. The proxy must pass
-the browser's Host through, as Tailscale Serve and Caddy do; a proxy that
-rewrites Host to `127.0.0.1` makes start refuse the page.
-
-## Route 2: start serves HTTPS itself
+## Route 1: start serves HTTPS itself
 
 Bind the address the other machine reaches (the Tailscale `100.x` address, or a
 LAN address) rather than `0.0.0.0`, so only that network can reach it.
@@ -104,6 +73,27 @@ Access on macOS, `certutil` on Windows). Never share `rootCA-key.pem`.
 `fullchain.pem` as `--cert-file` and `privkey.pem` as `--key-file`, and the name
 in `--trusted-hosts`.
 
+## Route 2: Caddy in front
+
+Start on loopback on a fixed port, and name the address the browser will use:
+
+```sh
+SWAMP_EXPERIMENTAL_FLOW=1 swamp start --no-browser --port 8765 \
+  --trusted-hosts studio.example.com
+```
+
+Then have Caddy serve HTTPS for that name and pass requests to the port:
+
+```text
+studio.example.com {
+  reverse_proxy 127.0.0.1:8765
+}
+```
+
+Open the `https://` link start prints for the trusted host. Caddy passes the
+browser's Host through; a proxy that rewrites Host to `127.0.0.1` makes start
+refuse the page.
+
 ## Signing in
 
 1. Open the printed `https://` link on the other machine.
@@ -111,7 +101,8 @@ in `--trusted-hosts`.
    swamp-club**; it shows a code and a link.
 3. Approve the code on swamp-club as the account the host is signed in as.
 4. The page opens. Start signs the swamp-club session it was given out at once;
-   the page keeps its own session until it is idle for 12 hours or start stops.
+   the page keeps its own session while you use it, until it sits idle for 12
+   hours, start stops, or this machine signs in to swamp-club as someone else.
 
 ## Check it worked
 
