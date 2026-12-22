@@ -38,9 +38,48 @@
   gap: 6px;
 }
 
-.host-console-counts {
-  color: var(--text-2);
+.host-console-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.host-console-chip {
+  font: inherit;
   font-size: 13px;
+  padding: 2px 10px;
+  border-radius: calc(12px * var(--radius-scale));
+  border: 1px solid var(--border-strong);
+  background: none;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.host-console-chip:hover {
+  background: var(--surface-hover);
+}
+
+.host-console-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.host-console-chip.is-failed {
+  color: var(--danger);
+}
+
+.host-console-chip.is-warning {
+  color: var(--warning);
+}
+
+.host-console-chip[aria-pressed="true"] {
+  border-color: currentColor;
+  background: var(--accent-subtle);
+  font-weight: 600;
+}
+
+.host-console-chip-count {
+  font-variant-numeric: tabular-nums;
 }
 
 .host-console-filter {
@@ -64,6 +103,11 @@
 .host-console-no-match {
   padding: 12px 16px 16px;
   color: var(--text-3);
+}
+
+.host-console-table .host-console-group th {
+  padding-top: 14px;
+  text-align: left;
 }
 
 .host-console-table tr.is-selected td {
@@ -102,6 +146,7 @@
 }
 
 .host-console-path,
+.host-console-since,
 .host-console-stopped {
   color: var(--text-3);
   font-size: 12px;

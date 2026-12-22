@@ -22,6 +22,9 @@ import type { View } from "../types.ts";
 import {
   type ConsoleViews,
   NO_CONSOLE_VIEWS,
+  NO_FILTERS,
+  stateFilterOf,
+  type WorkspaceFilters,
 } from "./host_console_workspaces.ts";
 import { dashboardBaseFor } from "./workspace_path.ts";
 
@@ -127,10 +130,29 @@ function selectedName(segment: string | undefined): string | null {
   return WORKSPACE_NAME.test(name) ? name : null;
 }
 
-export function consolePath(selected: string | null): string {
-  return selected === null
+/** the query parameters the Workspaces view keeps its filters in */
+export const QUERY_PARAM = "q";
+export const STATE_PARAM = "state";
+
+export function workspaceFiltersOf(search: string): WorkspaceFilters {
+  const params = new URLSearchParams(search);
+  return {
+    query: params.get(QUERY_PARAM) ?? "",
+    state: stateFilterOf(params.get(STATE_PARAM)),
+  };
+}
+
+export function consolePath(
+  selected: string | null,
+  filters: WorkspaceFilters = NO_FILTERS,
+): string {
+  const params = new URLSearchParams();
+  if (filters.query !== "") params.set(QUERY_PARAM, filters.query);
+  if (filters.state !== "all") params.set(STATE_PARAM, filters.state);
+  const path = selected === null
     ? `${BASE}/`
     : `${BASE}/${WORKSPACES_SEGMENT}/${encodeURIComponent(selected)}`;
+  return params.size === 0 ? path : `${path}?${params}`;
 }
 
 export function consoleHostPath(): string {

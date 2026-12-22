@@ -21,6 +21,7 @@
 /** @jsxImportSource react */
 import {
   type ConsoleWorkspace,
+  shownState,
   stateLabel,
 } from "../../client/host_console_workspaces.ts";
 import { workspaceViewHref } from "../../client/console_route.ts";
@@ -57,7 +58,7 @@ export function ReposInWorkspaces(
                 </a>
                 {workspace.state !== "ready" && (
                   <span className="host-console-reason">
-                    {stateLabel(workspace.state)}
+                    {stateLabel(shownState(workspace))}
                   </span>
                 )}
               </li>

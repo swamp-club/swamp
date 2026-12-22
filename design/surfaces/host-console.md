@@ -173,13 +173,34 @@ command (`EmptyWorkspaces` in `ConsoleNotices.tsx`).
 
 ## The workspace table
 
-Under the heading, a count by state covers the whole list, such as "2 ready · 1
-backing off · 1 failed · 1 stopped", and leaves out states with none. Beside New
+What needs attention comes first, under its own heading: failed, then refused,
+then backing off, A to Z in each. Everything else follows, A to Z. With nothing
+in the first group the table has no headings (`arrangeWorkspaces` in
+`packages/dashboard/src/client/host_console_workspaces.ts`). The tab title leads
+with the number that need attention on every view of the console, such as "(3)
+Swamp Dashboard", and with nothing at zero.
+
+Rows hold still while a mouse is over the table's panel or a workspace is
+selected (`holdArrangement` in
+`packages/dashboard/src/client/workspace_arrangement.ts`).
+A held row keeps its place, its group and its match with the filter while its
+state goes on updating; a workspace that goes is dropped, and a new one joins
+the end of its group. So with a details panel open a new failure does not rise
+to the top, but its pill, the chips and the tab title show it. Changing a filter
+arranges the rows afresh.
+
+Under the heading is a chip for All and for each state, in the order Failed,
+Refused, Backing off, Starting, Ready, Stopped and Not running, leaving out
+states with none. A chip shows only that state's workspaces, and choosing it
+again shows all. The chosen chip stays when its state empties. Beside New
 workspace, a Filter by name field narrows the table to names that contain the
-text, case ignored, and says so when nothing matches. The count stays the
-host's while a filter is set, and the panel count reads "N of M". A selected
-workspace the filter hides keeps its details panel open. The filter is the
-view's own, so it is gone when the view is left.
+text, case ignored. The two combine, and the table says so when nothing matches.
+The chips count the whole host whatever the filters, and the panel count reads
+"N of M". A selected workspace the filters hide keeps its details panel open.
+
+Both filters are in the URL, as `q` and `state`, so Back, a reload and a shared
+link keep them, as does selecting a workspace. They are the view's own: opening
+it from another view starts with none.
 
 The columns are Name, State, Held by, Whose and Restarts. Under each name is the
 path it is served at, `/w/<name>`, built from the name rather than read from the
@@ -188,10 +209,26 @@ address the root sends.
 **State** shows `HostWorkspaceState`
 (`packages/dashboard/src/client/host_workspace_list.ts`) as words: Ready,
 Starting, Backing off, Failed or Stopped, and Not running before the host has
-written a status (`stateLabel` in
-`packages/dashboard/src/client/host_console_workspaces.ts`). The details panel's
-State uses the same words. Beside it is the fixed reason text that
-`workspace.get` already gives.
+written a status. **Refused** is the console's own word, for a workspace the
+host will not run, such as one with the wrong auth mode or a missing folder. The
+host reports it as stopped, so the page tells it from a stop: it is wanted
+active, stopped with a reason, and its terminal did not close (`shownState` in
+`packages/dashboard/src/client/host_console_workspaces.ts`). The actions still
+go by the host's state. A workspace whose wanted file cannot be read, or whose
+removal keeps failing, is not wanted active, so it is not Refused; its reason
+says what is wrong.
+
+Failed and Refused are red. Backing off is amber, and so is a workspace whose
+terminal closed. Any other stop was asked for, and is grey.
+
+Beside the state is a time: how long ago it failed or was refused, when the next
+try is, or how long ago it was suspended. A failure's and a refusal's is
+`observedAt`, the host's last status write, so it can read too recent: a host
+that restarts writes it again, as does a terminal closing on a workspace that
+had already failed. A suspend's is `changedAt`, which for a workspace created
+without starting it is when it was created. A terminal's stop has its time under
+Held by instead. The details panel's State uses the same words, colours and
+times. After them is the fixed reason text that `workspace.get` already gives.
 The host's own reason stays in the status file, since it can hold host paths and
 stderr (`reasonShown` in `src/libswamp/hosted_workspace/deps.ts`).
 
@@ -228,15 +265,17 @@ status write: the host writes only the status file when a terminal closes, so
 is rewritten when the host stops and starts again, so after a host restart
 `observedAt` is the new host's first write, not the moment the terminal closed.
 
-**Restarts** is the summary's `restarts`, amber above 0 and red when the
-workspace is failed, and a dash when the host has written no status.
+**Restarts** is the summary's `restarts`, and a dash when the host has written no
+status. It is red when the workspace is failed, and amber above 0 while it is
+starting or backing off. The count lasts until the host restarts, so on a
+workspace that has settled it is history and has no colour.
 
 A legend under the table gives each Held by value a line in its own words, not
 the Held by table's (Terminal says it stops when that terminal exits). It says
 Unknown is a workspace whose wanted or status file the host could not read, and
 that Keep running turns a terminal workspace into a background one
 (`HeldByLegend`, which takes each label from `heldByLabel`). It shows only with
-the table, so not when the name filter matches nothing.
+the table, so not when the filters match nothing.
 
 **Whose** comes from the summary's existing `owner` field. "Your repo" is one
 the operator registered (`operator`). "Created here" is one a request created
@@ -304,7 +343,8 @@ second, and says "The host is trying again now." once that time has passed,
 until a list read shows the new state (`retryText` in
 `packages/dashboard/src/client/host_console_workspaces.ts`). The count uses the
 browser's clock against the host's, so a console on another machine is off by
-the difference between them. The table shows no countdown.
+the difference between them. The table counts the same time in fewer words,
+"next try in 8s", then "trying again now".
 
 The creator comes from `workspace.get`, which a console root answers with
 `creator` for a workspace created here. `workspace.list` never sends it: any

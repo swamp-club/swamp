@@ -24,8 +24,10 @@ import {
   consoleRoute,
   consoleViewPath,
   rendersHostConsole,
+  workspaceFiltersOf,
   workspaceViewHref,
 } from "./console_route.ts";
+import { NO_FILTERS } from "./host_console_workspaces.ts";
 
 Deno.test("rendersHostConsole: only the dashboard area of a console root with no workspace segment", () => {
   const page = {
@@ -110,6 +112,26 @@ Deno.test("consolePath: the root page, or a selected workspace", () => {
     consoleRoute(consolePath("edge-dns")),
     { kind: "workspaces", selected: "edge-dns" },
   );
+});
+
+Deno.test("consolePath: carries the filters that are set, and workspaceFiltersOf reads them back", () => {
+  const filters = { query: "a&b c", state: "refused" } as const;
+  const path = consolePath("edge-dns", filters);
+  assertEquals(
+    path,
+    "/dashboard/workspaces/edge-dns?q=a%26b+c&state=refused",
+  );
+  assertEquals(workspaceFiltersOf(path.slice(path.indexOf("?"))), filters);
+  assertEquals(
+    consolePath(null, { query: "", state: "failed" }),
+    "/dashboard/?state=failed",
+  );
+  assertEquals(consolePath(null, NO_FILTERS), "/dashboard/");
+});
+
+Deno.test("workspaceFiltersOf: no filters for a query without them, and all for a state it does not know", () => {
+  assertEquals(workspaceFiltersOf(""), NO_FILTERS);
+  assertEquals(workspaceFiltersOf("?tab=logs&state=broken"), NO_FILTERS);
 });
 
 Deno.test("consoleRoute: a repo view keeps its query and hash for the link into a workspace", () => {
