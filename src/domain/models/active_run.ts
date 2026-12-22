@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { TriggerType } from "./model_output.ts";
+
 export const STALE_TTL_MS = 90_000;
 
 export const RunKinds = ["model_method", "workflow"] as const;
@@ -60,6 +62,8 @@ export interface ActiveRunData {
   readonly ownerStartTime?: string | null;
   /** read from the tracker only: the interruption serve continued it from */
   readonly autoContinuedFrom?: string | null;
+  /** absent on workflow rows and on rows an older swamp registered */
+  readonly triggeredBy?: string | null;
 }
 
 export class ActiveRun {
@@ -82,6 +86,7 @@ export class ActiveRun {
   readonly hostIdentity: string | null;
   readonly ownerStartTime: string | null;
   readonly autoContinuedFrom: string | null;
+  readonly triggeredBy: string | null;
 
   private constructor(data: ActiveRunData) {
     this.id = data.id;
@@ -102,6 +107,7 @@ export class ActiveRun {
     this.hostIdentity = data.hostIdentity ?? null;
     this.ownerStartTime = data.ownerStartTime ?? null;
     this.autoContinuedFrom = data.autoContinuedFrom ?? null;
+    this.triggeredBy = data.triggeredBy ?? null;
   }
 
   get status(): ActiveRunStatus {
@@ -150,11 +156,13 @@ export class ActiveRun {
     hostname: string;
     initiatedBy?: string;
     instanceId?: string;
+    triggeredBy?: TriggerType;
   }): ActiveRun {
     const now = new Date().toISOString();
     return new ActiveRun({
       id: opts.id,
       runKind: "model_method",
+      triggeredBy: opts.triggeredBy ?? null,
       modelType: opts.modelType,
       definitionId: opts.definitionId,
       methodName: opts.methodName,
@@ -213,6 +221,7 @@ export class ActiveRun {
       status: this._status,
       initiatedBy: this.initiatedBy,
       instanceId: this.instanceId,
+      triggeredBy: this.triggeredBy,
     };
   }
 

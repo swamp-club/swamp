@@ -2847,6 +2847,7 @@ export class DefaultStepExecutor implements StepExecutor {
       let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
       if (runTracker) {
         const activeRun = ActiveRun.createModelMethodRun({
+          triggeredBy: "workflow",
           id: output.id,
           modelType: modelType.normalized,
           definitionId: originalDefinition.id,

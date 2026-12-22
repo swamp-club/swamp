@@ -515,6 +515,20 @@ export {
   type ModelUsageSummaryModel,
 } from "./models/usage_summary.ts";
 export {
+  type BehaviorExecution,
+  EXECUTION_SEARCH_MAX_LIMIT,
+  type ExecutionKind,
+  executionSearch,
+  type ExecutionSearchCompleted,
+  type ExecutionSearchDeps,
+  type ExecutionSearchEvent,
+  type ExecutionSearchInput,
+  type ExecutionSearchItem,
+  type ExecutionTimelineBucket,
+  type ExecutionTotals,
+  type WorkflowExecution,
+} from "./executions/search.ts";
+export {
   type ArtifactsData,
   createModelOutputGetDeps,
   type ErrorData,

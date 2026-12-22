@@ -57,8 +57,15 @@ import { loadState } from "../client/load_state.ts";
 import { WorkersPill } from "../components/WorkersPill.tsx";
 import { type FleetWorker, workerSummary } from "../lib/host_map_model.ts";
 import { useCoalescedRefetch } from "../client/useFleetData.ts";
-import { useRunSummary } from "../client/run_summary.ts";
-import { useTimeBounds } from "../client/time_range.ts";
+import { useTimeBounds, useTimeRange } from "../client/time_range.ts";
+import {
+  useExecutionKinds,
+  useExecutions,
+  useLiveBehaviorRuns,
+} from "../client/useExecutions.ts";
+import { ExecutionKindToggles } from "../components/ExecutionKindToggles.tsx";
+import { BehaviorName } from "../components/ExecutionTable.tsx";
+import { runSearchWindow } from "../lib/run_filters.ts";
 import { chartAxis, type ChartBar, chartBars } from "./overview_chart.ts";
 import { watchAppTheme } from "../apps/theme.ts";
 import {
@@ -75,7 +82,10 @@ import {
   StatValueSkeleton,
 } from "./PageSkeletons.tsx";
 
+import "../styles/executions.css";
+
 const OVERVIEW_RUN_LIMIT = 500;
+const RECENT_FAILURES = 4;
 
 interface WorkflowRunSearchItem {
   runId: string;
@@ -86,8 +96,6 @@ interface WorkflowRunSearchItem {
   duration?: number;
   triggerSource?: string;
   stepProgress?: { completed: number; total: number };
-  failedStep?: string;
-  failureReason?: string;
   awaitingResume?: boolean;
   workflowHasInputs?: boolean;
 }
@@ -137,8 +145,15 @@ export function Overview(
   // Totals and the chart come from serve's run summary for the selected
   // time range, so they are exact rather than "the newest 500 runs".
   const bounds = useTimeBounds();
-  const summaryReq = useRunSummary({ timeline: true, recentLimit: 0 });
-  const summary = summaryReq.summary;
+  const [kinds, toggleKind] = useExecutionKinds();
+  const { range } = useTimeRange();
+  const summaryReq = useExecutions({
+    kinds,
+    limit: 0,
+    timeline: true,
+    ...runSearchWindow(range),
+  });
+  const summary = summaryReq.executions;
   const totals = summary?.totals;
   const summaryState = loadState(
     { data: summary, loading: summaryReq.loading, error: summaryReq.error },
@@ -155,10 +170,20 @@ export function Overview(
     () => summary ? chartBars(summary.timeline ?? [], bounds) : [],
     [summary, bounds],
   );
-  const failedRuns = runs.filter((r) => r.status === "failed").slice(0, 4);
-  const liveRuns = runs.filter(
-    (r) => r.status === "running" || r.status === "suspended",
-  );
+  const failuresReq = useExecutions({
+    kinds,
+    limit: RECENT_FAILURES,
+    statuses: ["failed"],
+    ...runSearchWindow(range),
+  });
+  const failedRuns = failuresReq.executions?.results ?? [];
+  const failuresState = loadState(failuresReq, () => failedRuns.length === 0);
+  const { live } = useLiveBehaviorRuns(health, null);
+  const liveBehaviors = kinds.includes("behavior") ? live : [];
+  const liveRuns = kinds.includes("workflow")
+    ? runs.filter((r) => r.status === "running" || r.status === "suspended")
+    : [];
+  const liveCount = liveRuns.length + liveBehaviors.length;
 
   const refresh = useCallback(() => {
     refetchRuns();
@@ -243,7 +268,15 @@ export function Overview(
   return (
     <>
       <div className="page-header">
-        <h1>Dashboard</h1>
+        <div className="exec-title">
+          <h1>Dashboard</h1>
+          <ExecutionKindToggles kinds={kinds} onToggle={toggleKind} />
+          {summaryReq.pending === "loading" && (
+            <span className="exec-muted exec-scope" role="status">
+              Older behavior runs are still loading, so totals will rise…
+            </span>
+          )}
+        </div>
         <div className="header-right">
           {workersSummary && <WorkersPill summary={workersSummary} />}
           {health && (
@@ -320,8 +353,8 @@ export function Overview(
       {summaryState === "empty" && (
         <ExecutionChartFrame>
           <EmptyState title="No runs in this time range">
-            Runs started by a schedule, a webhook or{" "}
-            <code>swamp workflow run</code> are charted here by day.
+            Runs started with <code>swamp workflow run</code> or{" "}
+            <code>swamp behavior run</code> are charted here by day.
           </EmptyState>
         </ExecutionChartFrame>
       )}
@@ -333,7 +366,7 @@ export function Overview(
             <div className="panel-title">
               Live Runs {runsLoading
                 ? <CountSkeleton />
-                : <span className="panel-count">{liveRuns.length}</span>}
+                : <span className="panel-count">{liveCount}</span>}
             </div>
           </div>
           <div>
@@ -349,11 +382,27 @@ export function Overview(
               />
             )}
             {(runsState === "empty" || runsState === "ready") &&
-              liveRuns.length === 0 && (
+              liveCount === 0 && (
               <EmptyState title="No active runs">
                 Running and suspended runs show here with their step progress.
               </EmptyState>
             )}
+            {liveBehaviors.map((run) => (
+              <div className="run-row run-row-static" key={run.runId}>
+                <StatusDot status="running" />
+                <div className="run-info">
+                  <div className="run-name">
+                    <BehaviorName
+                      name={run.resourceName}
+                      method={run.methodName}
+                    />
+                  </div>
+                </div>
+                <span className="run-duration">
+                  {formatDuration(run.durationMs)}
+                </span>
+              </div>
+            ))}
             {liveRuns.map((run) => (
               <div
                 className="run-row"
@@ -533,54 +582,78 @@ export function Overview(
         <div className="panel">
           <div className="panel-header">
             <div className="panel-title">
-              Recent Failures {runsLoading
+              Recent Failures {failuresState === "loading"
                 ? <CountSkeleton />
                 : <span className="panel-count">{failedRuns.length}</span>}
             </div>
           </div>
           <div>
-            {runsState === "loading" && (
-              <SkeletonList rows={4} label="Loading recent failures" />
+            {failuresState === "loading" && (
+              <SkeletonList
+                rows={RECENT_FAILURES}
+                label="Loading recent failures"
+              />
             )}
-            {runsState === "error" && (
+            {failuresState === "error" && (
               <LoadError
                 subject="runs"
-                message={runsReq.error}
-                onRetry={refetchRuns}
+                message={failuresReq.error}
+                onRetry={failuresReq.refetch}
                 inset
               />
             )}
-            {(runsState === "empty" || runsState === "ready") &&
-              failedRuns.length === 0 && (
+            {failuresState === "empty" && (
               <EmptyState title="No recent failures">
-                None of the latest runs failed. Failed runs show here with the
-                step that failed and why.
+                Failed runs in the selected time range show here, newest first.
               </EmptyState>
             )}
-            {failedRuns.map((run) => (
-              <div
-                className="run-row"
-                key={run.runId}
-                onClick={() => onOpenRun?.(run.workflowName, run.runId)}
-              >
-                <StatusDot status="failed" />
-                <div className="run-info">
-                  <div className="run-name">{run.workflowName}</div>
-                  <div className="run-detail">
-                    {run.failedStep
-                      ? `step: ${run.failedStep}`
-                      : "unknown step"}
-                    {run.failureReason ? ` · ${run.failureReason}` : ""}
+            {failedRuns.map((run) =>
+              run.kind === "workflow"
+                ? (
+                  <div
+                    className="run-row"
+                    key={run.runId}
+                    onClick={() => onOpenRun?.(run.workflowName, run.runId)}
+                  >
+                    <StatusDot status="failed" />
+                    <div className="run-info">
+                      <div className="run-name">{run.workflowName}</div>
+                      <div className="run-detail">
+                        {run.failedStep
+                          ? `step: ${run.failedStep}`
+                          : "unknown step"}
+                        {run.failureReason ? ` · ${run.failureReason}` : ""}
+                      </div>
+                    </div>
+                    <span className="run-duration">
+                      {formatDuration(run.durationMs)}
+                    </span>
+                    <span className="run-time">
+                      {run.startedAt ? formatRelativeTime(run.startedAt) : "—"}
+                    </span>
                   </div>
-                </div>
-                <span className="run-duration">
-                  {formatDuration(run.duration)}
-                </span>
-                <span className="run-time">
-                  {formatRelativeTime(run.startedAt)}
-                </span>
-              </div>
-            ))}
+                )
+                : (
+                  <div className="run-row run-row-static" key={run.runId}>
+                    <StatusDot status="failed" />
+                    <div className="run-info">
+                      <div className="run-name">
+                        <BehaviorName
+                          name={run.modelName}
+                          method={run.methodName}
+                          type={run.type}
+                        />
+                      </div>
+                    </div>
+                    <span className="run-duration">
+                      {formatDuration(run.durationMs)}
+                    </span>
+                    <span className="run-time">
+                      {formatRelativeTime(run.startedAt)}
+                    </span>
+                  </div>
+                )
+            )}
           </div>
         </div>
       </div>

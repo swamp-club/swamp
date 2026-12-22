@@ -1484,6 +1484,7 @@ export async function* modelMethodRun(
               let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
               if (deps.runTracker) {
                 const activeRun = ActiveRun.createModelMethodRun({
+                  triggeredBy: "manual",
                   id: output.id,
                   modelType: modelType.normalized,
                   definitionId: definition.id,

@@ -50,6 +50,14 @@ export function isSettledStatus(status: ExecutionStatus): boolean {
 export const TriggerTypes = ["manual", "workflow", "model"] as const;
 export type TriggerType = typeof TriggerTypes[number];
 
+/**
+ * A direct run was started on the behavior itself: not as a workflow step, and
+ * not by another behavior's method. It is an execution in its own right.
+ */
+export function isDirectRun(triggeredBy: string | null | undefined): boolean {
+  return triggeredBy === "manual";
+}
+
 export const ExecutionErrorSchema = z.object({
   message: z.string(),
   stack: z.string().optional(),

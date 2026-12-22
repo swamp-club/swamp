@@ -4040,7 +4040,7 @@ const MODEL_NAME_LOOKUP_CONCURRENCY = 8;
  * definition once; a cancel or failed lookup starts no further lookup, and
  * those started finish before this returns
  */
-async function resolveModelNames(
+export async function resolveModelNames(
   canonical: CanonicalResources,
   keys: ReadonlyArray<{ type: { normalized: string }; definitionId: string }>,
   signal: AbortSignal,
@@ -4081,7 +4081,7 @@ async function resolveModelNames(
  * methods-scoped or tag-conditioned grant applies; decided once per distinct
  * key on the request's owner lookups
  */
-function outputReadability(
+export function outputReadability(
   canonical: CanonicalResources,
   socket: WebSocket,
   principal: Principal | null,

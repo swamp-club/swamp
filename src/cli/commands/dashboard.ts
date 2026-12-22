@@ -49,7 +49,10 @@ import { RunMetricsTracker } from "../../serve/run_metrics_tracker.ts";
 import { ComponentHealthChecker } from "../../serve/component_health_checker.ts";
 import { HealthCollector } from "../../serve/health_collector.ts";
 import type { ConnectionContext } from "../../serve/handlers/shared.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { createDefinitionId } from "../../domain/definitions/definition.ts";
 import {
+  directRunTracker,
   startLocalDashboardServer,
   trackedWorkflowRuns,
 } from "../../serve/local/local_dashboard_server.ts";
@@ -134,18 +137,26 @@ async function runChild(options: AnyOptions): Promise<void> {
   });
   ctx.healthCollector = healthCollector;
 
+  const liveDirectRuns = directRunTracker(async (type, definitionId) =>
+    (await repo.repoContext.definitionRepo.findById(
+      ModelType.create(type),
+      createDefinitionId(definitionId),
+    ))?.name
+  );
   const server = startLocalDashboardServer({
     ctx,
     healthCollector,
     hubToken,
     repoDir: repo.repoDir,
     busy: () => activeRunRegistry.list().length > 0,
-    trackedRuns: () =>
-      trackedWorkflowRuns(
-        runTracker.findAllRunning(),
-        Date.now(),
-        STALE_TTL_MS,
-      ),
+    trackedRuns: async () => {
+      const running = runTracker.findAllRunning();
+      const now = Date.now();
+      return [
+        ...trackedWorkflowRuns(running, now, STALE_TTL_MS),
+        ...await liveDirectRuns(running, now, STALE_TTL_MS),
+      ];
+    },
   });
   let interrupted!: () => void;
   const interrupt = new Promise<void>((resolve) => interrupted = resolve);
@@ -173,6 +184,7 @@ async function runChild(options: AnyOptions): Promise<void> {
         createWorkflowId(id),
         signal,
       ),
+    directRuns: repo.repoContext.outputRepo.directRuns,
     maxRuns: RUN_INDEX_CACHE_MAX_RUNS,
     warm: (id, signal) =>
       repo.repoContext.workflowRunRepo.runIndexSnapshot(

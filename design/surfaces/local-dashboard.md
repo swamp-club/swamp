@@ -174,8 +174,16 @@ the command, or the error frame carries start's refusal.
 A child's health snapshot adds the run tracker's running workflow runs (any
 process in the repo, heartbeat within `STALE_TTL_MS`) to its own active runs
 (`mergeActiveRuns`, `trackedWorkflowRuns`), so runs started from the CLI show as
-live and the views' refresh-on-change covers them. Model-method rows carry no
-model name and are left out.
+live and the views' refresh-on-change covers them. Direct behavior runs join them
+through `directRunTracker`, named from their definition once while they run. The
+tracker row's `triggeredBy` tells them from workflow steps and nested runs, which
+are left out, as is a row an older swamp registered without it.
+
+The Executions page and the Overview show workflow and direct runs together
+(`execution.search`), each with a toggle per type kept in `?kind=`. A live direct
+run is shown above the first page, and one that just ended stays there until
+serve's next answer lists it. While serve is still reading behavior runs, a view
+says so and asks again each second.
 
 Refresh-on-change drives the dashboard's reads; the only clocks are a live run's
 poll and the second-by-second clocks beside it. Run summaries, the model usage

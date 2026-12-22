@@ -714,6 +714,22 @@ export interface ModelUsageSummaryPayload {
   recentLimit?: number;
 }
 
+export interface ExecutionSearchPayload {
+  /** "workflow", "behavior"; both when absent. */
+  kinds?: string[];
+  query?: string;
+  since?: string;
+  until?: string;
+  statuses?: string[];
+  /** This or `triggerSources` leaves behavior runs out. */
+  workflows?: string[];
+  triggerSources?: string[];
+  offset?: number;
+  /** 0 to 100; 25 when absent. */
+  limit?: number;
+  timeline?: boolean;
+}
+
 export interface ModelOutputSearchPayload {
   query?: string;
   model?: string;
@@ -1388,6 +1404,11 @@ export type ServerRequest =
     payload?: ModelUsageSummaryPayload;
   }
   | {
+    type: "execution.search";
+    id: string;
+    payload?: ExecutionSearchPayload;
+  }
+  | {
     type: "model.method.history.get";
     id: string;
     payload: ModelMethodHistoryGetPayload;
@@ -2023,6 +2044,60 @@ export interface ModelUsageSummaryData {
 
 export interface ModelUsageSummaryResponse {
   data: ModelUsageSummaryData;
+}
+
+export interface ExecutionSearchResponse {
+  data: {
+    results: Array<
+      | {
+        kind: "workflow";
+        runId: string;
+        workflowId: string;
+        workflowName: string;
+        status: string;
+        startedAt?: string;
+        durationMs?: number;
+        triggerSource?: string;
+        stepProgress?: { completed: number; total: number };
+        failedStep?: string;
+        failureReason?: string;
+      }
+      | {
+        kind: "behavior";
+        runId: string;
+        definitionId: string;
+        /** Absent once the behavior is deleted. */
+        modelName?: string;
+        type: string;
+        methodName: string;
+        status: string;
+        startedAt: string;
+        durationMs?: number;
+      }
+    >;
+    totals: {
+      runs: number;
+      succeeded: number;
+      failed: number;
+      cancelled: number;
+      running: number;
+      suspended: number;
+      durationMs: number;
+    };
+    /** By UTC hour, when asked for. */
+    timeline?: Array<{
+      start: string;
+      runs: number;
+      succeeded: number;
+      failed: number;
+      cancelled: number;
+    }>;
+  };
+  total: number;
+  since?: string;
+  oldestStartedAt?: string;
+  /** Set while behavior runs are not all read yet: ask again shortly. */
+  behaviorRuns?: "loading" | "refreshing";
 }
 
 export interface ModelMethodHistoryGetResponse {
@@ -3018,6 +3093,11 @@ export type ServerMessage =
     type: "model.usage.summary";
     id: string;
     payload: ModelUsageSummaryResponse;
+  }
+  | {
+    type: "execution.search";
+    id: string;
+    payload: ExecutionSearchResponse;
   }
   | {
     type: "model.method.history.get";

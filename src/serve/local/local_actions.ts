@@ -62,6 +62,7 @@ export const FORWARDED_READS: ReadonlySet<string> = new Set([
   "model.get",
   "model.method.describe",
   "model.output.search",
+  "execution.search",
   "model.usage.summary",
   "model.search",
   "serve.config",

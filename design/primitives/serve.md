@@ -621,6 +621,28 @@ an id with no definition under any type count in the totals but get no row, so
 history holding many deleted definitions does not grow the reply; outputs recorded
 under a type the definition no longer has keep a row.
 
+`execution.search` lists workflow runs and **direct runs** together: behavior
+runs started on the behavior itself (`triggeredBy: manual`), not as a workflow
+step or from another behavior's method. `kinds` (`workflow`, `behavior`) narrows
+it to one. It takes `since` and `until` as above, `query` (contained in the
+name, id or status, or a behavior's type or method, ignoring case), `statuses`,
+`offset` and `limit` (0 to 100, default 25), and answers one page newest first
+with `total` and, over the whole window whatever `statuses` asks for, `totals`
+by status and with `timeline` hourly UTC buckets. `workflows` and
+`triggerSources` name what only a workflow run has, so either leaves behavior
+runs out. Each kind is authorized as its own listing is, before anything is
+counted, so read on either kind is enough to ask. A behavior run carries no
+error text, and apps and MCP cannot send the request.
+
+Direct runs come from memory: see the direct run index in
+[output summary index](../enablers/output-summary-index.md). They are first
+read newest first, so a recent window is whole long before all history is. While
+the asked window is not, the reply says `behaviorRuns: loading` and its counts
+are low; `refreshing` means the window is whole but a change may be missing. A direct run is recorded only
+when it ends; the health snapshot's `method-run` rows are the live ones, under
+the same run id. Lifecycle timer and trigger firings are recorded as `manual`,
+so they are listed too.
+
 `workflow.run.summary` counts runs instead of listing them: totals, per-workflow
 counts with each workflow's newest runs (`recentLimit`, default 20, clamped to
 0..100) and, with `timeline`, hourly UTC buckets. It takes the same `since`,
