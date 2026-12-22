@@ -216,3 +216,18 @@ Deno.test("pollBrowserSignIn: two polls at once ask swamp-club once", async () =
   assertEquals((await first).kind, "signed_in");
   assertEquals(calls.polls, 1);
 });
+
+Deno.test("pollBrowserSignIn: a failure after the code is used is a refusal to try again, not a code still waiting", async () => {
+  const { deps, calls, advance } = fakes({
+    machineAccount: () => Promise.reject(new TypeError("network down")),
+  });
+  const pending = await beginBrowserSignIn(deps);
+  advance(5_000);
+  const result = await pollBrowserSignIn(deps, pending);
+  assertEquals(result.kind, "refused");
+  assertEquals(
+    result.kind === "refused" && result.message.includes("Try again"),
+    true,
+  );
+  assertEquals(calls.ended, ["sess"]);
+});

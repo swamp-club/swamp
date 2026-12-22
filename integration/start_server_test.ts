@@ -1131,6 +1131,36 @@ Deno.test("startStartServer: a browser signed in as this machine's account loses
   );
 });
 
+Deno.test("startStartServer: a failed look at the machine's account right after sign-in does not sign the browser out", async () => {
+  const signIn = fakeBrowserSignIn();
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie } = await signInThroughProxy(handle.port);
+      assert(cookie !== null, "signed in");
+      Object.assign(signIn, {
+        machineAccount: () => Promise.reject(new TypeError("swamp-club down")),
+      });
+      assertEquals(
+        await rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/ws",
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            cookie,
+          }),
+        ),
+        101,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
 Deno.test("startStartServer: a socket a signed-in browser holds open is closed once its session idles out", async () => {
   await withStartServer(
     async ({ handle }) => {

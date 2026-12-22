@@ -524,7 +524,10 @@ this machine is signed in as (`whoami` with its own key). A collective key has
 no person to match, so it refuses everyone. A match opens a session held in
 memory, ended by twelve idle hours or by the process ending, and sets a
 `HttpOnly`, `Secure`, `SameSite=Strict` cookie named for the port. Until then
-`/start/ws` and `/start/pty` answer 401. Each request on a signed-in page's
+`/start/ws` and `/start/pty` answer 401 to an HTTPS page. Behind a proxy that
+holds for browsers, which always send their Origin: a client that sends none,
+or an `http://` one, is classed plain HTTP, so the page token alone opens the
+start socket, as before this change, and it never gets the terminal. Each request on a signed-in page's
 socket, and each key typed in its terminal, counts as use. Every new socket
 re-checks that the session's account is still this machine's, which is looked
 up at most every five minutes and kept as last known through an outage; a

@@ -127,17 +127,31 @@ export async function pollBrowserSignIn(
     }
     throw error;
   }
+  // the code is used up from here, so a failure is a refusal to try again,
+  // never a code still waiting
   let account: PageAccount | null;
+  let machine: PageAccount | null;
   try {
-    account = await deps.sessionAccount(
-      sessionToken,
-      AbortSignal.timeout(CALL_TIMEOUT_MS),
-    );
-  } finally {
-    await deps.endSession(sessionToken, AbortSignal.timeout(CALL_TIMEOUT_MS))
-      .catch(() => {
-        // the session expires on swamp-club's side anyway
-      });
+    try {
+      account = await deps.sessionAccount(
+        sessionToken,
+        AbortSignal.timeout(CALL_TIMEOUT_MS),
+      );
+    } finally {
+      await deps.endSession(sessionToken, AbortSignal.timeout(CALL_TIMEOUT_MS))
+        .catch(() => {
+          // the session expires on swamp-club's side anyway
+        });
+    }
+    machine = account === null
+      ? null
+      : await deps.machineAccount(AbortSignal.timeout(CALL_TIMEOUT_MS));
+  } catch {
+    return {
+      kind: "refused",
+      message:
+        "You approved it, but swamp-club could not be reached to finish signing in. Try again.",
+    };
   }
   if (account === null) {
     return {
@@ -145,9 +159,6 @@ export async function pollBrowserSignIn(
       message: "swamp-club did not say who signed in. Try again.",
     };
   }
-  const machine = await deps.machineAccount(
-    AbortSignal.timeout(CALL_TIMEOUT_MS),
-  );
   if (machine === null) {
     return {
       kind: "refused",

@@ -265,7 +265,7 @@ function PageSignInGate({ token }: { token: string }) {
       </StartFrame>
     );
   }
-  return <StartSession token={token} />;
+  return <StartSession token={token} onSignedOut={() => setGate("sign_in")} />;
 }
 
 type Phase = "connecting" | "ready" | "stopped" | "restarted";
@@ -280,7 +280,11 @@ async function endPhase(token: string): Promise<"stopped" | "restarted"> {
   return check === "refused" ? "restarted" : "stopped";
 }
 
-function StartSession({ token }: { token: string }) {
+function StartSession(
+  { token, onSignedOut }: { token: string; onSignedOut?: () => void },
+) {
+  const signedOut = useRef(onSignedOut);
+  signedOut.current = onSignedOut;
   const [phase, setPhase] = useState<Phase>("connecting");
   const [status, setStatus] = useState<StartStatus | null>(null);
   const [client, setClient] = useState<StartClient | null>(null);
@@ -292,9 +296,18 @@ function StartSession({ token }: { token: string }) {
     const end = () => {
       if (ending) return;
       ending = true;
-      endPhase(token)
-        .then((next) => {
-          if (active) setPhase(next);
+      // a page whose sign-in ended is asked to sign in again, token kept
+      pageSignInStatus(fetch, token)
+        .then((status) => {
+          if (!active) return;
+          if (status.required && !status.signedIn) {
+            signedOut.current?.();
+            return;
+          }
+          forgetLocalToken(token);
+          return endPhase(token).then((next) => {
+            if (active) setPhase(next);
+          });
         })
         .catch(() => {
           if (active) setPhase("stopped");
@@ -308,9 +321,9 @@ function StartSession({ token }: { token: string }) {
             // The next request surfaces the problem on its own screen.
           });
       },
-      onStopped: () => {
-        forgetLocalToken(token);
-        end();
+      onStopped: () => end(),
+      onSignedOut: () => {
+        if (active) signedOut.current?.();
       },
     });
     c.connect()

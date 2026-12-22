@@ -443,6 +443,7 @@ interface SignInFlow {
 }
 
 const MAX_PENDING_SIGN_INS = 8;
+const MACHINE_RETRY_MS = 30_000;
 
 // built from parts: copying the Request itself reads its signal, which makes
 // Deno print a warning about legacy aborts
@@ -537,30 +538,42 @@ export function startStartServer(
   // sockets a signed-in browser opened, with the session that opened them
   const remoteSockets = new Map<WebSocket, string>();
   let machine: { account: PageAccount | null; at: number } | null = null;
-  // the account this machine is signed in as now; a failed look keeps the
-  // last known, so an outage neither locks a signed-in browser out nor lets
-  // a changed account in
-  const machineAccountNow = async (): Promise<PageAccount | null> => {
+  let machineFailedAt = 0;
+  // the account this machine is signed in as now, or "unknown" when a look
+  // fails with none known yet; a failed look keeps the last known, so an
+  // outage neither locks a signed-in browser out nor lets a changed account in
+  const machineAccountNow = async (): Promise<
+    PageAccount | null | "unknown"
+  > => {
     const signIn = options.browserSignIn;
     if (signIn === undefined) return null;
     const ttl = timings.machineCheckMs ?? 5 * 60_000;
     if (machine !== null && Date.now() - machine.at < ttl) {
       return machine.account;
     }
+    // during an outage every socket would otherwise wait out the timeout
+    if (Date.now() - machineFailedAt < MACHINE_RETRY_MS) {
+      return machine?.account ?? "unknown";
+    }
     try {
       const account = await signIn.machineAccount(AbortSignal.timeout(10_000));
       machine = { account, at: Date.now() };
       return account;
     } catch {
-      return machine?.account ?? null;
+      machineFailedAt = Date.now();
+      return machine?.account ?? "unknown";
     }
   };
-  /** the session a remote HTTPS page holds, if it is still this machine's */
+  /**
+   * the session a remote HTTPS page holds, if it is still this machine's;
+   * when that cannot be told the request is refused but the session kept
+   */
   const liveSession = async (req: Request): Promise<string | null> => {
     const id = readCookie(req, sessionCookieName());
     const account = pageSessions.accountFor(id);
     if (id === null || account === null) return null;
     const now = await machineAccountNow();
+    if (now === "unknown") return null;
     if (now === null || now.id !== account.id) {
       pageSessions.end(id);
       return null;
@@ -578,7 +591,10 @@ export function startStartServer(
       sweeping = machineAccountNow().then((now) => {
         for (const [socket, id] of remoteSockets) {
           const account = pageSessions.peek(id);
-          if (account !== null && (now === null || now.id === account.id)) {
+          if (
+            account !== null &&
+            (now === "unknown" || (now !== null && now.id === account.id))
+          ) {
             continue;
           }
           pageSessions.end(id);
@@ -1823,6 +1839,9 @@ export function startStartServer(
       pendingSignIns.delete(pendingId as string);
       reevaluate();
       if (result.kind !== "signed_in") return Response.json(result);
+      // the sign-in just looked the machine's account up, so the first socket
+      // need not look again
+      machine = { account: result.account, at: Date.now() };
       const sessionId = pageSessions.open(result.account);
       return Response.json(
         { kind: "signed_in", username: result.account.username },
