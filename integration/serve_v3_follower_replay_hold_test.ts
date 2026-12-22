@@ -292,8 +292,9 @@ async function withFollower(
         }
 
         // this repo wrote as the writer; it now follows another serve, which
-        // leads, so its restore cannot take the lease
-        await closeV3Datastores();
+        // leads, so its restore cannot take the lease. A closing compaction
+        // folds what its time budget allows, which would move the replay's pause
+        await closeV3Datastores({ skipCompaction: true });
         const leader = await plantV3WriterLease(datastorePath, {
           pid: Deno.ppid,
         });
@@ -429,9 +430,13 @@ test("between two replay pages a follower answers not_ready, never its rolled-ba
     assertEquals(await f.probe(), "after");
 
     f.restore(MOVED);
-    const paused = f.commits.pause(() =>
-      v3DatastoreFor(f.repos.repoA, f.config).readModel.cursor() > 0
+    const handle = v3DatastoreFor(f.repos.repoA, f.config);
+    assertEquals(
+      await handle.commitStore.compactionPoint(),
+      0,
+      "the replay pages from the first commit, not from a compacted base",
     );
+    const paused = f.commits.pause(() => handle.readModel.cursor() > 0);
     const refreshing = f.track(
       refreshV3FollowerCopy(f.repos.repoA, f.config),
     );
