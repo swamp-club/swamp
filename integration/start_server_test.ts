@@ -899,6 +899,49 @@ Deno.test("startStartServer: workspace data is read only once the workspace is t
   });
 });
 
+Deno.test("startStartServer: start.activity names what swamp runs in a trusted workspace, and runs nothing before", async () => {
+  await withStartServer(async ({ handle, fakes, dataDir }) => {
+    const asked: string[] = [];
+    const running = {
+      runKind: "model_method",
+      modelType: "@swamp/agent-sessions",
+      methodName: "import",
+      workflowName: null,
+      elapsedMs: 42_000,
+    };
+    // the server holds this deps object, so it is changed in place
+    Object.assign(fakes.deps, {
+      activeRuns: (path: string) => {
+        asked.push(path);
+        return Promise.resolve([running]);
+      },
+    });
+    const client = await Client.open(handle.port);
+    try {
+      const none = await client.request("start.activity") as {
+        runs?: unknown[];
+      };
+      assertEquals(none.runs, []);
+      await client.request("start.workspace.choose", { name: "looked" });
+      const ws = workspaceDir(dataDir, "looked");
+      const untrusted = await client.request("start.activity") as {
+        runs?: unknown[];
+      };
+      assertEquals(untrusted.runs, []);
+      assertEquals(asked.length, 0);
+      await new WorkspaceRegistryFileRepository(join(dataDir, ".config"))
+        .update((r) => r.markTrusted(ws, "2026-12-22T10:00:00.000Z"));
+      const trusted = await client.request("start.activity") as {
+        runs?: unknown[];
+      };
+      assertEquals(trusted.runs, [running]);
+      assertPathEquals(asked[0], ws);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
 Deno.test("startStartServer: an in-page kick-off in a workspace not yet trusted runs no swamp command there", async () => {
   await withStartServer(
     async ({ handle, fakes }) => {

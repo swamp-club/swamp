@@ -2372,6 +2372,7 @@ export {
   createStartDeps,
   resolveStartWorkspacePath,
   type SignedInState,
+  startActiveRuns,
   startAddTools,
   startBack,
   startCheckFolder,

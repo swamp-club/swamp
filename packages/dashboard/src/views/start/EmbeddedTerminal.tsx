@@ -26,12 +26,20 @@ import "@xterm/xterm/css/xterm.css";
 import "@fontsource/jetbrains-mono/400.css";
 import "@fontsource/jetbrains-mono/700.css";
 import type { StartClient } from "./client.ts";
+import {
+  type ActiveRun,
+  agentActivity,
+  QUIET_AFTER_MS,
+} from "./agent_activity.ts";
 import type { StartStatus, SwampifyProgress } from "./types.ts";
 import { copyText } from "../../components/clipboard.ts";
 
 type TerminalState = "connecting" | "running" | "exited" | "lost";
 
 const TRUST_SCAN_BYTES = 256 * 1024;
+/** output this soon after a key press is its echo */
+const ECHO_WINDOW_MS = 500;
+const ACTIVITY_POLL_MS = 2500;
 // Claude Code asks "Trust this folder?"; Codex asks whether you trust it
 const TRUST_QUESTION = /trust\s*(this|the\s*files\s*in\s*this)\s*folder/i;
 
@@ -59,6 +67,42 @@ export function EmbeddedTerminal(
   const host = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<TerminalState>("connecting");
   const [exitCode, setExitCode] = useState<number | null>(null);
+  // when the agent last wrote, and when this stretch of its work began
+  const activity = useRef({ lastOutputAt: 0, workingSince: 0, inputAt: 0 });
+  const [now, setNow] = useState(() => Date.now());
+
+  const [runs, setRuns] = useState<{
+    runs: readonly ActiveRun[];
+    readAt: number;
+  }>({ runs: [], readAt: 0 });
+
+  useEffect(() => {
+    if (state !== "running") return;
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, [state]);
+
+  // what swamp is running names the step; a server without the request, or
+  // a failed read, leaves the terminal alone to decide
+  useEffect(() => {
+    if (state !== "running") return;
+    let live = true;
+    const read = () => {
+      client.request<{ runs?: ActiveRun[] }>("start.activity")
+        .then((reply) => {
+          if (live) setRuns({ runs: reply?.runs ?? [], readAt: Date.now() });
+        })
+        .catch(() => {
+          if (live) setRuns({ runs: [], readAt: Date.now() });
+        });
+    };
+    read();
+    const poll = setInterval(read, ACTIVITY_POLL_MS);
+    return () => {
+      live = false;
+      clearInterval(poll);
+    };
+  }, [state, client]);
 
   useEffect(() => {
     const el = host.current;
@@ -113,6 +157,13 @@ export function EmbeddedTerminal(
       send({ type: "resize", cols: term.cols, rows: term.rows });
 
     socket.onopen = () => {
+      const opened = Date.now();
+      activity.current = {
+        lastOutputAt: opened,
+        workingSince: opened,
+        inputAt: 0,
+      };
+      setNow(opened);
       setState("running");
       sendSize();
     };
@@ -124,6 +175,13 @@ export function EmbeddedTerminal(
       if (event.data instanceof ArrayBuffer) {
         const bytes = new Uint8Array(event.data);
         term.write(bytes);
+        const at = Date.now();
+        const seen = activity.current;
+        // the echo of what the user types is not the agent at work
+        if (at - seen.inputAt > ECHO_WINDOW_MS) {
+          if (at - seen.lastOutputAt >= QUIET_AFTER_MS) seen.workingSince = at;
+          seen.lastOutputAt = at;
+        }
         // the trust question comes first, if at all; later output is not read
         if (!asked && scanned < TRUST_SCAN_BYTES) {
           scanned += bytes.length;
@@ -154,9 +212,13 @@ export function EmbeddedTerminal(
       setState((s) => (s === "exited" ? s : "lost"));
     };
 
-    const input = term.onData((data) => send({ type: "input", data }));
+    const input = term.onData((data) => {
+      activity.current.inputAt = Date.now();
+      send({ type: "input", data });
+    });
     if (typeRef) {
       typeRef.current = (text) => {
+        activity.current.inputAt = Date.now();
         send({ type: "input", data: text });
         // a separate Enter, so the agent does not take it as part of a paste
         setTimeout(() => send({ type: "input", data: "\r" }), 200);
@@ -194,20 +256,38 @@ export function EmbeddedTerminal(
     };
   }
 
+  const busy = state === "running"
+    ? agentActivity({
+      name,
+      now,
+      lastOutputAt: activity.current.lastOutputAt,
+      workingSince: activity.current.workingSince,
+      runs: runs.runs,
+      runsReadAt: runs.readAt,
+    })
+    : null;
   return (
     <div className="start-embedded-term">
       <div className="start-embedded-term-bar">
         <span
-          className={`start-embedded-term-dot is-${state}`}
+          className={`start-embedded-term-dot is-${state}${
+            busy ? ` is-act-${busy.kind}` : ""
+          }`}
           aria-hidden="true"
         />
-        <span>
+        <span role="status">
           {state === "connecting" && `Connecting to ${name}…`}
-          {state === "running" && `${name} is running here, on this machine`}
+          {busy && busy.label}
           {state === "exited" &&
             `${name} exited${exitCode !== null ? ` (code ${exitCode})` : ""}`}
           {state === "lost" && "Lost the connection to swamp start"}
         </span>
+        {busy && busy.kind !== "quiet" && (
+          <span className="start-embedded-term-elapsed" aria-hidden="true">
+            {busy.elapsed}
+            {busy.kind === "running" && busy.usual && ` · ${busy.usual}`}
+          </span>
+        )}
       </div>
       <div className="start-embedded-term-screen" ref={host} />
     </div>
@@ -584,8 +664,8 @@ function LookPanel(
       <h3>{head}</h3>
       {!progress?.assessed && !offer && (
         <p className="kept-empty">
-          Your agent sets up the search, then asks you to go ahead in the
-          terminal. What it finds appears here.
+          Your agent is reading your past sessions to find what repeats. This
+          takes a few minutes; what it finds appears here.
         </p>
       )}
       {progress?.assessed && !offer && (

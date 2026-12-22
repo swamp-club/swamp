@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { WorkspaceActiveRun } from "../../domain/start/active_run.ts";
 import {
   lastRunsByBehavior,
   summariseSwampifyProgress,
@@ -310,6 +311,10 @@ export interface StartDeps {
   readonly workspaceRows?: (
     workspacePath: string,
   ) => Promise<readonly SwampifyProgressRow[]>;
+  /** the swamp runs in progress in a workspace */
+  readonly activeRuns?: (
+    workspacePath: string,
+  ) => Promise<readonly WorkspaceActiveRun[]>;
   readonly signIn: (ctx: LibSwampContext) => AsyncIterable<AuthLoginEvent>;
   readonly now: () => Date;
   readonly randomUUID: () => string;
@@ -691,6 +696,21 @@ async function loadWorkProfile(
 }
 
 /** saves what the user said about their work; empty text removes it */
+/**
+ * What swamp is running in a workspace, for the page to name. The query is a
+ * swamp command in the workspace, which can load its own extension code, so a
+ * workspace not yet trusted reads as nothing running.
+ */
+export async function startActiveRuns(
+  deps: StartDeps,
+  workspacePath: string,
+): Promise<readonly WorkspaceActiveRun[]> {
+  if (deps.activeRuns === undefined) return [];
+  const registry = await deps.registry.load();
+  if (!(registry?.isTrusted(workspacePath) ?? false)) return [];
+  return await deps.activeRuns(workspacePath);
+}
+
 export async function startSaveWorkProfile(
   deps: StartDeps,
   text: string,
@@ -2407,6 +2427,9 @@ export function createStartDeps(options: {
   workspaceRows?: (
     workspacePath: string,
   ) => Promise<readonly SwampifyProgressRow[]>;
+  activeRuns?: (
+    workspacePath: string,
+  ) => Promise<readonly WorkspaceActiveRun[]>;
 }): StartDeps {
   const service = new RepoService(options.version);
   const markers = new RepoMarkerRepository();
@@ -2465,6 +2488,7 @@ export function createStartDeps(options: {
     },
     lookup: options.lookup ?? lookupExecutable,
     ...(options.workspaceRows ? { workspaceRows: options.workspaceRows } : {}),
+    ...(options.activeRuns ? { activeRuns: options.activeRuns } : {}),
     ...(options.guidedFlow ? { guidedFlow: true } : {}),
     ...(options.prepareExtension
       ? { prepareExtension: options.prepareExtension }
