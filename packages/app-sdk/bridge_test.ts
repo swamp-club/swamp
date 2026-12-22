@@ -127,3 +127,27 @@ Deno.test("isAppMessage: an unsaved report carries a boolean", () => {
     );
   }
 });
+
+Deno.test("isAppMessage: accepts a download of any size and name", () => {
+  const bytes = new ArrayBuffer(0);
+  assertEquals(
+    isAppMessage({ kind: "download", id: "d", name: "", bytes }),
+    true,
+  );
+});
+
+Deno.test("isAppMessage: refuses a download with a bad field", () => {
+  const bytes = new ArrayBuffer(1);
+  for (
+    const message of [
+      { kind: "download", id: "d", name: "a.json" },
+      { kind: "download", id: "d", name: "a.json", bytes: "x" },
+      { kind: "download", id: "d", name: "a.json", bytes: { byteLength: 1 } },
+      { kind: "download", id: "d", name: 7, bytes },
+      { kind: "download", id: "", name: "a.json", bytes },
+      { kind: "download", name: "a.json", bytes },
+    ]
+  ) {
+    assertEquals(isAppMessage(message), false);
+  }
+});

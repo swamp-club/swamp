@@ -188,3 +188,13 @@ Deno.test("declaredPlatformProblem: a methods entry for every behavior of a type
   assertEquals(declared(10), null);
   assertEquals(declared(0, "board"), null);
 });
+
+Deno.test("declaredPlatformProblem: downloads:write needs platform 1.15", () => {
+  const problem = (minor: number) =>
+    declaredPlatformProblem({
+      platform: { major: 1, minor },
+      capabilities: ["downloads:write"],
+    });
+  assertStringIncludes(problem(14) ?? "", 'Set platform: "1.15" in app.yaml.');
+  assertEquals(problem(15), null);
+});

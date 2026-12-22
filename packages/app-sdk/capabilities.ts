@@ -41,6 +41,7 @@ export type AppReadCapability = typeof APP_READ_CAPABILITIES[number];
 export const APP_DEVICE_CAPABILITIES = [
   "microphone",
   "clipboard:write",
+  "downloads:write",
 ] as const;
 
 export type AppDeviceCapability = typeof APP_DEVICE_CAPABILITIES[number];

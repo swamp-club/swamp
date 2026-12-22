@@ -29,11 +29,13 @@ import {
   BRIDGE_VERSION,
   type BridgeFeature,
   CLIPBOARD_WRITE_FEATURE,
+  DOWNLOAD_FEATURE,
   isAppMessage,
   isAppPath,
   NAVIGATION_GUARD_FEATURE,
 } from "./bridge.ts";
 import { decideClipboardWrite } from "./clipboard.ts";
+import { decideDownload, type DownloadFile } from "./download.ts";
 import {
   CANCEL_REQUEST,
   decideAppRequest,
@@ -161,12 +163,27 @@ export interface MockClipboard {
   readonly outcome?: "failed";
 }
 
+/** What the mock host does when an app saves a file. */
+export interface MockDownloads {
+  /** Whether a person's click or key press came just before each download; true by default. */
+  readonly personAction?: boolean;
+  /** Fails every allowed download this way. */
+  readonly outcome?: "failed";
+}
+
+/** A download the mock host started, under the name the dashboard would use. */
+export interface MockDownload extends DownloadFile {
+  readonly bytes: ArrayBuffer;
+}
+
 export interface MockHostOptions {
   readonly app?: Partial<AppInfo>;
   /** Offers recording, as a dashboard does; leave unset to play an older host. */
   readonly audio?: MockAudio;
   /** Offers copying, as a dashboard does; leave unset to play an older host. */
   readonly clipboard?: MockClipboard;
+  /** Offers downloads, as a dashboard does; leave unset to play an older host. */
+  readonly downloads?: MockDownloads;
   readonly theme?: AppTheme;
   /** The app's path at start; `/` by default. */
   readonly path?: string;
@@ -257,6 +274,8 @@ export function createMockHost(options: MockHostOptions = {}): {
   setConnected(connected: boolean): void;
   /** Each text the mock host copied, oldest first. */
   readonly copied: readonly string[];
+  /** Each download the mock host started, oldest first. */
+  readonly downloads: readonly MockDownload[];
   /** Each path the app moved to and the broker would accept, oldest first. */
   readonly navigations: readonly string[];
   /** Each accepted move with whether it replaced the history entry, oldest first. */
@@ -321,6 +340,7 @@ export function createMockHost(options: MockHostOptions = {}): {
   const recording = new Set<string>();
   const finishing = new Set<string>();
   const copied: string[] = [];
+  const downloads: MockDownload[] = [];
   const navigations: string[] = [];
   const moves: MockMove[] = [];
   let currentPath = options.path ?? "/";
@@ -371,6 +391,37 @@ export function createMockHost(options: MockHostOptions = {}): {
       }
       copied.push(message.text);
       post({ kind: "clipboard-write-result", id, outcome: "copied" });
+      return;
+    }
+    if (message.kind === "download") {
+      const offered = options.downloads;
+      if (offered === undefined) return;
+      const { id } = message;
+      const decision = decideDownload(
+        app,
+        message,
+        offered.personAction ?? true,
+      );
+      if (!decision.allowed) {
+        post({
+          kind: "download-result",
+          id,
+          outcome: decision.outcome,
+          reason: decision.reason,
+        });
+        return;
+      }
+      if (offered.outcome !== undefined) {
+        post({
+          kind: "download-result",
+          id,
+          outcome: offered.outcome,
+          reason: `Mock download ${offered.outcome}.`,
+        });
+        return;
+      }
+      downloads.push({ ...decision.file, bytes: message.bytes });
+      post({ kind: "download-result", id, outcome: "started" });
       return;
     }
     if (message.kind === "audio-record-start") {
@@ -553,6 +604,7 @@ export function createMockHost(options: MockHostOptions = {}): {
       ...(options.clipboard === undefined
         ? []
         : [CLIPBOARD_WRITE_FEATURE] as const),
+      ...(options.downloads === undefined ? [] : [DOWNLOAD_FEATURE] as const),
       NAVIGATION_GUARD_FEATURE,
     ] satisfies BridgeFeature[],
   });
@@ -564,6 +616,7 @@ export function createMockHost(options: MockHostOptions = {}): {
       post({ kind: "health", snapshot: healthForGrant(app, snapshot) }),
     setConnected,
     copied,
+    downloads,
     navigations,
     moves,
     get unsaved() {

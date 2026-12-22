@@ -68,11 +68,11 @@ Set `platform:` to the newest minor whose API the app uses: `1` covers
 interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
 `microphone` capability and `useAudioRecorder` `"1.7"`, `files:read` and
 `useRepoFile` `"1.8"`, `clipboard:write` and `useCopyText` `"1.9"`, a `methods:`
-entry with no behavior `"1.10"`, `useAppLink` `"1.11"`, and requests held while
-the dashboard connects with the mock host's `connected` option `"1.12"`.
-`swamp app init` writes the minor of the swamp running it and `swamp app build`
-warns when the line is missing; an older swamp than the app needs refuses it
-rather than failing at load.
+entry with no behavior `"1.10"`, `useAppLink` `"1.11"`, requests held while the
+dashboard connects with the mock host's `connected` option `"1.12"`, and
+`downloads:write` and `useSaveFile` `"1.15"`. `swamp app init` writes the minor
+of the swamp running it and `swamp app build` warns when the line is missing; an
+older swamp than the app needs refuses it rather than failing at load.
 
 | Capability        | Allows                                                                                                    |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -84,6 +84,7 @@ rather than failing at load.
 | `microphone`      | `useAudioRecorder()`: the dashboard records for the app (platform `"1.7"`)                                |
 | `files:read`      | `file.read`, `file.list` for repository paths the `files:` patterns match (platform `"1.8"`)              |
 | `clipboard:write` | `useCopyText()`: the dashboard copies text for the app after a click or key press (platform `"1.9"`)      |
+| `downloads:write` | `useSaveFile()`: the dashboard downloads a file after a click or key press (platform `"1.15"`)            |
 | `run: [names]`    | `workflow.run` for exactly those workflows                                                                |
 | `methods:`        | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
 
@@ -203,6 +204,37 @@ const { copy, status, error, supported } = useCopyText();
   capability), `no_action`, `too_large`, `unsupported` (an older dashboard) or
   `failed` (the browser refused). `status` is `copied` for two seconds
   (`useCopyText({ resetMs })`), then `idle`.
+
+## Offer a file to save
+
+The sandbox blocks downloads started in the frame (`<a download>` does nothing),
+so the dashboard starts them. It needs `downloads:write` in `capabilities:` and
+platform `"1.15"`.
+
+```tsx
+import { useSaveFile } from "@swamp-club/app-sdk/react";
+
+const { save, status, error, supported } = useSaveFile();
+<Button
+  onClick={() =>
+    save({ name: "fleet.cdx.json", data: JSON.stringify(sbom, null, 2) })}
+>
+  Download CycloneDX
+</Button>;
+```
+
+- Prepare the data first and call `save()` straight from a click or key handler.
+  With no click or key press just before it, or within a second of the last
+  download, it is refused as `no_action`.
+- `data` is a string (saved as UTF-8), `Uint8Array` or `ArrayBuffer`, up to 32
+  MiB. For several files, save one zip.
+- The name's extension sets the content type and must be json, csv, tsv, txt,
+  log, md, xml, yaml, yml, pdf, png, jpg, jpeg, webp, zip, gz, tgz, tar or xlsx.
+  Others, html and svg included, are `refused_name`.
+- `save()` resolves `true` once the browser has the file, or `false` with
+  `error.code` set: `denied` (no capability), `no_action`, `too_large`,
+  `refused_name`, `unsupported` (an older dashboard) or `failed`. The browser
+  never says whether the person kept it, so do not show "Saved".
 
 ## Read repository files
 

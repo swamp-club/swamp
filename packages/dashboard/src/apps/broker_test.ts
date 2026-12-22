@@ -36,6 +36,8 @@ import {
   fakeTimers,
 } from "./audio_media_test_helpers.ts";
 import type { HostClipboard } from "./host_clipboard.ts";
+import type { HostDownload } from "./host_download.ts";
+import type { MockDownload } from "../../../app-sdk/mock_host.ts";
 import { AppConnection } from "./app_connection.ts";
 import type { SocketHandlers, Timers } from "../client/connection.ts";
 
@@ -228,6 +230,12 @@ appBridgeConformanceSuite({
       { personActed: () => personAction },
     );
     return { port: app, copied: () => copied };
+  },
+  startDownloads: (grant, { personAction }) => {
+    const { app, started } = setupDownloads(grant.capabilities, {
+      mayStart: () => personAction,
+    });
+    return { port: app, downloads: () => started };
   },
 });
 
@@ -1295,4 +1303,81 @@ Deno.test("AppBroker: a copy that settles after the broker closed posts nothing"
   finish(true);
   await drain();
   assertEquals(results(), []);
+});
+
+function setupDownloads(
+  capabilities: readonly string[],
+  overrides: Partial<HostDownload> = {},
+  offer = true,
+) {
+  const { app, host } = fakePair();
+  const received: HostMessage[] = [];
+  app.onmessage = (event) => received.push(event.data as HostMessage);
+  const started: MockDownload[] = [];
+  const downloads: HostDownload = {
+    mayStart: () => true,
+    start: (file, bytes) => {
+      started.push({ ...file, bytes });
+    },
+    ...overrides,
+  };
+  new AppBroker(host, {
+    app: {
+      name: "@acme/studio",
+      title: "Studio",
+      local: false,
+      capabilities: [...capabilities],
+      run: [],
+      methods: [],
+    },
+    theme: { mode: "light", tokens: {} },
+    connected: true,
+    path: "/",
+    ...(offer ? { downloads } : {}),
+    host: {
+      sendFrame: () => {},
+      isHttpRead: () => false,
+      request: () => Promise.resolve({}),
+      subscribeHealth: () => () => {},
+      navigate: () => {},
+      close: () => {},
+    },
+  });
+  const save = async (name: string) => {
+    app.postMessage({
+      kind: "download",
+      id: "d1",
+      name,
+      bytes: new ArrayBuffer(1),
+    });
+    await drain();
+    return received.flatMap((message) =>
+      message.kind === "download-result" ? [message.outcome] : []
+    );
+  };
+  return { app, received, started, save };
+}
+
+Deno.test("AppBroker: a dashboard without downloads offers none and ignores a request", async () => {
+  const { received, save } = setupDownloads(["downloads:write"], {}, false);
+  assertEquals(await save("a.json"), []);
+  assertEquals(
+    received[0]?.kind === "init" ? received[0].features : undefined,
+    [],
+  );
+});
+
+Deno.test("AppBroker: a refused download never reaches the browser", async () => {
+  const { started, save } = setupDownloads(["downloads:write"]);
+  assertEquals(await save("a.html"), ["refused_name"]);
+  assertEquals(started, []);
+});
+
+Deno.test("AppBroker: a browser that throws on a download answers failed", async () => {
+  const { save } = setupDownloads(["downloads:write"], {
+    start: () => {
+      throw new Error("refused");
+    },
+  });
+  assertEquals(await save("a.json"), ["failed"]);
 });

@@ -74,6 +74,11 @@ export {
   type ClipboardWrite,
   type ClipboardWriteOutcome,
   type ClipboardWriteResult,
+  DOWNLOAD_FEATURE,
+  DOWNLOAD_MAX_BYTES,
+  type DownloadOutcome,
+  type DownloadRequest,
+  type DownloadResult,
   type HostMessage,
   isAppMessage,
   type NavigateMessage,
@@ -99,6 +104,17 @@ export {
   copyText,
   decideClipboardWrite,
 } from "./clipboard.ts";
+export {
+  decideDownload,
+  type DownloadChannel,
+  type DownloadDecision,
+  type DownloadFile,
+  DOWNLOADS_CAPABILITY,
+  safeDownloadName,
+  type SaveFile,
+  saveFile,
+  SaveFileError,
+} from "./download.ts";
 export {
   type BridgeListeners,
   type BridgeSession,
@@ -143,6 +159,8 @@ export {
   createMockHost,
   type MockAudio,
   type MockClipboard,
+  type MockDownload,
+  type MockDownloads,
   type MockFiles,
   type MockHostOptions,
   type MockStreamEvent,

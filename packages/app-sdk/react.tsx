@@ -59,6 +59,8 @@ import {
   type BridgePort,
   CLIPBOARD_WRITE_FEATURE,
   type ClipboardWriteResult,
+  DOWNLOAD_FEATURE,
+  type DownloadResult,
   NAVIGATION_GUARD_FEATURE,
 } from "./bridge.ts";
 import { UnsavedReports } from "./unsaved.ts";
@@ -67,6 +69,12 @@ import {
   ClipboardWriteError,
   copyText,
 } from "./clipboard.ts";
+import {
+  type DownloadChannel,
+  type SaveFile,
+  saveFile,
+  SaveFileError,
+} from "./download.ts";
 import {
   type AudioChannel,
   AudioRecorder,
@@ -107,6 +115,8 @@ interface SwampAppValue {
   readonly audio: AudioChannel;
   /** Copying through the dashboard, for an app granted `clipboard:write`. */
   readonly clipboard: ClipboardChannel;
+  /** Downloads through the dashboard, for an app granted `downloads:write`. */
+  readonly downloads: DownloadChannel;
 }
 
 /** A request whose payload serve treats as optional may leave it out. */
@@ -159,6 +169,7 @@ export function SwampAppProvider(
       pageUrl: string | null;
       recordsAudio: boolean;
       copiesText: boolean;
+      startsDownloads: boolean;
       guardsNavigation: boolean;
     } | null
   >(null);
@@ -174,6 +185,9 @@ export function SwampAppProvider(
   );
   const clipboardListeners = useRef(
     new Set<(message: ClipboardWriteResult) => void>(),
+  );
+  const downloadListeners = useRef(
+    new Set<(message: DownloadResult) => void>(),
   );
 
   useEffect(() => {
@@ -195,6 +209,11 @@ export function SwampAppProvider(
           listener(message);
         }
       },
+      onDownload: (message) => {
+        for (const listener of [...downloadListeners.current]) {
+          listener(message);
+        }
+      },
     }, port).then(({ client, session, transport }) => {
       if (!active) return;
       applyTheme(session.theme);
@@ -208,6 +227,7 @@ export function SwampAppProvider(
         pageUrl: session.pageUrl ?? null,
         recordsAudio: session.features.includes(AUDIO_RECORD_FEATURE),
         copiesText: session.features.includes(CLIPBOARD_WRITE_FEATURE),
+        startsDownloads: session.features.includes(DOWNLOAD_FEATURE),
         guardsNavigation: session.features.includes(NAVIGATION_GUARD_FEATURE),
       });
     }).catch((reason: unknown) => {
@@ -282,6 +302,16 @@ export function SwampAppProvider(
     },
   }), [transport, copiesText]);
 
+  const startsDownloads = state?.startsDownloads ?? false;
+  const downloads = useMemo<DownloadChannel>(() => ({
+    supported: startsDownloads,
+    post: (message) => transport?.post(message),
+    listen: (listener) => {
+      downloadListeners.current.add(listener);
+      return () => downloadListeners.current.delete(listener);
+    },
+  }), [transport, startsDownloads]);
+
   if (error !== null) return <p role="alert">{error}</p>;
   if (state === null) return <>{fallback}</>;
   return (
@@ -301,6 +331,7 @@ export function SwampAppProvider(
         subscribeHealth,
         audio,
         clipboard,
+        downloads,
       }}
     >
       <UnsavedContext.Provider value={unsaved}>
@@ -844,4 +875,57 @@ export function useCopyText(
   }, [clipboard, resetMs]);
 
   return { supported: clipboard.supported, status, error, copy };
+}
+
+export interface UseSaveFile {
+  /** False when this dashboard cannot start downloads for apps. */
+  readonly supported: boolean;
+  /** `started` for `resetMs` after the browser took a file, then `idle` again. */
+  readonly status: "idle" | "started" | "error";
+  readonly error: SaveFileError | null;
+  /** Call from a click or key handler; resolves false when no download started. */
+  save(file: SaveFile): Promise<boolean>;
+}
+
+/** Downloads through the dashboard, for an app granted `downloads:write`. */
+export function useSaveFile(
+  { resetMs = 2000 }: { readonly resetMs?: number } = {},
+): UseSaveFile {
+  const { downloads } = useSwamp();
+  const [status, setStatus] = useState<UseSaveFile["status"]>("idle");
+  const [error, setError] = useState<SaveFileError | null>(null);
+  // only the latest save() may move the hook's state
+  const latest = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const save = useCallback(async (file: SaveFile) => {
+    const mine = ++latest.current;
+    clearTimeout(timer.current);
+    try {
+      // posted before the first await, inside the person's action
+      await saveFile(downloads, file);
+      if (latest.current === mine) {
+        setError(null);
+        setStatus("started");
+        timer.current = setTimeout(() => {
+          if (latest.current === mine) setStatus("idle");
+        }, resetMs);
+      }
+      return true;
+    } catch (reason) {
+      if (latest.current === mine) {
+        setError(
+          reason instanceof SaveFileError
+            ? reason
+            : new SaveFileError("failed", String(reason)),
+        );
+        setStatus("error");
+      }
+      return false;
+    }
+  }, [downloads, resetMs]);
+
+  return { supported: downloads.supported, status, error, save };
 }

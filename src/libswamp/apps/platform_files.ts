@@ -43,6 +43,7 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
     "clipboard.ts",
     "connect.ts",
     "data_changes.ts",
+    "download.ts",
     "headers.ts",
     "links.ts",
     "method_run_state.ts",

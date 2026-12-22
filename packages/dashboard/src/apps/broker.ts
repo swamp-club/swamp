@@ -36,12 +36,15 @@ import {
   type BridgePort,
   CLIPBOARD_WRITE_FEATURE,
   type ClipboardWrite,
+  DOWNLOAD_FEATURE,
+  type DownloadRequest,
   type HostMessage,
   isAppMessage,
   isAppPath,
   NAVIGATION_GUARD_FEATURE,
 } from "../../../app-sdk/bridge.ts";
 import { decideClipboardWrite } from "../../../app-sdk/clipboard.ts";
+import { decideDownload } from "../../../app-sdk/download.ts";
 import {
   decideFileRequest,
   FILE_LIST_REQUEST,
@@ -51,6 +54,7 @@ import { endsRequest } from "../../../client/stream.ts";
 import type { Timers } from "../client/connection.ts";
 import { type AudioMedia, HostRecorder } from "./host_recorder.ts";
 import type { HostClipboard } from "./host_clipboard.ts";
+import type { HostDownload } from "./host_download.ts";
 
 export const APP_RUN_TAG = "swamp.app";
 
@@ -86,6 +90,8 @@ export interface BrokerOptions {
   readonly audio?: { readonly media: AudioMedia; readonly timers: Timers };
   /** The dashboard's clipboard; without it the host offers no copying. */
   readonly clipboard?: HostClipboard;
+  /** The dashboard's downloads; without it the host offers none. */
+  readonly downloads?: HostDownload;
   /** Delays a move inside the rate limit until the gap ends; without them it is dropped. */
   readonly navigationTimers?: Timers;
 }
@@ -144,6 +150,7 @@ export class AppBroker {
         ...(options.clipboard === undefined
           ? []
           : [CLIPBOARD_WRITE_FEATURE] as const),
+        ...(options.downloads === undefined ? [] : [DOWNLOAD_FEATURE] as const),
         ...(options.host.setUnsaved === undefined
           ? []
           : [NAVIGATION_GUARD_FEATURE] as const),
@@ -286,6 +293,9 @@ export class AppBroker {
       case "clipboard-write":
         this.#copy(message);
         return;
+      case "download":
+        this.#download(message);
+        return;
     }
   }
 
@@ -321,6 +331,38 @@ export class AppBroker {
         },
       )
     );
+  }
+
+  #download(message: DownloadRequest): void {
+    const downloads = this.#options.downloads;
+    if (downloads === undefined) return;
+    const { id } = message;
+    const decision = decideDownload(
+      this.#grant,
+      message,
+      downloads.mayStart(),
+    );
+    if (!decision.allowed) {
+      this.#post({
+        kind: "download-result",
+        id,
+        outcome: decision.outcome,
+        reason: decision.reason,
+      });
+      return;
+    }
+    try {
+      downloads.start(decision.file, message.bytes);
+    } catch {
+      this.#post({
+        kind: "download-result",
+        id,
+        outcome: "failed",
+        reason: "The browser refused to start the download.",
+      });
+      return;
+    }
+    this.#post({ kind: "download-result", id, outcome: "started" });
   }
 
   #handleFrame(frame: BridgeFrame): void {
