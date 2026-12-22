@@ -38,10 +38,14 @@ import type { SwampError } from "../errors.ts";
  */
 export const DEFAULT_TRUSTED: string[] = ["swamp"];
 
+/** no_extensions is not proof of absence: the registry hides private collectives */
+export type CollectiveRegistryCheck = "found" | "no_extensions" | "unavailable";
+
 export interface TrustModifyData {
   action: "added" | "removed";
   collective: string;
   trustedCollectives: string[];
+  registryCheck?: CollectiveRegistryCheck;
 }
 
 export type TrustModifyEvent =

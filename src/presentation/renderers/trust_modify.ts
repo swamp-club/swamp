@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { TrustModifyEvent } from "../../libswamp/extensions/trust.ts";
 import type { Renderer } from "../renderer.ts";
@@ -38,6 +39,23 @@ class LogTrustModifyRenderer implements Renderer<TrustModifyEvent> {
             e.data.trustedCollectives.join(", ") || "(none)"
           }`,
         );
+        if (e.data.registryCheck === "no_extensions") {
+          writeOutput(
+            `${
+              yellow("⚠")
+            } The registry shows no extensions from ${e.data.collective}. ` +
+              `Check the spelling; it may also be private or have published nothing yet.`,
+          );
+          writeOutput(
+            `  To undo: swamp extension trust rm ${e.data.collective}`,
+          );
+        } else if (e.data.registryCheck === "unavailable") {
+          writeOutput(
+            `${
+              yellow("⚠")
+            } Could not reach the registry to check that ${e.data.collective} exists.`,
+          );
+        }
       },
       error: (e) => {
         throw new UserError(e.error.message);
