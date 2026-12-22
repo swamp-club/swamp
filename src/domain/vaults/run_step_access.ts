@@ -29,6 +29,8 @@ export type StepAccessTarget =
     readonly methodName: string;
     /** a step that names a type to execute is judged on the type as well */
     readonly typeExecution: boolean;
+    /** the step creates the behavior with these tags; they are in tags as well */
+    readonly createdTags?: Readonly<Record<string, string>>;
   }
   | {
     readonly kind: "workflow";

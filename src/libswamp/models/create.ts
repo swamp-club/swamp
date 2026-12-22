@@ -43,6 +43,7 @@ import {
   getObjectShape,
   missingRequiredGlobalArgumentIssues,
 } from "../../domain/models/zod_type_coercion.ts";
+import { creationTagsRefusal } from "../../domain/models/creation_tags.ts";
 import { stripExpressionFields } from "../../domain/expressions/expression_parser.ts";
 import {
   findLiteralSensitiveGlobalArgs,
@@ -62,6 +63,7 @@ export interface ModelCreateData {
   globalArguments?: object;
   methods?: MethodDescribeData[];
   missingGlobalArguments?: string[];
+  tags?: Record<string, string>;
 }
 
 export type ModelCreateEvent =
@@ -73,6 +75,7 @@ export interface ModelCreateInput {
   typeArg: string;
   name: string;
   globalArguments?: Record<string, unknown>;
+  tags?: Record<string, string>;
   /**
    * The principal that sent the request, as `kind:id`. It is recorded on the
    * span as `auth.principal.id` and is never used to authorize the create.
@@ -91,6 +94,7 @@ export interface ModelCreateDeps {
     name: string,
     typeVersion: string | undefined,
     globalArguments: Record<string, unknown> | undefined,
+    tags?: Record<string, string>,
   ) => Promise<Definition>;
   getPath: (type: ModelType, id: DefinitionId) => string;
   listAvailableTypes: () => string[];
@@ -118,12 +122,13 @@ export async function createModelCreateDeps(
       return existing !== null;
     },
     getModelDef: (type) => modelRegistry.get(type),
-    createAndSave: async (type, name, typeVersion, globalArguments) => {
+    createAndSave: async (type, name, typeVersion, globalArguments, tags) => {
       const definition = Definition.create({
         name,
         type: type.normalized,
         typeVersion,
         globalArguments,
+        tags,
       });
       await definitionRepo.save(type, definition);
       return definition;
@@ -167,6 +172,18 @@ export async function* modelCreate(
                 `Invalid ${w.noun} name: ${input.name}. ${nameViolation}`
               ),
             ),
+          };
+          return;
+        }
+
+        const tagsRefusal = creationTagsRefusal(
+          input.tags,
+          () => "the requested tags",
+        );
+        if (tagsRefusal) {
+          yield {
+            kind: "error",
+            error: wordedSwampError("validation_failed", tagsRefusal),
           };
           return;
         }
@@ -314,6 +331,7 @@ export async function* modelCreate(
           input.name,
           modelDef?.version,
           globalArguments,
+          input.tags,
         );
 
         ctx.logger.debug`Created definition with ID: ${definition.id}`;
@@ -334,6 +352,9 @@ export async function* modelCreate(
             : undefined,
           ...(missingGlobalArguments.length > 0
             ? { missingGlobalArguments }
+            : {}),
+          ...(input.tags && Object.keys(input.tags).length > 0
+            ? { tags: definition.tags }
             : {}),
         };
 

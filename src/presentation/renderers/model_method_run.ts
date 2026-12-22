@@ -115,6 +115,13 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
           `global arguments on ${escapeControlCharacters(e.definitionName)}`,
         );
       },
+      definition_tags_not_applied: (e) => {
+        writeGutterLine(
+          "Warning",
+          STATUS_COLORS.warn,
+          escapeControlCharacters(messageFor(e, this.surface)),
+        );
+      },
       model_resolved: (e) => {
         this.modelName = e.modelName;
         this.methodName = e.methodName;
@@ -374,6 +381,14 @@ class JsonModelMethodRunRenderer implements ModelMethodRunRenderer {
         console.log(JSON.stringify({
           event: "global_args_updated",
           definitionName: e.definitionName,
+        }));
+      },
+      definition_tags_not_applied: (e) => {
+        unguardedConsole.error(JSON.stringify({
+          warning: "definition_tags_not_applied",
+          definitionName: e.definitionName,
+          tagKeys: e.tagKeys,
+          message: messageFor(e, this.surface),
         }));
       },
       model_resolved: () => {},

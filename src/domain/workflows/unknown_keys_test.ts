@@ -202,6 +202,7 @@ Deno.test("STEP_TASK_KEYS: holds each task schema's own fields", () => {
     "methodName",
     "inputs",
     "globalArgs",
+    "definitionTags",
   ]);
   assertEquals(STEP_TASK_KEYS.behavior, [
     "type",
@@ -211,6 +212,7 @@ Deno.test("STEP_TASK_KEYS: holds each task schema's own fields", () => {
     "methodName",
     "inputs",
     "globalArgs",
+    "definitionTags",
   ]);
   for (
     const key of ["timeout", "schema", "key", "scope", "acceptEarly"]

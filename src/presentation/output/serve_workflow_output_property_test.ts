@@ -247,6 +247,14 @@ function streamOf(f: RunFields): WorkflowRunEvent[] {
       message: f.warning,
     },
     {
+      kind: "definition_tags_not_applied",
+      jobId: "job",
+      stepId: f.stepId,
+      definitionName: "m",
+      tagKeys: ["team"],
+      message: f.warning,
+    },
+    {
       kind: "step_queued",
       jobId: "job",
       stepId: f.stepId,

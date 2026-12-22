@@ -430,3 +430,30 @@ Deno.test("modelMethodRunCommand: direct type execution error still names the le
     );
   }
 });
+
+Deno.test("behaviorRunCommand: --definition-tag needs a type to create from, and refuses a reserved key before any request", async () => {
+  const run = async (args: string[]) => {
+    try {
+      await (await root()).parse([
+        "behavior",
+        "run",
+        ...args,
+        "--json",
+        "--server",
+        "ws://localhost:9999",
+        "--token",
+        "test.token",
+      ]);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return "";
+  };
+  const existing = await run(["item-1", "open", "--definition-tag", "a=b"]);
+  assertStringIncludes(existing, "needs a @type");
+  assertStringIncludes(existing, "swamp behavior edit item-1");
+  assertStringIncludes(
+    await run(["@t/x", "open", "item-1", "--definition-tag", "specName=b"]),
+    "Tag 'specName' from --definition-tag is reserved",
+  );
+});

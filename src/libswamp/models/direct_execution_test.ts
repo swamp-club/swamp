@@ -2368,3 +2368,90 @@ Deno.test("resolveOrCreateDefinition: a lookup that could not reach the datastor
     assertStringIncludes(result.error.message, "could not reach the datastore");
   }
 });
+
+async function resolveWithTags(
+  lookups: Array<Definition | null>,
+  tags: Record<string, string> | undefined,
+  lockDir?: string,
+) {
+  const modelDef = createTestModelDef(z.object({}));
+  const type = ModelType.create("test/tagged");
+  const saved: Definition[] = [];
+  const queue = [...lookups];
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => {
+        const definition = queue.shift() ?? null;
+        return Promise.resolve(definition && { definition, type });
+      },
+      getModelDef: () => modelDef,
+      saveDefinition: (_type, definition) => {
+        saved.push(definition);
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `${id}.yaml`,
+    },
+    "test/tagged",
+    "item-1",
+    "run",
+    {},
+    type,
+    modelDef,
+    undefined,
+    lockDir,
+    undefined,
+    undefined,
+    undefined,
+    tags && { tags },
+  );
+  return { result, saved };
+}
+
+const taggedItem = (tags: Record<string, string>) =>
+  Definition.create({ name: "item-1", type: "test/tagged", tags });
+
+Deno.test("resolveOrCreateDefinition: a created definition has the requested tags, and none when none were asked for", async () => {
+  const tagged = await resolveWithTags([null], { factory: "a" });
+  assert(tagged.result.ok && tagged.result.created);
+  assertEquals(tagged.saved.map((d) => d.tags), [{ factory: "a" }]);
+  assertEquals(tagged.result.unheldTags, undefined);
+
+  const untagged = await resolveWithTags([null], undefined);
+  assertEquals(untagged.saved.map((d) => d.tags), [{}]);
+});
+
+Deno.test("resolveOrCreateDefinition: an existing definition keeps its tags and reports the ones it lacks", async () => {
+  const { result, saved } = await resolveWithTags(
+    [taggedItem({ factory: "b", env: "prod" })],
+    { factory: "a", env: "prod" },
+  );
+  assert(result.ok && !result.created);
+  assertEquals(saved, []);
+  assertEquals(result.definition.tags, { factory: "b", env: "prod" });
+  assertEquals(result.unheldTags, ["factory"]);
+});
+
+Deno.test("resolveOrCreateDefinition: a creation race loser reports the tags the winner lacks", async () => {
+  const lockDir = await Deno.makeTempDir({ prefix: "swamp-creation-tags-" });
+  try {
+    const { result, saved } = await resolveWithTags(
+      [null, taggedItem({})],
+      { factory: "a" },
+      lockDir,
+    );
+    assert(result.ok && !result.created);
+    assertEquals(saved, []);
+    assertEquals(result.unheldTags, ["factory"]);
+  } finally {
+    await Deno.remove(lockDir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: a tag it cannot store is refused before anything is saved", async () => {
+  const { result, saved } = await resolveWithTags([null], { specName: "x" });
+  assert(!result.ok);
+  assertStringIncludes(result.error.message, "reserved");
+  assertEquals(saved, []);
+});

@@ -947,3 +947,36 @@ Deno.test("modelCreate: a complete global argument set reports nothing missing",
   assertEquals(completed.kind, "completed");
   assertEquals("missingGlobalArguments" in completed.data, false);
 });
+
+Deno.test("modelCreate: saves and reports the requested tags, and refuses one it cannot store", async () => {
+  const saved: unknown[] = [];
+  const deps = makeDeps({
+    createAndSave: (_type, name, _version, _globals, tags) => {
+      saved.push(tags);
+      return Promise.resolve(
+        { id: "def-1", name, tags } as unknown as Awaited<
+          ReturnType<ModelCreateDeps["createAndSave"]>
+        >,
+      );
+    },
+  });
+  const create = async (tags: Record<string, string>) =>
+    (await collect<ModelCreateEvent>(
+      modelCreate(createLibSwampContext(), deps, {
+        typeArg: "aws/s3-bucket",
+        name: "my-model",
+        tags,
+      }),
+    )).at(-1);
+
+  const completed = await create({ env: "prod" });
+  assertEquals(completed?.kind, "completed");
+  if (completed?.kind === "completed") {
+    assertEquals(completed.data.tags, { env: "prod" });
+  }
+  assertEquals(saved, [{ env: "prod" }]);
+
+  const refused = await create({ "_swamp.kind": "x" });
+  assertEquals(refused?.kind, "error");
+  assertEquals(saved.length, 1);
+});

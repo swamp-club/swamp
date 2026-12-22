@@ -224,6 +224,15 @@
                                 "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
                               }
                             ]
+                          },
+                          "definitionTags": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "type": "string"
+                            }
                           }
                         },
                         "required": [
@@ -1076,6 +1085,15 @@
                           "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
                         }
                       ]
+                    },
+                    "definitionTags": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string"
+                      },
+                      "additionalProperties": {
+                        "type": "string"
+                      }
                     }
                   },
                   "required": [
@@ -1959,6 +1977,15 @@
                     "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
                   }
                 ]
+              },
+              "definitionTags": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -2674,6 +2701,15 @@
                 "pattern": "^\\$\\{\\{\\s*.+?\\s*\\}\\}\\s*$"
               }
             ]
+          },
+          "definitionTags": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
           }
         },
         "required": [

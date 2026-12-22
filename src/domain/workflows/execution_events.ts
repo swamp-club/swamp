@@ -267,6 +267,15 @@ export type WorkflowExecutionEvent =
     message: string;
   }
   | {
+    /** the behavior existed, so the step's definitionTags were not set on it */
+    kind: "definition_tags_not_applied";
+    jobId: string;
+    stepId: string;
+    definitionName: string;
+    tagKeys: string[];
+    message: string;
+  }
+  | {
     kind: "method_executing";
     jobId: string;
     stepId: string;

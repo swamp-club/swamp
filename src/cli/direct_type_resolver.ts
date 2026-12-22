@@ -74,6 +74,7 @@ export function createDirectTypeResolver(
     authoredExpressions,
     sensitiveValues,
     provenance,
+    creation,
   ) => {
     const resolved = await resolveDirectExecutionType(typeArg);
     if (!resolved) {
@@ -138,12 +139,14 @@ export function createDirectTypeResolver(
       authoredExpressions,
       sensitiveValues,
       provenance,
+      creation,
     );
     if (!result.ok) throw new Error(result.error.message);
     return {
       definition: result.definition,
       modelType: result.modelType,
       created: result.created,
+      unheldTags: result.unheldTags,
       routedMethodInputs: result.routedInputs.methodArguments,
       authoredExpressions: result.authoredExpressions,
     };

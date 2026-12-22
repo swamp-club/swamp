@@ -688,7 +688,9 @@ current data store.
 
 A step's **task target** names what it executes: `task.modelIdOrName`,
 `task.modelName` in the direct-execution form, or `task.workflowIdOrName` on a
-nested workflow step. It defers for either of two independent reasons:
+nested workflow step. A target, and with it the values of `task.definitionTags`
+that are set while the target is created, defers for either of two independent
+reasons:
 
 - **It reads step output.** The data it names does not exist at run start,
   which is also why `task.inputs` defers. A driver step that picks the next

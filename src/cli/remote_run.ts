@@ -38,6 +38,7 @@ import {
   type ModelMethodRunPayload,
   SERVE_CAPABILITY_DATA_MODEL_TYPE,
   SERVE_CAPABILITY_DECISION_RECEIPTS,
+  SERVE_CAPABILITY_DEFINITION_TAGS,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SIGNAL_SCOPE,
@@ -556,6 +557,25 @@ export async function requireDataModelType(
     throw new UserError(
       `The server (swamp ${version.version}) can't act on a behavior of a given type, so it would change the data of the first behavior of that name. Upgrade swamp serve before using --behavior-type with --server.`,
       "data_model_type_unsupported",
+    );
+  }
+}
+
+/** an older serve would drop the tags and create the behavior without them */
+export async function requireDefinitionTags(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_DEFINITION_TAGS)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) can't set tags on a behavior it creates, so it would create an untagged one. Nothing was sent. Upgrade swamp serve, or create it without tags and add them with swamp behavior edit.`,
+      "definition_tags_unsupported",
     );
   }
 }

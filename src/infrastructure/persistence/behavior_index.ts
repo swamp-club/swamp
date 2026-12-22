@@ -50,7 +50,7 @@ const logger = getLogger(["behavior-index"]);
 
 // rows hold parsed summaries, so a change to how a definition or workflow file
 // parses into one needs a new version, or old rows keep answering with the old parse
-export const BEHAVIOR_INDEX_VERSION = 6;
+export const BEHAVIOR_INDEX_VERSION = 7;
 
 /** fixed when the file is built, so it never changes under an open handle */
 export type BehaviorIndexTextMatch = "fts5" | "plain";

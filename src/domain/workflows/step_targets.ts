@@ -45,6 +45,8 @@ export type StepTarget =
       readonly modelType: string;
       readonly modelName: string;
       readonly methodName: string;
+      /** absent when none, so an untagged step keeps its key */
+      readonly definitionTags?: Readonly<Record<string, string>>;
     }
     | {
       readonly kind: "workflow";
@@ -105,6 +107,9 @@ export function workflowStepTargets(workflow: Workflow): StepTarget[] {
             modelType: task.modelType,
             modelName: task.modelName,
             methodName: task.methodName,
+            ...(Object.keys(task.definitionTags ?? {}).length > 0
+              ? { definitionTags: task.definitionTags }
+              : {}),
             location,
           });
         }
@@ -258,6 +263,12 @@ export function stepTargetKey(target: StepTarget): string {
 
 export function isComputedStepTarget(target: StepTarget): boolean {
   return stepTargetNames(target).some(containsExpression);
+}
+
+/** apart from isComputedStepTarget: a tag does not decide what the step runs */
+export function hasComputedDefinitionTags(target: StepTarget): boolean {
+  return target.kind === "direct" &&
+    Object.values(target.definitionTags ?? {}).some(containsExpression);
 }
 
 export function readsSelfOrInputs(target: StepTarget): boolean {

@@ -4534,6 +4534,43 @@ Deno.test("JsonWorkflowRunRenderer: a stamped tag warning goes to stderr as one 
   }]);
 });
 
+const UNHELD_TAGS_EVENT = {
+  kind: "definition_tags_not_applied" as const,
+  jobId: "extract",
+  stepId: "fetch",
+  definitionName: "item-1",
+  tagKeys: ["factory"],
+  message: "Behavior item-1 already exists without the requested tags",
+};
+
+Deno.test("ConsoleWorkflowRunRenderer: definition tags that were not set show as a warning line", async () => {
+  const renderer = createWorkflowRunRenderer("log", {
+    workflowName: "test-pipeline",
+  });
+  const events = simpleEvents(makeRunView("succeeded"));
+  const outputAt = events.findIndex((e) => e.kind === "method_output");
+  events.splice(outputAt + 1, 0, UNHELD_TAGS_EVENT);
+  const lines = await captureOutputAsync(async () => {
+    await consumeStream(toStream(events), renderer.handlers());
+  });
+  const line = lines.find((l) => l.includes(UNHELD_TAGS_EVENT.message)) ?? "";
+  assertStringIncludes(line, "warning");
+});
+
+Deno.test("JsonWorkflowRunRenderer: definition tags that were not set go to stderr as one record", () => {
+  const stderr: string[] = [];
+  const originalError = console.error;
+  console.error = (msg: string) => stderr.push(msg);
+  try {
+    createWorkflowRunRenderer("json", { workflowName: "test-pipeline" })
+      .handlers().definition_tags_not_applied(UNHELD_TAGS_EVENT);
+  } finally {
+    console.error = originalError;
+  }
+  const { kind: warning, ...rest } = UNHELD_TAGS_EVENT;
+  assertEquals(stderr.map((line) => JSON.parse(line)), [{ warning, ...rest }]);
+});
+
 async function capturedWithColor(
   color: boolean,
   fn: () => Promise<void>,

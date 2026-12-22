@@ -234,6 +234,15 @@ export type WorkflowRunEvent =
     message: string;
   }
   | {
+    /** the behavior existed, so the step's definitionTags were not set on it */
+    kind: "definition_tags_not_applied";
+    jobId: string;
+    stepId: string;
+    definitionName: string;
+    tagKeys: string[];
+    message: string;
+  }
+  | {
     kind: "method_executing";
     jobId: string;
     stepId: string;
@@ -1107,6 +1116,7 @@ export function mapWorkflowExecutionEvent(
     case "step_queued":
     case "step_target_disconnected":
     case "env_var_warning":
+    case "definition_tags_not_applied":
     case "method_output":
     case "method_event":
     case "assert_result":

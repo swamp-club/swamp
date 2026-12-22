@@ -1604,6 +1604,24 @@ export interface Retag {
   readonly afterTags: Record<string, string>;
 }
 
+/** creating with tags is judged as an edit that adds them to an untagged resource */
+export function creationTagResources(
+  created: AccessResource,
+  tags: Readonly<Record<string, string>>,
+): AccessResource[] {
+  const withTags = (own: Readonly<Record<string, string>>) => ({
+    ...created,
+    fields: { ...created.fields, tags: { ...own } },
+  });
+  return retagResources({
+    prior: withTags,
+    after: withTags(tags),
+    loaded: {},
+    stored: {},
+    afterTags: { ...tags },
+  });
+}
+
 export function retagResources(retag: Retag): AccessResource[] {
   const { loaded, stored, afterTags } = retag;
   const renamed = retag.prior(loaded).name !== retag.after.name;

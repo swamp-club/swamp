@@ -62,6 +62,7 @@ import {
   requestServerResponse,
   requireDataModelType,
   requireDecisionReceipts,
+  requireDefinitionTags,
   requireGateAttemptCheck,
   requireRunGcWorkflowScope,
   requireSignalScope,
@@ -6328,6 +6329,49 @@ Deno.test("requireDecisionReceipts: refuses older servers that ignore the key", 
         await assertRejects(() => requireDecisionReceipts(target), UserError);
       } else {
         await requireDecisionReceipts(target);
+      }
+    } finally {
+      await server.shutdown();
+    }
+  }
+});
+
+Deno.test("requireDefinitionTags: refuses a serve that would create an untagged behavior, and passes one that sets tags", async () => {
+  for (
+    const [capabilities, refused] of [
+      [["data-model-type"], true],
+      [undefined, true],
+      [["definition-tags"], false],
+    ] as const
+  ) {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) => {
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        socket.onmessage = (event) => {
+          const { id } = JSON.parse(event.data as string);
+          socket.send(JSON.stringify({
+            type: "server.version",
+            id,
+            payload: {
+              version: "1",
+              ...(capabilities ? { capabilities } : {}),
+            },
+          }));
+        };
+        return response;
+      },
+    );
+    try {
+      const target = { server: `ws://127.0.0.1:${server.addr.port}` };
+      if (refused) {
+        await assertRejects(
+          () => requireDefinitionTags(target),
+          UserError,
+          "Nothing was sent",
+        );
+      } else {
+        await requireDefinitionTags(target);
       }
     } finally {
       await server.shutdown();

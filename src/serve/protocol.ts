@@ -98,6 +98,9 @@ export const SERVE_CAPABILITY_SIGNAL_START = "signal-start";
  */
 export const SERVE_CAPABILITY_DATA_MODEL_TYPE = "data-model-type";
 
+/** sets tags on a behavior that model.create or a direct run creates */
+export const SERVE_CAPABILITY_DEFINITION_TAGS = "definition-tags";
+
 /** the HTTP route for client reads too large for a WebSocket frame */
 export const SERVE_REQUEST_PATH = "/api/v1/request";
 
@@ -288,6 +291,11 @@ export interface ModelMethodRunPayload {
   runtimeTags?: Record<string, string>;
   typeArg?: string;
   definitionName?: string;
+  /**
+   * tags set on the definition when a direct run creates it; send only to a
+   * server advertising the definition-tags capability
+   */
+  definitionTags?: Record<string, string>;
   /** refuses the run unless the behavior it acts on is of this type, or one of these */
   expectedType?: string | string[];
   skipAllReports?: boolean;
@@ -671,6 +679,8 @@ export interface ModelCreatePayload {
   typeArg: string;
   name?: string;
   globalArguments?: Record<string, unknown>;
+  /** send only to a server advertising the definition-tags capability */
+  tags?: Record<string, string>;
 }
 
 export interface ModelDeletePayload {

@@ -946,3 +946,56 @@ Deno.test("StepTask.waitForSignal: carries scope, and leaves the field off when 
   assertEquals("scope" in bare.data, false);
   assertEquals(scoped.equals(bare), false);
 });
+
+Deno.test("StepTaskSchema: definitionTags parse in both spellings, with numbers and booleans as text", () => {
+  const definitionTags = { factory: "a", tier: 1, live: true };
+  const expected = { factory: "a", tier: "1", live: "true" };
+  for (
+    const task of [
+      {
+        type: "behavior",
+        behaviorType: "t/x",
+        behaviorName: "n",
+        methodName: "run",
+        definitionTags,
+      },
+      {
+        type: "model_method",
+        modelType: "t/x",
+        modelName: "n",
+        methodName: "run",
+        definitionTags,
+      },
+    ]
+  ) {
+    const parsed = StepTaskSchema.parse(task);
+    assertEquals(
+      parsed.type === "model_method" && parsed.definitionTags,
+      expected,
+    );
+  }
+});
+
+Deno.test("StepTaskSchema: definitionTags are refused on an existing definition and with a value that is not text", () => {
+  const refused: Array<[Record<string, unknown>, string]> = [
+    [
+      { type: "behavior", behavior: "n", definitionTags: { a: "b" } },
+      "behaviorType",
+    ],
+    [
+      { type: "model_method", modelIdOrName: "n", definitionTags: { a: "b" } },
+      "modelType",
+    ],
+    [{
+      type: "behavior",
+      behaviorType: "t/x",
+      behaviorName: "n",
+      definitionTags: { a: null },
+    }, "definitionTags"],
+  ];
+  for (const [task, text] of refused) {
+    const result = StepTaskSchema.safeParse({ methodName: "run", ...task });
+    assertEquals(result.success, false);
+    assertStringIncludes(JSON.stringify(result.error?.issues), text);
+  }
+});

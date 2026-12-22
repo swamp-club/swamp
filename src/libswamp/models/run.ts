@@ -43,6 +43,7 @@ import {
   wordedText,
   wordedUserError,
 } from "../../domain/behavior_wording.ts";
+import { unheldCreationTagsText } from "../../domain/models/creation_tags.ts";
 import {
   executeReports,
   type ReportExecutionResult,
@@ -202,6 +203,13 @@ export type ModelMethodRunEvent =
   | {
     kind: "global_args_updated";
     definitionName: string;
+  }
+  | {
+    /** the definition existed, so the requested definition tags were not set */
+    kind: "definition_tags_not_applied";
+    definitionName: string;
+    tagKeys: string[];
+    message: string;
   }
   | {
     kind: "model_resolved";
@@ -405,6 +413,8 @@ export interface ModelMethodRunInput {
   outputId?: string;
   typeArg?: string;
   definitionName?: string;
+  /** set on the definition only when a direct type execution creates it */
+  definitionTags?: Record<string, string>;
   /**
    * With `definitionName`, the id of the definition the caller authorized,
    * or null when it authorized a name no definition had.
@@ -555,6 +565,18 @@ export async function* modelMethodRun(
             let modelType: ModelType;
             let modelDef: ModelDefinition;
 
+            if (
+              input.definitionTags && !(input.typeArg && input.definitionName)
+            ) {
+              yield prepareFailed({
+                kind: "error",
+                error: validationFailed(
+                  "definitionTags are set only when a run creates its definition, so they need a type and a definition name",
+                ),
+              });
+              return;
+            }
+
             if (input.typeArg && input.definitionName) {
               const typeArg = input.typeArg;
               let resolvedType = ModelType.create(typeArg);
@@ -675,6 +697,7 @@ export async function* modelMethodRun(
                     : callerDataMap.isAuthored
                     ? undefined
                     : { inputs: callerDataMap, globalArgs: callerDataMap },
+                  input.definitionTags && { tags: input.definitionTags },
                 );
               } catch (error) {
                 if (!(error instanceof DefinitionSaveRefused)) throw error;
@@ -706,6 +729,19 @@ export async function* modelMethodRun(
                   definitionName: result.definition.name,
                   definitionPath: result.definitionPath,
                 };
+              }
+
+              if (result.unheldTags && result.unheldTags.length > 0) {
+                const worded = unheldCreationTagsText(
+                  result.definition.name,
+                  result.unheldTags,
+                );
+                yield markModelWording({
+                  kind: "definition_tags_not_applied" as const,
+                  definitionName: result.definition.name,
+                  tagKeys: result.unheldTags,
+                  message: worded.text,
+                }, worded.modelText);
               }
 
               if (result.globalArgsUpdated) {

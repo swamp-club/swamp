@@ -21,7 +21,10 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import { withMockedCommand } from "@swamp-club/swamp-testing";
+import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
+import { WorkflowExecutionService } from "../src/domain/workflows/execution_service.ts";
+import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { ExtensionLoader } from "../src/domain/extensions/extension_loader.ts";
 import {
   detachExtensionSources,
@@ -826,6 +829,78 @@ Deno.test("lifecycle select: behavior get names the owner of the lifecycle that 
           select: undefined,
         },
       });
+    },
+  );
+});
+
+Deno.test("lifecycle select: a behavior created with the selected tag is gated from its first method, and one created without it is not", async () => {
+  const tags = { factory: "my-team" };
+  await withSelectRepo(
+    (a) => ({ "attach.ts": attachSource(a, { tags }) }),
+    [],
+    async (repo) => {
+      const create = (name: string, definitionTags?: Record<string, string>) =>
+        withRepoContext(repo.dir, async (ctx) => {
+          const deps = await createModelMethodRunDeps(repo.dir, ctx, {
+            directExecution: true,
+          });
+          const events = await collect(
+            modelMethodRun(createLibSwampContext(), deps, {
+              modelIdOrName: name,
+              definitionName: name,
+              typeArg: repo.types[0].normalized,
+              definitionTags,
+              methodName: "approve",
+              inputs: {},
+              lastEvaluated: false,
+            }),
+          );
+          const error = events.find((e) => e.kind === "error");
+          return error?.kind === "error"
+            ? (error.error.cause as { code?: string } | undefined)?.code ??
+              error.error.code
+            : undefined;
+        });
+
+      assertEquals(await create("tagged", tags), "wrong_state");
+      assertEquals(await create("untagged"), undefined);
+      assertEquals(await run(repo, "tagged", "submit"), undefined);
+      assertEquals((await record(repo, "tagged"))?.state, "in_review");
+
+      const workflowStep = await withRepoContext(repo.dir, async (ctx) => {
+        const workflow = Workflow.fromData(
+          {
+            id: crypto.randomUUID(),
+            name: "intake",
+            version: 1,
+            jobs: [{
+              name: "main",
+              steps: [{
+                name: "create-item",
+                task: {
+                  type: "behavior",
+                  behaviorType: repo.types[0].normalized,
+                  behaviorName: "from-step",
+                  methodName: "approve",
+                  definitionTags: tags,
+                },
+              }],
+            }],
+          } as unknown as Parameters<typeof Workflow.fromData>[0],
+        );
+        await ctx.workflowRepo.save(workflow);
+        const service = new WorkflowExecutionService(
+          ctx.workflowRepo,
+          ctx.workflowRunRepo,
+          repo.dir,
+          undefined,
+          undefined,
+          ctx.catalogStore,
+          createDirectTypeResolver(repo.dir, ctx),
+        );
+        return JSON.stringify(await collect(service.run("intake", {})));
+      });
+      assertStringIncludes(workflowStep, "wrong_state");
     },
   );
 });

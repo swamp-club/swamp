@@ -466,6 +466,27 @@ and workflow references can find them by name. `behavior get` shows
 removed, unless `.swamp.yaml` sets `garbageCollection.autoDefinitions`, which
 removes the idle ones (see [repo.md](../surfaces/repo.md#retention)).
 
+### Tags at Creation
+
+Every path that creates a definition can set its tags: `behavior create --tag`,
+`behavior run @type ... --definition-tag`, a workflow step's `definitionTags`
+and `runModel` with `definitionTags`. A lifecycle attached with `select.tags`
+then applies from the behavior's first method.
+
+Tags are set only by the call that creates the definition. When it already
+exists, or a concurrent run created it first, its tags stay as they are and the
+run warns if it lacks a requested one, since a lifecycle or grant selecting on
+that tag does not apply. `--tag` on `behavior run` is unrelated: it tags the
+data the run writes. Definition tags also reach that data.
+
+`creationTagsRefusal` (`src/domain/models/creation_tags.ts`) is the one check
+for all of them: string values, no reserved key, no empty value and no
+expression text, because the stored definition is read back as authored source.
+Over serve the CLI sends tags only to a server listing the `definition-tags`
+capability, since an older one would drop them and create the behavior untagged.
+An app cannot set them. Who may set which tags is in
+[access-control.md](../enablers/access-control.md).
+
 ### Choosing Between the Two
 
 | Question                                        | Direct Instantiation | Direct Type Execution |
@@ -571,6 +592,9 @@ check fails closed and reaches values nested inside object-typed arguments:
 `${{ }}` text that does not parse, and expressions that read no namespace at all
 (`${{ 1 }}`), are refused too. Another templating system's text, such as
 `${{ github.sha }}`, passes through.
+
+`definitionTags` on a call by type and name are set on the definition when the
+call creates it (see [Tags at Creation](#tags-at-creation)).
 
 A call by type and name that creates the definition saves its global-arg
 values, and a saved definition is read back as authored source. Each

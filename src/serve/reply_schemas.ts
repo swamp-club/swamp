@@ -1961,6 +1961,7 @@ export const ModelCreateReplySchema = dataOf(
     globalArguments: modelJsonSchema.nullish(),
     methods: z.array(modelMethod).nullish(),
     missingGlobalArguments: texts.nullish(),
+    tags: textMap.nullish(),
   })),
 );
 

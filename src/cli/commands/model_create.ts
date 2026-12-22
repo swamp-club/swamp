@@ -45,8 +45,10 @@ import {
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { join } from "@std/path";
 import { parseKeyValueInputs } from "../input_parser.ts";
+import { parseCreationTags } from "../creation_tag_options.ts";
 import {
   requestServerResponse,
+  requireDefinitionTags,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
@@ -80,6 +82,10 @@ export function createModelCreateCommand(syntax: CommandSyntax) {
         "With global args",
         `${syntax.invocation} aws-ec2 my-server --global-arg region=us-east-1`,
       )
+      .example(
+        "With tags",
+        `${syntax.invocation} aws-ec2 my-server --tag env=prod`,
+      )
       .arguments(`<type:${typeNameType(syntax.surface)}> <name:string>`)
       .option(
         "--repo-dir <dir:string>",
@@ -88,6 +94,11 @@ export function createModelCreateCommand(syntax: CommandSyntax) {
       .option(
         "--global-arg <arg:string>",
         "Set global argument (key=value, repeatable)",
+        { collect: true },
+      )
+      .option(
+        "--tag <tag:string>",
+        `Set a tag on the ${syntax.surface} (key=value, repeatable)`,
         { collect: true },
       ),
     syntax,
@@ -103,6 +114,10 @@ export function createModelCreateCommand(syntax: CommandSyntax) {
       const globalArguments = globalArgEntries.length > 0
         ? await parseKeyValueInputs(globalArgEntries)
         : undefined;
+      const tags = parseCreationTags(
+        options.tag as string[] | undefined,
+        "--tag",
+      );
 
       const server = resolveServeUrl(options.server as string | undefined);
       if (server) {
@@ -110,11 +125,17 @@ export function createModelCreateCommand(syntax: CommandSyntax) {
           server,
           options,
         );
+        if (tags) await requireDefinitionTags({ server, token });
         const response = await requestServerResponse<ModelCreateResponse>(
           { server, token },
           {
             type: "model.create",
-            payload: { typeArg, name, globalArguments },
+            payload: {
+              typeArg,
+              name,
+              globalArguments,
+              ...(tags ? { tags } : {}),
+            },
           },
           ModelCreateReplySchema,
         );
@@ -164,7 +185,7 @@ export function createModelCreateCommand(syntax: CommandSyntax) {
         "model create",
         () =>
           consumeStream(
-            modelCreate(ctx, deps, { typeArg, name, globalArguments }),
+            modelCreate(ctx, deps, { typeArg, name, globalArguments, tags }),
             renderer.handlers(),
           ),
       );

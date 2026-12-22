@@ -68,6 +68,11 @@ import {
   sensitiveGlobalArgPaths,
   withheldSensitiveTextLine,
 } from "../../domain/models/sensitive_field_extractor.ts";
+import {
+  type CreationTags,
+  creationTagsRefusal,
+  unheldCreationTags,
+} from "../../domain/models/creation_tags.ts";
 import { DefaultModelValidationService } from "../../domain/models/validation_service.ts";
 import {
   jsonSuffixedInputBase,
@@ -123,6 +128,7 @@ export type DirectExecutionResult =
     definitionPath: string;
     routedInputs: RoutedInputs;
     globalArgsUpdated?: boolean;
+    unheldTags?: string[];
     /**
      * Raw text of every expression in the definition as it was stored on
      * disk, before any caller-supplied global arguments were applied. Empty
@@ -361,6 +367,7 @@ async function adoptDefinition(
   authoredExpressions: AuthoredExpressions,
   persistedGlobal: Record<string, unknown> = routed.globalArguments,
   dataRangeCheck: () => ExpressionLocation[] = () => [],
+  creation?: CreationTags,
 ): Promise<DirectExecutionResult> {
   if (existing.type.normalized !== resolvedType.normalized) {
     return {
@@ -372,6 +379,8 @@ async function adoptDefinition(
       ),
     };
   }
+
+  await creation?.recheck?.(existing.definition);
 
   const storedExpressions = collectAuthoredExpressions(
     existing.definition.toData(),
@@ -444,6 +453,7 @@ async function adoptDefinition(
     ),
     routedInputs: routed,
     globalArgsUpdated: globalArgsDiffer,
+    unheldTags: unheldCreationTags(creation?.tags, existing.definition.tags),
     authoredExpressions: storedExpressions,
   };
 }
@@ -466,7 +476,18 @@ export async function resolveOrCreateDefinition(
   authoredExpressions: AuthoredExpressions = "unrestricted",
   sensitiveValues?: RunSensitiveValues,
   provenance?: DirectInputsProvenance,
+  creation?: CreationTags,
 ): Promise<DirectExecutionResult> {
+  const tagsRefusal = creationTagsRefusal(
+    creation?.tags,
+    () => "the requested definition tags",
+  );
+  if (tagsRefusal) {
+    return {
+      ok: false,
+      error: wordedSwampError("validation_failed", tagsRefusal),
+    };
+  }
   let routed: RoutedInputs;
   if (explicitGlobalArgs) {
     const method = modelDef.methods[methodName];
@@ -566,6 +587,7 @@ export async function resolveOrCreateDefinition(
       vouched,
       persistedGlobal,
       dataRangeCheck,
+      creation,
     );
   }
 
@@ -690,6 +712,7 @@ export async function resolveOrCreateDefinition(
   }
 
   const createResult = async (): Promise<DirectExecutionResult> => {
+    await creation?.recheck?.(undefined);
     const definition = Definition.create({
       id: isIntegrationModelType(resolvedType.normalized)
         ? await integrationDefinitionId(definitionName)
@@ -697,6 +720,7 @@ export async function resolveOrCreateDefinition(
       name: definitionName,
       type: resolvedType.normalized,
       typeVersion: modelDef.version,
+      tags: creation && { ...creation.tags },
       globalArguments: storedGlobal,
     });
     await observeDiagnosticPhase("definition_save", {
@@ -743,6 +767,7 @@ export async function resolveOrCreateDefinition(
             vouched,
             persistedGlobal,
             dataRangeCheck,
+            creation,
           );
         }
         return await createResult();

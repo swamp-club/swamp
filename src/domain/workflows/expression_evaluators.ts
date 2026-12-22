@@ -285,7 +285,7 @@ const NESTED_TASK_ARGUMENT = /^(?:inputs|globalArgs)[.[]/;
  * whole-field record expression. Swamp must resolve these to run the step.
  */
 const TASK_TARGET_OR_RECORD =
-  /^(?:modelIdOrName|modelName|modelType|methodName|workflowIdOrName|inputs|globalArgs)$/;
+  /^(?:(?:modelIdOrName|modelName|modelType|methodName|workflowIdOrName|inputs|globalArgs)$|definitionTags[.[])/;
 
 export interface ForeignTaskText {
   /**
