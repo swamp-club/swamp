@@ -217,6 +217,8 @@ Deno.test("sshHint and exposedWarning: name the command that serves the page", (
   assertEquals(exposedWarning(false).includes("launches agents"), true);
   assertEquals(exposedWarning(true).includes("workflows"), true);
   assertEquals(exposedWarning(true).includes("unencrypted (HTTP)"), true);
+  assertEquals(exposedWarning(false, true).includes("unencrypted"), false);
+  assertEquals(exposedWarning(false, true).includes("sign in"), true);
 });
 
 Deno.test("stopHint: swamp start says its terminal keeps the page; swamp dashboard says closing it leaves it running", () => {
@@ -312,5 +314,22 @@ Deno.test("paused: the stop line carries the time, and an idle stop says how lon
   assertEquals(
     captureStdout(() => createStartRenderer("json").paused(false, 1)),
     [],
+  );
+});
+
+Deno.test("pageReady: with start's own certificate, a trusted name is not called a proxy", () => {
+  const lines = captureStdout(() =>
+    createStartRenderer("log", () => AT).pageReady(
+      "https://100.64.0.1:8765/dashboard/start#token=t",
+      false,
+      false,
+      ["https://studio.example.ts.net:8765/dashboard/start#token=t"],
+      { exposed: true, networkUrls: [], sshHint: false, tls: true },
+    )
+  );
+  assertEquals(lines.includes("By name, open:"), true);
+  assertEquals(
+    lines.some((line) => line.includes("Through your proxy")),
+    false,
   );
 });

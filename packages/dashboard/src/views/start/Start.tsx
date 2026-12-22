@@ -146,6 +146,8 @@ import {
   type WorkspaceOrder,
   type WorkspaceSortKey,
 } from "./helpers.ts";
+import { pageSignInStatus } from "./page_sign_in.ts";
+import { PageSignIn } from "./PageSignIn.tsx";
 import type {
   HarnessList,
   LaunchEvent,
@@ -228,7 +230,42 @@ export function Start() {
     );
   }
 
-  return <StartSession token={token} />;
+  return <PageSignInGate token={token} />;
+}
+
+/**
+ * A page served over HTTPS to another machine signs in as this machine's
+ * swamp-club account before it connects; anywhere else it connects at once.
+ */
+function PageSignInGate({ token }: { token: string }) {
+  const [gate, setGate] = useState<"checking" | "open" | "sign_in">(
+    "checking",
+  );
+  useEffect(() => {
+    let live = true;
+    pageSignInStatus(fetch, token)
+      .then((status) => {
+        if (live) {
+          setGate(status.required && !status.signedIn ? "sign_in" : "open");
+        }
+      })
+      .catch(() => {
+        if (live) setGate("open");
+      });
+    return () => {
+      live = false;
+    };
+  }, [token]);
+  const signedIn = useCallback(() => setGate("open"), []);
+  if (gate === "checking") return <StartFrame>{null}</StartFrame>;
+  if (gate === "sign_in") {
+    return (
+      <StartFrame>
+        <PageSignIn token={token} onSignedIn={signedIn} />
+      </StartFrame>
+    );
+  }
+  return <StartSession token={token} onSignedOut={() => setGate("sign_in")} />;
 }
 
 type Phase = "connecting" | "ready" | "stopped" | "restarted";
@@ -243,7 +280,11 @@ async function endPhase(token: string): Promise<"stopped" | "restarted"> {
   return check === "refused" ? "restarted" : "stopped";
 }
 
-function StartSession({ token }: { token: string }) {
+function StartSession(
+  { token, onSignedOut }: { token: string; onSignedOut?: () => void },
+) {
+  const signedOut = useRef(onSignedOut);
+  signedOut.current = onSignedOut;
   const [phase, setPhase] = useState<Phase>("connecting");
   const [status, setStatus] = useState<StartStatus | null>(null);
   const [client, setClient] = useState<StartClient | null>(null);
@@ -255,9 +296,18 @@ function StartSession({ token }: { token: string }) {
     const end = () => {
       if (ending) return;
       ending = true;
-      endPhase(token)
-        .then((next) => {
-          if (active) setPhase(next);
+      // a page whose sign-in ended is asked to sign in again, token kept
+      pageSignInStatus(fetch, token)
+        .then((status) => {
+          if (!active) return;
+          if (status.required && !status.signedIn) {
+            signedOut.current?.();
+            return;
+          }
+          forgetLocalToken(token);
+          return endPhase(token).then((next) => {
+            if (active) setPhase(next);
+          });
         })
         .catch(() => {
           if (active) setPhase("stopped");
@@ -271,9 +321,9 @@ function StartSession({ token }: { token: string }) {
             // The next request surfaces the problem on its own screen.
           });
       },
-      onStopped: () => {
-        forgetLocalToken(token);
-        end();
+      onStopped: () => end(),
+      onSignedOut: () => {
+        if (active) signedOut.current?.();
       },
     });
     c.connect()

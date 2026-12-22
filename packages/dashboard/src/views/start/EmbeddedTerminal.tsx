@@ -347,10 +347,21 @@ export function EmbeddedLaunched(
         <div className="term-note">
           <p>
             <b>{name} is asking to trust this folder.</b>{" "}
-            Click the terminal, press ↓ to choose{" "}
+            Trust it here, or click the terminal, press ↓ to choose{" "}
             <b>Yes, I trust this folder</b>, then Enter. The option it starts
             on, "No, exit", closes it.
           </p>
+          <button
+            type="button"
+            className="start-secondary"
+            onClick={() => {
+              // ↓ then Enter, the keys a keyboard presses; a phone has no ↓
+              typeRef.current?.("\x1b[B");
+              hideNote();
+            }}
+          >
+            Trust this folder
+          </button>
           <button
             type="button"
             className="term-note-close"

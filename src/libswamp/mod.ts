@@ -1903,6 +1903,7 @@ export {
   type AuthLoginInput,
   CLI_CLIENT_ID,
   createAuthLoginDeps,
+  DeviceAuthRefusedError,
 } from "./auth/login.ts";
 
 export {
@@ -2438,6 +2439,14 @@ export {
   type StartWorkspaceLocationInput,
   type StartWorkspaceSummary,
 } from "./start/start.ts";
+export {
+  beginBrowserSignIn,
+  type BrowserSignInDeps,
+  type BrowserSignInPoll,
+  createBrowserSignInDeps,
+  type PendingBrowserSignIn,
+  pollBrowserSignIn,
+} from "./start/browser_sign_in.ts";
 export {
   hostedWorkspaceCreate,
   type HostedWorkspaceCreateData,

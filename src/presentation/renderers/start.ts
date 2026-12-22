@@ -42,6 +42,8 @@ export interface PageReach {
   readonly networkUrls: readonly string[];
   /** served on loopback only while this terminal is an SSH session */
   readonly sshHint: boolean;
+  /** served over HTTPS, where a browser elsewhere signs in first */
+  readonly tls?: boolean;
 }
 
 export interface StartRenderer {
@@ -124,11 +126,18 @@ class LogStartRenderer implements StartRenderer {
       }
     }
     if (proxyUrls.length > 0) {
-      writeOutput("Through your proxy (it must serve HTTPS), open:");
+      // with start's own certificate a trusted name is this server's, not a proxy's
+      writeOutput(
+        reach.tls === true
+          ? "By name, open:"
+          : "Through your proxy (it must serve HTTPS), open:",
+      );
       for (const proxyUrl of proxyUrls) writeOutput(`  ${cyan(proxyUrl)}`);
     }
     if (reach.exposed) {
-      writeOutput(`${yellow("!")} ${exposedWarning(dashboard)}`);
+      writeOutput(
+        `${yellow("!")} ${exposedWarning(dashboard, reach.tls === true)}`,
+      );
     }
     if (reach.sshHint) writeOutput(dim(sshHint(dashboard)));
     writeOutput(dim(stopHint(dashboard)));
@@ -256,7 +265,10 @@ class LogStartRenderer implements StartRenderer {
   }
 }
 
-export function exposedWarning(dashboard: boolean): string {
+export function exposedWarning(dashboard: boolean, tls = false): string {
+  if (tls && !dashboard) {
+    return "Anyone who can reach this address and has the link can open this page, which launches agents on this machine. From another machine it asks them to sign in as this machine's swamp-club account first.";
+  }
   return `Anyone who can reach this address and has the link can use this page, which ${
     dashboard ? "runs this repo's workflows" : "launches agents"
   } on this machine. The link is sent unencrypted (HTTP).`;

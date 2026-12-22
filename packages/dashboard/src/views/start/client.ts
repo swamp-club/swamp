@@ -41,11 +41,16 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
+/** the close code swamp start sends when a signed-in page's session ends */
+export const SIGNED_OUT_CLOSE = 4401;
+
 export interface StartClientOptions {
   /** Called after a reconnect succeeds, so the page can resync. */
   onReconnect?: () => void;
   /** Called once the socket is gone for good. */
   onStopped?: () => void;
+  /** Called when swamp start signs this page out; it does not reconnect. */
+  onSignedOut?: () => void;
 }
 
 /**
@@ -166,7 +171,7 @@ export class StartClient {
         if (isRetry) this.#options.onReconnect?.();
       };
       ws.onmessage = (message) => this.#handle(message.data);
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (this.#connecting === ws) this.#connecting = null;
         if (this.#ws === ws) {
           this.#ws = null;
@@ -181,6 +186,11 @@ export class StartClient {
         }
         this.#failPending("The connection to swamp start was lost.");
         if (this.#closed) return;
+        if (event.code === SIGNED_OUT_CLOSE) {
+          this.#closed = true;
+          this.#options.onSignedOut?.();
+          return;
+        }
         this.#retry();
       };
     });

@@ -51,6 +51,8 @@ import { loadIdentity } from "../load_identity.ts";
 import { blockMessage, createAuthGateDeps, runAuthGate } from "../auth_gate.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { DEFAULT_SWAMP_CLUB_URL } from "../../domain/auth/auth_credentials.ts";
+import { createBrowserSignInDeps } from "../../libswamp/start/browser_sign_in.ts";
+import { createSystemTerminalLauncher } from "../../infrastructure/process/terminal/terminal_launcher.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { AuthRepository } from "../../infrastructure/persistence/auth_repository.ts";
 import { apiKeySourceName } from "../../infrastructure/persistence/api_key_source.ts";
@@ -227,6 +229,7 @@ export function servingFromOptions(options: AnyOptions): DashboardServing {
 
 /** the warning follows the bind itself; the URL already shown is not repeated */
 export function pageReach(input: {
+  scheme?: "http" | "https";
   listenHost: ListenHost;
   networkNames: readonly string[];
   port: number;
@@ -237,8 +240,9 @@ export function pageReach(input: {
   const { listenHost, port, url, urlFor } = input;
   return {
     exposed: listenHost.exposed,
+    ...(input.scheme === "https" ? { tls: true } : {}),
     networkUrls: input.networkNames
-      .map((host) => urlFor(`http://${host}:${port}`))
+      .map((host) => urlFor(`${input.scheme ?? "http"}://${host}:${port}`))
       .filter((networkUrl) => networkUrl !== url),
     sshHint: !listenHost.exposed && input.sshSession,
   };
@@ -259,6 +263,38 @@ function machineNetworkHosts(listenHost: ListenHost): string[] {
     // The machine name still reaches it.
   }
   return networkHosts(listenHost, machineName, addresses);
+}
+
+async function readStartTls(
+  options: { certFile?: string; keyFile?: string },
+  newFlow: boolean,
+): Promise<{ cert: string; key: string } | undefined> {
+  if (options.certFile === undefined || options.keyFile === undefined) {
+    return undefined;
+  }
+  if (!newFlow) {
+    throw new UserError(
+      "--cert-file and --key-file are part of the guided flow: set SWAMP_EXPERIMENTAL_FLOW=1.",
+    );
+  }
+  const read = async (path: string, flag: string) => {
+    try {
+      return await Deno.readTextFile(path);
+    } catch (error) {
+      throw markErrorPaths(
+        new UserError(
+          `Can't read ${flag} ${path}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+        [path],
+      );
+    }
+  };
+  return {
+    cert: await read(options.certFile, "--cert-file"),
+    key: await read(options.keyFile, "--key-file"),
+  };
 }
 
 async function tryOpenBrowser(url: string, enabled: boolean): Promise<boolean> {
@@ -435,18 +471,20 @@ export async function runStart(
   const { listenHost, trustedHosts: proxyHosts } = served;
   const networkNames = machineNetworkHosts(listenHost);
   const trustedHosts = proxyHosts.including(networkNames);
-  // A terminal in the page is a shell with the user's credentials, so it is
-  // only offered to a page served on this machine.
-  let embeddedTerminals: EmbeddedTerminals | undefined;
   const newFlow = isExperimentalFlowEnabled((name) => Deno.env.get(name));
+  const tls = await readStartTls(options, newFlow);
+  // A terminal in the page is a shell with the user's credentials: the
+  // server hands it only to a page on this machine, or to a browser that
+  // signed in as this machine's account over HTTPS.
+  let embeddedTerminals: EmbeddedTerminals | undefined;
   if (
     newFlow && options.embeddedTerminal !== false &&
-    Deno.build.os !== "windows" &&
-    !listenHost.exposed && proxyHosts.entries.length === 0 &&
-    landingRepoDir === undefined
+    Deno.build.os !== "windows" && landingRepoDir === undefined
   ) {
     embeddedTerminals = new EmbeddedTerminals();
   }
+  const servedElsewhere = listenHost.exposed ||
+    proxyHosts.entries.length > 0;
   // the page re-reads status on its poll, so a status never waits out a
   // slow datastore: it shows the last runs read while a fresh read runs
   const activity = createWorkspaceActivityQuery(Deno.execPath(), {
@@ -517,8 +555,26 @@ export async function runStart(
     port: served.port,
     listenHost,
     trustedHosts,
-    ...(embeddedTerminals ? { embeddedTerminals } : {}),
+    proxyHosts,
+    ...(embeddedTerminals
+      ? {
+        embeddedTerminals,
+        // behind a proxy start is on loopback, so a window opens on this
+        // machine; only a bind off it means the browser is elsewhere
+        windowLauncher: createSystemTerminalLauncher({
+          remoteBrowser: listenHost.exposed,
+        }),
+      }
+      : {}),
     ...(newFlow ? { newFlow } : {}),
+    ...(tls ? { tls } : {}),
+    ...(newFlow && servedElsewhere
+      ? {
+        browserSignIn: createBrowserSignInDeps(
+          Deno.env.get("SWAMP_CLUB_URL") ?? DEFAULT_SWAMP_CLUB_URL,
+        ),
+      }
+      : {}),
     hub: createWorkspaceHub({
       token,
       resolveWorkspace: async (name) => {
@@ -623,7 +679,7 @@ export async function runStart(
         fixed === null
           ? pageUrl(origin, token)
           : dashboardUrl(origin, token, fixed.name);
-      const localOrigin = `http://${
+      const localOrigin = `${tls ? "https" : "http"}://${
         urlHost(listenHost.probeAddress)
       }:${server.port}`;
       const url = urlFor(localOrigin);
@@ -631,8 +687,17 @@ export async function runStart(
         url,
         await tryOpenBrowser(url, openBrowserEnabled),
         fixed !== null,
-        proxyHosts.entries.map((host) => urlFor(`https://${host}`)),
+        // behind a proxy the name is the proxy's; with start's own certificate
+        // it names this server, on its port
+        proxyHosts.entries.map((host) =>
+          urlFor(
+            tls && !/:\d+$/.test(host)
+              ? `https://${host}:${server.port}`
+              : `https://${host}`,
+          )
+        ),
         pageReach({
+          scheme: tls ? "https" : "http",
           listenHost,
           networkNames,
           port: server.port,
@@ -713,6 +778,16 @@ export const startCommand = new Command()
   .option("--host <address:string>", HOST_OPTION_DESCRIPTION)
   .option("--port <port:number>", PORT_OPTION_DESCRIPTION)
   .option("--trusted-hosts <hosts:string>", TRUSTED_HOSTS_OPTION_DESCRIPTION)
+  .option(
+    "--cert-file <path:string>",
+    "PEM certificate, so the page is served over HTTPS",
+    { hidden: true, depends: ["key-file"] },
+  )
+  .option(
+    "--key-file <path:string>",
+    "PEM private key for --cert-file",
+    { hidden: true, depends: ["cert-file"] },
+  )
   .option("--workspace <name:string>", WORKSPACE_OPTION_DESCRIPTION)
   .option("--path <dir:string>", PATH_OPTION_DESCRIPTION, {
     depends: ["workspace"],

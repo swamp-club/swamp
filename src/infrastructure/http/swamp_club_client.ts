@@ -433,6 +433,54 @@ export class SwampClubClient {
     return { id: data.id, key: data.key };
   }
 
+  /** the account behind a session token, or null when the session is not live */
+  async sessionAccount(
+    sessionToken: string,
+    signal?: AbortSignal,
+  ): Promise<{ id: string; username: string } | null> {
+    const res = await this.fetch("/api/auth/get-session", {
+      method: "GET",
+      headers: { "Authorization": `Bearer ${sessionToken}` },
+    }, signal);
+    if (!res.ok) {
+      await res.body?.cancel();
+      if (res.status === 401) return null;
+      throw new UserError(`Session lookup failed (HTTP ${res.status})`);
+    }
+    const data: unknown = await res.json();
+    const user = typeof data === "object" && data !== null && "user" in data
+      ? data.user
+      : null;
+    if (
+      typeof user === "object" && user !== null && "id" in user &&
+      typeof user.id === "string" && user.id !== ""
+    ) {
+      const username = "username" in user && typeof user.username === "string"
+        ? user.username
+        : "";
+      return { id: user.id, username };
+    }
+    return null;
+  }
+
+  /** ends a session token; one already ended is not an error */
+  async endSession(sessionToken: string, signal?: AbortSignal): Promise<void> {
+    const res = await this.fetch("/api/auth/sign-out", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${sessionToken}`,
+      },
+      body: "{}",
+    }, signal);
+    await res.body?.cancel();
+    if (!res.ok && res.status !== 401) {
+      throw new UserError(
+        `Signing the session out failed (HTTP ${res.status})`,
+      );
+    }
+  }
+
   // retries transient failures like registry reads: push and quality decide on its answer;
   // retry: false asks once, for startup paths that must not hold up every command
   async whoami(

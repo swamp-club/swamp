@@ -406,5 +406,23 @@
     "guide": "workflow",
     "answerable_from_guide": false,
     "note": "worked example and review checklist live in references/design.md"
+  },
+  {
+    "query": "I want to use swamp start from my laptop while it runs on my Mac Studio over tailscale",
+    "guide": "start",
+    "answerable_from_guide": true,
+    "note": "Route 1 has the exact tailscale cert and swamp start commands"
+  },
+  {
+    "query": "Why does my remote swamp start page open agents in a window on the host instead of in the page?",
+    "guide": "start",
+    "answerable_from_guide": true,
+    "note": "troubleshooting table: plain HTTP gets no terminal"
+  },
+  {
+    "query": "My browser says this swamp start page belongs to another account — what do I do?",
+    "guide": "start",
+    "answerable_from_guide": true,
+    "note": "troubleshooting table: account mismatch"
   }
 ]

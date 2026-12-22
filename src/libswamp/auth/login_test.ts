@@ -29,6 +29,7 @@ import {
   type AuthLoginInput,
   createAuthLoginDeps,
   DeviceAuthPendingError,
+  DeviceAuthRefusedError,
 } from "./login.ts";
 
 function makeDeps(overrides: Partial<AuthLoginDeps> = {}): AuthLoginDeps {
@@ -938,4 +939,41 @@ Deno.test("authLogin: a password sign-in without a username takes it from whoami
   >;
   assertEquals(completed.kind, "completed");
   assertEquals(completed.data.username, "testuser");
+});
+
+async function pollFailure(answer: () => Response): Promise<unknown> {
+  const deps = createAuthLoginDeps();
+  let caught: unknown = null;
+  await withMockedFetch(answer, async () => {
+    caught = await deps.pollDeviceToken(
+      "http://swamp-club.example",
+      "dev",
+      "swamp-cli",
+      new AbortController().signal,
+    ).then(() => null, (error) => error);
+  });
+  return caught;
+}
+
+Deno.test("createAuthLoginDeps: pollDeviceToken marks only swamp-club's refusal of the code as a refusal", async () => {
+  const refusals = [
+    () => new Response("denied", { status: 403 }),
+    () => new Response("gone", { status: 410 }),
+    () => Response.json({ error: "access_denied" }, { status: 400 }),
+    () => Response.json({ error: "expired_token" }, { status: 400 }),
+  ];
+  for (const answer of refusals) {
+    const error = await pollFailure(answer);
+    assertEquals(error instanceof DeviceAuthRefusedError, true);
+  }
+  const passing = [
+    refusedFetch,
+    () => new Response("Bad gateway", { status: 502 }),
+    () => Response.json({ error: "server_error" }, { status: 500 }),
+  ];
+  for (const answer of passing) {
+    const error = await pollFailure(answer);
+    assertEquals(error instanceof UserError, true);
+    assertEquals(error instanceof DeviceAuthRefusedError, false);
+  }
 });

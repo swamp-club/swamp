@@ -2432,3 +2432,73 @@ Deno.test("SwampClubClient.inboxSummary: a redirect fails the summary and is not
   assertEquals(result.kind, "failed");
   assertEquals(club.elsewhere, []);
 });
+
+Deno.test("SwampClubClient - sessionAccount reads the account behind a bearer session", async () => {
+  const seen: Array<{ path: string; auth: string | null }> = [];
+  const mock = startMockServer((req) => {
+    seen.push({
+      path: new URL(req.url).pathname,
+      auth: req.headers.get("authorization"),
+    });
+    return Response.json({
+      session: { id: "sess" },
+      user: { id: "user-1", username: "ada", email: "ada@example.com" },
+    });
+  });
+  try {
+    const client = new SwampClubClient(`http://localhost:${mock.port}`);
+    assertEquals(await client.sessionAccount("tok"), {
+      id: "user-1",
+      username: "ada",
+    });
+    assertEquals(seen, [{ path: "/api/auth/get-session", auth: "Bearer tok" }]);
+  } finally {
+    await mock.shutdown();
+  }
+});
+
+Deno.test("SwampClubClient - sessionAccount is null for a session that is not live", async () => {
+  for (
+    const answer of [
+      () => new Response("", { status: 401 }),
+      () => Response.json(null),
+      () => Response.json({ user: { username: "no id" } }),
+    ]
+  ) {
+    const mock = startMockServer(answer);
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      assertEquals(await client.sessionAccount("tok"), null);
+    } finally {
+      await mock.shutdown();
+    }
+  }
+});
+
+Deno.test("SwampClubClient - endSession signs the bearer session out, and an ended one is fine", async () => {
+  const seen: Array<{ method: string; path: string; auth: string | null }> = [];
+  let status = 200;
+  const mock = startMockServer((req) => {
+    seen.push({
+      method: req.method,
+      path: new URL(req.url).pathname,
+      auth: req.headers.get("authorization"),
+    });
+    return new Response("{}", { status });
+  });
+  try {
+    const client = new SwampClubClient(`http://localhost:${mock.port}`);
+    await client.endSession("tok");
+    status = 401;
+    await client.endSession("tok");
+    status = 500;
+    await assertRejects(() => client.endSession("tok"), UserError);
+    assertEquals(seen[0], {
+      method: "POST",
+      path: "/api/auth/sign-out",
+      auth: "Bearer tok",
+    });
+  } finally {
+    await mock.shutdown();
+  }
+});
