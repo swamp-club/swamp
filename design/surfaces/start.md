@@ -335,6 +335,16 @@ root help; each reads the gate where it is shown.
   a workspace's first read; the page's next poll shows what the fresh read
   found. Results stay fresh for five seconds per workspace. Today's
   pages never run it.
+- **What the agent is doing.** The terminal's bar polls `start.activity` every
+  five seconds, answered outside the request queue. In a trusted workspace it
+  runs this binary's `swamp run history --active --json` (shared while in
+  flight, cached four seconds) and returns the running, live runs with how long
+  each has run on the server's clock. The bar names the newest workflow, else
+  the newest method run, in the page's words for the Swampify steps and as
+  `Running <method> on <type>` otherwise. With nothing running it reads the
+  terminal: output in the last 20 seconds is the agent thinking; silence asks
+  whether it is waiting for an answer. Output within half a second of a key
+  press is its echo and does not count.
 - **Swampify in the page.** The page's kick-off adds the line
   `Run: in the swamp start page, with the user's consent`, kept only when the
   page has a terminal of its own; see [swampify](./swampify.md#the-kick-off).

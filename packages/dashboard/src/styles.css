@@ -6548,3 +6548,31 @@ body.flow-first-run .start-rail {
   gap: 6px;
   align-items: baseline;
 }
+
+.start-embedded-term-dot.is-act-working,
+.start-embedded-term-dot.is-act-running {
+  animation: start-term-pulse 1.4s ease-in-out infinite;
+}
+
+.start-embedded-term-dot.is-act-quiet {
+  background: #e0b341;
+}
+
+.start-embedded-term-elapsed {
+  margin-left: 8px;
+  color: var(--text-3, #8a9a91);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes start-term-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .start-embedded-term-dot.is-act-working,
+  .start-embedded-term-dot.is-act-running {
+    animation: none;
+  }
+}

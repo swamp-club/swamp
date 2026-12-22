@@ -28,6 +28,7 @@ import {
 import type { LibSwampContext } from "../../libswamp/context.ts";
 import {
   resolveStartWorkspacePath,
+  startActiveRuns,
   startAddTools,
   startBack,
   startCheckFolder,
@@ -172,6 +173,7 @@ export interface StartServerHandle {
 
 const RequestSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("start.status"), id: z.string() }),
+  z.object({ type: z.literal("start.activity"), id: z.string() }),
   z.object({
     type: z.literal("start.task.save"),
     id: z.string(),
@@ -1265,6 +1267,14 @@ export function startStartServer(
         }, { sameTask: true });
         respond(status);
         return send({ type: "done", id: request.id });
+      }
+      case "start.activity": {
+        // read outside the queue: the page asks every few seconds while its
+        // agent runs, and a slow action must not hold up the answer
+        const path = bound?.path ?? null;
+        return respond({
+          runs: path === null ? [] : await startActiveRuns(deps, path),
+        });
       }
       case "start.ui":
         return respond({ classic: options.newFlow !== true });

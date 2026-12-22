@@ -76,6 +76,10 @@ import {
 import { resolveFixedRepo } from "../../serve/local/fixed_repo.ts";
 import { TrustedHosts } from "../../serve/local/trusted_hosts.ts";
 import {
+  type ActiveRunsQuery,
+  createActiveRunsQuery,
+} from "../../infrastructure/process/active_runs_query.ts";
+import {
   createWorkspaceActivityQuery,
   type WorkspaceActivityQuery,
 } from "../../infrastructure/process/swampify_progress_query.ts";
@@ -129,6 +133,7 @@ async function buildDeps(
   remoteBrowser = false,
   terminalLauncher?: TerminalLauncher,
   activity: WorkspaceActivityQuery = createWorkspaceActivityQuery(),
+  running: ActiveRunsQuery = createActiveRunsQuery(),
 ) {
   return createStartDeps({
     remoteBrowser,
@@ -139,6 +144,7 @@ async function buildDeps(
       ? {
         guidedFlow: true,
         workspaceRows: activity.rows,
+        activeRuns: running.runs,
         prepareExtension: createExtensionPreparer(),
       }
       : {}),
@@ -446,6 +452,7 @@ export async function runStart(
   const activity = createWorkspaceActivityQuery(Deno.execPath(), {
     firstWaitMs: 500,
   });
+  const running = createActiveRunsQuery();
   const deps = await buildDeps(
     true,
     listenHost.exposed,
@@ -453,6 +460,7 @@ export async function runStart(
       ? new EmbeddedTerminalLauncher(embeddedTerminals)
       : undefined,
     activity,
+    running,
   );
   const openBrowserEnabled = options.browser !== false;
 
@@ -664,6 +672,7 @@ export async function runStart(
   } finally {
     await server.shutdown();
     await activity.close();
+    await running.close();
   }
 }
 

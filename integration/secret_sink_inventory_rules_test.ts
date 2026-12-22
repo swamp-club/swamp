@@ -378,6 +378,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     // this binary's own data query; no expression value or secret reaches it
     "src/infrastructure/process/swampify_progress_query.ts: createWorkspaceActivityQuery":
       TOOLING,
+    // swamp start names what runs in a workspace with this binary's own run
+    // history; no expression value or secret reaches it
+    "src/infrastructure/process/active_runs_query.ts: createActiveRunsQuery":
+      TOOLING,
     // swamp start makes the swampify extension available with this binary's
     // own describe and pull; no expression value or secret reaches it
     "src/infrastructure/process/extension_preparer.ts: succeeds": TOOLING,
