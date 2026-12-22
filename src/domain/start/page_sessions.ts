@@ -17,7 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/** the swamp-club account a browser proved it is */
 export interface PageAccount {
   readonly id: string;
   readonly username: string;

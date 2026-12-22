@@ -170,7 +170,6 @@ export interface StartServerOptions {
   /** agents launched into the page itself, streamed over /start/pty */
   readonly embeddedTerminals?: EmbeddedTerminals;
   readonly newFlow?: boolean;
-  /** start serves HTTPS itself with this PEM certificate and key */
   readonly tls?: { readonly cert: string; readonly key: string };
   /** launches for a page that may not hold the terminal open a window instead */
   readonly windowLauncher?: TerminalLauncher;
@@ -512,8 +511,9 @@ export function startStartServer(
   const idleStop = options.idleStop ?? true;
   const proxyHosts = options.trustedHosts ?? TrustedHosts.NONE;
   const tlsListener = options.tls !== undefined;
-  // with its own certificate start is the TLS end, so no proxy stands in front
-  const proxied = proxyHosts.entries.length > 0 && !tlsListener;
+  // a trusted name may be a proxy on this machine, even one in front of
+  // start's own certificate, so with any no peer counts as this machine
+  const proxied = proxyHosts.entries.length > 0;
   const pageSessions = new PageSessions(
     () => Date.now(),
     () => generateOpaqueToken(),

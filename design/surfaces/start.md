@@ -509,8 +509,9 @@ which the client chooses (`src/domain/start/page_connection.ts`):
   `--key-file`, hidden while the flow is experimental), or a trusted proxy
   name arrives with an `https://` page Origin. The page signs in first.
 - **remote over plain HTTP**: anything else. No sign-in is asked and no
-  terminal is offered: `/start/pty` answers 404 and launches open a window,
-  as before.
+  terminal is offered: `/start/pty` answers 404 and launches run outside the
+  page, as before: a window on this machine behind a proxy, a command to copy
+  on a bind off it.
 
 **Signing in from another machine.** Only a page over HTTPS from elsewhere is
 asked to sign in, through the swamp-club device grant with the CLI's client,

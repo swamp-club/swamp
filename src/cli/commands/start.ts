@@ -558,8 +558,10 @@ export async function runStart(
     ...(embeddedTerminals
       ? {
         embeddedTerminals,
+        // behind a proxy start is on loopback, so a window opens on this
+        // machine; only a bind off it means the browser is elsewhere
         windowLauncher: createSystemTerminalLauncher({
-          remoteBrowser: servedElsewhere,
+          remoteBrowser: listenHost.exposed,
         }),
       }
       : {}),

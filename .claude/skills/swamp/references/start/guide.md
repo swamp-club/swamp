@@ -16,12 +16,12 @@ the same machine none of this is needed: `swamp start` opens on loopback.
 
 How start treats each page:
 
-| Page reached from                         | Sign-in            | Terminal in the page | Agents launch           |
-| ----------------------------------------- | ------------------ | -------------------- | ----------------------- |
-| This machine, no proxy                    | none               | yes                  | in the page             |
-| Another machine over plain HTTP           | none               | no                   | in a window on the host |
-| Another machine over HTTPS, signed in     | the host's account | yes                  | in the page             |
-| Another machine over HTTPS, other account | refused            | no                   | nothing                 |
+| Page reached from                         | Sign-in            | Terminal in the page | Agents launch    |
+| ----------------------------------------- | ------------------ | -------------------- | ---------------- |
+| This machine, no proxy                    | none               | yes                  | in the page      |
+| Another machine over plain HTTP           | none               | no                   | outside the page |
+| Another machine over HTTPS, signed in     | the host's account | yes                  | in the page      |
+| Another machine over HTTPS, other account | refused            | no                   | nothing          |
 
 Start decides "this machine" from the connection, not the Host header. With
 `--trusted-hosts` a proxy sits in front, so no page counts as this machine's:
@@ -124,15 +124,15 @@ in `--trusted-hosts`.
 
 ## When it does not work
 
-| What you see                                               | Why, and what to do                                                                                   |
-| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `Misdirected request` / 421 naming a host                  | That Host is not trusted: add it to `--trusted-hosts`.                                                |
-| No sign-in screen, and agents open in a window on the host | The page is plain HTTP. Use one of the routes above and browse to `https://`.                         |
-| "This page belongs to ada. You signed in as eve."          | Approve the code as the host's account, or `swamp auth login` on the host as the right person.        |
-| "This machine is not signed in to swamp-club as a person"  | Run `swamp auth login` on the host; unset `SWAMP_API_KEY` if it holds a collective key.               |
-| The browser warns about the certificate                    | The name or address in the bar is not on the certificate, or its root is not trusted on this machine. |
-| The page stopped working after weeks                       | The certificate expired: renew it (`tailscale cert`, `certbot renew`) and restart start.              |
-| The page is the old one, with no guided flow               | `SWAMP_EXPERIMENTAL_FLOW=1` was not set when start ran.                                               |
+| What you see                                              | Why, and what to do                                                                                   |
+| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `Misdirected request` / 421 naming a host                 | That Host is not trusted: add it to `--trusted-hosts`.                                                |
+| No sign-in screen, and agents run outside the page        | The page is plain HTTP. Use one of the routes above and browse to `https://`.                         |
+| "This page belongs to ada. You signed in as eve."         | Approve the code as the host's account, or `swamp auth login` on the host as the right person.        |
+| "This machine is not signed in to swamp-club as a person" | Run `swamp auth login` on the host; unset `SWAMP_API_KEY` if it holds a collective key.               |
+| The browser warns about the certificate                   | The name or address in the bar is not on the certificate, or its root is not trusted on this machine. |
+| The page stopped working after weeks                      | The certificate expired: renew it (`tailscale cert`, `certbot renew`) and restart start.              |
+| The page is the old one, with no guided flow              | `SWAMP_EXPERIMENTAL_FLOW=1` was not set when start ran.                                               |
 
 ## Do not
 

@@ -22,6 +22,7 @@ import { DeviceAuthPendingError } from "../auth/login.ts";
 import {
   beginBrowserSignIn,
   type BrowserSignInDeps,
+  machineAccountFrom,
   pollBrowserSignIn,
 } from "./browser_sign_in.ts";
 
@@ -145,4 +146,54 @@ Deno.test("pollBrowserSignIn: a refused code is an error", async () => {
     Error,
     "access_denied",
   );
+});
+
+Deno.test("machineAccountFrom: a person's key names the account; a collective key or no answer names none", () => {
+  assertEquals(
+    machineAccountFrom({ authenticated: true, id: "user-1", username: "ada" }),
+    ADA,
+  );
+  assertEquals(
+    machineAccountFrom({
+      authenticated: true,
+      id: "user-1",
+      username: "ada",
+      collectiveToken: true,
+    }),
+    null,
+  );
+  assertEquals(machineAccountFrom({ authenticated: false }), null);
+  assertEquals(machineAccountFrom({ authenticated: true }), null);
+});
+
+Deno.test("beginBrowserSignIn: a code's lifetime is bounded, and one with none is refused", async () => {
+  const long = fakes({
+    startDeviceAuth: () =>
+      Promise.resolve({
+        deviceCode: "dev",
+        userCode: "ABCD",
+        verificationUri: "https://swamp-club.example/device",
+        expiresIn: 10 ** 9,
+        interval: 5,
+      }),
+  });
+  const pending = await beginBrowserSignIn(long.deps);
+  assertEquals(pending.expiresAt - long.deps.now(), 1_800_000);
+  for (const expiresIn of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    const bad = fakes({
+      startDeviceAuth: () =>
+        Promise.resolve({
+          deviceCode: "dev",
+          userCode: "ABCD",
+          verificationUri: "https://swamp-club.example/device",
+          expiresIn,
+          interval: 5,
+        }),
+    });
+    await assertRejects(
+      () => beginBrowserSignIn(bad.deps),
+      Error,
+      "no lifetime",
+    );
+  }
 });

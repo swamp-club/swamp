@@ -86,3 +86,16 @@ Deno.test("classifyPageConnection: behind a proxy, a loopback peer is never loca
     "remote",
   );
 });
+
+Deno.test("classifyPageConnection: start's own certificate with a trusted name never treats a loopback peer as this machine", () => {
+  assertEquals(
+    classifyPageConnection({
+      ...base,
+      tlsListener: true,
+      proxied: true,
+      trustedHost: true,
+      origin: "https://studio.example.ts.net:8765",
+    }),
+    "remote_tls",
+  );
+});

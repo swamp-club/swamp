@@ -17,22 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * How a start page reaches the server:
- * - `local`: from this machine, with no proxy in front;
- * - `remote_tls`: from elsewhere over HTTPS, so the browser signs in first;
- * - `remote`: from elsewhere over plain HTTP, with no sign-in and no terminal.
- */
+/** remote_tls is asked to sign in; remote gets no sign-in and no terminal */
 export type PageConnection = "local" | "remote" | "remote_tls";
 
 export interface PageConnectionFacts {
   /** the TCP peer: a Host header is the client's to choose */
   readonly peerAddress: string;
-  /** start serves HTTPS itself */
   readonly tlsListener: boolean;
   /** --trusted-hosts was given, so a proxy may stand in front */
   readonly proxied: boolean;
-  /** the Host header names a --trusted-hosts entry */
   readonly trustedHost: boolean;
   readonly origin: string | null;
 }

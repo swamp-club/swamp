@@ -28,6 +28,7 @@ import { resolveApiKey } from "../../infrastructure/persistence/api_key_source.t
 import { AuthRepository } from "../../infrastructure/persistence/auth_repository.ts";
 
 const CALL_TIMEOUT_MS = 10_000;
+const MAX_CODE_LIFETIME_S = 1800;
 
 export interface BrowserSignInDeps {
   readonly startDeviceAuth: (signal: AbortSignal) => Promise<{
@@ -51,7 +52,6 @@ export interface BrowserSignInDeps {
     sessionToken: string,
     signal: AbortSignal,
   ) => Promise<void>;
-  /** the account this machine is signed in as */
   readonly machineAccount: (signal: AbortSignal) => Promise<PageAccount | null>;
   readonly now: () => number;
 }
@@ -78,6 +78,12 @@ export async function beginBrowserSignIn(
   const grant = await deps.startDeviceAuth(
     AbortSignal.timeout(CALL_TIMEOUT_MS),
   );
+  // swamp-club's own lifetime, kept finite and short: a code never waits
+  // past half an hour, and start never schedules a timer past one
+  if (!Number.isFinite(grant.expiresIn)) {
+    throw new Error("swamp-club gave the sign-in code no lifetime.");
+  }
+  const lifetimeS = Math.min(Math.max(grant.expiresIn, 1), MAX_CODE_LIFETIME_S);
   const now = deps.now();
   const intervalMs = (grant.interval > 0 ? grant.interval : 5) * 1000;
   return {
@@ -87,7 +93,7 @@ export async function beginBrowserSignIn(
     ...(grant.verificationUriComplete
       ? { verificationUriComplete: grant.verificationUriComplete }
       : {}),
-    expiresAt: now + grant.expiresIn * 1000,
+    expiresAt: now + lifetimeS * 1000,
     intervalMs,
     nextPollAt: now + intervalMs,
   };
@@ -159,6 +165,22 @@ export async function pollBrowserSignIn(
   return { kind: "signed_in", account: machine };
 }
 
+/**
+ * The person a machine's key belongs to; a collective key belongs to no
+ * person, so there is no account to match whatever its answer carries.
+ */
+export function machineAccountFrom(who: {
+  authenticated: boolean;
+  id?: string;
+  username?: string;
+  collectiveToken?: boolean;
+}): PageAccount | null {
+  if (!who.authenticated || who.collectiveToken === true || !who.id) {
+    return null;
+  }
+  return { id: who.id, username: who.username ?? "" };
+}
+
 export function createBrowserSignInDeps(
   serverUrl: string,
 ): BrowserSignInDeps {
@@ -175,9 +197,9 @@ export function createBrowserSignInDeps(
       const apiKey = resolveApiKey() ??
         (await new AuthRepository().load())?.apiKey;
       if (!apiKey) return null;
-      const who = await client.whoami(apiKey, signal, { retry: false });
-      if (!who.authenticated || !who.id) return null;
-      return { id: who.id, username: who.username ?? "" };
+      return machineAccountFrom(
+        await client.whoami(apiKey, signal, { retry: false }),
+      );
     },
     now: () => Date.now(),
   };

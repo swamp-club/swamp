@@ -799,7 +799,6 @@ Deno.test("startStartServer: /start/pty refuses a page reached through a trusted
           }),
         );
       assertEquals(await through("/start/ws"), 101);
-      // no sign-in is offered, so a page from elsewhere never holds a shell
       assertEquals(await through("/start/pty"), 404);
     },
     LONG,
@@ -1035,8 +1034,6 @@ Deno.test("startStartServer: a page that may not hold the terminal launches its 
             harness: "claude",
           });
           await client.request("start.launch", { trustConfirmed: true });
-          // a local page holds the terminal; behind a proxy, a page with no
-          // sign-in does not
           assertEquals(fakes.opened.length, proxied ? 0 : 1);
           assertEquals(windowOpened.length, proxied ? 1 : 0);
         } finally {
