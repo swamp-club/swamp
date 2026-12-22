@@ -6576,3 +6576,69 @@ body.flow-first-run .start-rail {
     animation: none;
   }
 }
+
+.look-steps {
+  list-style: none;
+  margin: 4px 0 12px;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.look-steps li {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 0.86rem;
+  color: var(--text-3, #8a9a91);
+}
+
+.look-steps li.is-done,
+.look-steps li.is-now {
+  color: var(--text-1, #e8efea);
+}
+
+.look-step-mark {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 3px;
+  border-radius: 50%;
+  border: 1.5px solid #5b6b62;
+}
+
+.look-steps li.is-done .look-step-mark {
+  border-color: #3ddc97;
+  background: #3ddc97;
+}
+
+.look-steps li.is-now .look-step-mark {
+  border-color: #3ddc97;
+  animation: start-term-pulse 1.4s ease-in-out infinite;
+}
+
+.look-step-text {
+  display: grid;
+  gap: 2px;
+}
+
+.look-step-time,
+.look-step-detail {
+  font-size: 0.78rem;
+  color: var(--text-3, #8a9a91);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .look-steps li.is-now .look-step-mark {
+    animation: none;
+  }
+}
+
+.look-steps li.is-now .look-step-label {
+  font-weight: 600;
+}
+
+.look-steps li.is-todo {
+  opacity: 0.6;
+}
