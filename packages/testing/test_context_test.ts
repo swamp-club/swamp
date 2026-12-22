@@ -586,3 +586,19 @@ Deno.test("createModelTestContext: exposes a serve instance for share collection
     "6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11",
   );
 });
+
+Deno.test("createModelTestContext: leaves calledBy unset by default", () => {
+  const { context } = createModelTestContext();
+  assertEquals("calledBy" in context, false);
+});
+
+Deno.test("createModelTestContext: exposes a caller for methods that refuse others", () => {
+  const calledBy = {
+    kind: "behavior" as const,
+    modelType: "@acme/ledger",
+    modelName: "findings",
+    method: "record",
+  };
+  const { context } = createModelTestContext({ calledBy });
+  assertEquals(context.calledBy, calledBy);
+});

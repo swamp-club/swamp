@@ -55,6 +55,9 @@ function _checkContextFields(ctx: TestingMethodContext) {
   const _repoDir: _CanonicalMethodContext["repoDir"] = ctx.repoDir;
   const _globalArgs: _CanonicalMethodContext["globalArgs"] = ctx.globalArgs;
   const _methodName: _CanonicalMethodContext["methodName"] = ctx.methodName;
+  const _calledBy: _CanonicalMethodContext["calledBy"] = ctx.calledBy;
+  const _canonicalCalledBy: TestingMethodContext["calledBy"] =
+    null as unknown as _CanonicalMethodContext["calledBy"];
   const _createCelEnvironment: _CanonicalMethodContext["createCelEnvironment"] =
     ctx.createCelEnvironment;
 
@@ -80,6 +83,7 @@ function _checkContextFields(ctx: TestingMethodContext) {
   void [_signal, _repoDir, _globalArgs, _methodName, _createCelEnvironment];
   void [_defName, _defId, _defVersion, _defTags, _readModelData];
   void [_findResource, _canonicalFindResource];
+  void [_calledBy, _canonicalCalledBy];
 }
 
 function _checkDataRecordFields(record: TestingDataRecord) {

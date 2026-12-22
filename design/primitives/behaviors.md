@@ -654,6 +654,17 @@ depth and breadth limits. Manifest `dependencies` only make a pull install the
 extensions a caller needs; a call to a collective type that is not installed
 returns `{ ok: false }` with a hint to install it and declare it.
 
+**Caller identity:** The nested run's context carries `calledBy`: the calling
+behavior's `modelType` (normalized) and `modelName`, and the calling `method`,
+under `kind: "behavior"`. `ModelInvocationService` builds it from the caller's
+own context, never from arguments, global arguments, tags or the `runModel`
+options, and freezes it. It names the immediate caller only, and is absent from
+a run that a person, a workflow step, a trigger or a timer starts. A method can
+use it to accept only some callers. It should refuse in its body, because a run
+flag can skip pre-flight checks. The field tells a method who called it; it does
+not contain extension code, which is trusted in the swamp process (see
+**Runtime authorization** above).
+
 **Remote execution:** `context.runModel()` is not available on remote workers.
 Behaviors that need it should run locally or use a workflow for orchestration.
 

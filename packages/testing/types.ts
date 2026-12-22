@@ -229,6 +229,17 @@ export interface FindResourceResult {
   invalid: InvalidResource[];
 }
 
+/** The behavior whose method started a run through `runModel`. */
+export interface CalledBy {
+  readonly kind: "behavior";
+  /** The calling behavior's type, normalized, e.g. `@acme/ledger`. */
+  readonly modelType: string;
+  /** The calling behavior's name. */
+  readonly modelName: string;
+  /** The calling method. */
+  readonly method: string;
+}
+
 /**
  * The context object passed to extension model `execute` functions.
  *
@@ -266,6 +277,12 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    * keeps its resource writes in memory and commits nothing.
    */
   serve?: { readonly instanceId: string };
+  /**
+   * The immediate caller, when another behavior's `runModel` started this run.
+   * Absent for a run started by a person, a workflow step, a trigger or a
+   * timer. Swamp sets it; arguments and tags cannot.
+   */
+  readonly calledBy?: CalledBy;
   /** Logger for emitting log messages. */
   logger: Logger;
   /** Write a resource — validates against schema, serializes JSON, returns handle. */

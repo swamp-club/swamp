@@ -79,6 +79,7 @@ export interface MethodInvocationContext {
   vaultSecrets?: MethodContext["vaultSecrets"];
   unresolvedMethodArgs?: MethodContext["unresolvedMethodArgs"];
   serve?: MethodContext["serve"];
+  calledBy?: MethodContext["calledBy"];
   /**
    * Extension-files root for `ctx.extensionFile()`. Read from
    * `ModelDefinition.extensionFilesRoot` at each call site. Undefined for
@@ -143,6 +144,8 @@ export function buildMethodContext(
     ...(invocation.outputId !== undefined &&
       { _currentOutputId: invocation.outputId }),
     ...(invocation.serve !== undefined && { serve: invocation.serve }),
+    ...(invocation.calledBy !== undefined &&
+      { calledBy: invocation.calledBy }),
   };
 }
 

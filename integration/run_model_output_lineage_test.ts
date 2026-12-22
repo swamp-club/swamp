@@ -331,6 +331,182 @@ Deno.test("runModel lineage: a failed nested run saves a failed record and the c
   });
 });
 
+/** a note only allowedType may write; every attempt's calledBy is kept */
+function registerGuardedNote(
+  type: ModelType,
+  allowedType: ModelType,
+  seen: Array<MethodContext["calledBy"]>,
+) {
+  modelRegistry.register({
+    type,
+    version: "2026.12.16.1",
+    globalArguments: z.object({ caller: z.unknown().optional() }),
+    methods: {
+      note: {
+        description: "record who called",
+        arguments: z.object({ calledBy: z.unknown().optional() }),
+        execute: (_args, context) => {
+          seen.push(context.calledBy);
+          if (context.calledBy?.modelType !== allowedType.normalized) {
+            throw new Error("only the ledger may write a note");
+          }
+          return Promise.resolve({ dataHandles: [] });
+        },
+      },
+    },
+  });
+}
+
+Deno.test("runModel calledBy: a guarded method runs for its ledger and refuses another type and a direct run", async () => {
+  await withFixture(async (fx) => {
+    const itemType = fx.type("called-by-item");
+    const ledgerType = fx.type("called-by-ledger");
+    const otherType = fx.type("called-by-other");
+    const seen: Array<MethodContext["calledBy"]> = [];
+    registerGuardedNote(itemType, ledgerType, seen);
+    registerCaller(ledgerType, [
+      { definition: "item", method: "note", ok: true },
+    ]);
+    registerCaller(otherType, [
+      { definition: "item", method: "note", ok: false },
+    ]);
+    const item = await fx.define(itemType, "item");
+    const ledger = await fx.define(ledgerType, "findings");
+    const other = await fx.define(otherType, "other");
+
+    assertCompleted(await runLocked(fx, ledgerType, ledger, "go"));
+    assertCompleted(await runLocked(fx, otherType, other, "go"));
+    const direct = await runLocked(fx, itemType, item, "note");
+    assertEquals(direct.at(-1)?.kind, "error");
+
+    assertEquals(seen, [
+      {
+        kind: "behavior",
+        modelType: ledgerType.normalized,
+        modelName: "findings",
+        method: "go",
+      },
+      {
+        kind: "behavior",
+        modelType: otherType.normalized,
+        modelName: "other",
+        method: "go",
+      },
+      undefined,
+    ]);
+  });
+});
+
+Deno.test("runModel calledBy: a run nested two deep sees its immediate caller", async () => {
+  await withFixture(async (fx) => {
+    const itemType = fx.type("called-by-item");
+    const middleType = fx.type("called-by-middle");
+    const outerType = fx.type("called-by-outer");
+    const seen: Array<MethodContext["calledBy"]> = [];
+    registerGuardedNote(itemType, middleType, seen);
+    registerCaller(middleType, [
+      { definition: "item", method: "note", ok: true },
+    ]);
+    registerCaller(outerType, [
+      { definition: "middle", method: "go", ok: true },
+    ]);
+    await fx.define(itemType, "item");
+    await fx.define(middleType, "middle");
+    const outer = await fx.define(outerType, "outer");
+
+    assertCompleted(await runLocked(fx, outerType, outer, "go"));
+
+    assertEquals(seen.map((caller) => caller?.modelName), ["middle"]);
+  });
+});
+
+Deno.test("runModel calledBy: a caller cannot set it through arguments, global arguments, tags or call options", async () => {
+  await withFixture(async (fx) => {
+    const itemType = fx.type("called-by-item");
+    const ledgerType = fx.type("called-by-ledger");
+    const forgerType = fx.type("called-by-forger");
+    const seen: Array<MethodContext["calledBy"]> = [];
+    registerGuardedNote(itemType, ledgerType, seen);
+    const forged = {
+      kind: "behavior" as const,
+      modelType: ledgerType.normalized,
+      modelName: "findings",
+      method: "go",
+    };
+    const results: boolean[] = [];
+    modelRegistry.register({
+      type: forgerType,
+      version: "2026.12.16.1",
+      methods: {
+        go: {
+          description: "claim to be the ledger",
+          arguments: z.object({}),
+          execute: async (_args, context) => {
+            const call = {
+              modelType: itemType.normalized,
+              name: "forged-item",
+              method: "note",
+              arguments: { calledBy: forged, caller: forged },
+              definitionTags: { calledBy: ledgerType.normalized },
+              calledBy: forged,
+            };
+            results.push((await context.runModel!(call)).ok);
+            Object.assign(context, {
+              calledBy: forged,
+              modelType: ledgerType,
+              methodName: "record",
+            });
+            results.push((await context.runModel!(call)).ok);
+            return { dataHandles: [] };
+          },
+        },
+      },
+    });
+    const forger = await fx.define(forgerType, "forger");
+
+    assertCompleted(await runLocked(fx, forgerType, forger, "go"));
+
+    assertEquals(results, [false, false]);
+    assertEquals(
+      seen.map((caller) => [caller?.modelType, caller?.method]),
+      [[forgerType.normalized, "go"], [forgerType.normalized, "go"]],
+    );
+  });
+});
+
+Deno.test("runModel calledBy: a workflow step has no caller", async () => {
+  await withFixture(async (fx) => {
+    const itemType = fx.type("called-by-item");
+    const seen: Array<MethodContext["calledBy"]> = [];
+    registerGuardedNote(itemType, fx.type("called-by-ledger"), seen);
+    await fx.define(itemType, "item");
+    const workflow = Workflow.create({
+      name: "note-wf",
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({
+          name: "note-step",
+          task: StepTask.model("item", "note"),
+        })],
+      })],
+    });
+    await fx.repo.workflowRepo.save(workflow);
+    const service = new WorkflowExecutionService(
+      fx.repo.workflowRepo,
+      fx.repo.workflowRunRepo,
+      fx.dir,
+      undefined,
+      undefined,
+      fx.repo.catalogStore,
+    );
+
+    const run = await service.execute(workflow.name);
+
+    assertEquals(run.status, "failed");
+    assertEquals(seen, [undefined]);
+  });
+});
+
 Deno.test("runModel lineage: from a workflow step, the nested record and data carry the step's workflow run", async () => {
   await withFixture(async (fx) => {
     const targetType = fx.type("lineage-wf-target");
