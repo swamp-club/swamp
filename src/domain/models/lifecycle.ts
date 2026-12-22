@@ -984,6 +984,22 @@ function leavesTo(transition: LifecycleTransition): string[] {
   ];
 }
 
+/** a limit's then counts only when the method can run from a state that keeps its count */
+export function enteredStates(lifecycle: LifecycleDefinition): Set<string> {
+  const finals = new Set(lifecycle.final);
+  const entered = new Set<string>();
+  for (const transition of Object.values(lifecycle.transitions)) {
+    const { to, limit } = transition;
+    if (to !== undefined) entered.add(to);
+    if (limit === undefined) continue;
+    const canUseUp = lifecycle.states.some((state) =>
+      fromHolds(transition, state, finals) && !limit.resetOn?.includes(state)
+    );
+    if (canUseUp) entered.add(limit.then);
+  }
+  return entered;
+}
+
 function limitIssues(
   lifecycle: LifecycleDefinition,
   states: ReadonlySet<string>,
