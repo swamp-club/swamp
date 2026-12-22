@@ -1156,8 +1156,10 @@ Deno.test("doctor datastores --repair -y --salvage: a name whose every version l
       const { salvaged, versionsRemoved } = done.unreadableVersions.result;
       assertEquals(versionsRemoved, 3);
       assertEquals(salvaged.length, 3);
+      // doctor reports resolved paths; macOS's temp folder is behind a symlink
+      const realRoot = await Deno.realPath(salvageRoot);
       for (const { version, destination } of salvaged) {
-        assert(destination.startsWith(salvageRoot), destination);
+        assert(destination.startsWith(realRoot), destination);
         assertEquals(
           await Deno.readTextFile(join(destination, "raw")),
           raws.get(String(version)),
