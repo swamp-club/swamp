@@ -126,7 +126,12 @@ class LogStartRenderer implements StartRenderer {
       }
     }
     if (proxyUrls.length > 0) {
-      writeOutput("Through your proxy (it must serve HTTPS), open:");
+      // with start's own certificate a trusted name is this server's, not a proxy's
+      writeOutput(
+        reach.tls === true
+          ? "By name, open:"
+          : "Through your proxy (it must serve HTTPS), open:",
+      );
       for (const proxyUrl of proxyUrls) writeOutput(`  ${cyan(proxyUrl)}`);
     }
     if (reach.exposed) {

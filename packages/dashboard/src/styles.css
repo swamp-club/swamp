@@ -6182,8 +6182,10 @@ body.flow-first-run .start-rail {
   overflow-wrap: anywhere;
 }
 
-.term-grid {
-  grid-template-columns: minmax(0, 1fr) 280px;
+@media (min-width: 981px) {
+  .term-grid {
+    grid-template-columns: minmax(0, 1fr) 280px;
+  }
 }
 
 .flow-built {

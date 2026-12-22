@@ -316,3 +316,20 @@ Deno.test("paused: the stop line carries the time, and an idle stop says how lon
     [],
   );
 });
+
+Deno.test("pageReady: with start's own certificate, a trusted name is not called a proxy", () => {
+  const lines = captureStdout(() =>
+    createStartRenderer("log", () => AT).pageReady(
+      "https://100.64.0.1:8765/dashboard/start#token=t",
+      false,
+      false,
+      ["https://studio.example.ts.net:8765/dashboard/start#token=t"],
+      { exposed: true, networkUrls: [], sshHint: false, tls: true },
+    )
+  );
+  assertEquals(lines.includes("By name, open:"), true);
+  assertEquals(
+    lines.some((line) => line.includes("Through your proxy")),
+    false,
+  );
+});
