@@ -311,7 +311,6 @@ export interface StartDeps {
   readonly workspaceRows?: (
     workspacePath: string,
   ) => Promise<readonly SwampifyProgressRow[]>;
-  /** the swamp runs in progress in a workspace */
   readonly activeRuns?: (
     workspacePath: string,
   ) => Promise<readonly WorkspaceActiveRun[]>;
