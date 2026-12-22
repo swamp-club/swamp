@@ -653,8 +653,9 @@ rule. Only the action changes:
   idempotency key is 1 to 128 letters, digits, dots, colons, hyphens and
   underscores (`isIdempotencyKey`, `src/domain/workflows/signal_wait.ts`). One
   function, next to `triggerFireKey`, derives
-  `lt:<behaviorId>:<triggerEventId>:<event>`, whose middle part hashes only the
-  trigger's `on`, and uses
+  `lt:<behaviorId>:<triggerEventId>:<event>`, whose middle part hashes the
+  trigger's `on` and, for every signal trigger after the first with the same
+  `on`, its position among them (`signalTriggerPosition`), and uses
   `lt:` followed by a sha256 of them when that is longer than 128 or has any
   other character. The same firing always gets the same key. Delivery
   compares keys within one workflow, key and scope value, so a trigger edited
@@ -665,6 +666,15 @@ rule. Only the action changes:
   retried after the claim but before delivery, the signals side answers
   `duplicate`, so the workflow sees the signal once. A unit test checks every
   derived key passes `isIdempotencyKey`, schedule events included.
+- **Two signal triggers on one event are two signals.** Their positions give them
+  keys of their own, so the second is never answered as the first's
+  `duplicate`, even when both reach the same item. Delivery decides what becomes
+  of it: a workflow the signal starts runs once for each, and a run that waits
+  once refuses the second (`no_open_wait`), which is warned of as lost. The
+  position is fixed when the firing is made. Adding, removing or moving a signal
+  trigger shifts those after it, but a trigger that is otherwise unchanged still
+  holds its claim. Only one moved and given a new workflow, key or scope text in
+  the same edit can signal an item again, for the last 15 minutes of events.
 - The chain carries into the workflow: see
   [Bounding a chain](#bounding-a-chain).
 - Audit events: `behavior.lifecycle.trigger.signalled`, with the workflow, key,
@@ -672,8 +682,18 @@ rule. Only the action changes:
   `started`, `duplicate`, `refused`).
 - **What an operator sees.** Serve's audit log is off by default, so every signal
   that is lost, refused for good or stopped by a chain limit, is also a warning
-  in serve's log. A transition's signal still waiting when serve stops is warned
-  of with the time by which a serve must lead for it to be sent. A caller outside serve is told only `not_found` when it may not
+  in serve's log. A transition's signal still unsent when serve stops, whether it
+  waits to be sent again or was never tried, is warned of with the time by which a
+  serve must lead for it to be sent. `serve --json` prints no log lines, so it
+  prints each of these as a `lifecycle_signal_lost` line instead, with
+  `sendableUntil` when a serve can still send it. An event already claimed is not
+  reported, since this serve or a newer leader may have delivered it. Before it
+  stops, a leading serve looks once more for signals that came due since its last
+  tick. Each step of that report is bounded (`UNSENT_READ_LIMIT_MS`): a claim it
+  cannot read in time counts as unclaimed, and a last look that runs out of time
+  is a warning. A transition recorded after that look, by a run finishing while
+  serve drains, is not reported. The next leader's lookback still sends its
+  signal. A caller outside serve is told only `not_found` when it may not
   signal a workflow; the sender inside serve is told `forbidden`, with the grant
   to add.
 - **What is tried again.** A refusal keeps its claim, so it is final. The
@@ -685,8 +705,9 @@ rule. Only the action changes:
   than the lookback after the transition or slot. Then the claim is kept and the
   last refusal is audited. A new leader's lookback ends at the same age, so it
   takes over a transition's signal and offers none the old one had given up on. No leader offers a past schedule slot, so a
-  scheduled signal still waiting when serve stops or loses the lead is audited as
-  refused. A
+  scheduled signal still unsent when serve stops or loses the lead is audited as
+  refused, as `aborted` if it was never tried. One due since the last tick is
+  found at stop only. A
   send that serve's stop cancels releases its claim and uses up no try. A signal
   sent again can arrive after a newer one, and a burst past
   `--max-concurrent-signal-runs` whose runs outlast the tries loses the rest,
@@ -1043,7 +1064,8 @@ These were open and are now settled. Each is reflected in the slices above.
 | L4b | Another workspace | Not allowed |
 | L4b | An instance too old to carry the chain | Signals are held at the firing while it is live, not refused at load (the user's decision) |
 | L4b | A trigger's payload is edited | Not part of the claim or the idempotency key, so no event is signalled again |
-| L4b | A signal that is lost | Warned of in serve's log as well as audited |
+| L4b | Two signal triggers on one event | Two signals, each with its own idempotency key by position; delivery decides what becomes of the second |
+| L4b | A signal that is lost | Warned of in serve's log as well as audited, and a `lifecycle_signal_lost` line under `serve --json` |
 | L4b | A signal that could not be delivered | Sent again up to five times over about 15 minutes under the same key, then refused and audited |
 | L4a | Default `signal` grant for `service:lifecycle-trigger` | None; an operator grants it |
 | L5 | `counts` in history | Yes |

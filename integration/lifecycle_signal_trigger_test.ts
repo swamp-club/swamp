@@ -116,9 +116,20 @@ interface Fixture {
   workflowName: string;
 }
 
+/** names the same item as the first trigger does, by an expression of its own */
+const secondTrigger = (workflow: string) => ({
+  on: { transition: { to: "active" } },
+  signal: {
+    workflow,
+    key: KEY,
+    scope: "${{ self.name + '' }}",
+    payload: { from: "second" },
+  },
+});
+
 /** a type whose trigger signals the fixture's workflow, declared as an extension declares it */
 async function withFixture(
-  options: { on?: unknown; limit?: unknown },
+  options: { on?: unknown; limit?: unknown; second?: boolean },
   fn: (fixture: Fixture) => Promise<void>,
 ): Promise<void> {
   const repoDir = await Deno.realPath(
@@ -162,7 +173,7 @@ async function withFixture(
             scope: "${{ self.name }}",
             payload: { from: "${{ lifecycle.state }}" },
           },
-        }],
+        }, ...(options.second ? [secondTrigger(workflowName)] : [])],
       }),
     } as ModelDefinition);
     await fn({ repo, type, workflowName });
@@ -252,6 +263,7 @@ function serveOf(fixture: Fixture, grants: Grant[]) {
     ...lifecycleTriggerVersionReader(repo.repoContext),
     claim: (key) => claimTimerFire(store, key, "test-instance"),
     release: (key) => store.delete(key),
+    isClaimed: async (key) => await store.get(key) !== null,
     authorize: (firing) =>
       authorizeTriggerFiring(
         firing,
@@ -544,6 +556,47 @@ Deno.test({
       });
     }
   },
+});
+
+Deno.test({
+  name:
+    "lifecycle signal trigger: two triggers on one event each deliver their payload, and neither is answered as the other's duplicate",
+  ...opts,
+  fn: () =>
+    withFixture({ second: true }, async (fixture) => {
+      const item = await saveItem(fixture, "item-1");
+      const workflow = await saveStarted(fixture, "item-1", ["deactivate"]);
+      await runMethod(fixture, item, "activate");
+      const serve = serveOf(fixture, [SIGNAL_GRANT, START_GRANT]);
+      await serve.service.atLead();
+      assertEquals(serve.outcomes(), ["started", "held"]);
+      await waitFor(
+        async () => (await runsOf(fixture, workflow)).length === 2,
+        "the held signal starts its own run",
+      );
+      await serve.settled();
+      assertEquals(
+        (await runsOf(fixture, workflow)).map((r) => r.inputs?.from).sort(),
+        ["active", "second"],
+      );
+    }),
+});
+
+Deno.test({
+  name:
+    "lifecycle signal trigger: a second trigger's signal to a run that waits once is refused, not taken as delivered",
+  ...opts,
+  fn: () =>
+    withFixture({ second: true }, async (fixture) => {
+      const item = await saveItem(fixture, "item-1");
+      const workflow = await saveWaiting(fixture);
+      await startWaiting(fixture, workflow, "item-1");
+      await runMethod(fixture, item, "activate");
+      const serve = serveOf(fixture, [SIGNAL_GRANT]);
+      await serve.service.atLead();
+      assertEquals(serve.outcomes(), ["accepted", "no_open_wait"]);
+      await serve.settled();
+    }),
 });
 
 /** ticks until nothing more is signalled: the run moves the item back into the signalling state */

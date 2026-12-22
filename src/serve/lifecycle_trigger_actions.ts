@@ -166,7 +166,7 @@ async function sendSignal(
     payload,
     idempotencyKey: triggerSignalKey(
       behavior.id,
-      triggerEventId(firing.trigger),
+      triggerEventId(firing.trigger, firing.signalPosition),
       firing.event,
     ),
     sender: LIFECYCLE_TRIGGER_PRINCIPAL,
