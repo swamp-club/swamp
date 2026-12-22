@@ -6642,3 +6642,12 @@ body.flow-first-run .start-rail {
 .look-steps li.is-todo {
   opacity: 0.6;
 }
+
+.start-card .start-signin-code {
+  font-size: 1.6rem;
+  letter-spacing: 0.12em;
+}
+
+.start-signin-actions {
+  justify-content: flex-start;
+}

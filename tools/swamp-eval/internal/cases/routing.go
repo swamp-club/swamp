@@ -50,6 +50,7 @@ var guideTopics = []guideTopic{
 	{"app", "Load this guide for dashboard apps — building React apps and charts, capabilities, swamp app dev, enabling and publishing them"},
 	{"share", "Load this guide for sharing a repo — promoting a solo repo to a team, datastore promotion, vault migration, joiner onboarding"},
 	{"serve", "Load this guide for swamp serve — auth modes, grants, access control, groups, tokens, OAuth server login"},
+	{"start", "Load this guide for using the swamp start page from another machine — HTTPS through Tailscale, Caddy or a certificate, and browser sign-in"},
 }
 
 func guideKnown(key string) bool {

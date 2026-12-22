@@ -146,6 +146,8 @@ import {
   type WorkspaceOrder,
   type WorkspaceSortKey,
 } from "./helpers.ts";
+import { pageSignInStatus } from "./page_sign_in.ts";
+import { PageSignIn } from "./PageSignIn.tsx";
 import type {
   HarnessList,
   LaunchEvent,
@@ -228,6 +230,41 @@ export function Start() {
     );
   }
 
+  return <PageSignInGate token={token} />;
+}
+
+/**
+ * A page served over HTTPS to another machine signs in as this machine's
+ * swamp-club account before it connects; anywhere else it connects at once.
+ */
+function PageSignInGate({ token }: { token: string }) {
+  const [gate, setGate] = useState<"checking" | "open" | "sign_in">(
+    "checking",
+  );
+  useEffect(() => {
+    let live = true;
+    pageSignInStatus(fetch, token)
+      .then((status) => {
+        if (live) {
+          setGate(status.required && !status.signedIn ? "sign_in" : "open");
+        }
+      })
+      .catch(() => {
+        if (live) setGate("open");
+      });
+    return () => {
+      live = false;
+    };
+  }, [token]);
+  const signedIn = useCallback(() => setGate("open"), []);
+  if (gate === "checking") return <StartFrame>{null}</StartFrame>;
+  if (gate === "sign_in") {
+    return (
+      <StartFrame>
+        <PageSignIn token={token} onSignedIn={signedIn} />
+      </StartFrame>
+    );
+  }
   return <StartSession token={token} />;
 }
 

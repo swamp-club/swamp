@@ -383,5 +383,20 @@
     "query": "Write a SQL query that joins the orders table to the customers table in Postgres",
     "should_trigger": false,
     "note": "near miss — a database join, nothing to do with swamp"
+  },
+  {
+    "query": "I want to use swamp start from my laptop while it runs on my Mac Studio",
+    "should_trigger": true,
+    "note": "start — remote page"
+  },
+  {
+    "query": "How do I expose the swamp start page over tailscale with https?",
+    "should_trigger": true,
+    "note": "start — tailscale"
+  },
+  {
+    "query": "Put swamp start behind caddy so I can open it from another machine",
+    "should_trigger": true,
+    "note": "start — reverse proxy"
   }
 ]

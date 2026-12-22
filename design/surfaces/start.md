@@ -495,12 +495,42 @@ root help; each reads the gate where it is shown.
 ### The terminal in the page
 
 `/start/pty` hands the page a shell running as this user, so it is narrower
-than the start socket: it is offered only when the guided flow is on, the
-server listens on loopback, no `--trusted-hosts` are set and no landing repo
-is given; it answers 404 otherwise. It needs the start token, and accepts only
-a loopback Origin, never a trusted host's, since a proxy name would hand the
-shell to whoever reaches the proxy. On Windows the agent opens in a new window
-instead.
+than the start socket. It is offered only in the guided flow with no landing
+repo, and only to a page that may hold it; it needs the start token either
+way. On Windows the agent opens in a new window instead.
+
+Each page connection is classified from the TCP peer, never the Host header,
+which the client chooses (`src/domain/start/page_connection.ts`):
+
+- **local**: a loopback peer with no `--trusted-hosts`. It holds the terminal
+  with a loopback Origin, as before. With `--trusted-hosts` a proxy on this
+  machine makes every visitor's peer loopback, so no peer counts as local.
+- **remote over HTTPS**: start serves its own certificate (`--cert-file`,
+  `--key-file`, hidden while the flow is experimental), or a trusted proxy
+  name arrives with an `https://` page Origin. The page signs in first.
+- **remote over plain HTTP**: anything else. No sign-in is asked and no
+  terminal is offered: `/start/pty` answers 404 and launches open a window,
+  as before.
+
+**Signing in from another machine.** Only a page over HTTPS from elsewhere is
+asked to sign in, through the swamp-club device grant with the CLI's client,
+so start registers no OAuth client of its own
+(`src/libswamp/start/browser_sign_in.ts`). The page shows the code; once it
+is approved, start reads the account behind the device session
+(`/api/auth/get-session` with the session as a bearer), signs that session out
+at once, and compares the account id, never the username, with the account
+this machine is signed in as (`whoami` with its own key). A collective key has
+no person to match, so it refuses everyone. A match opens a session held in
+memory, ended by twelve idle hours or by the process ending, and sets a
+`HttpOnly`, `Secure`, `SameSite=Strict` cookie named for the port. Until then
+`/start/ws` and `/start/pty` answer 401. The sign-in routes
+(`/start/auth/status`, `begin`, `poll`) need the start token in a header, so
+another site cannot drive one; at most eight codes wait at once.
+
+A signed-in page holds the terminal and accepts this server's own and trusted
+names as Origin; every other page's launches use the window launcher, so an
+agent never starts in a terminal its page cannot reach. The account match is
+the lock: how a connection is classified only decides whether to ask.
 
 The pseudo-terminal's device path is written to a private temporary folder per
 session, never the workspace, where an imported repo could plant a link for

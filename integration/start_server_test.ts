@@ -39,6 +39,8 @@ import type {
 } from "../src/libswamp/start/start.ts";
 import type { HarnessLaunchSpec } from "../src/domain/start/harness.ts";
 import { IN_PAGE_LAUNCH_LINE } from "../src/domain/start/harness.ts";
+import type { BrowserSignInDeps } from "../src/libswamp/start/browser_sign_in.ts";
+import { DeviceAuthPendingError } from "../src/libswamp/auth/login.ts";
 import type { LaunchOutcome } from "../src/domain/start/terminal_launcher.ts";
 import { CodexSessionFinder } from "../src/infrastructure/process/agent_sessions/codex_session_finder.ts";
 import type { WorkspaceHub } from "../src/serve/local/workspace_hub.ts";
@@ -254,6 +256,8 @@ async function withStartServer(
     | "behaviorSearch"
     | "newFlow"
     | "embeddedTerminals"
+    | "browserSignIn"
+    | "windowLauncher"
   > = {},
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-start-server-" });
@@ -366,7 +370,13 @@ async function rawStatus(
 
 function upgradeHeaders(
   port: number,
-  options: { origin?: string; protocol?: string; host?: string; path?: string },
+  options: {
+    origin?: string;
+    protocol?: string;
+    host?: string;
+    path?: string;
+    cookie?: string;
+  },
 ): string[] {
   return [
     `GET ${options.path ?? "/start/ws"} HTTP/1.1`,
@@ -379,7 +389,103 @@ function upgradeHeaders(
     ...(options.protocol
       ? [`Sec-WebSocket-Protocol: ${options.protocol}`]
       : []),
+    ...(options.cookie ? [`Cookie: ${options.cookie}`] : []),
   ];
+}
+
+/** one HTTP request with any Host and Origin, which fetch will not send */
+async function rawRequest(
+  port: number,
+  request: {
+    method: string;
+    path: string;
+    host: string;
+    origin?: string;
+    token?: string;
+    body?: unknown;
+  },
+): Promise<
+  { status: number; headers: Map<string, string>; body: unknown }
+> {
+  const conn = await Deno.connect({ hostname: "127.0.0.1", port });
+  try {
+    const body = request.body === undefined ? "" : JSON.stringify(request.body);
+    const lines = [
+      `${request.method} ${request.path} HTTP/1.1`,
+      `Host: ${request.host}`,
+      ...(request.origin ? [`Origin: ${request.origin}`] : []),
+      ...(request.token ? [`x-swamp-start-token: ${request.token}`] : []),
+      "Content-Type: application/json",
+      `Content-Length: ${new TextEncoder().encode(body).length}`,
+      "Connection: close",
+      "",
+      body,
+    ];
+    await conn.write(new TextEncoder().encode(lines.join("\r\n")));
+    const chunks: Uint8Array[] = [];
+    const buf = new Uint8Array(4096);
+    for (;;) {
+      const n = await conn.read(buf);
+      if (n === null) break;
+      chunks.push(buf.slice(0, n));
+    }
+    const text = new TextDecoder().decode(
+      chunks.reduce((all, c) => {
+        const out = new Uint8Array(all.length + c.length);
+        out.set(all);
+        out.set(c, all.length);
+        return out;
+      }, new Uint8Array()),
+    );
+    const [head, ...rest] = text.split("\r\n\r\n");
+    const [statusLine, ...headerLines] = head.split("\r\n");
+    const headers = new Map<string, string>();
+    for (const line of headerLines) {
+      const at = line.indexOf(":");
+      headers.set(line.slice(0, at).toLowerCase(), line.slice(at + 1).trim());
+    }
+    const raw = rest.join("\r\n\r\n");
+    let parsed: unknown = raw;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // not JSON
+    }
+    return {
+      status: Number(/^HTTP\/1\.1 (\d{3})/.exec(statusLine)![1]),
+      headers,
+      body: parsed,
+    };
+  } finally {
+    conn.close();
+  }
+}
+
+const ADA = { id: "user-1", username: "ada" };
+
+function fakeBrowserSignIn(
+  signedInAs: { id: string; username: string } = ADA,
+): BrowserSignInDeps & { ended: string[] } {
+  const ended: string[] = [];
+  return {
+    ended,
+    startDeviceAuth: () =>
+      Promise.resolve({
+        deviceCode: "dev",
+        userCode: "ABCD-EFGH",
+        verificationUri: "https://swamp-club.example/device",
+        expiresIn: 600,
+        interval: 0.001,
+      }),
+    pollDeviceToken: () => Promise.resolve({ accessToken: "browser-session" }),
+    sessionAccount: () => Promise.resolve(signedInAs),
+    endSession: (token) => {
+      ended.push(token);
+      return Promise.resolve();
+    },
+    machineAccount: () => Promise.resolve(ADA),
+    now: () => Date.now(),
+  };
 }
 
 type Payload = Partial<StartStatus> & {
@@ -678,7 +784,7 @@ Deno.test("startStartServer: /start/pty refuses a wrong token and a foreign Orig
   );
 });
 
-Deno.test("startStartServer: /start/pty refuses a page reached through a trusted proxy name that the start socket accepts", async () => {
+Deno.test("startStartServer: /start/pty refuses a page reached through a trusted proxy name when no sign-in is offered", async () => {
   const embeddedTerminals = new EmbeddedTerminals();
   await withStartServer(
     async ({ handle }) => {
@@ -693,7 +799,8 @@ Deno.test("startStartServer: /start/pty refuses a page reached through a trusted
           }),
         );
       assertEquals(await through("/start/ws"), 101);
-      assertEquals(await through("/start/pty"), 403);
+      // no sign-in is offered, so a page from elsewhere never holds a shell
+      assertEquals(await through("/start/pty"), 404);
     },
     LONG,
     undefined,
@@ -703,6 +810,259 @@ Deno.test("startStartServer: /start/pty refuses a page reached through a trusted
       trustedHosts: TrustedHosts.parse("proxy.example"),
     },
   );
+});
+
+const PROXY = "studio.example.ts.net";
+
+function proxiedServing(
+  signIn?: BrowserSignInDeps,
+): Pick<
+  StartServerOptions,
+  "embeddedTerminals" | "trustedHosts" | "browserSignIn" | "newFlow"
+> {
+  return {
+    newFlow: true,
+    embeddedTerminals: new EmbeddedTerminals(),
+    trustedHosts: TrustedHosts.parse(PROXY),
+    ...(signIn ? { browserSignIn: signIn } : {}),
+  };
+}
+
+async function signInThroughProxy(
+  port: number,
+): Promise<{ cookie: string | null; result: unknown }> {
+  const begun = await rawRequest(port, {
+    method: "POST",
+    path: "/start/auth/begin",
+    host: PROXY,
+    origin: `https://${PROXY}`,
+    token: TOKEN,
+  });
+  assertEquals(begun.status, 200);
+  const { pendingId, userCode } = begun.body as {
+    pendingId: string;
+    userCode: string;
+  };
+  assertEquals(userCode, "ABCD-EFGH");
+  let polled = { headers: new Map<string, string>(), body: {} as unknown };
+  await waitFor(async () => {
+    polled = await rawRequest(port, {
+      method: "POST",
+      path: "/start/auth/poll",
+      host: PROXY,
+      origin: `https://${PROXY}`,
+      token: TOKEN,
+      body: { pendingId },
+    });
+    return (polled.body as { kind: string }).kind !== "pending";
+  }, "the sign-in to finish");
+  const setCookie = polled.headers.get("set-cookie") ?? null;
+  return {
+    cookie: setCookie === null ? null : setCookie.split(";")[0],
+    result: polled.body,
+  };
+}
+
+Deno.test("startStartServer: a page over HTTPS from elsewhere must sign in before its socket or terminal open", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const status = await rawRequest(handle.port, {
+        method: "GET",
+        path: "/start/auth/status",
+        host: PROXY,
+        origin: `https://${PROXY}`,
+        token: TOKEN,
+      });
+      assertEquals(status.body, { required: true, signedIn: false });
+      const through = (path: string, cookie?: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            ...(cookie ? { cookie } : {}),
+          }),
+        );
+      assertEquals(await through("/start/ws"), 401);
+      assertEquals(await through("/start/pty"), 401);
+      assertEquals(
+        await through(
+          "/start/ws",
+          `swamp-start-session-${handle.port}=made-up`,
+        ),
+        401,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: signing in as this machine's account opens the socket and the terminal, and the browser's swamp-club session is signed out", async () => {
+  const signIn = fakeBrowserSignIn();
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie, result } = await signInThroughProxy(handle.port);
+      assertEquals(result, { kind: "signed_in", username: "ada" });
+      assert(cookie !== null, "a session cookie is set");
+      assertEquals(signIn.ended, ["browser-session"]);
+      const through = (path: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: PROXY,
+            origin: `https://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+            cookie,
+          }),
+        );
+      assertEquals(await through("/start/ws"), 101);
+      assertEquals(await through("/start/pty"), 101);
+      const status = await rawRequest(handle.port, {
+        method: "GET",
+        path: "/start/auth/status",
+        host: PROXY,
+        origin: `https://${PROXY}`,
+        token: TOKEN,
+      });
+      assertEquals(
+        (status.body as { required: boolean }).required,
+        true,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
+Deno.test("startStartServer: another swamp-club account is refused and gets no session", async () => {
+  const signIn = fakeBrowserSignIn({ id: "user-2", username: "eve" });
+  await withStartServer(
+    async ({ handle }) => {
+      const { cookie, result } = await signInThroughProxy(handle.port);
+      assertEquals(result, {
+        kind: "refused",
+        message: "This page belongs to ada. You signed in as eve.",
+      });
+      assertEquals(cookie, null);
+      assertEquals(signIn.ended, ["browser-session"]);
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
+});
+
+Deno.test("startStartServer: no sign-in on this machine or over plain HTTP, and plain HTTP from elsewhere gets no terminal", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const local = await rawRequest(handle.port, {
+        method: "GET",
+        path: "/start/auth/status",
+        host: `127.0.0.1:${handle.port}`,
+        token: TOKEN,
+      });
+      // behind a proxy even a loopback peer is not this machine's page
+      assertEquals(local.body, { required: false, signedIn: false });
+      const plain = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/begin",
+        host: PROXY,
+        origin: `http://${PROXY}`,
+        token: TOKEN,
+      });
+      assertEquals(plain.status, 404);
+      const through = (path: string) =>
+        rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path,
+            host: PROXY,
+            origin: `http://${PROXY}`,
+            protocol: "bearer." + TOKEN,
+          }),
+        );
+      assertEquals(await through("/start/ws"), 101);
+      assertEquals(await through("/start/pty"), 404);
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: the sign-in routes need the page token", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      for (const path of ["/start/auth/status", "/start/auth/begin"]) {
+        const refused = await rawRequest(handle.port, {
+          method: path.endsWith("status") ? "GET" : "POST",
+          path,
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          token: "wrong",
+        });
+        assertEquals(refused.status, 401, path);
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: a page that may not hold the terminal launches its agent in a window", async () => {
+  for (const proxied of [false, true]) {
+    const windowOpened: HarnessLaunchSpec[] = [];
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        fakes.signals = { ...fakes.signals, claudeTranscripts: true };
+        const client = await Client.open(handle.port);
+        try {
+          await client.request("start.swampify.kickoff", {
+            name: "looked",
+            windowDays: 30,
+            harness: "claude",
+          });
+          await client.request("start.launch", { trustConfirmed: true });
+          // a local page holds the terminal; behind a proxy, a page with no
+          // sign-in does not
+          assertEquals(fakes.opened.length, proxied ? 0 : 1);
+          assertEquals(windowOpened.length, proxied ? 1 : 0);
+        } finally {
+          await client.close();
+        }
+      },
+      LONG,
+      undefined,
+      undefined,
+      {
+        newFlow: true,
+        embeddedTerminals: new EmbeddedTerminals(),
+        windowLauncher: {
+          open: (spec) => {
+            windowOpened.push(spec);
+            return Promise.resolve({
+              method: "macos_terminal",
+              opened: true,
+              command: "cd '/w' && 'claude'",
+            });
+          },
+        },
+        ...(proxied ? { trustedHosts: TrustedHosts.parse(PROXY) } : {}),
+      },
+    );
+  }
 });
 
 Deno.test("startStartServer: saving what you do for work is only for the new flow", async () => {
@@ -1324,6 +1684,61 @@ Deno.test("startStartServer: ends paused, naming the wait, when no page connects
   await withStartServer(async ({ handle }) => {
     assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
   }, { ...LONG, beforeLaunchIdleMs: 20 });
+});
+
+Deno.test("startStartServer: a page waiting for its sign-in keeps start up until the code expires", async () => {
+  const signIn: BrowserSignInDeps = {
+    ...fakeBrowserSignIn(),
+    startDeviceAuth: () =>
+      Promise.resolve({
+        deviceCode: "dev",
+        userCode: "ABCD-EFGH",
+        verificationUri: "https://swamp-club.example/device",
+        expiresIn: 0.4,
+        interval: 0.001,
+      }),
+    pollDeviceToken: () => Promise.reject(new DeviceAuthPendingError()),
+  };
+  await withStartServer(
+    async ({ handle }) => {
+      const begun = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/begin",
+        host: PROXY,
+        origin: `https://${PROXY}`,
+        token: TOKEN,
+      });
+      const { pendingId } = begun.body as { pendingId: string };
+      let ended = false;
+      handle.ended.then(() => ended = true, () => ended = true);
+      let polls = 0;
+      // with no page socket open, start would stop 20ms in; it must not
+      // while the code still waits
+      await waitFor(async () => {
+        const polled = await rawRequest(handle.port, {
+          method: "POST",
+          path: "/start/auth/poll",
+          host: PROXY,
+          origin: `https://${PROXY}`,
+          token: TOKEN,
+          body: { pendingId },
+        });
+        polls++;
+        const kind = (polled.body as { kind: string }).kind;
+        assert(
+          kind === "expired" || !ended,
+          "start stopped with a code waiting",
+        );
+        return kind === "expired";
+      }, "the code to expire");
+      assert(polls > 1, "start stayed up through several polls");
+      assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
+    },
+    { ...LONG, beforeLaunchIdleMs: 20 },
+    undefined,
+    undefined,
+    proxiedServing(signIn),
+  );
 });
 
 Deno.test("startStartServer: a shutdown ends paused with no wait named", async () => {

@@ -217,6 +217,8 @@ Deno.test("sshHint and exposedWarning: name the command that serves the page", (
   assertEquals(exposedWarning(false).includes("launches agents"), true);
   assertEquals(exposedWarning(true).includes("workflows"), true);
   assertEquals(exposedWarning(true).includes("unencrypted (HTTP)"), true);
+  assertEquals(exposedWarning(false, true).includes("unencrypted"), false);
+  assertEquals(exposedWarning(false, true).includes("sign in"), true);
 });
 
 Deno.test("stopHint: swamp start says its terminal keeps the page; swamp dashboard says closing it leaves it running", () => {
