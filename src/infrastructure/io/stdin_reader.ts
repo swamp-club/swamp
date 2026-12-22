@@ -18,7 +18,6 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
-  INDICATOR_WIDTH,
   indicatorSeparator,
   SecretInputIndicator,
 } from "./secret_input_indicator.ts";
@@ -83,7 +82,7 @@ export async function readSecretFromTty(
     ? new SecretInputIndicator()
     : undefined;
   const redraw = () => {
-    if (indicator) write("\b".repeat(INDICATOR_WIDTH) + indicator.text);
+    if (indicator) write(indicator.draw());
   };
   let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -92,7 +91,7 @@ export async function readSecretFromTty(
   try {
     write(prompt);
     if (indicator) {
-      write(indicatorSeparator(prompt, terminalColumns()) + indicator.text);
+      write(indicatorSeparator(prompt, terminalColumns()) + indicator.draw());
       timer = setInterval(() => {
         if (indicator.tick()) redraw();
       }, INDICATOR_TICK_MS);

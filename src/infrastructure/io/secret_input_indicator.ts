@@ -30,9 +30,20 @@ export class SecretInputIndicator {
   #empty = true;
   #frame = 0;
   #turnsLeft = 0;
+  #drawnLength = 0;
 
   get text(): string {
-    return this.#empty ? EMPTY.padEnd(INDICATOR_WIDTH) : received(this.#frame);
+    return this.#empty ? EMPTY : received(this.#frame);
+  }
+
+  /** Replaces what the last draw left, with the cursor right after the text. */
+  draw(): string {
+    const text = this.text;
+    const drawn = "\b".repeat(this.#drawnLength) +
+      text.padEnd(INDICATOR_WIDTH) +
+      "\b".repeat(INDICATOR_WIDTH - text.length);
+    this.#drawnLength = text.length;
+    return drawn;
   }
 
   /** Returns whether the text changed. */

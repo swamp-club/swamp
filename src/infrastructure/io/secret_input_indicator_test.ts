@@ -39,8 +39,37 @@ Deno.test("SecretInputIndicator: one character and a thousand look the same", ()
   assertEquals(shownWhile(1), shownWhile(1000));
 });
 
-Deno.test("SecretInputIndicator: every state has the same width", () => {
-  for (const text of shownWhile(1)) assertEquals(text.length, INDICATOR_WIDTH);
+function screenAfter(output: string): { row: string; cursor: number } {
+  const cells: string[] = [];
+  let cursor = 0;
+  for (const character of output) {
+    if (character === "\b") cursor--;
+    else cells[cursor++] = character;
+  }
+  return { row: cells.join("").trimEnd(), cursor };
+}
+
+Deno.test("SecretInputIndicator: each draw replaces the last and leaves the cursor after the text", () => {
+  const indicator = new SecretInputIndicator();
+  let output = indicator.draw();
+  const assertShown = () => {
+    const { row, cursor } = screenAfter(output);
+    assertEquals(row, indicator.text);
+    assertEquals(cursor, indicator.text.length);
+  };
+  assertShown();
+  for (
+    const change of [
+      () => indicator.edited(false),
+      () => indicator.tick(),
+      () => indicator.edited(true),
+      () => indicator.edited(false),
+    ]
+  ) {
+    change();
+    output += indicator.draw();
+    assertShown();
+  }
 });
 
 Deno.test("SecretInputIndicator: the mark stops turning after input stops", () => {
