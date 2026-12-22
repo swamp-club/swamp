@@ -47,6 +47,7 @@ import { UserError } from "../../domain/errors.ts";
 
 import { join } from "@std/path";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import type { V2SalvagedVersion } from "./repair_v2_index_damage.ts";
 import {
   retentionCheckFailed,
   type RetentionCheckSummary,
@@ -1341,6 +1342,10 @@ export interface UnreadableRecordRepair {
    * remains; the record then reads as absent
    */
   removed?: boolean;
+  /** with salvage: of removeVersions, those copied aside first */
+  salvageVersions?: number[];
+  /** without salvage: of removeVersions, those whose raw is deleted with them */
+  rawSurvives?: number[];
 }
 
 export interface UnreadableVersionsRepairResult {
@@ -1348,6 +1353,8 @@ export interface UnreadableVersionsRepairResult {
   versionsRemoved: number;
   recordsRemoved: number;
   versionsKept: number;
+  /** copied aside with a manifest before removal; only when salvage was asked for */
+  salvaged?: V2SalvagedVersion[];
 }
 
 export type RepairUnreadableVersionsEvent =
@@ -1374,6 +1381,11 @@ export interface UnreadableVersionsRepairOps {
     record: UnreadableRecordKey,
     versions: readonly number[],
   ) => Promise<{ latest: number | null; removed: boolean }>;
+  /** copies each version aside and holds its number; it must finish before rollBack runs */
+  salvage?: (
+    record: UnreadableRecordKey,
+    versions: readonly number[],
+  ) => Promise<Array<{ version: number; destination: string }>>;
 }
 
 export interface RepairUnreadableVersionsDeps {
@@ -1390,8 +1402,12 @@ export interface RepairUnreadableVersionsDeps {
 
 export function planUnreadableVersionRepairs(
   findings: ReadonlyArray<UnreadableDataVersion>,
+  options: { readonly salvage?: boolean } = {},
 ): UnreadableRecordRepair[] {
   const records = new Map<string, UnreadableRecordRepair>();
+  const survivors = options.salvage === true
+    ? "salvageVersions"
+    : "rawSurvives";
   for (const finding of findings) {
     const key = recordKeyOf(finding);
     let record = records.get(key);
@@ -1408,10 +1424,16 @@ export function planUnreadableVersionRepairs(
       records.set(key, record);
     }
     if (finding.version === null) record.markerUnreadable = true;
-    else record.removeVersions.push(finding.version);
+    else {
+      record.removeVersions.push(finding.version);
+      if (finding.rawSurvives) {
+        (record[survivors] ??= []).push(finding.version);
+      }
+    }
   }
   for (const record of records.values()) {
     record.removeVersions.sort((a, b) => b - a);
+    record[survivors]?.sort((a, b) => b - a);
   }
   return [...records.values()];
 }
@@ -1419,7 +1441,7 @@ export function planUnreadableVersionRepairs(
 export async function* repairUnreadableVersions(
   _ctx: LibSwampContext,
   deps: RepairUnreadableVersionsDeps,
-  options: { confirm: boolean },
+  options: { confirm: boolean; salvage?: boolean },
 ): AsyncGenerator<RepairUnreadableVersionsEvent> {
   yield* withGeneratorSpan(
     "swamp.doctor.datastores.repair.unreadable_versions",
@@ -1427,7 +1449,10 @@ export async function* repairUnreadableVersions(
     (async function* () {
       yield { kind: "scanning" };
 
-      const planned = planUnreadableVersionRepairs(await deps.scan());
+      const salvage = options.salvage === true;
+      const plan = (findings: ReadonlyArray<UnreadableDataVersion>) =>
+        planUnreadableVersionRepairs(findings, { salvage });
+      const planned = plan(await deps.scan());
       if (planned.length === 0) {
         yield { kind: "not_needed" };
         return;
@@ -1455,12 +1480,13 @@ export async function* repairUnreadableVersions(
         ).values(),
       ];
       let versionsRemoved = 0;
+      const salvaged: V2SalvagedVersion[] = [];
       try {
         const result = await deps.underModelLocks(models, async (ops) => {
           // Under the locks no write is in flight: what is unreadable now
           // stays so until the repair is done.
           const now = new Map(
-            planUnreadableVersionRepairs(await ops.scan()).map((record) => [
+            plan(await ops.scan()).map((record) => [
               recordKeyOf(record),
               record,
             ]),
@@ -1477,6 +1503,31 @@ export async function* repairUnreadableVersions(
             const markerUnreadable = record.markerUnreadable &&
               current.markerUnreadable;
             if (removeVersions.length === 0 && !markerUnreadable) continue;
+            // judged by the scan under the locks: the preview may predate a raw
+            const {
+              salvageVersions: salvageable = [],
+              rawSurvives = [],
+              ...rest
+            } = current;
+            const salvageVersions = salvageable.filter((v) => listed.has(v));
+            const rawDeleted = rawSurvives.filter((v) => listed.has(v));
+            if (salvageVersions.length > 0) {
+              if (ops.salvage === undefined) {
+                throw new Error(
+                  "Internal error: versions are to be salvaged, but no salvage was given",
+                );
+              }
+              const copies = await ops.salvage(record, salvageVersions);
+              for (const { version, destination } of copies) {
+                salvaged.push({
+                  modelType: record.modelType,
+                  modelId: record.modelId,
+                  dataName: record.dataName,
+                  version,
+                  destination,
+                });
+              }
+            }
             const { latest: becomesLatest, removed } = await ops.rollBack(
               record,
               removeVersions,
@@ -1484,11 +1535,13 @@ export async function* repairUnreadableVersions(
             versionsRemoved += removeVersions.length;
             if (removed) recordsRemoved++;
             repaired.push({
-              ...current,
+              ...rest,
               removeVersions,
               markerUnreadable,
               becomesLatest,
               removed,
+              ...(salvageVersions.length > 0 ? { salvageVersions } : {}),
+              ...(rawDeleted.length > 0 ? { rawSurvives: rawDeleted } : {}),
             });
           }
           return { repaired, recordsRemoved };
@@ -1500,6 +1553,7 @@ export async function* repairUnreadableVersions(
             versionsRemoved,
             recordsRemoved: result.recordsRemoved,
             versionsKept: plannedVersions - versionsRemoved,
+            ...(salvage ? { salvaged } : {}),
           },
         };
       } catch (err) {
@@ -1510,7 +1564,11 @@ export async function* repairUnreadableVersions(
             code: "unreadable_versions_repair_failed",
             message: `Could not roll back the unreadable data versions: ` +
               `${message}. ${versionsRemoved} unreadable version(s) were ` +
-              `removed before the failure. Run 'swamp doctor datastores ` +
+              `removed before the failure${
+                salvage
+                  ? ", none with a surviving raw before its copy was written"
+                  : ""
+              }. Run 'swamp doctor datastores ` +
               `--repair' again to preview what is left.`,
             cause: err instanceof Error ? err : undefined,
           },

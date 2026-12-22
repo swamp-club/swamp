@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { Data } from "../src/domain/data/data.ts";
@@ -28,6 +28,7 @@ import type { DataRecord } from "../src/domain/data/data_record.ts";
 import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
 import { FileSystemUnifiedDataRepository } from "../src/infrastructure/persistence/unified_data_repository.ts";
 import { scanUnreadableVersions } from "../src/infrastructure/persistence/unreadable_data_versions.ts";
+import { salvageUnreadableV2Versions } from "../src/infrastructure/persistence/v2_index_damage_scan.ts";
 import { captureUnreadableWarnings } from "../src/infrastructure/persistence/unreadable_records_test_helpers.ts";
 import {
   repairUnreadableVersions,
@@ -40,6 +41,8 @@ import { collect } from "../src/libswamp/testing.ts";
 const type = ModelType.create("@swamp/software-factory");
 
 interface Repo {
+  /** the directory holding data/ */
+  root: string;
   catalog: CatalogStore;
   repo: FileSystemUnifiedDataRepository;
   modelId: string;
@@ -54,6 +57,10 @@ async function withRepo(fn: (r: Repo) => Promise<void>): Promise<void> {
   const modelId = crypto.randomUUID();
   try {
     await fn({
+      root: join(
+        repo.getDataNameDir(type, modelId, "x"),
+        ...["..", "..", ...type.normalized.split("/").map(() => ".."), ".."],
+      ),
       catalog,
       repo,
       modelId,
@@ -120,7 +127,10 @@ async function writeCrashedSave(
   }
 }
 
-function repairDeps(r: Repo): RepairUnreadableVersionsDeps {
+function repairDeps(
+  r: Repo,
+  salvageDir?: string,
+): RepairUnreadableVersionsDeps {
   const scan = () => scanUnreadableVersions(r.repo, r.catalog, SOLO_NAMESPACE);
   return {
     scan,
@@ -134,15 +144,28 @@ function repairDeps(r: Repo): RepairUnreadableVersionsDeps {
             record.dataName,
             versions,
           ),
+        ...(salvageDir !== undefined
+          ? {
+            salvage: salvageUnreadableV2Versions(r.repo, {
+              root: r.root,
+              target: { dir: salvageDir, datastore: { type: "filesystem" } },
+            }),
+          }
+          : {}),
       }),
   };
 }
 
-async function repair(r: Repo): Promise<RepairUnreadableVersionsEvent[]> {
+async function repair(
+  r: Repo,
+  salvageDir?: string,
+): Promise<RepairUnreadableVersionsEvent[]> {
   return await collect<RepairUnreadableVersionsEvent>(
-    repairUnreadableVersions(createLibSwampContext(), repairDeps(r), {
-      confirm: true,
-    }),
+    repairUnreadableVersions(
+      createLibSwampContext(),
+      repairDeps(r, salvageDir),
+      { confirm: true, salvage: salvageDir !== undefined },
+    ),
   );
 }
 
@@ -362,4 +385,113 @@ Deno.test("doctor unreadable versions: a complete crashed save above the publish
       );
     });
   }
+});
+
+const SALVAGE_SHAPES: ReadonlyArray<{
+  shape: string;
+  damage: (versionDir: string) => Promise<void>;
+  versions: number[];
+  latest: string | null;
+  files: string[];
+}> = [
+  {
+    shape: "every version lost its metadata",
+    damage: (dir) => Deno.remove(join(dir, "metadata.yaml")),
+    versions: [1, 2],
+    latest: null,
+    files: ["raw"],
+  },
+  {
+    shape: "only the newest version lost its metadata",
+    damage: (dir) => Deno.remove(join(dir, "metadata.yaml")),
+    versions: [2],
+    latest: "1",
+    files: ["raw"],
+  },
+  {
+    shape: "the newest version's metadata is empty",
+    damage: (dir) =>
+      Deno.writeFile(join(dir, "metadata.yaml"), new Uint8Array()),
+    versions: [2],
+    latest: "1",
+    files: ["metadata.yaml", "raw"],
+  },
+  {
+    shape: "the newest version's raw is cut short",
+    damage: (dir) => Deno.truncate(join(dir, "raw"), 3),
+    versions: [2],
+    latest: "1",
+    files: ["metadata.yaml", "raw"],
+  },
+];
+
+for (const { shape, damage, versions, latest, files } of SALVAGE_SHAPES) {
+  Deno.test(`doctor unreadable versions: with salvage, when ${shape}, each raw is copied aside before removal and its number is never given out again (swamp-club#6228)`, async () => {
+    await withRepo(async (r) => {
+      await r.write("state", 2);
+      const survived = new Map<number, Uint8Array>();
+      for (const version of versions) {
+        const dir = join(r.nameDir("state"), String(version));
+        await damage(dir);
+        survived.set(version, await Deno.readFile(join(dir, "raw")));
+      }
+
+      const events = await repair(r, join(r.root, "salvaged-v2-data", "run"));
+      const completed = events.at(-1);
+      assert(completed?.kind === "completed", JSON.stringify(events));
+      assertEquals(completed.result.versionsRemoved, versions.length);
+      const salvaged = completed.result.salvaged ?? [];
+      assertEquals(salvaged.map((s) => s.version).sort(), versions);
+      for (const { version, destination } of salvaged) {
+        assertEquals(
+          await Deno.readFile(join(destination, "raw")),
+          survived.get(version),
+        );
+        const manifest = JSON.parse(
+          await Deno.readTextFile(join(destination, "manifest.json")),
+        );
+        assertEquals(
+          [manifest.dataName, manifest.version, manifest.latestAtSalvage],
+          ["state", version, 2],
+        );
+        assertEquals(
+          manifest.files.map((f: { file: string }) => f.file).sort(),
+          files,
+        );
+      }
+      const marker = await Deno.readTextFile(
+        join(r.nameDir("state"), "latest"),
+      ).catch(() => null);
+      assertEquals(marker, latest);
+
+      await r.write("state", 1);
+      assertEquals(
+        (await r.repo.findByName(type, r.modelId, "state"))?.version,
+        3,
+      );
+    });
+  });
+}
+
+Deno.test("doctor unreadable versions: when the salvage copy cannot be written, the repair fails and the version is left as it was (swamp-club#6228)", async () => {
+  await withRepo(async (r) => {
+    await r.write("state", 2);
+    const damaged = join(r.nameDir("state"), "2");
+    await Deno.remove(join(damaged, "metadata.yaml"));
+    const raw = await Deno.readFile(join(damaged, "raw"));
+    const blocked = join(r.root, "salvaged-v2-data");
+    await Deno.writeTextFile(blocked, "a file where the directory goes");
+
+    const failed = (await repair(r, join(blocked, "run"))).at(-1);
+    assert(failed?.kind === "error", JSON.stringify(failed));
+    assertStringIncludes(
+      failed.error.message,
+      "0 unreadable version(s) were removed",
+    );
+    assertEquals(await Deno.readFile(join(damaged, "raw")), raw);
+    assertEquals(
+      await Deno.readTextFile(join(r.nameDir("state"), "latest")),
+      "2",
+    );
+  });
 });

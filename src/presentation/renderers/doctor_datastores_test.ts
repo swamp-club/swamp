@@ -510,6 +510,7 @@ const UNREADABLE: UnreadableVersionsSummary = {
       reason: "metadata_empty",
       latest: true,
       readableVersion: 2,
+      rawSurvives: false,
     },
     {
       modelType: "@test/spec",
@@ -520,6 +521,7 @@ const UNREADABLE: UnreadableVersionsSummary = {
       reason: "marker_unreadable",
       latest: true,
       readableVersion: 4,
+      rawSurvives: false,
     },
   ],
 };
@@ -668,6 +670,99 @@ Deno.test("createUnreadableVersionsRepairRenderer: json mode records its stage i
     JSON.parse(captureStdout(() => notNeeded.print())).unreadableVersions,
     { status: "unreadable_versions_not_needed" },
   );
+});
+
+Deno.test("createUnreadableVersionsRepairRenderer: a preview without salvage counts the raws it would delete and names --salvage; with salvage it lists the copies instead (swamp-club#6228)", () => {
+  const previewOf = (record: Partial<UnreadableRecordRepair>) =>
+    stripAnsiCode(captureStdout(() =>
+      createUnreadableVersionsRepairRenderer(
+        "log",
+        new DatastoreRepairJsonReport(),
+      ).handlers().preview({
+        kind: "preview",
+        records: [{ ...REPAIRS[0], removeVersions: [3, 2], ...record }],
+      })
+    ));
+  const losing = previewOf({ rawSurvives: [3, 2] });
+  assertStringIncludes(losing, "2 of these version(s) still have their raw");
+  assertStringIncludes(losing, "Add --salvage");
+  const salvaging = previewOf({ salvageVersions: [3] });
+  assertStringIncludes(
+    salvaging,
+    "spec/state: salvage version(s) 3 to .swamp/salvaged-v2-data first; remove version(s) 3, 2",
+  );
+  assertEquals(salvaging.includes("Add --salvage"), false);
+  assertEquals(previewOf({}).includes("--salvage"), false);
+});
+
+Deno.test("createUnreadableVersionsRepairRenderer: each salvaged version is reported with where it went, in log and json (swamp-club#6228)", () => {
+  const completed = {
+    kind: "completed" as const,
+    result: {
+      records: [{ ...REPAIRS[0], salvageVersions: [3] }],
+      versionsRemoved: 1,
+      recordsRemoved: 0,
+      versionsKept: 0,
+      salvaged: [{
+        modelType: "@test/spec",
+        modelId: "m-1",
+        dataName: "state",
+        version: 3,
+        destination: "/repo/.swamp/salvaged-v2-data/run/state/3",
+      }],
+    },
+  };
+  const log = stripAnsiCode(
+    captureStdout(() =>
+      createUnreadableVersionsRepairRenderer(
+        "log",
+        new DatastoreRepairJsonReport(),
+      ).handlers().completed(completed)
+    ),
+  );
+  assertStringIncludes(
+    log,
+    "Salvaged @test/spec/m-1/state version 3 to /repo/.swamp/salvaged-v2-data/run/state/3",
+  );
+  const report = new DatastoreRepairJsonReport();
+  createUnreadableVersionsRepairRenderer("json", report).handlers().completed(
+    completed,
+  );
+  assertEquals(
+    JSON.parse(captureStdout(() => report.print())).unreadableVersions,
+    { status: "unreadable_versions_completed", result: completed.result },
+  );
+});
+
+Deno.test("createV2IndexDamageRepairRenderer: names it leaves are not called unrepaired when the unreadable versions stage follows, and json is the same either way (swamp-club#6228)", () => {
+  const event = {
+    kind: "preview" as const,
+    repairs: [],
+    unrepairable: [
+      { modelType: "command/shell", modelId: "m-3", dataName: "result" },
+    ],
+    cachedOnly: [],
+  };
+  const printed = (unreadableVersionsFollow: boolean) =>
+    stripAnsiCode(captureStdout(() =>
+      createV2IndexDamageRepairRenderer(
+        "log",
+        new DatastoreRepairJsonReport(),
+        { unreadableVersionsFollow },
+      ).handlers().preview(event)
+    ));
+  assertStringIncludes(printed(false), "These were not repaired");
+  assertEquals(printed(true).includes("not repaired"), false);
+  assertStringIncludes(printed(true), "unreadable data versions stage below");
+  assertStringIncludes(printed(true), "command/shell/m-3/result");
+  const json = (unreadableVersionsFollow: boolean) => {
+    const report = new DatastoreRepairJsonReport();
+    createV2IndexDamageRepairRenderer("json", report, {
+      unreadableVersionsFollow,
+    }).handlers().preview(event);
+    return captureStdout(() => report.print());
+  };
+  assertEquals(json(true), json(false));
 });
 
 function unpushed(

@@ -1069,7 +1069,7 @@ export interface UnreadableVersionsRepairRenderer {
 
 function unreadableRecordLine(
   record: UnreadableRecordRepair,
-  verb: { remove: string; reset: string },
+  verb: { remove: string; reset: string; salvage: string },
 ): string {
   const name = bold(
     `${escapeControlCharacters(record.modelName || record.modelId)}/${
@@ -1077,6 +1077,14 @@ function unreadableRecordLine(
     }`,
   );
   const parts: string[] = [];
+  const salvaged = record.salvageVersions ?? [];
+  if (salvaged.length > 0) {
+    parts.push(
+      `${verb.salvage} version(s) ${
+        salvaged.join(", ")
+      } to .swamp/salvaged-v2-data first`,
+    );
+  }
   if (record.removeVersions.length > 0) {
     parts.push(
       `${verb.remove} version(s) ${record.removeVersions.join(", ")}`,
@@ -1119,6 +1127,7 @@ class LogUnreadableVersionsRepairRenderer
             unreadableRecordLine(record, {
               remove: "remove",
               reset: "rewrite its latest marker",
+              salvage: "salvage",
             }),
           );
         }
@@ -1127,6 +1136,17 @@ class LogUnreadableVersionsRepairRenderer
             "\n  Only versions whose content is already unreadable are removed.",
           ),
         );
+        const rawsLost = e.records.reduce(
+          (n, record) => n + (record.rawSurvives?.length ?? 0),
+          0,
+        );
+        if (rawsLost > 0) {
+          writeOutput(
+            `\n  ${
+              yellow("!")
+            } ${rawsLost} of these version(s) still have their raw content, which is removed with them. Add --salvage to copy it to .swamp/salvaged-v2-data first.`,
+          );
+        }
         writeOutput(dim("\n  Run with -y to proceed."));
       },
       step: (e) => {
@@ -1143,12 +1163,22 @@ class LogUnreadableVersionsRepairRenderer
             unreadableRecordLine(record, {
               remove: "removed",
               reset: "rewrote its latest marker",
+              salvage: "salvaged",
             }),
           );
         }
         writeOutput(
           `  Removed ${result.versionsRemoved} version(s); ${result.recordsRemoved} record(s) had no readable version left`,
         );
+        for (const salvaged of result.salvaged ?? []) {
+          writeOutput(
+            `  Salvaged ${
+              v2DataNameLabel(salvaged)
+            } version ${salvaged.version} to ${
+              escapeControlCharacters(salvaged.destination)
+            }`,
+          );
+        }
         if (result.versionsKept > 0) {
           writeOutput(
             dim(
@@ -1275,6 +1305,12 @@ const V2_INDEX_DAMAGE_NOTICE =
 class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
   overallStatus: V2IndexDamageRepairStatus = "pass";
 
+  readonly #unreadableVersionsFollow: boolean;
+
+  constructor(options: V2IndexDamageRepairRendererOptions) {
+    this.#unreadableVersionsFollow = options.unreadableVersionsFollow === true;
+  }
+
   handlers(): EventHandlers<RepairV2IndexDamageEvent> {
     return {
       scanning: () => {
@@ -1374,7 +1410,9 @@ class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
     writeOutput(
       `\n${yellow("!")} ${
         bold(
-          "These were not repaired: no readable version is left at or below the target, or the latest marker names a version salvage would set aside:",
+          this.#unreadableVersionsFollow
+            ? "This stage leaves these as they are: no readable version is left at or below the target, or the latest marker names a version salvage would set aside. The unreadable data versions stage below lists any it rolls back:"
+            : "These were not repaired: no readable version is left at or below the target, or the latest marker names a version salvage would set aside:",
         )
       }`,
     );
@@ -1464,15 +1502,21 @@ class JsonV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
   }
 }
 
+export interface V2IndexDamageRepairRendererOptions {
+  /** the unreadable-versions stage runs next, and may remove versions of the names this one leaves */
+  readonly unreadableVersionsFollow?: boolean;
+}
+
 export function createV2IndexDamageRepairRenderer(
   mode: OutputMode,
   report: DatastoreRepairJsonReport,
+  options: V2IndexDamageRepairRendererOptions = {},
 ): V2IndexDamageRepairRenderer {
   switch (mode) {
     case "json":
       return new JsonV2IndexDamageRepairRenderer(report);
     case "log":
-      return new LogV2IndexDamageRepairRenderer();
+      return new LogV2IndexDamageRepairRenderer(options);
   }
 }
 

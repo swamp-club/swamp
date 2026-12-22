@@ -7299,7 +7299,12 @@ another path's record. v2 damage the verifier tags `v2_index_damage` is
 repaired by `swamp doctor datastores --repair`; with `--salvage`, a removed
 version whose raw survives is first copied to the repository's own
 `.swamp/salvaged-v2-data/<run>/` with a manifest (metadata `unknown`) and its
-number held with the version floor.
+number held with the version floor. That stage never moves `latest` off a
+version it would salvage, so it leaves such a name. On a filesystem datastore
+the unreadable versions stage that runs next salvages and rolls it back (see
+[data-query.md](data-query.md#unreadable-versions)); a bucket has no such stage,
+so the name stays unrepaired there. A model salvaged whole keeps only floors,
+which v3 cannot carry, so its cut-over needs `--accept-dropped-floors`.
 
 The verifier reads v2 only through its own repositories and v3 only through its
 commit log and chunk store; a rehearsal also materialises a fresh read model

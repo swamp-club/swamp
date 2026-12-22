@@ -34,7 +34,10 @@ import { Data } from "../../domain/data/data.ts";
 import { DataQueryService } from "../../domain/data/data_query_service.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { DefaultDatastorePathResolver } from "../../infrastructure/persistence/default_datastore_path_resolver.ts";
-import { catalogDbPath } from "../../infrastructure/persistence/repository_factory.ts";
+import {
+  catalogDbPath,
+  namespaceFromResolver,
+} from "../../infrastructure/persistence/repository_factory.ts";
 import {
   catalogCompletenessDataDir,
   clearCatalogSurplus,
@@ -1011,10 +1014,12 @@ Deno.test("doctor datastores --repair --json: a stage that fails still leaves th
 async function writeUnreadableLatest(
   repoDir: string,
   datastorePath: string,
+  namespace?: string,
 ): Promise<{ modelId: string; nameDir: string }> {
   const resolver = new DefaultDatastorePathResolver(repoDir, {
     type: "filesystem",
     path: datastorePath,
+    ...(namespace !== undefined ? { namespace } : {}),
   });
   const catalog = new CatalogStore(catalogDbPath(repoDir, resolver));
   const modelId = crypto.randomUUID();
@@ -1022,8 +1027,11 @@ async function writeUnreadableLatest(
   try {
     const repo = new FileSystemUnifiedDataRepository(
       repoDir,
-      join(datastorePath, "data"),
+      resolver.resolvePath("data"),
       catalog,
+      undefined,
+      undefined,
+      namespaceFromResolver(resolver),
     );
     for (let i = 1; i <= 3; i++) {
       await repo.save(
@@ -1101,6 +1109,65 @@ Deno.test("doctor datastores --repair -y: rolls an unreadable latest version bac
     const report = JSON.parse(await doctorJson(repoDir));
     assertEquals(report.overallStatus, "pass");
   });
+});
+
+Deno.test("doctor datastores --repair -y --salvage: a name whose every version lost its metadata is salvaged whole before the later stage removes it, namespaced or not (swamp-club#6228)", async () => {
+  await initializeLogging({});
+  for (const namespace of [undefined, "team"]) {
+    await withV2Repo(namespace, async (repoDir, datastorePath) => {
+      const { nameDir } = await writeUnreadableLatest(
+        repoDir,
+        datastorePath,
+        namespace,
+      );
+      await Deno.writeTextFile(join(nameDir, "3", "raw"), "third");
+      const raws = new Map<string, string>();
+      for (const version of ["1", "2", "3"]) {
+        await Deno.remove(join(nameDir, version, "metadata.yaml"));
+        raws.set(
+          version,
+          await Deno.readTextFile(join(nameDir, version, "raw")),
+        );
+      }
+      const salvageRoot = swampPath(repoDir, "salvaged-v2-data");
+
+      const losing = JSON.parse(await repair(repoDir, "--json"));
+      assertEquals(losing.unreadableVersions.records[0].rawSurvives, [3, 2, 1]);
+      const preview = JSON.parse(
+        await repair(repoDir, "--salvage", "--json"),
+      );
+      assertEquals(preview.v2IndexDamage.unrepairable.length, 1);
+      assertEquals(
+        preview.unreadableVersions.records[0].salvageVersions,
+        [3, 2, 1],
+      );
+      assertEquals(
+        await Deno.stat(salvageRoot).then(() => true, () => false),
+        false,
+      );
+
+      const done = JSON.parse(
+        await repair(repoDir, "-y", "--salvage", "--json"),
+      );
+      const { salvaged, versionsRemoved } = done.unreadableVersions.result;
+      assertEquals(versionsRemoved, 3);
+      assertEquals(salvaged.length, 3);
+      for (const { version, destination } of salvaged) {
+        assert(destination.startsWith(salvageRoot), destination);
+        assertEquals(
+          await Deno.readTextFile(join(destination, "raw")),
+          raws.get(String(version)),
+        );
+        const manifest = JSON.parse(
+          await Deno.readTextFile(join(destination, "manifest.json")),
+        );
+        assertEquals(manifest.datastore, {
+          type: "filesystem",
+          ...(namespace !== undefined ? { namespace } : {}),
+        });
+      }
+    });
+  }
 });
 
 async function withLaggingV2Store(
