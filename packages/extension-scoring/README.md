@@ -110,11 +110,22 @@ and committing a lock score the same.
 To score a v2 archive, pass `canonicalRecordedVersions(record)` as the `record`
 argument of `planNpmPackage` and `evaluateJsrPackage`: only an exact specifier
 the record lists resolves, with no lock read and no range resolution, and
-anything else is not audited (`notAuditedFix: "canonical"`). Pass the record's
-`unaudited` list as `scorecardResult`'s third argument; push and quality add the
-same code with `withUnauditedCode`. Each entry is not audited under its origin
+anything else is not audited (`notAuditedFix: "canonical"`). Pass
+`withWrittenUrlImports(record.unaudited, written)` as `scorecardResult`'s third
+argument, where `written` is every specifier in import position across the
+archive's code modules (`importedSpecifiers`); push and quality add the same
+code with `withUnauditedCode`. Each entry is not audited under its origin
 (`notAuditedFix: "origin"`) and costs both points. The `canonicalScoring` and
 `unauditedCode` sections of the vectors pin both.
+
+The author writes the record, so `withWrittenUrlImports` does not take its
+`unaudited` list on trust for URL imports: a URL the source imports that no
+entry names is added, compared with scheme and host case, dot segments and
+fragment ignored. It can check nothing the source does not show. Git and local
+package.json dependencies are inlined into the bundles and leave no trace in the
+shipped source, so their entries are trusted as written; nothing checks the
+source against the bundles; and a URL named only in an `@deno-types` or
+triple-slash reference comment is not an import site.
 
 ## Versions
 

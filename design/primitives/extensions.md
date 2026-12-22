@@ -2941,6 +2941,11 @@ shipped form. The rules, writer and reader both, live in
   or the package.json spec as written; `modules` a SHA-256 of each module the
   bundle holds, keyed by URL or by path from the package.json directory.
   No local absolute path is written.
+  The registry does not take the list on trust for URL imports: a URL the
+  archive's source imports that no entry names is not audited all the same
+  (`withWrittenUrlImports`). Git and local package.json code leaves no trace
+  in the shipped source, so those entries are trusted as written, as is
+  anything only the bundles show.
 - Everything is sorted, so the record is the same on every push. It is
   always written, with empty lists when there is nothing to list, so the
   registry can tell such an archive from one that predates the record. It is
