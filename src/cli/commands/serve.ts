@@ -2937,14 +2937,19 @@ export const serveCommand = new Command()
     // serve's own model and workflow-run locks for the CLI's serve upstream, so
     // client work and serve runs exclude each other; on v3 the leases live in
     // the control plane under the writer fence so a new leader adopts them
+    const keptLeases = v3Location === undefined
+      ? undefined
+      : new ControlPlaneLeaseStore(v3ServeControlPlaneAt(v3Location));
     const datastoreApiLocks = new DatastoreLockLeases({
-      ...(v3Location !== undefined
+      ...(v3Location !== undefined && keptLeases !== undefined
         ? {
           persistence: {
-            store: new ControlPlaneLeaseStore(
-              v3ServeControlPlaneAt(v3Location),
-            ),
+            store: keptLeases,
             leaderFence: () => v3WriterFence(v3Location.path),
+            handover: {
+              store: keptLeases,
+              leads: () => v3WriterLeaseConfirmed(v3Location.path),
+            },
           },
           // a node no peer can reach serves alone
           ...(leaderAddress !== undefined
@@ -2978,7 +2983,7 @@ export const serveCommand = new Command()
         datastoreApiLocks.whenAdopted(lockKey, maxWaitMs)
       );
     }
-    // takes over the explicit leases the previous leader kept; a lease whose
+    // takes over the leases the previous leader left; a lease whose
     // partition recorded a later fence was superseded and is not adopted
     const adoptKeptLeases = async (
       location: V3DatastoreConfig,
@@ -9864,14 +9869,8 @@ export const serveCommand = new Command()
       });
       await stages.run("run index warm-up", () => runIndexWarmup.finished());
       await stages.run("definition index sweep", () => definitionIndex.close());
-      // The locks callers of the datastore API hold, once no request can
-      // take another: released, and acquires still waiting given up.
-      await stages.run(
-        "datastore API locks",
-        () => datastoreApiLocks.dispose(),
-        "floor",
-      );
-      runShutdownStep("own lock gate", () => setOwnLockGate(undefined));
+      // members renew and release their leases until the listener closes
+      runShutdownStep("datastore API grants", () => datastoreApiLocks.stop());
       if (workerGcService) {
         const service = workerGcService;
         await stages.run("worker GC", () => service.dispose());
@@ -10115,6 +10114,14 @@ export const serveCommand = new Command()
         setRemoteOnlyMode(false);
       });
       await stages.run("listener", () => listenerClosed, "awaited");
+      // no caller hears of a lease changed after this, and the writer lease is
+      // still held
+      await stages.run(
+        "datastore API locks",
+        () => datastoreApiLocks.dispose(),
+        "floor",
+      );
+      runShutdownStep("own lock gate", () => setOwnLockGate(undefined));
       ac.abort();
       if (pidPath) await removePidFileIfOurs(pidPath, Deno.pid);
       runShutdownStep("stopped line", () => {

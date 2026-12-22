@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import type { CommandLeaseHandover } from "../../domain/datastore_v3/command_lease_handover.ts";
 import type { PersistedLease } from "../../domain/datastore_v3/persisted_lease.ts";
 import { ControlPlaneLeaseStore } from "./control_plane_lease_store.ts";
 
@@ -137,4 +138,63 @@ Deno.test("ControlPlaneLeaseStore.remove: removes a lock key's record from one l
     [...shared.records.keys()].map((key) => key.split("/")[1]),
     ["1"],
   );
+});
+
+function handover(lockKey: string): CommandLeaseHandover {
+  return {
+    recordedAt: new Date().toISOString(),
+    leases: [{
+      leaseId: crypto.randomUUID(),
+      lockKey,
+      principal: "user:alice",
+      fence: 1,
+      ttlMs: 10_000,
+      remainingMs: 7_000,
+    }],
+  };
+}
+
+Deno.test("ControlPlaneLeaseStore.adopt: brings the previous leader's handover under the adopter's prefix before marking it complete, and is no kept lease", async () => {
+  const shared = memoryControlPlane();
+  const store = new ControlPlaneLeaseStore(shared);
+  await store.adopt(3);
+  const left = handover("data/a/1/.lock");
+  await store.saveHandover(3, left);
+  const written: string[] = [];
+  const put = shared.put;
+  shared.put = (key, data) => {
+    written.push(key);
+    return put(key, data);
+  };
+  assertEquals(await store.adopt(4), []);
+  assertEquals(written, ["leases/4/handover", "leases/4/complete"]);
+  assertEquals(await store.readHandover(4), left);
+  assertEquals(shared.records.has("leases/3/handover"), false);
+});
+
+Deno.test("ControlPlaneLeaseStore.adopt: a handover filed after a leader crashed mid-adoption is the one of the last complete prefix", async () => {
+  const shared = memoryControlPlane();
+  const store = new ControlPlaneLeaseStore(shared);
+  await store.adopt(3);
+  const left = handover("data/a/1/.lock");
+  await store.saveHandover(3, left);
+  await store.saveHandover(4, handover("data/z/1/.lock"));
+  await store.adopt(5);
+  assertEquals(await store.readHandover(5), left);
+});
+
+Deno.test("ControlPlaneLeaseStore.readHandover: none, a removed one and an unreadable one are all undefined, and an unreadable one stops no adoption", async () => {
+  const shared = memoryControlPlane();
+  const store = new ControlPlaneLeaseStore(shared);
+  await store.adopt(1);
+  assertEquals(await store.readHandover(1), undefined);
+  await store.saveHandover(1, handover("data/a/1/.lock"));
+  await store.removeHandover(1);
+  assertEquals(await store.readHandover(1), undefined);
+  await shared.put("leases/1/handover", new TextEncoder().encode("{"));
+  await store.save(1, lease("data/b/1/.lock", 1));
+  assertEquals((await store.adopt(2)).map((l) => l.lockKey), [
+    "data/b/1/.lock",
+  ]);
+  assertEquals(await store.readHandover(2), undefined);
 });

@@ -19,6 +19,13 @@
 
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
+  COMMAND_LEASE_HANDOVER,
+  type CommandLeaseHandover,
+  type CommandLeaseHandoverStore,
+  parseCommandLeaseHandover,
+  serializeCommandLeaseHandover,
+} from "../../domain/datastore_v3/command_lease_handover.ts";
+import {
   leaderFenceOfKey,
   leasePrefixOf,
   parsePersistedLease,
@@ -60,7 +67,12 @@ function completeKeyOf(leaderFence: number): string {
   return `${leasePrefixOf(leaderFence)}${PERSISTED_LEASES_COMPLETE}`;
 }
 
-export class ControlPlaneLeaseStore implements PersistedLeaseStore {
+function handoverKeyOf(leaderFence: number): string {
+  return `${leasePrefixOf(leaderFence)}${COMMAND_LEASE_HANDOVER}`;
+}
+
+export class ControlPlaneLeaseStore
+  implements PersistedLeaseStore, CommandLeaseHandoverStore {
   readonly #store: ControlPlaneStore;
 
   constructor(store: ControlPlaneStore) {
@@ -76,6 +88,33 @@ export class ControlPlaneLeaseStore implements PersistedLeaseStore {
 
   async remove(leaderFence: number, lockKey: string): Promise<void> {
     await this.#store.delete(await recordKeyOf(leaderFence, lockKey));
+  }
+
+  async saveHandover(
+    leaderFence: number,
+    handover: CommandLeaseHandover,
+  ): Promise<void> {
+    await this.#store.put(
+      handoverKeyOf(leaderFence),
+      serializeCommandLeaseHandover(handover),
+    );
+  }
+
+  async readHandover(
+    leaderFence: number,
+  ): Promise<CommandLeaseHandover | undefined> {
+    const key = handoverKeyOf(leaderFence);
+    const bytes = await this.#store.get(key);
+    if (bytes === null) return undefined;
+    const handover = parseCommandLeaseHandover(bytes);
+    if (handover === undefined) {
+      logger.warn`Skipping an unreadable lease record at ${key}`;
+    }
+    return handover;
+  }
+
+  async removeHandover(leaderFence: number): Promise<void> {
+    await this.#store.delete(handoverKeyOf(leaderFence));
   }
 
   async adopt(
@@ -107,6 +146,7 @@ export class ControlPlaneLeaseStore implements PersistedLeaseStore {
     if (source !== undefined) {
       for (const key of byFence.get(source) ?? []) {
         if (key === completeKeyOf(source)) continue;
+        if (key === handoverKeyOf(source)) continue;
         const bytes = await this.#store.get(key);
         const lease = bytes === null ? undefined : parsePersistedLease(bytes);
         if (lease === undefined) {
@@ -134,6 +174,16 @@ export class ControlPlaneLeaseStore implements PersistedLeaseStore {
         // next leader reads the complete one it was copying from.
         if (stopped()) return [];
         await this.save(leaderFence, { ...lease, leaderFence });
+      }
+      if (
+        source !== undefined &&
+        byFence.get(source)?.includes(handoverKeyOf(source))
+      ) {
+        const handover = await this.readHandover(source);
+        if (stopped()) return [];
+        if (handover !== undefined) {
+          await this.saveHandover(leaderFence, handover);
+        }
       }
       if (stopped()) return [];
       await this.#store.put(

@@ -51,6 +51,7 @@ import {
 } from "./serve_upstream_errors.ts";
 import {
   clearServeUnreachableLatches,
+  latchServeUnreachable,
   ServeDatastoreClient,
   serveUnreachableLatched,
 } from "./serve_datastore_client.ts";
@@ -1971,4 +1972,176 @@ Deno.test("ServeLock: keeps renewing while a large stream of buffered events dra
   } finally {
     await subject.release();
   }
+});
+
+/** each timeout waits until the test fires it by its delay */
+class FiredTimers extends ManualTimers {
+  readonly #timeouts = new Map<() => void, number>();
+
+  override setTimeout(fn?: () => void, ms = 0): () => void {
+    if (fn === undefined) return () => {};
+    this.#timeouts.set(fn, ms);
+    return () => this.#timeouts.delete(fn);
+  }
+
+  count(ms: number): number {
+    return [...this.#timeouts.values()].filter((each) => each === ms).length;
+  }
+
+  fire(ms: number): void {
+    for (const [fn, each] of [...this.#timeouts]) {
+      if (each !== ms) continue;
+      this.#timeouts.delete(fn);
+      fn();
+    }
+  }
+}
+
+const RETRY_MS = 500;
+const renewals = (serve: FakeServe) =>
+  serve.calls.filter((call) => call.startsWith("renew")).length;
+
+Deno.test("ServeLock: a renewal that failed is sent again soon, not at the next interval, until serve answers", async () => {
+  resetServeLeasesForTesting();
+  const serve = new FakeServe();
+  serve.fence = 1;
+  const timers = new FiredTimers();
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    timers,
+    onLost: (error) => lost.push(error),
+  });
+  await subject.acquire();
+  try {
+    for (
+      const failure of [
+        new ServeUnreachableError(serve.baseUrl, "never", new Error("refused")),
+        new ServeNotLeaderError(undefined),
+        new ServeUpstreamError(502, "bad_gateway", "no backend"),
+      ]
+    ) {
+      const before = renewals(serve);
+      serve.renewal = failure;
+      if (timers.count(RETRY_MS) === 0) timers.fireIntervals();
+      else timers.fire(RETRY_MS);
+      await waitFor(() => timers.count(RETRY_MS) === 1, failure.name);
+      assertEquals(renewals(serve), before + 1);
+    }
+    serve.renewal = "renew";
+    timers.fire(RETRY_MS);
+    await waitFor(() => renewals(serve) === 4, "the renewal answered");
+    await waitFor(() => serve.renewalsAnswered === 4, "settled");
+    assertEquals(timers.count(RETRY_MS), 0);
+    assertEquals(lost, []);
+  } finally {
+    await subject.release();
+  }
+});
+
+Deno.test("ServeLock: a lease serve ended or refused is not asked for again", async () => {
+  for (
+    const renewal of [
+      "expired" as const,
+      new ServeUpstreamError(403, "forbidden", "no"),
+    ]
+  ) {
+    resetServeLeasesForTesting();
+    const serve = new FakeServe();
+    serve.fence = 1;
+    serve.renewal = renewal;
+    const timers = new FiredTimers();
+    const lost: Error[] = [];
+    const subject = lock(serve, {
+      root: ROOT,
+      timers,
+      onLost: (error) => lost.push(error),
+    });
+    await subject.acquire();
+    timers.fireIntervals();
+    await waitFor(() => lost.length === 1, "the lapse");
+    assertEquals(timers.count(RETRY_MS), 0);
+    await subject.release();
+  }
+});
+
+Deno.test("ServeLock.release: cancels a renewal waiting to be sent again", async () => {
+  const serve = new FakeServe();
+  serve.renewal = new ServeNotLeaderError(undefined);
+  const timers = new FiredTimers();
+  const subject = lock(serve, { timers });
+  await subject.acquire();
+  timers.fireIntervals();
+  await waitFor(() => timers.count(RETRY_MS) === 1, "the retry armed");
+  await subject.release();
+  assertEquals(timers.count(RETRY_MS), 0);
+});
+
+Deno.test("ServeLock.release: a release no leader answered yet is sent again, and only then is its record forgotten", async () => {
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  const leases = new FakeCommandLeases();
+  const subject = lock(serve, { commandLeases: leases });
+  await subject.acquire();
+  serve.releaseError = new ServeNotLeaderError(undefined);
+  const releasing = subject.release();
+  await waitFor(
+    () => serve.calls.includes("release lease-1"),
+    "the first release",
+  );
+  assertEquals(leases.forgotten, []);
+  serve.releaseError = undefined;
+  await releasing;
+  assertEquals(
+    serve.calls.filter((call) => call === "release lease-1").length,
+    2,
+  );
+  assertEquals(leases.forgotten, ["lease-1"]);
+});
+
+Deno.test("ServeLock.release: a release serve refused, or one with serve latched unreachable, is sent once and its record kept", async () => {
+  for (
+    const [failure, latched] of [
+      [new ServeUpstreamError(403, "forbidden", "no"), false],
+      [new ServeNotLeaderError(undefined), true],
+    ] as const
+  ) {
+    clearServeUnreachableLatches();
+    const serve = new FakeServe();
+    const leases = new FakeCommandLeases();
+    const subject = lock(serve, { commandLeases: leases });
+    await subject.acquire();
+    if (latched) latchServeUnreachable(serve.baseUrl, new Error("refused"));
+    serve.releaseError = failure;
+    await subject.release();
+    assertEquals(
+      serve.calls.filter((call) => call.startsWith("release")).length,
+      1,
+    );
+    assertEquals(leases.forgotten, []);
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("ServeLock.release: all of a command's locks share one limit on sending releases again", async () => {
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  let now = 0;
+  const locks = [0, 1, 2].map(() => lock(serve, { monotonic: () => now }));
+  for (const each of locks) await each.acquire();
+  serve.releaseError = new ServeNotLeaderError(undefined);
+  const first = locks[0].release();
+  await waitFor(
+    () => serve.calls.some((call) => call.startsWith("release")),
+    "the first release",
+  );
+  now = 5_000;
+  await first;
+  const sent = () =>
+    serve.calls.filter((call) => call.startsWith("release")).length;
+  const before = sent();
+  await locks[1].release();
+  await locks[2].release();
+  assertEquals(sent(), before + 2);
+  clearServeUnreachableLatches();
 });

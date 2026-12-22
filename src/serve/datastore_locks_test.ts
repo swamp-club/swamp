@@ -2597,3 +2597,369 @@ Deno.test("DatastoreLockLeases.acquire: a grant names how long its request was h
     await subject.dispose();
   }
 });
+
+const OTHER: LockTarget = {
+  kind: "model",
+  modelType: "aws/ec2",
+  modelId: RUN,
+};
+
+/** a run's own lease, as swamp takes it */
+function command(principal: string, target = model, requestId?: string) {
+  return {
+    ...request(principal, { ttlMs: SWAMP_COMMAND_LEASE_TTL_MS }),
+    target,
+    fenced: () => Promise.resolve({ leaseFence: undefined, names: [] }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function teamNode(
+  shared: ReturnType<typeof memoryControlPlane>,
+  leaderFence: number | (() => number),
+  clock: { now: number },
+  options: Partial<DatastoreLockLeasesOptions> & { leads?: () => boolean } = {},
+) {
+  const { leads = () => true, ...rest } = options;
+  const store = new ControlPlaneLeaseStore(shared);
+  const fence = typeof leaderFence === "number"
+    ? () => leaderFence
+    : leaderFence;
+  return node(shared, fence, {
+    now: () => clock.now,
+    adoptRetryMs: 5,
+    persistence: {
+      store,
+      leaderFence: fence,
+      handover: { store, leads },
+    },
+    takeoverGrace: {
+      store: new ControlPlaneCommandLeaseTtlStore(shared),
+      leads: () => true,
+      address: `https://serve-${fence()}:9090`,
+    },
+    ...rest,
+  });
+}
+
+const handoverKeys = (shared: ReturnType<typeof memoryControlPlane>) =>
+  [...shared.records.keys()].filter((key) => key.endsWith("/handover"));
+
+Deno.test("command lease handover: a run's lease is renewed and released at the next leader under its own id and fence, and its record goes once adopted", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const first = teamNode(shared, 1, clock);
+  const second = teamNode(shared, 2, clock);
+  try {
+    await first.subject.adopt();
+    const taken = await first.subject.acquire(command("user:alice"));
+    assert(taken.kind === "acquired");
+    clock.now += 3_000;
+    await first.subject.dispose();
+    assertEquals(first.subject.size, 0);
+    assertEquals(handoverKeys(shared), ["leases/1/handover"]);
+
+    clock.now += 2_000;
+    await second.subject.adopt({ takeover: true });
+    assertEquals(second.subject.adopting, false);
+    assertEquals(second.subject.fencedLeaseOn(model), {
+      leaseId: taken.lease.leaseId,
+      principal: "user:alice",
+      fence: taken.lease.fence,
+    });
+    assertEquals(handoverKeys(shared), []);
+    assertEquals(recordedTtl(shared, 2)?.ttlMs, 5_000 + 10_000);
+    const renewed = await second.subject.renew(
+      "user:alice",
+      taken.lease.leaseId,
+      SWAMP_COMMAND_LEASE_TTL_MS,
+    );
+    assert(typeof renewed === "object");
+    assertEquals(renewed.holdMs, undefined);
+    assertEquals(
+      await second.subject.release("user:alice", taken.lease.leaseId),
+      true,
+    );
+    assertEquals(second.locks.held.size, 0);
+  } finally {
+    await first.subject.dispose();
+    await second.subject.dispose();
+  }
+});
+
+Deno.test("command lease handover: between stop and dispose a lease is still renewed and released, and none is granted", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const leader = teamNode(shared, 1, clock);
+  await leader.subject.adopt();
+  const kept = await leader.subject.acquire(command("user:alice"));
+  const ended = await leader.subject.acquire(command("user:bob", OTHER));
+  assert(kept.kind === "acquired" && ended.kind === "acquired");
+  leader.subject.stop();
+  assert(
+    typeof await leader.subject.renew(
+      "user:alice",
+      kept.lease.leaseId,
+      SWAMP_COMMAND_LEASE_TTL_MS,
+    ) === "object",
+  );
+  assertEquals(
+    await leader.subject.release("user:bob", ended.lease.leaseId),
+    true,
+  );
+  const late = await leader.subject.acquire(command("user:carol", OTHER));
+  assert(late.kind !== "acquired", late.kind);
+  await leader.subject.dispose();
+  const left = await new ControlPlaneLeaseStore(shared).readHandover(1);
+  assertEquals(left?.leases.map((lease) => lease.leaseId), [
+    kept.lease.leaseId,
+  ]);
+});
+
+Deno.test("command lease handover: a leader that lost its lead hands nothing over", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const deposed = teamNode(shared, 1, clock, { leads: () => false });
+  await deposed.subject.adopt();
+  const taken = await deposed.subject.acquire(command("user:alice"));
+  assert(taken.kind === "acquired");
+  await deposed.subject.dispose();
+  assertEquals(handoverKeys(shared), []);
+});
+
+Deno.test("command lease handover: a fence moved in place mid-term still hands over where the next leader reads", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  let fence = 1;
+  const first = teamNode(shared, () => fence, clock);
+  const next = teamNode(shared, 3, clock);
+  try {
+    await first.subject.adopt();
+    const taken = await first.subject.acquire(command("user:alice"));
+    assert(taken.kind === "acquired");
+    fence = 2;
+    await first.subject.dispose();
+    await next.subject.adopt({ takeover: true });
+    assertEquals(
+      next.subject.fencedLeaseOn(model)?.leaseId,
+      taken.lease.leaseId,
+    );
+  } finally {
+    await next.subject.dispose();
+  }
+});
+
+Deno.test("command lease handover: a lease past its end and the clock skew is not adopted, one within the skew is", async () => {
+  for (const [waited, adopted] of [[19_999, true], [20_000, false]] as const) {
+    const shared = memoryControlPlane();
+    const clock = { now: 1_000_000 };
+    const first = teamNode(shared, 1, clock);
+    const second = teamNode(shared, 2, clock);
+    try {
+      await first.subject.adopt();
+      await first.subject.acquire(command("user:alice"));
+      await first.subject.dispose();
+      clock.now += waited;
+      await second.subject.adopt({ takeover: true });
+      assertEquals(second.subject.size, adopted ? 1 : 0, `${waited}`);
+      assertEquals(second.subject.adopting, false);
+      assertEquals(handoverKeys(shared), []);
+    } finally {
+      await second.subject.dispose();
+    }
+  }
+});
+
+Deno.test("command lease handover: a forged TTL or time left holds a key no longer than the longest TTL allows", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const store = new ControlPlaneLeaseStore(shared);
+  await store.adopt(1);
+  await store.saveHandover(1, {
+    recordedAt: new Date(clock.now + 86_400_000).toISOString(),
+    leases: [{
+      leaseId: crypto.randomUUID(),
+      lockKey: lockKeyOf(model),
+      principal: "user:mallory",
+      fence: 1,
+      ttlMs: 86_400_000,
+      remainingMs: 86_400_000,
+    }],
+  });
+  const next = teamNode(shared, 2, clock, { maxTtlMs: 120_000 });
+  try {
+    await next.subject.adopt({ takeover: true });
+    assertEquals(next.subject.size, 1);
+    clock.now += 120_000 + 10_000;
+    await next.subject.expireDueForTesting();
+    assertEquals(next.subject.size, 0);
+  } finally {
+    await next.subject.dispose();
+  }
+});
+
+Deno.test("command lease handover: one busy lock holds back no other lease, its cancel waits, and a leader stopping meanwhile hands it on", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const requestId = crypto.randomUUID();
+  const first = teamNode(shared, 1, clock);
+  // a wait on the busy lock would never end, as this clock stands still
+  const second = teamNode(shared, 2, clock);
+  const third = teamNode(shared, 3, clock);
+  try {
+    await first.subject.adopt();
+    const busy = await first.subject.acquire(
+      command("user:alice", model, requestId),
+    );
+    const free = await first.subject.acquire(command("user:bob", OTHER));
+    assert(busy.kind === "acquired" && free.kind === "acquired");
+    await first.subject.dispose();
+
+    second.locks.serveTakes(lockKeyOf(model));
+    await second.subject.adopt({ takeover: true });
+    assertEquals(
+      second.subject.fencedLeaseOn(OTHER)?.leaseId,
+      free.lease.leaseId,
+    );
+    assertEquals(second.subject.adoptionPendingFor(model), true);
+    assertEquals(second.subject.adoptionPendingFor(OTHER), false);
+    assertEquals(second.subject.handoverPending, true);
+    assertEquals(handoverKeys(shared), ["leases/2/handover"]);
+    await second.subject.dispose();
+
+    await third.subject.adopt({ takeover: true });
+    assertEquals(third.subject.size, 2);
+    assertEquals(third.subject.handoverPending, false);
+    assertEquals(
+      third.subject.fencedLeaseOn(model)?.leaseId,
+      busy.lease.leaseId,
+    );
+    await third.subject.cancelRequest("user:alice", requestId);
+    assertEquals(third.subject.fencedLeaseOn(model), undefined);
+  } finally {
+    await second.subject.dispose();
+    await third.subject.dispose();
+  }
+});
+
+Deno.test("command lease handover: a lease ended while another is still unsettled is not brought back by the retry", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const first = teamNode(shared, 1, clock);
+  const second = teamNode(shared, 2, clock);
+  try {
+    await first.subject.adopt();
+    await first.subject.acquire(command("user:alice"));
+    const ended = await first.subject.acquire(command("user:bob", OTHER));
+    assert(ended.kind === "acquired");
+    await first.subject.dispose();
+    second.locks.serveTakes(lockKeyOf(model));
+    await second.subject.adopt({ takeover: true });
+    assertEquals(
+      await second.subject.release("user:bob", ended.lease.leaseId),
+      true,
+    );
+    second.locks.held.delete(lockKeyOf(model));
+    await waitFor(() => !second.subject.adopting, "the busy lease adopted");
+    assertEquals(second.subject.size, 1);
+    assertEquals(second.subject.fencedLeaseOn(OTHER), undefined);
+    assertEquals(handoverKeys(shared), []);
+  } finally {
+    await second.subject.dispose();
+  }
+});
+
+Deno.test("command lease handover: its record stays until a TTL record covers the adopted leases", async () => {
+  const shared = memoryControlPlane();
+  const ttls = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const grace = {
+    store: new ControlPlaneCommandLeaseTtlStore(ttls),
+    leads: () => true,
+    address: "https://serve-2:9090",
+  };
+  const first = teamNode(shared, 1, clock);
+  const second = teamNode(shared, 2, clock, { takeoverGrace: grace });
+  try {
+    await first.subject.adopt();
+    await first.subject.acquire(command("user:alice"));
+    await first.subject.dispose();
+    const put = ttls.put;
+    ttls.put = () => Promise.reject(new Error("control plane unreachable"));
+    await second.subject.adopt({ takeover: true });
+    assertEquals(second.subject.size, 1);
+    assertEquals(second.subject.adopting, true);
+    assertEquals(handoverKeys(shared), ["leases/2/handover"]);
+    ttls.put = put;
+    await waitFor(() => !second.subject.adopting, "the TTL recorded");
+    assertEquals(recordedTtl(ttls, 2)?.ttlMs, 10_000 + 10_000);
+    assertEquals(handoverKeys(shared), []);
+  } finally {
+    await second.subject.dispose();
+  }
+});
+
+Deno.test("command lease handover: an explicit lease on the key wins over a handed-over one", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: Date.now() };
+  const first = teamNode(shared, 1, clock);
+  const second = teamNode(shared, 2, clock);
+  try {
+    await first.subject.adopt();
+    const taken = await first.subject.acquire(explicit("user:alice"));
+    assert(taken.kind === "acquired");
+    await first.subject.dispose();
+    await new ControlPlaneLeaseStore(shared).saveHandover(1, {
+      recordedAt: new Date(clock.now).toISOString(),
+      leases: [{
+        leaseId: crypto.randomUUID(),
+        lockKey: lockKeyOf(model),
+        principal: "user:bob",
+        fence: 1,
+        ttlMs: 10_000,
+        remainingMs: 10_000,
+      }],
+    });
+    await second.subject.adopt({ takeover: true });
+    assertEquals(
+      second.subject.fencedLeaseOn(model)?.leaseId,
+      taken.lease.leaseId,
+    );
+    assertEquals(second.subject.size, 1);
+    assertEquals(second.subject.adopting, false);
+  } finally {
+    await second.subject.dispose();
+  }
+});
+
+Deno.test("command lease handover: a handover that cannot be written ends the leases with their leader, and the stop still completes", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const leader = teamNode(shared, 1, clock);
+  await leader.subject.adopt();
+  await leader.subject.acquire(command("user:alice"));
+  shared.put = () => Promise.reject(new Error("control plane unreachable"));
+  await leader.subject.dispose();
+  assertEquals(leader.subject.size, 0);
+  assertEquals(leader.locks.held.size, 0);
+  assertEquals(handoverKeys(shared), []);
+});
+
+Deno.test("command lease handover: restarted again and again unrenewed, a lease gets the clock skew once, not once per restart", async () => {
+  const shared = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  const first = teamNode(shared, 1, clock);
+  await first.subject.adopt();
+  await first.subject.acquire(command("user:alice"));
+  await first.subject.dispose();
+  const sizes: number[] = [];
+  for (const fence of [2, 3, 4, 5]) {
+    clock.now += 6_000;
+    const next = teamNode(shared, fence, clock);
+    await next.subject.adopt({ takeover: true });
+    sizes.push(next.subject.size);
+    await next.subject.dispose();
+  }
+  // a 10 s lease and 10 s of skew: gone at 24 s
+  assertEquals(sizes, [1, 1, 1, 0]);
+});

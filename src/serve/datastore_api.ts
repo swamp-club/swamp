@@ -3953,6 +3953,7 @@ class DatastoreApi {
         "requestId must be 1 to 64 letters, digits or dashes",
       );
     }
+    if (this.#deps.locks.handoverPending) return adoptionPendingResponse();
     const outcome = await this.#deps.locks.cancelRequest(
       this.#caller.principal,
       requestId,
