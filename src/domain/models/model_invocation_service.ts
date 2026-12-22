@@ -69,6 +69,12 @@ import {
 import { RunSensitiveValues } from "../secrets/run_sensitive_values.ts";
 import type { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
+import {
+  creationTagsRefusal,
+  unheldCreationTags,
+  unheldCreationTagsText,
+} from "./creation_tags.ts";
+import type { SecretRedactor } from "../secrets/mod.ts";
 import { checkStepAccess } from "../vaults/run_vault_access.ts";
 import type { StepAccessTarget } from "../vaults/run_step_access.ts";
 import { InputValidationService } from "../inputs/input_validation_service.ts";
@@ -87,6 +93,7 @@ import { attachBindingProvenance } from "../expressions/splice_origin.ts";
 import {
   type BehaviorWords,
   markModelWording,
+  type WordedText,
   wordedText,
 } from "../behavior_wording.ts";
 
@@ -204,6 +211,21 @@ function failureOf(error: unknown): RunModelResult {
       stack: error instanceof Error ? error.stack : undefined,
     },
   };
+}
+
+/** the definition is a plain file, and its tags reach the data it writes */
+function secretTagRefusal(
+  tags: Record<string, string> | undefined,
+  redactor: SecretRedactor | undefined,
+): WordedText | undefined {
+  const key = Object.entries(tags ?? {}).find(([, value]) =>
+    redactor !== undefined && redactor.redact(value) !== value
+  )?.[0];
+  return key === undefined
+    ? undefined
+    : wordedText(() =>
+      `Tag '${key}' from definitionTags holds a sensitive value, which a tag cannot store.`
+    );
 }
 
 /** source marks the caller's step output, which a nested run's data is not */
@@ -360,18 +382,53 @@ export class ModelInvocationService {
 
     if (isRunModelByType(options)) {
       methodName = options.method;
+      const tagsRefusal = creationTagsRefusal(
+        options.definitionTags,
+        () => "definitionTags",
+      ) ?? secretTagRefusal(
+        options.definitionTags,
+        callerContext.redactor ?? this.#deps.commonDeps.redactor,
+      );
+      if (tagsRefusal) {
+        return {
+          ok: false,
+          error: markModelWording(
+            { message: tagsRefusal.text },
+            tagsRefusal.modelText,
+          ),
+        };
+      }
       // before the lookup, which saves a new definition under the name
-      const refused = await this.#refusedStep(async () => ({
-        kind: "behavior",
+      const accessTarget = (tags: Record<string, string>) => ({
+        kind: "behavior" as const,
         name: options.name,
         modelType: ModelType.create(options.modelType).normalized,
-        tags: (await this.#deps.commonDeps.definitionRepository
-          .findByNameGlobal(options.name))?.definition.tags ?? {},
+        tags,
         methodName: options.method,
         typeExecution: true,
-      }));
+      });
+      const creationTarget = () => ({
+        ...accessTarget(options.definitionTags ?? {}),
+        createdTags: options.definitionTags,
+      });
+      let judged: "existing" | "created" | undefined;
+      const refused = await this.#refusedStep(async () => {
+        const found = await this.#deps.commonDeps.definitionRepository
+          .findByNameGlobal(options.name);
+        judged = found ? "existing" : "created";
+        return found ? accessTarget(found.definition.tags) : creationTarget();
+      });
       if (refused) return refused;
-      const resolved = await this.#resolveByType(options);
+      const resolved = await this.#resolveByType(
+        options,
+        async (existing) =>
+          options.definitionTags === undefined ||
+            judged === (existing ? "existing" : "created")
+            ? null
+            : await this.#refusedStep(() =>
+              existing ? accessTarget(existing.tags) : creationTarget()
+            ),
+      );
       if (!isResolveSuccess(resolved)) return resolved as RunModelResult;
       definition = resolved.definition;
       modelDef = resolved.modelDef;
@@ -864,6 +921,9 @@ export class ModelInvocationService {
 
   async #resolveByType(
     options: RunModelByType,
+    recheck: (
+      existing: Definition | undefined,
+    ) => Promise<RunModelResult | null>,
   ): Promise<ResolveResult> {
     const modelDef = await resolveModelType(
       options.modelType,
@@ -898,6 +958,17 @@ export class ModelInvocationService {
         };
       }
       definition = existing.definition;
+      const refused = await recheck(definition);
+      if (refused) return refused;
+      const unheld = unheldCreationTags(
+        options.definitionTags,
+        definition.tags,
+      );
+      if (unheld.length > 0) {
+        logger.warn("{message}", {
+          message: unheldCreationTagsText(definition.name, unheld).text,
+        });
+      }
     } else {
       let globalArgs: Record<string, unknown> = {};
       if (options.arguments && Object.keys(options.arguments).length > 0) {
@@ -921,10 +992,13 @@ export class ModelInvocationService {
           (e) => literalOccurrence(e.raw),
         ) as Record<string, unknown>;
       }
+      const uncreated = await recheck(undefined);
+      if (uncreated) return uncreated;
       definition = Definition.create({
         name: options.name,
         type: modelDef.type.normalized,
         typeVersion: modelDef.version,
+        tags: options.definitionTags && { ...options.definitionTags },
         globalArguments: globalArgs,
       });
       await definitionRepo.save(modelDef.type, definition);

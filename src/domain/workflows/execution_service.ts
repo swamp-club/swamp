@@ -314,6 +314,12 @@ import {
   wordedText,
   wordedUserError,
 } from "../behavior_wording.ts";
+import {
+  type CreationTags,
+  creationTagsRefusal,
+  tagText,
+  unheldCreationTagsText,
+} from "../models/creation_tags.ts";
 import type { MethodExecutionEvent } from "../models/method_events.ts";
 import type { EventBus } from "../events/event_bus.ts";
 import { createModelDataWritten } from "../events/types.ts";
@@ -1558,6 +1564,7 @@ export interface DirectTypeResolveResult {
   definition: Definition;
   modelType: ModelType;
   created: boolean;
+  unheldTags?: string[];
   routedMethodInputs: Record<string, unknown>;
   authoredExpressions?: ReadonlySet<string>;
 }
@@ -1577,6 +1584,7 @@ export type DirectTypeResolver = (
   authoredExpressions: AuthoredExpressions,
   sensitiveValues?: RunSensitiveValues,
   provenance?: DirectInputsProvenance,
+  creation?: CreationTags,
 ) => Promise<DirectTypeResolveResult>;
 
 /**
@@ -1855,6 +1863,7 @@ export class DefaultStepExecutor implements StepExecutor {
       methodName: string;
       inputs?: Record<string, unknown> | string;
       globalArgs?: Record<string, unknown> | string;
+      definitionTags?: Record<string, string>;
     },
     ctx: StepExecutionContext,
   ): Promise<unknown> {
@@ -2041,6 +2050,7 @@ export class DefaultStepExecutor implements StepExecutor {
       modelType: task.modelType,
       modelName: task.modelName,
       methodName: task.methodName,
+      definitionTags: task.definitionTags,
     };
     task = {
       ...task,
@@ -2061,9 +2071,9 @@ export class DefaultStepExecutor implements StepExecutor {
     // resolved here, after the guard decided: runStep returns early on a
     // guarded skip and never reaches this executor, so a step that will not run
     // never resolves its target
-    const resolveSelector = async (field: keyof typeof selectors) =>
+    const resolveTarget = async (value: string | undefined, field: string) =>
       await resolveScalarExpression(
-        task[field],
+        value,
         `task.${field}`,
         ctx.expressionContext,
         await expressionEvaluator.passEvaluatorFor(ctx.sensitiveValues, {
@@ -2074,12 +2084,45 @@ export class DefaultStepExecutor implements StepExecutor {
         ctx.authoredExpressions,
         taskProvenance.subtree(field),
       );
+    const resolveSelector = (
+      field: Exclude<keyof typeof selectors, "definitionTags">,
+    ) => resolveTarget(task[field], field);
+    const resolveDefinitionTags = async () => {
+      if (task.definitionTags === undefined) return undefined;
+      const resolved: [string, unknown][] = [];
+      for (const [key, value] of Object.entries(task.definitionTags)) {
+        const held = tagText(value);
+        if (typeof held !== "string") {
+          resolved.push([key, held]);
+          continue;
+        }
+        const text = (await resolveTarget(
+          held,
+          keyPath("definitionTags", key),
+        ))!;
+        // the definition is a plain file, and a placeholder would select nothing
+        if (ctx.sensitiveValues.withPlaceholders(text) !== text) {
+          throw new UserError(
+            `Tag '${key}' from the step's definitionTags holds a sensitive value, which a tag cannot store.`,
+          );
+        }
+        resolved.push([key, text]);
+      }
+      const tags = Object.fromEntries(resolved);
+      const refusal = creationTagsRefusal(
+        tags,
+        () => "the step's definitionTags",
+      );
+      if (refusal) throw wordedUserError(refusal);
+      return tags as Record<string, string>;
+    };
     task = {
       ...task,
       modelIdOrName: await resolveSelector("modelIdOrName"),
       modelName: await resolveSelector("modelName"),
       modelType: await resolveSelector("modelType"),
       methodName: (await resolveSelector("methodName"))!,
+      definitionTags: await resolveDefinitionTags(),
     };
 
     const recordInputs = await resolveRecordExpression(
@@ -2165,6 +2208,7 @@ export class DefaultStepExecutor implements StepExecutor {
     // Whether originalDefinition is the stored file, not a copy holding the
     // real values direct execution resolved.
     let storedDefinition = false;
+    let unheldTags: readonly string[] = [];
     const isAutoDefinition = (definition: Definition, type: ModelType) =>
       allDeps.isAutoDefinition?.(definition, type) ?? Promise.resolve(false);
     if (task.modelType && task.modelName) {
@@ -2212,19 +2256,29 @@ export class DefaultStepExecutor implements StepExecutor {
       // judged on the definition the resolver would adopt, matched by name or
       // id, before it can save one; one of another type is refused there
       const authoredName = task.modelName;
+      const definitionTags = task.definitionTags;
+      const accessTarget = (name: string, tags: Record<string, string>) => ({
+        kind: "behavior" as const,
+        name,
+        modelType: ModelType.create(typeArg).normalized,
+        tags,
+        methodName,
+        typeExecution: true,
+      });
+      const creationTarget = () => ({
+        ...accessTarget(authoredName, definitionTags ?? {}),
+        createdTags: definitionTags,
+      });
+      let judged: "existing" | "created" | undefined;
       await checkStepAccess(async () => {
         const found = await findDefinitionByIdOrNameIndexed(
           definitionRepo,
           authoredName,
         );
-        return {
-          kind: "behavior",
-          name: found?.definition.name ?? authoredName,
-          modelType: ModelType.create(typeArg).normalized,
-          tags: found?.definition.tags ?? {},
-          methodName,
-          typeExecution: true,
-        };
+        judged = found ? "existing" : "created";
+        return found
+          ? accessTarget(found.definition.name, found.definition.tags)
+          : creationTarget();
       });
       task = { ...task, ...inlined.data };
       authoredForDirect = inlined.authored;
@@ -2249,7 +2303,23 @@ export class DefaultStepExecutor implements StepExecutor {
           inputs: taskArgs.rawProvenance.subtree("inputs"),
           globalArgs: taskArgs.rawProvenance.subtree("globalArgs"),
         },
+        definitionTags && {
+          tags: definitionTags,
+          recheck: async (existing) => {
+            if (judged === (existing ? "existing" : "created")) return;
+            await checkStepAccess(() =>
+              existing
+                ? accessTarget(
+                  // a per-worker copy is judged under its authored name
+                  ctx.lane ? authoredName : existing.name,
+                  existing.tags,
+                )
+                : creationTarget()
+            );
+          },
+        },
       );
+      unheldTags = result.unheldTags ?? [];
 
       originalDefinition = result.definition;
       modelType = result.modelType;
@@ -2397,6 +2467,19 @@ export class DefaultStepExecutor implements StepExecutor {
       name: originalDefinition.name,
       type: modelType.normalized,
     });
+    if (unheldTags.length > 0) {
+      const message =
+        unheldCreationTagsText(originalDefinition.name, unheldTags).text;
+      runLogger.warn("{message}", { message });
+      ctx.emitEvent?.({
+        kind: "definition_tags_not_applied",
+        jobId: ctx.jobName,
+        stepId: ctx.stepName,
+        definitionName: originalDefinition.name,
+        tagKeys: [...unheldTags],
+        message,
+      });
+    }
     ctx.emitEvent?.({
       kind: "model_resolved",
       jobId: ctx.jobName,

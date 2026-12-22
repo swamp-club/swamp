@@ -1078,3 +1078,40 @@ Deno.test("ConsoleModelMethodRunRenderer: only a local shell's output keeps its 
     assertEquals(out.includes("10%"), false);
   }
 });
+
+Deno.test("createModelMethodRunRenderer: definition tags that were not set are a JSON warning on stderr, in the surface's words", async () => {
+  const worded = wordedText((w) => `${w.Noun} item-1 already exists`);
+  for (
+    const [surface, message] of [
+      ["behavior", worded.text],
+      ["model", worded.modelText],
+    ] as const
+  ) {
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (line: string) => errors.push(line);
+    try {
+      const renderer = createModelMethodRunRenderer("json", {
+        modelName: "item-1",
+        methodName: "open",
+        surface,
+      });
+      await renderer.handlers().definition_tags_not_applied(
+        markModelWording({
+          kind: "definition_tags_not_applied" as const,
+          definitionName: "item-1",
+          tagKeys: ["factory"],
+          message: worded.text,
+        }, worded.modelText),
+      );
+    } finally {
+      console.error = original;
+    }
+    assertEquals(errors.map((line) => JSON.parse(line)), [{
+      warning: "definition_tags_not_applied",
+      definitionName: "item-1",
+      tagKeys: ["factory"],
+      message,
+    }]);
+  }
+});

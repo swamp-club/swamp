@@ -336,10 +336,11 @@ inputs match required method/workflow arguments.
    runtime value is still caught only by the run.
 10. Task keys: a key inside a step's `task` that is not a field of that task
     type (`tags`, a misspelt `inptus`) is ignored, and the step runs without it.
-    Validate reports a warning (`Task keys for '<step>' in job '<job>'`) with
-    the path, a did-you-mean and the valid keys, and still passes. A run logs
-    the same warning in log mode. Unknown workflow, job and step keys fail
-    validation instead.
+    To tag the behavior a step creates, use `definitionTags`. Validate reports a
+    warning (`Task keys for '<step>' in job '<job>'`) with the path, a
+    did-you-mean and the valid keys, and still passes. A run logs the same
+    warning in log mode. Unknown workflow, job and step keys fail validation
+    instead.
 
 ```bash
 swamp workflow validate my-workflow --json

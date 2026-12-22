@@ -73,6 +73,22 @@ task:
 `globalArgs` is valid only with direct type execution. The schema rejects it
 for `behavior` tasks that name an existing definition.
 
+`definitionTags`, also valid only with direct type execution, sets tags on the
+definition when the step creates it. Each value may hold expressions and resolves
+with the task target. An empty, sensitive or non-scalar value fails the step
+before anything is created. An existing definition keeps its tags, and the step
+warns if it lacks one:
+
+```yaml
+task:
+  type: behavior
+  behaviorType: "@acme/work-item"
+  behaviorName: item-${{ inputs.id }}
+  methodName: open
+  definitionTags:
+    factory: my-team
+```
+
 `inputs` and `globalArgs` each accept a literal YAML record or a single CEL
 expression that evaluates to a record at runtime:
 
@@ -2926,7 +2942,8 @@ refused (swamp-club#6276). The task schema always stripped them, so existing
 workflow files and published extension workflows may already hold one, and
 refusing would stop them loading. A stripped key still matters, though. A
 `tags` key meant to tag the behavior a step creates, for example, is dropped,
-and the step runs untagged, so anything that relied on the tag never applies.
+and the step runs untagged, so anything that relied on the tag never applies;
+`definitionTags` is the field that sets it.
 
 - `ignoredStepTaskKeys` in `unknown_keys.ts` reads the raw document before
   parsing and reports each key that is not a field of that task type. The valid

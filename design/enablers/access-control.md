@@ -1530,9 +1530,28 @@ cannot move it in. A rename counts as a retag and needs `tag` on the old name
 and the new one: a `tag` grant scoped by name would otherwise be reached by
 renaming a resource into its pattern first and retagging it after. An edit that
 changes neither tags nor name needs no `tag`. A restricted or control-plane behavior is edited as admin, which covers
-its tags. Behaviors and workflows are created untagged (`model.create`,
-`workflow.create` and direct type execution set no tags), so every tag is set
-through an edit.
+its tags.
+
+Creating a behavior with tags (`model.create` with `tags`, a direct type
+execution with `definitionTags`) is judged as an edit that adds them to an
+untagged behavior: `write` on the behavior with its new tags, and `tag` on it
+both without and with them. So creation is no way around the check above, and a
+create that sets no tags needs no `tag`. A direct run is decided on the tags it
+would create with. An existing behavior is never retagged by a create or a run.
+A workflow is always created untagged.
+
+A workflow step's `definitionTags` are the author's to declare, so
+`workflow.edit` judges them when it adds or changes them: literal tags as above,
+computed ones by `tag` on every behavior, since their value is known only when
+the step runs. The check applies even when the behavior already exists, since
+the step would tag it if it were deleted. While it does not exist, `run` must
+allow it both untagged and with the literal tags, so the tags an author picks
+never satisfy a grant on their own. Under `--steps-require-explicit-grant` the run's principal is
+judged as well, so a run whose step, or a method's `runModel` call, creates a
+tagged behavior needs `tag` on it besides `run`. If another caller creates the
+behavior after that check, or deletes it, the run is judged again on what it is
+about to run or create. Without that setting only the author is judged, so
+computed tags that read run inputs are the runner's choice.
 
 The prior tags are both the ones the edit loaded and the ones stored when it
 saves, read again just before the save: an edit carrying tags it loaded before
@@ -1558,8 +1577,8 @@ anyone who may write the resources it covers. Close it either way:
   whose reads depend on tags overrides the `tag` their `write` implies.
 
 A self-service team that may label its own resources needs a `tag` grant whose
-condition holds both before and after the change. Because new resources are
-untagged, `tags.team == "team-a"` alone does not let a member tag a new
+condition holds both before and after the change. Because a new resource counts
+as untagged before it is created, `tags.team == "team-a"` alone does not let a member tag a new
 behavior into team-a; `!("team" in tags) || tags.team == "team-a"` does, and
 lets them claim any resource without a `team` tag. Keep data other teams must
 not read away from untagged owners.
@@ -1593,7 +1612,8 @@ Implementation: `src/domain/access/action.ts`,
 (`runImpliesApprove`, `runImpliesSignal` and `writeImpliesTag` options,
 `actionsCoveredBy`), `tagsChanged` in `src/domain/access/access_resources.ts`,
 and `authorizeRetag` in `src/serve/handlers/shared.ts`, called from the
-`model.edit` and `workflow.edit` handlers.
+`model.edit` and `workflow.edit` handlers, and `creationTagResources` beside it
+for creates, workflow steps and the step policy.
 
 ### Access resources
 

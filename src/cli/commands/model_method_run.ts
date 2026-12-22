@@ -121,11 +121,13 @@ import {
   CA_CERT_DESCRIPTION,
   CA_CERT_FLAG,
   requestServerResponse,
+  requireDefinitionTags,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   runModelMethodOverServer,
   TOKEN_FILE_DESCRIPTION,
 } from "../remote_run.ts";
+import { parseCreationTags } from "../creation_tag_options.ts";
 import { dottedKeyPath } from "../../domain/models/data_field_extractor.ts";
 import {
   SERVE_CAPABILITY_DATA_INPUTS,
@@ -325,7 +327,12 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
     )
     .option(
       "--tag <tag:string>",
-      "Add tag to produced data (KEY=VALUE, repeatable)",
+      `Add tag to produced data (KEY=VALUE, repeatable); to tag the ${syntax.surface} itself, use --definition-tag`,
+      { collect: true },
+    )
+    .option(
+      "--definition-tag <tag:string>",
+      `Set a tag on the ${syntax.surface} when this run creates it (KEY=VALUE, repeatable; only with a @type)`,
       { collect: true },
     )
     .option(
@@ -402,6 +409,17 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           );
         }
 
+        const definitionTags = parseCreationTags(
+          options.definitionTag as string[] | undefined,
+          "--definition-tag",
+        );
+        if (definitionTags && !isDirectExecution) {
+          throw new UserError(
+            `--definition-tag sets tags on a ${syntax.surface} the run creates, so it needs a @type. ` +
+              `To change the tags of an existing one, run swamp ${syntax.surface} edit ${modelOrType}.`,
+          );
+        }
+
         const typeArg = isDirectExecution ? modelOrType : undefined;
         const modelIdOrName = isDirectExecution
           ? definitionNameArg!
@@ -419,7 +437,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             options,
             modelIdOrName,
             methodName,
-            { typeArg, definitionName },
+            { typeArg, definitionName, definitionTags },
             syntax.surface,
           );
           return;
@@ -1094,6 +1112,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                         lastEvaluated,
                         typeArg,
                         definitionName,
+                        definitionTags,
                         runtimeTags,
                         skipCheckNames: options.skipCheck as
                           | string[]
@@ -1234,7 +1253,11 @@ async function runMethodViaServer(
   options: AnyOptions,
   modelIdOrName: string,
   methodName: string,
-  info: { typeArg?: string; definitionName?: string },
+  info: {
+    typeArg?: string;
+    definitionName?: string;
+    definitionTags?: Record<string, string>;
+  },
   surface: CommandSurface,
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, [
@@ -1322,6 +1345,9 @@ async function runMethodViaServer(
         );
       }
     }
+    if (info.definitionTags) {
+      await requireDefinitionTags({ server, token, signal: abort.signal });
+    }
     for (let i = 0; i < inputSets.length; i++) {
       if (inputSets.length > 1) {
         ctx.logger
@@ -1355,6 +1381,9 @@ async function runMethodViaServer(
             runtimeTags,
             typeArg: info.typeArg,
             definitionName: info.definitionName,
+            ...(info.definitionTags
+              ? { definitionTags: info.definitionTags }
+              : {}),
             skipAllReports: options.skipReports as boolean | undefined,
             skipReportNames: options.skipReport as string[] | undefined,
             skipReportLabels: options.skipReportLabel as

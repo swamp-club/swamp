@@ -196,6 +196,7 @@ export async function createWorkflowRunDeps(
         authoredExpressions,
         sensitiveValues,
         provenance,
+        creation,
       ) => {
         let resolvedType = ModelType.create(typeArg);
         let modelDef = await resolveModelType(resolvedType, getAutoResolver());
@@ -255,12 +256,14 @@ export async function createWorkflowRunDeps(
           authoredExpressions,
           sensitiveValues,
           provenance,
+          creation,
         );
         if (!result.ok) throw new Error(result.error.message);
         return {
           definition: result.definition,
           modelType: result.modelType,
           created: result.created,
+          unheldTags: result.unheldTags,
           routedMethodInputs: result.routedInputs.methodArguments,
           authoredExpressions: result.authoredExpressions,
         };

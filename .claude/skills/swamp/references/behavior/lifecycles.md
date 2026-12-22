@@ -116,6 +116,10 @@ export const extension = {
 - `select.name` is exact, `*`, or a trailing-`*` prefix. `select.tags` must all
   match. With both, both must match. Without `select`, every definition of every
   listed type is gated.
+- To gate by tag from the first method, tag the behavior as it is created:
+  `behavior create --tag`, `behavior run @type --definition-tag`, a step's
+  `definitionTags`, or `runModel`'s `definitionTags`. An untagged behavior is
+  ungated.
 - A list of types is only for an extension that attaches nothing but a
   lifecycle. Methods, checks and resources take a single type.
 - Two lifecycles selecting the same definition refuse it with

@@ -559,6 +559,9 @@ for (const r of [result, created]) {
   arguments with each `${{ ... }}` wrapped in `literal()`, so later runs of that
   definition receive the same text, never an evaluated value. Any `${{ ... }}`
   in a `sensitive` global argument returns `{ ok: false }` there instead.
+- `definitionTags: { key: "value" }` on a `modelType` + `name` call tags the
+  definition when the call creates it. An existing one keeps its tags, with a
+  warning.
 - The target definition's own `${{ ... }}` expressions (`vault.get`, `self.*`,
   CEL) resolve as in a standalone run, within the caller's vault scope (a
   workflow's `vaults` list still applies); if that run would fail, the call

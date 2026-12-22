@@ -43,6 +43,8 @@ const recordOrExpression = z.union([
   z.string().regex(EXPRESSION_PATTERN),
 ]).optional();
 
+const definitionTagsField = z.record(z.string(), z.string()).optional();
+
 export const AssertSeveritySchema = z.enum(["low", "medium", "high"]);
 export type AssertSeverity = z.infer<typeof AssertSeveritySchema>;
 
@@ -54,6 +56,7 @@ export const ModelMethodTaskRawSchema = z.object({
   methodName: z.string().min(1),
   inputs: recordOrExpression,
   globalArgs: recordOrExpression,
+  definitionTags: definitionTagsField,
 });
 
 /**
@@ -68,6 +71,7 @@ export const BehaviorTaskDocSchema = z.object({
   methodName: z.string().min(1),
   inputs: recordOrExpression,
   globalArgs: recordOrExpression,
+  definitionTags: definitionTagsField,
 });
 
 const StepTaskRawSchema = z.discriminatedUnion("type", [
@@ -183,6 +187,10 @@ function behaviorTaskRefusal(d: Record<string, unknown>): string | undefined {
     return `globalArgs is only valid with direct type execution (behaviorType + behaviorName). ` +
       `For existing definitions, set global arguments in the definition YAML instead.`;
   }
+  if (d.definitionTags !== undefined && !hasDirect) {
+    return `definitionTags is only valid with direct type execution (behaviorType + behaviorName). ` +
+      `For existing definitions, set tags in the definition YAML instead.`;
+  }
   return undefined;
 }
 
@@ -259,9 +267,31 @@ function stepTaskRefusal(input: unknown): string | undefined {
         return `globalArgs is only valid with direct type execution (modelType + modelName). ` +
           `For existing definitions, set global arguments in the definition YAML instead.`;
       }
+      if (d.definitionTags !== undefined && !hasDirect) {
+        return `definitionTags is only valid with direct type execution (modelType + modelName). ` +
+          `For existing definitions, set tags in the definition YAML instead.`;
+      }
     }
   }
   return undefined;
+}
+
+/** YAML and evaluated expressions give numbers and booleans, which a tag holds as text */
+function definitionTagsAsText(task: unknown): unknown {
+  if (!task || typeof task !== "object" || Array.isArray(task)) return task;
+  const tags = (task as Record<string, unknown>).definitionTags;
+  if (!tags || typeof tags !== "object" || Array.isArray(tags)) return task;
+  return {
+    ...task,
+    definitionTags: Object.fromEntries(
+      Object.entries(tags).map(([key, value]) => [
+        key,
+        typeof value === "number" || typeof value === "boolean"
+          ? String(value)
+          : value,
+      ]),
+    ),
+  };
 }
 
 export const StepTaskSchema = z.preprocess((input, ctx) => {
@@ -270,7 +300,7 @@ export const StepTaskSchema = z.preprocess((input, ctx) => {
     ctx.addIssue({ code: "custom", message: refusal, input });
     return input;
   }
-  return normalizeBehaviorTask(input);
+  return definitionTagsAsText(normalizeBehaviorTask(input));
 }, StepTaskRawSchema);
 
 export type StepTaskData = z.infer<typeof StepTaskRawSchema>;
@@ -315,6 +345,7 @@ export class StepTask {
     methodName: string,
     inputs?: Record<string, unknown>,
     globalArgs?: Record<string, unknown>,
+    definitionTags?: Record<string, string>,
   ): StepTask {
     return new StepTask({
       type: "model_method",
@@ -323,6 +354,7 @@ export class StepTask {
       methodName,
       inputs,
       globalArgs,
+      ...(definitionTags ? { definitionTags } : {}),
     });
   }
 

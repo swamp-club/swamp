@@ -28,7 +28,10 @@ import type {
   StepAccessTarget,
   StepPrincipalPolicy,
 } from "../domain/vaults/run_step_access.ts";
-import { isAdminOnlyModelType } from "./handlers/shared.ts";
+import {
+  creationTagResources,
+  isAdminOnlyModelType,
+} from "./handlers/shared.ts";
 import type {
   RunVaultDecisionService,
   ServeRunVaultPolicy,
@@ -126,6 +129,18 @@ function requirements(
         methodName: target.methodName,
       },
     }]);
+  }
+  for (
+    const tagged of creationTagResources(
+      {
+        kind: "model",
+        name: target.name,
+        fields: { name: target.name, modelType: target.modelType },
+      },
+      target.createdTags ?? {},
+    )
+  ) {
+    needed.push(["tag", tagged]);
   }
   return needed;
 }

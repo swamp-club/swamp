@@ -25,7 +25,11 @@ import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
-import { formatMethodLines, formatSchemaAttributes } from "./model_get.ts";
+import {
+  formatMethodLines,
+  formatRecord,
+  formatSchemaAttributes,
+} from "./model_get.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
 
 class LogModelCreateRenderer implements Renderer<ModelCreateEvent> {
@@ -43,6 +47,12 @@ class LogModelCreateRenderer implements Renderer<ModelCreateEvent> {
 
         if (data.version) {
           lines.push(`${bold(cyan("Version:"))} ${data.version}`);
+        }
+
+        if (data.tags) {
+          lines.push("");
+          lines.push(bold(cyan("Tags:")));
+          for (const line of formatRecord(data.tags, "  ")) lines.push(line);
         }
 
         if (data.globalArguments) {

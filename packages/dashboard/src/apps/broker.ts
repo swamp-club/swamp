@@ -101,6 +101,11 @@ interface Move {
   readonly replace: boolean;
 }
 
+function setsDefinitionTags(payload: unknown): boolean {
+  return typeof payload === "object" && payload !== null &&
+    (payload as Record<string, unknown>).definitionTags !== undefined;
+}
+
 /** Runs in the dashboard's realm, out of the app's reach, so what it refuses stays refused. */
 export class AppBroker {
   readonly #port: BridgePort;
@@ -389,6 +394,15 @@ export class AppBroker {
     const decision = decideAppRequest(this.#grant, frame.type, frame.payload);
     if (!decision.allowed) {
       this.#refuse(frame.id, "app_capability_denied", decision.reason);
+      return;
+    }
+    // refused, not dropped: the behavior would be created without them
+    if (frame.type === METHOD_REQUEST && setsDefinitionTags(frame.payload)) {
+      this.#refuse(
+        frame.id,
+        "app_capability_denied",
+        "An app cannot set definition tags on a behavior it creates.",
+      );
       return;
     }
     // never the app's own id: a cancel serve no longer matches to a request

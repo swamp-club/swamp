@@ -2359,3 +2359,164 @@ Deno.test("ModelInvocationService: the child inherits the caller's woken chain, 
     assertEquals(contexts.at(-1)?.wokenChain, wokenChain);
   }
 });
+
+Deno.test("ModelInvocationService: a by-type call sets definitionTags only on the definition it creates", async () => {
+  const invoke = async (
+    existing: boolean,
+    definitionTags: Record<string, string>,
+  ) => {
+    const saved: Definition[] = [];
+    const target = Definition.create({
+      name: "item-1",
+      type: "test/arg-routing-target",
+      globalArguments: {},
+    });
+    const svc = makeArgRoutingSvc({
+      captureDefinition: () => {},
+      captureContext: () => {},
+      targetDefName: existing ? "item-1" : "__no_match__",
+      targetDef: target,
+      saveDefinition: (_type, def) => {
+        saved.push(def);
+        return Promise.resolve();
+      },
+    });
+    const result = await svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+      definitionTags,
+    }, makeStubContext());
+    return { result, saved, target };
+  };
+
+  const created = await invoke(false, { factory: "a" });
+  assertEquals(created.result.ok, true);
+  assertEquals(created.saved.map((d) => d.tags), [{ factory: "a" }]);
+
+  const reused = await invoke(true, { factory: "a" });
+  assertEquals(reused.result.ok, true);
+  assertEquals(reused.saved, []);
+  assertEquals(reused.target.tags, {});
+
+  const refused = await invoke(false, { factory: "" });
+  assertEquals(refused.result.ok, false);
+  assertEquals(refused.saved, []);
+});
+
+Deno.test("ModelInvocationService: a definitionTags value that holds a secret is refused without naming it", async () => {
+  const saved: Definition[] = [];
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {},
+    captureContext: () => {},
+    targetDefName: "__no_match__",
+    targetDef: Definition.create({ name: "unused", type: "test/x" }),
+    saveDefinition: (_type, def) => {
+      saved.push(def);
+      return Promise.resolve();
+    },
+  });
+  const redactor = new SecretRedactor();
+  redactor.addSecret("hunter2-secret");
+  const result = await svc.invoke({
+    modelType: "test/arg-routing-target",
+    name: "item-1",
+    method: "greet",
+    arguments: { name: "World" },
+    definitionTags: { owner: "x-hunter2-secret" },
+  }, { ...makeStubContext(), redactor });
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.message.includes("sensitive value"), true);
+    assertEquals(result.error.message.includes("hunter2"), false);
+  }
+  assertEquals(saved, []);
+});
+
+Deno.test("ModelInvocationService: a behavior created after the access check is judged on its own tags", async () => {
+  const other = Definition.create({
+    name: "item-1",
+    type: "test/arg-routing-target",
+    tags: { team: "b" },
+  });
+  let ran = false;
+  let created = false;
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {
+      ran = true;
+    },
+    captureContext: () => {},
+    get targetDefName() {
+      return created ? "item-1" : "__no_match__";
+    },
+    targetDef: other,
+    saveDefinition: () => Promise.resolve(),
+  });
+  const judged: unknown[] = [];
+  const access = RunVaultAccess.create({
+    stepPolicy: {
+      principal: "user:u",
+      decide: (target) => {
+        judged.push(target.tags);
+        created = true;
+        return { allowed: target.tags.team === "a", reason: "not team a" };
+      },
+    },
+  });
+  const result = await runWithVaultAccess(access, () =>
+    svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+      definitionTags: { team: "a" },
+    }, makeStubContext()));
+  assertEquals(judged, [{ team: "a" }, { team: "b" }]);
+  assertEquals(result.ok, false);
+  assertEquals(ran, false);
+});
+
+Deno.test("ModelInvocationService: a behavior deleted after the access check is judged as a creation", async () => {
+  let present = true;
+  const saved: Definition[] = [];
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {},
+    captureContext: () => {},
+    get targetDefName() {
+      return present ? "item-1" : "__no_match__";
+    },
+    targetDef: Definition.create({
+      name: "item-1",
+      type: "test/arg-routing-target",
+      tags: { team: "b" },
+    }),
+    saveDefinition: (_type, def) => {
+      saved.push(def);
+      return Promise.resolve();
+    },
+  });
+  const access = RunVaultAccess.create({
+    stepPolicy: {
+      principal: "user:u",
+      decide: (target) => {
+        present = false;
+        return {
+          allowed: target.kind === "behavior" &&
+            target.createdTags === undefined,
+          reason: "no tag",
+        };
+      },
+    },
+  });
+  const result = await runWithVaultAccess(access, () =>
+    svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+      definitionTags: { team: "a" },
+    }, makeStubContext()));
+  assertEquals(result.ok, false);
+  assertEquals(saved, []);
+});

@@ -50,7 +50,10 @@ import { inputDescriptionPaths } from "../expressions/description_paths.ts";
 import type { DataOutputOverride } from "../models/data_output_override.ts";
 import { FOREIGN_TEMPLATE_WARNING_NAME } from "../models/validation_service.ts";
 import { literalSensitiveGlobalArgsMessage } from "../models/sensitive_field_extractor.ts";
-import { stampedRunTagNotices } from "../models/data_writer.ts";
+import {
+  stampedRunTagNotices,
+  stampedTagNotice,
+} from "../models/data_writer.ts";
 import { findForeignTaskText } from "./expression_evaluators.ts";
 import { ignoredTaskKeyMessage } from "./unknown_keys.ts";
 import {
@@ -598,10 +601,18 @@ export class DefaultWorkflowValidationService
     );
     for (const job of workflow.jobs) {
       for (const step of job.steps) {
+        const task = step.task?.data;
+        const creation = stampedTagNotice(
+          task?.type === "model_method" ? task.definitionTags : undefined,
+          () => "the step's definitionTags",
+        );
         for (
-          const notice of stampedRunTagNotices({
-            dataOutputOverrides: step.dataOutputOverrides,
-          })
+          const notice of [
+            ...(creation ? [creation] : []),
+            ...stampedRunTagNotices({
+              dataOutputOverrides: step.dataOutputOverrides,
+            }),
+          ]
         ) {
           results.push(
             WorkflowValidationResult.warning(

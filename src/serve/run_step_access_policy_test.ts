@@ -190,3 +190,27 @@ Deno.test("ServeRunStepPolicy: a run with no recorded principal is refused every
   assertEquals(refused.allowed, false);
   assertStringIncludes(refused.reason, "recorded no triggering principal");
 });
+
+Deno.test("ServeRunStepPolicy: creating a tagged behavior needs tag on it untagged and tagged", async () => {
+  const creates = behavior("item-1", {
+    tags: { team: "a" },
+    createdTags: { team: "a" },
+  });
+  const run = grant("user:u", "model", "*", ["run"]);
+  const refused = await policyOf([run]).decide(creates);
+  assertEquals(refused.reason, "does not have 'tag' on model:item-1");
+
+  const tag = grant("user:u", "model", "*", ["tag"]);
+  assertEquals((await policyOf([run, tag]).decide(creates)).allowed, true);
+  const onlyTagged = { ...tag, condition: 'tags.team == "a"' };
+  assertEquals(
+    (await policyOf([run, onlyTagged]).decide(creates)).allowed,
+    false,
+  );
+  // an existing behavior is not retagged, so it needs no tag
+  assertEquals(
+    (await policyOf([run]).decide(behavior("item-1", { tags: { team: "a" } })))
+      .allowed,
+    true,
+  );
+});

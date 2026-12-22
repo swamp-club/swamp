@@ -152,6 +152,11 @@ swamp behavior create aws/ec2/vpc my-vpc \
   --json
 ```
 
+Set tags with `--tag key=value` (repeatable), e.g. so a lifecycle's
+`select.tags` applies from the start. When `behavior run @type` creates the
+behavior, use `--definition-tag key=value`; its `--tag` tags the data produced.
+Neither changes an existing behavior: use `swamp behavior edit`.
+
 Use `${{ vault.get() }}` expressions for secrets — never resolve a secret and
 pass the literal value (see the [vault guide](../vault/guide.md) for details).
 Arguments can be literal or CEL expressions (bare tokens with `.` are

@@ -396,6 +396,8 @@ export interface RunModelByType {
   name: string;
   method: string;
   arguments?: Record<string, unknown>;
+  /** set on the definition only when this call creates it */
+  definitionTags?: Record<string, string>;
 }
 
 export type RunModelResult =

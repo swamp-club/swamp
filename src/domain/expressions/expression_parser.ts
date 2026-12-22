@@ -669,7 +669,9 @@ export function isTaskInputsPath(path: string): boolean {
 export function isTaskTargetPath(path: string): boolean {
   return path.endsWith(".task.modelIdOrName") ||
     path.endsWith(".task.modelName") ||
-    path.endsWith(".task.workflowIdOrName");
+    path.endsWith(".task.workflowIdOrName") ||
+    // set while the target is created, so they wait for what it waits for
+    /\.task\.definitionTags[.[]/.test(path);
 }
 
 export function isTaskGlobalArgsPath(path: string): boolean {

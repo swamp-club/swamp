@@ -95,6 +95,12 @@ export interface ModelMethodRunPayload {
   runtimeTags?: Record<string, string>;
   typeArg?: string;
   definitionName?: string;
+  /**
+   * Tags set on the definition when a direct run creates it. Only send to a
+   * server whose `server.version` reply lists `definition-tags`; an older
+   * server ignores them and creates an untagged behavior.
+   */
+  definitionTags?: Record<string, string>;
   /** Refuses the run unless the behavior it acts on is of this type, or one of these. */
   expectedType?: string | string[];
   skipAllReports?: boolean;
@@ -226,6 +232,8 @@ export interface ModelCreatePayload {
   typeArg: string;
   name?: string;
   globalArguments?: Record<string, unknown>;
+  /** Only send to a server whose `server.version` reply lists `definition-tags`. */
+  tags?: Record<string, string>;
 }
 
 export interface ModelDeletePayload {
@@ -1337,6 +1345,15 @@ export type WorkflowRunEvent =
     message: string;
   }
   | {
+    /** the behavior existed, so the step's definitionTags were not set on it */
+    kind: "definition_tags_not_applied";
+    jobId: string;
+    stepId: string;
+    definitionName: string;
+    tagKeys: string[];
+    message: string;
+  }
+  | {
     kind: "method_executing";
     jobId: string;
     stepId: string;
@@ -1477,6 +1494,12 @@ export type ModelMethodRunEvent =
     definitionPath: string;
   }
   | { kind: "global_args_updated"; definitionName: string }
+  | {
+    kind: "definition_tags_not_applied";
+    definitionName: string;
+    tagKeys: string[];
+    message: string;
+  }
   | {
     kind: "model_resolved";
     modelName: string;

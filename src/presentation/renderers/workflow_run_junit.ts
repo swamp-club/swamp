@@ -123,6 +123,7 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
       parked: () => {},
       model_resolved: () => {},
       env_var_warning: () => {},
+      definition_tags_not_applied: () => {},
       method_executing: () => {},
       method_output: () => {},
       method_event: () => {},

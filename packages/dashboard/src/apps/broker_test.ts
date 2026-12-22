@@ -1381,3 +1381,22 @@ Deno.test("AppBroker: a browser that throws on a download answers failed", async
   });
   assertEquals(await save("a.json"), ["failed"]);
 });
+
+Deno.test("AppBroker: a method run that sets definition tags is refused, not sent without them", async () => {
+  const { sent, post, framesFor } = setup({
+    capabilities: [],
+    run: [],
+    methods: [{ behavior: "plan", type: "@acme/plan", methods: ["setMeta"] }],
+  });
+  await post({
+    type: "model.method.run",
+    id: "a",
+    payload: {
+      modelIdOrName: "plan",
+      methodName: "setMeta",
+      definitionTags: { factory: "a" },
+    },
+  });
+  assertEquals(sent, []);
+  assertEquals(framesFor("a").map((frame) => frame.type), ["error"]);
+});

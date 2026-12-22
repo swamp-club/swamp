@@ -121,7 +121,7 @@ export function formatMethodLines(methods: MethodDescribeData[]): string[] {
   return lines;
 }
 
-function formatRecord(
+export function formatRecord(
   record: Record<string, unknown>,
   indent: string,
 ): string[] {

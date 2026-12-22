@@ -76,6 +76,21 @@ const routes = [
         }),
     })),
   {
+    path: "task.definitionTags.team",
+    step: (value: string, f: Fixture) =>
+      Step.create({
+        name: "route",
+        task: StepTask.directExecution(
+          f.type,
+          "instance",
+          "consume",
+          undefined,
+          undefined,
+          { team: value },
+        ),
+      }),
+  },
+  {
     path: "task.workflowIdOrName",
     step: (value: string, _f: Fixture) =>
       Step.create({

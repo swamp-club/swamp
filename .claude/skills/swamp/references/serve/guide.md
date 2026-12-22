@@ -143,10 +143,11 @@ tag-conditioned `data:` grant. A `write` grant also permits `tag` unless serve
 runs with `--tag-requires-explicit-grant` (config
 `auth.tag-requires-explicit-grant`); a deny on `write` still denies `tag`. When
 reads depend on a tag condition, turn the setting on and grant `tag` where tags
-may change, or deny `tag` to those members. New resources are untagged, so a
-team that labels its own uses a condition such as
-`!("team" in tags) || tags.team == "team-a"`, which also lets it claim any
-untagged resource.
+may change, or deny `tag` to those members. Creating a behavior with tags
+(`behavior create --tag`, `--definition-tag`, or a step's `definitionTags`)
+counts as retagging an untagged one, so a team that labels its own uses a
+condition such as `!("team" in tags) || tags.team == "team-a"`, which also lets
+it claim any untagged resource.
 
 ## Signals Through Serve
 

@@ -53,6 +53,29 @@ distinct configuration:
       version: ${{ inputs.version }}
 ```
 
+## Tag the Created Behavior
+
+Use `definitionTags` to tag the behavior the step creates, e.g. so a lifecycle
+attached with `select.tags` gates it from its first method:
+
+```yaml
+task:
+  type: behavior
+  behaviorType: "@acme/work-item"
+  behaviorName: "item-${{ inputs.id }}"
+  methodName: open
+  definitionTags:
+    factory: my-team
+    env: ${{ inputs.env }}
+```
+
+- Set only when the step creates the behavior. An existing one keeps its tags
+  and the step logs a warning; add them with `swamp behavior edit <name>`.
+- Values are text and may hold expressions. An empty or secret value fails the
+  step.
+- `tags` is not a task field, and workflow tags or `run --tag` tag the run's
+  data, not the behavior.
+
 ## forEach Support
 
 `behaviorName` supports template expressions for per-iteration definitions:

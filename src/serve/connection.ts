@@ -53,6 +53,7 @@ import {
   SERVE_CAPABILITY_DATA_INPUTS,
   SERVE_CAPABILITY_DATA_MODEL_TYPE,
   SERVE_CAPABILITY_DECISION_RECEIPTS,
+  SERVE_CAPABILITY_DEFINITION_TAGS,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_HTTP_ACTIONS,
   SERVE_CAPABILITY_LITERAL_INPUTS,
@@ -394,6 +395,7 @@ const ModelMethodRunRequestSchema = z.object({
     runtimeTags: boundedRecord(z.string(), z.string()).optional(),
     typeArg: z.string().optional(),
     definitionName: z.string().optional(),
+    definitionTags: boundedRecord(z.string(), z.string()).optional(),
     expectedType: z.union([
       z.string().min(1),
       z.array(z.string().min(1)).min(1).max(50),
@@ -867,6 +869,7 @@ const ModelCreateRequestSchema = z.object({
     typeArg: z.string(),
     name: z.string().optional(),
     globalArguments: z.record(z.string(), z.unknown()).optional(),
+    tags: boundedRecord(z.string(), z.string()).optional(),
   }),
 });
 
@@ -2679,6 +2682,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_SIGNAL_SCOPE,
                 SERVE_CAPABILITY_SIGNAL_START,
                 SERVE_CAPABILITY_DATA_MODEL_TYPE,
+                SERVE_CAPABILITY_DEFINITION_TAGS,
               ],
             },
           }),

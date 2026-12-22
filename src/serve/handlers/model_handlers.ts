@@ -217,6 +217,7 @@ import {
   clientErrorDetails,
   confirmRunReplicated,
   type ConnectionContext,
+  creationTagResources,
   exceptionTypeForClient,
   filterByResources,
   getConnectionClient,
@@ -530,7 +531,7 @@ async function resolveMethodRunTarget(
   );
   const methodName = payload.methodName;
   if (payload.typeArg && payload.definitionName) {
-    // a definition not created yet has no tags; its type is the one named. An
+    // a definition not created yet has the tags it would get; an
     // existing one's fields are its own, even for a control-plane type whose
     // access resource names the type instead
     const fields: Record<string, unknown> = definition
@@ -542,7 +543,7 @@ async function resolveMethodRunTarget(
       : {
         name: payload.modelIdOrName,
         modelType: normalizedTypeOrRaw(payload.typeArg),
-        tags: {},
+        tags: { ...payload.definitionTags },
       };
     // the definition the run acts on is the one definitionName names,
     // authorized by canonical name and fields if it exists, else by the name to
@@ -560,7 +561,7 @@ async function resolveMethodRunTarget(
         fields: {
           name: created,
           modelType: normalizedTypeOrRaw(payload.typeArg),
-          tags: {},
+          tags: { ...payload.definitionTags },
         },
       };
     return {
@@ -773,6 +774,7 @@ function definitionSaveAllowed(
   requestId: string,
   principal: Principal | null,
   found: DefinitionLookupResult,
+  created: boolean,
   ctx: ConnectionContext,
 ): boolean {
   const resource = modelAccessResource(found);
@@ -786,7 +788,11 @@ function definitionSaveAllowed(
       name: "*",
       fields: resource.fields,
     }, ctx)
-    : isAuthorized(socket, requestId, principal, "write", resource, ctx);
+    : isAuthorized(socket, requestId, principal, "write", resource, ctx) &&
+      (!created ||
+        creationTagResources(resource, found.definition.tags).every((tagged) =>
+          isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
+        ));
 }
 
 /**
@@ -1180,6 +1186,7 @@ export async function handleModelMethodRun(
                       runtimeTags: payload.runtimeTags,
                       typeArg: payload.typeArg,
                       definitionName: payload.definitionName,
+                      definitionTags: payload.definitionTags,
                       // a definition removed and created again while the
                       // lock was taken is refused, never run under it
                       ...(modelLocks && preResult
@@ -1197,12 +1204,13 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
-                      authorizeDefinitionSave: (type, definition) =>
+                      authorizeDefinitionSave: (type, definition, created) =>
                         definitionSaveAllowed(
                           socket,
                           requestId,
                           principal,
                           { definition, type },
+                          created,
                           ctx,
                         ),
                       skipAllReports: payload.skipAllReports ||
@@ -1574,6 +1582,7 @@ export async function handleModelMethodRun(
                       runtimeTags: payload.runtimeTags,
                       typeArg: payload.typeArg,
                       definitionName: payload.definitionName,
+                      definitionTags: payload.definitionTags,
                       // a definition removed and created again while the
                       // lock was taken is refused, never run under it
                       ...(modelLocks && preResult
@@ -1591,12 +1600,13 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
-                      authorizeDefinitionSave: (type, definition) =>
+                      authorizeDefinitionSave: (type, definition, created) =>
                         definitionSaveAllowed(
                           socket,
                           requestId,
                           principal,
                           { definition, type },
+                          created,
                           ctx,
                         ),
                       skipAllReports: payload.skipAllReports ||
@@ -2064,17 +2074,23 @@ export async function handleModelCreate(
       }, ctx).allowed
     ) return;
   } else {
-    if (
-      !authorizeOrReject(socket, requestId, principal, "write", {
-        kind: "model",
+    const tags = payload.tags ?? {};
+    const resource: AccessResource = {
+      kind: "model",
+      name: payload.name ?? payload.typeArg,
+      fields: {
         name: payload.name ?? payload.typeArg,
-        // a model being created has no tags yet; its type is the one named
-        fields: {
-          name: payload.name ?? payload.typeArg,
-          modelType: normalizedTypeOrRaw(payload.typeArg),
-          tags: {},
-        },
-      }, ctx).allowed
+        modelType: normalizedTypeOrRaw(payload.typeArg),
+        tags: { ...tags },
+      },
+    };
+    if (
+      !authorizeOrReject(socket, requestId, principal, "write", resource, ctx)
+        .allowed ||
+      !creationTagResources(resource, tags).every((tagged) =>
+        authorizeOrReject(socket, requestId, principal, "tag", tagged, ctx)
+          .allowed
+      )
     ) return;
   }
   // every expression in a new model is added by this writer
@@ -2120,6 +2136,7 @@ export async function handleModelCreate(
             typeArg: payload.typeArg,
             name: payload.name ?? "",
             globalArguments: payload.globalArguments,
+            tags: payload.tags,
             principalId: principal ? principalToString(principal) : undefined,
           }),
           {

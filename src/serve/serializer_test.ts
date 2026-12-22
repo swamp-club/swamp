@@ -417,6 +417,7 @@ const WORKFLOW_RUN_EVENT_KINDS: Record<WorkflowRunEvent["kind"], boolean> = {
   step_failed: true,
   model_resolved: true,
   env_var_warning: true,
+  definition_tags_not_applied: true,
   method_executing: true,
   method_output: true,
   step_queued: true,

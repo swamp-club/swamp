@@ -794,6 +794,20 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.pipe.line(displayName, escapeControlCharactersInText(e.message)),
         );
       },
+      definition_tags_not_applied: (e) => {
+        if (!this.pipe) return;
+        const displayName = this.forEachDisplayNames.get(
+          this.stepKey(e.jobId, e.stepId),
+        ) ?? e.jobId;
+        writeOutput(
+          this.pipe.statusLine(
+            displayName,
+            "warning",
+            STATUS_COLORS.warn,
+            escapeControlCharacters(e.message),
+          ),
+        );
+      },
       method_executing: () => {},
       method_output: (e) => {
         if (!this.pipe) return;
@@ -1681,6 +1695,16 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
       },
       model_resolved: () => {},
       env_var_warning: () => {},
+      definition_tags_not_applied: (e) => {
+        unguardedConsole.error(JSON.stringify({
+          warning: "definition_tags_not_applied",
+          jobId: e.jobId,
+          stepId: e.stepId,
+          definitionName: e.definitionName,
+          tagKeys: e.tagKeys,
+          message: e.message,
+        }));
+      },
       method_executing: () => {},
       method_output: () => {},
       method_event: (e) => {
