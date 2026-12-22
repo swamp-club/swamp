@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import type { LifecycleDefinition } from "./lifecycle.ts";
+import type { LifecycleDefinition, LifecycleTrigger } from "./lifecycle.ts";
 import { lifecycleFindings } from "./lifecycle_doctor.ts";
 
 function lifecycle(
@@ -157,6 +157,178 @@ Deno.test("lifecycleFindings: triggers that move each other's targets back into 
       lifecycle: two("@acme/a", "bump"),
     }]),
     [],
+  );
+});
+
+function reaching(to: string, run: string, type?: string): LifecycleTrigger {
+  return {
+    on: {
+      transition: type === undefined
+        ? { to }
+        : { to, type, target: "${{ self.name }}" },
+    },
+    run,
+  };
+}
+
+function restarting(
+  watched: string,
+  extra: Partial<LifecycleDefinition> = {},
+): LifecycleDefinition {
+  return {
+    states: ["idle", "busy"],
+    initial: "idle",
+    final: [],
+    transitions: {
+      start: { from: ["idle"], to: "busy" },
+      reset: { from: ["busy"], to: "idle" },
+    },
+    triggers: [reaching("busy", "reset"), reaching("busy", "start", watched)],
+    ...extra,
+  };
+}
+
+const RESTART_LOOP = [{
+  kind: "trigger_cycle" as const,
+  type: "@acme/a",
+  message:
+    'Triggers fire each other forever across types: @acme/a "busy" -> @acme/b "busy" -> @acme/a "busy".',
+}];
+
+Deno.test("lifecycleFindings: triggers loop forever when another trigger moves the behavior back before the next firing", () => {
+  assertEquals(
+    lifecycleFindings([
+      { type: "@acme/a", lifecycle: restarting("@acme/b") },
+      { type: "@acme/b", lifecycle: restarting("@acme/a") },
+    ]),
+    RESTART_LOOP,
+  );
+});
+
+Deno.test("lifecycleFindings: a behavior may get back through several triggers", () => {
+  const cooling = (watched: string) =>
+    restarting(watched, {
+      states: ["idle", "busy", "cooling"],
+      transitions: {
+        start: { from: ["idle"], to: "busy" },
+        cool: { from: ["busy"], to: "cooling" },
+        reset: { from: ["cooling"], to: "idle" },
+      },
+      triggers: [
+        reaching("busy", "cool"),
+        reaching("cooling", "reset"),
+        reaching("busy", "start", watched),
+      ],
+    });
+  assertEquals(
+    lifecycleFindings([
+      { type: "@acme/a", lifecycle: cooling("@acme/b") },
+      { type: "@acme/b", lifecycle: cooling("@acme/a") },
+    ]),
+    RESTART_LOOP,
+  );
+});
+
+Deno.test("lifecycleFindings: a method back that no trigger runs does not make a loop", () => {
+  const byHand = (watched: string) =>
+    restarting(watched, { triggers: [reaching("busy", "start", watched)] });
+  assertEquals(
+    lifecycleFindings([
+      { type: "@acme/a", lifecycle: byHand("@acme/b") },
+      { type: "@acme/b", lifecycle: byHand("@acme/a") },
+    ]),
+    [],
+  );
+});
+
+Deno.test("lifecycleFindings: a move back that can happen only once does not make a loop", () => {
+  assertEquals(
+    lifecycleFindings([
+      {
+        type: "@acme/a",
+        lifecycle: restarting("@acme/b", {
+          triggers: [
+            reaching("done", "reset", "@acme/c"),
+            reaching("busy", "start", "@acme/b"),
+          ],
+        }),
+      },
+      { type: "@acme/b", lifecycle: restarting("@acme/a") },
+      {
+        type: "@acme/c",
+        lifecycle: {
+          states: ["idle", "done"],
+          initial: "idle",
+          final: ["done"],
+          transitions: { finish: { from: ["idle"], to: "done" } },
+          triggers: [reaching("busy", "finish", "@acme/a")],
+        },
+      },
+    ]),
+    [],
+  );
+});
+
+Deno.test("lifecycleFindings: a transition limit ends a loop unless the loop resets its count", () => {
+  const limited = (resetOn?: string[]) =>
+    lifecycleFindings([
+      {
+        type: "@acme/a",
+        lifecycle: restarting("@acme/b", {
+          states: ["idle", "busy", "parked"],
+          final: ["parked"],
+          transitions: {
+            start: {
+              from: ["idle"],
+              to: "busy",
+              limit: { times: 3, then: "parked", ...(resetOn && { resetOn }) },
+            },
+            reset: { from: ["busy"], to: "idle" },
+          },
+        }),
+      },
+      { type: "@acme/b", lifecycle: restarting("@acme/a") },
+    ]);
+  assertEquals(limited(), []);
+  assertEquals(limited(["parked"]), []);
+  assertEquals(limited(["idle"]), RESTART_LOOP);
+});
+
+Deno.test("lifecycleFindings: a loop through the state a used-up limit moves to is reported", () => {
+  assertEquals(
+    lifecycleFindings([
+      {
+        type: "@acme/a",
+        lifecycle: restarting("@acme/b", {
+          states: ["idle", "busy", "parked"],
+          transitions: {
+            start: {
+              from: ["idle"],
+              to: "busy",
+              limit: { times: 3, then: "parked" },
+            },
+            reset: { from: ["busy", "parked"], to: "idle" },
+          },
+          triggers: [
+            reaching("busy", "reset"),
+            reaching("parked", "reset"),
+            reaching("busy", "start", "@acme/b"),
+          ],
+        }),
+      },
+      {
+        type: "@acme/b",
+        lifecycle: restarting("@acme/a", {
+          triggers: [
+            reaching("busy", "reset"),
+            reaching("parked", "start", "@acme/a"),
+          ],
+        }),
+      },
+    ]).map((f) => f.message),
+    [
+      'Triggers fire each other forever across types: @acme/a "parked" -> @acme/b "busy" -> @acme/a "parked".',
+    ],
   );
 });
 

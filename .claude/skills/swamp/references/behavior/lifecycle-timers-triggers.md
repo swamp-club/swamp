@@ -149,9 +149,8 @@ listing every issue:
   a new chain. A trigger that would fire on one behavior at more than 10
   distinct depths in one chain is skipped as `trigger_chain_repeated`.
   `swamp doctor extensions` reports timer and trigger cycles and timers no
-  transition can arm. It misses a trigger loop in which another method moves the
-  behavior back before the trigger fires again, so give a transition that can
-  loop a `limit`.
+  transition can arm. It misses a loop that needs a timer, schedule or signal as
+  well as triggers. Give a transition that can loop a `limit`.
 
 `swamp behavior type describe <type>` shows a type's timers and triggers.
 
