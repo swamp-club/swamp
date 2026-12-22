@@ -89,6 +89,27 @@ Deno.test("validateLifecycle: star runs a timer from every non-final state, and 
   assertEquals(codes(fromFinal), ["timer_not_from_state"]);
 });
 
+Deno.test("validateLifecycle: a timer whose used-up limit moves back into its own state keeps the state, unless the limit resets there", () => {
+  const escalating = (limit: Record<string, unknown>) =>
+    LifecycleDefinitionSchema.parse({
+      states: ["review", "escalated", "approved"],
+      transitions: {
+        escalate: { from: ["review"], to: "escalated", limit },
+        approve: { from: "*", to: "approved" },
+      },
+      final: ["approved"],
+      timers: [ESCALATE],
+    });
+  const issues = validateLifecycle(escalating({ times: 2, then: "review" }));
+  assertEquals(issues.map((i) => i.code), ["timer_keeps_state"]);
+  assertStringIncludes(issues[0].message, "once its limit is used up");
+  assertEquals(
+    codes(escalating({ times: 2, then: "review", resetOn: ["review"] })),
+    [],
+  );
+  assertEquals(codes(escalating({ times: 2, then: "approved" })), []);
+});
+
 Deno.test("validateLifecycle: every timer issue is returned at once", () => {
   assertEquals(
     codes(review([{ in: "missing", after: "x", run: "missing" }])),

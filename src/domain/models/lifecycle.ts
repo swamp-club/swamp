@@ -476,6 +476,12 @@ function timerIssues(
           code: "timer_keeps_state",
           message: `${label}: "${timer.run}" must move out of "${timer.in}".`,
         });
+      } else if (limitKeepsState(transition, timer.in)) {
+        issues.push({
+          code: "timer_keeps_state",
+          message:
+            `${label}: once its limit is used up, "${timer.run}" moves to "${timer.in}", so the timer would never stop; give the limit another then.`,
+        });
       }
     }
     if (!isTimerDuration(timer.after)) {
@@ -674,6 +680,12 @@ function triggerIssues(
             message:
               `${label}: "${trigger.run}" must move out of "${to}", or every run would fire it again.`,
           });
+        } else if (limitKeepsState(transition, to)) {
+          issues.push({
+            code: "trigger_keeps_state",
+            message:
+              `${label}: once its limit is used up, "${trigger.run}" moves to "${to}", so every run would fire it again; give the limit another then.`,
+          });
         }
       }
     } else if (trigger.signal !== undefined) {
@@ -711,6 +723,15 @@ function triggerIssues(
             message:
               `${label}: "${trigger.run}" moves its targets into "${to}", so each run would fire it again.`,
           });
+        } else if (
+          transition !== undefined && limitKeepsState(transition, to) &&
+          triggerStates(lifecycle, trigger).includes(to)
+        ) {
+          issues.push({
+            code: "trigger_keeps_state",
+            message:
+              `${label}: once its limit is used up, "${trigger.run}" moves its targets into "${to}", so each run would fire it again; give the limit another then.`,
+          });
         }
       }
     }
@@ -747,56 +768,212 @@ function triggerIssues(
   if (cycle !== undefined) {
     issues.push({
       code: "trigger_cycle",
-      message: `Triggers on reaching a state form a cycle: ${
-        cycle.map((state) => `"${state}"`).join(" → ")
+      message: `Triggers on reaching a state form a cycle${
+        describeCycle(lifecycle, cycle)
       }; each run would fire the next.`,
     });
   }
   return issues;
 }
 
-// an edge from a trigger's `to` to the state its `run` reaches, for triggers
-// on this type or one it applies to; an edge back to the same state is
-// trigger_keeps_state, reported on its own
+function describeCycle(
+  lifecycle: LifecycleDefinition,
+  cycle: readonly string[],
+): string {
+  const visited = new Set(cycle);
+  if (visited.size === cycle.length - 1) {
+    return `: ${cycle.map((state) => `"${state}"`).join(" → ")}`;
+  }
+  const states = lifecycle.states.filter((state) => visited.has(state));
+  return ` through ${states.map((state) => `"${state}"`).join(", ")}`;
+}
+
+interface TriggerMove {
+  from: string;
+  method: string;
+  transition: LifecycleTransition;
+  /** set for a trigger naming its own type: it runs on other definitions, whose counts are unknown */
+  typed: boolean;
+  /** a typed trigger may name the item that fired it, when its method can run there */
+  onSelf: boolean;
+}
+
 function sameTypeTriggerCycle(
   lifecycle: LifecycleDefinition,
   ownTypes: ReadonlySet<string>,
 ): string[] | undefined {
-  const edges = new Map<string, Set<string>>();
+  const moves: TriggerMove[] = [];
   for (const trigger of lifecycle.triggers ?? []) {
     if (!("transition" in trigger.on) || trigger.run === undefined) continue;
-    const { to, type } = trigger.on.transition;
+    const { to: from, type } = trigger.on.transition;
     if (type !== undefined && !isOwnTypeTrigger(trigger, ownTypes)) continue;
-    const reaches = transitionFor(lifecycle, trigger.run)?.to;
-    if (reaches === undefined || reaches === to) continue;
-    const next = edges.get(to) ?? new Set<string>();
-    next.add(reaches);
-    edges.set(to, next);
+    const transition = transitionFor(lifecycle, trigger.run);
+    if (transition === undefined) continue;
+    const typed = type !== undefined;
+    const onSelf = triggerStates(lifecycle, trigger).includes(from);
+    moves.push({ from, method: trigger.run, transition, typed, onSelf });
   }
-  const done = new Set<string>();
-  const path: string[] = [];
-  const onPath = new Set<string>();
-  const visit = (state: string): string[] | undefined => {
-    if (onPath.has(state)) {
-      return [...path.slice(path.indexOf(state)), state];
-    }
-    if (done.has(state)) return undefined;
-    onPath.add(state);
-    path.push(state);
-    for (const next of edges.get(state) ?? []) {
-      const cycle = visit(next);
-      if (cycle !== undefined) return cycle;
-    }
-    path.pop();
-    onPath.delete(state);
-    done.add(state);
-    return undefined;
-  };
-  for (const state of [...edges.keys()].sort()) {
-    const cycle = visit(state);
-    if (cycle !== undefined) return cycle;
+  moves.sort((a, b) => a.from < b.from ? -1 : a.from > b.from ? 1 : 0);
+  return unlimitedTriggerCycle(moves) ??
+    limitedTriggerCycle(lifecycle, moves.filter((move) => move.onSelf));
+}
+
+// a loop no limit can end: every step is unlimited, or one runs on other definitions
+function unlimitedTriggerCycle(
+  moves: readonly TriggerMove[],
+): string[] | undefined {
+  const edges = moves.flatMap(({ from, transition, typed }) =>
+    transition.to === undefined || transition.to === from ? [] : [{
+      from,
+      to: transition.to,
+      typed,
+      endless: typed || transition.limit === undefined,
+    }]
+  );
+  const endless = edges.filter((edge) => edge.endless);
+  for (const edge of endless) {
+    const back = pathBetween(edge.typed ? edges : endless, edge.to, edge.from);
+    if (back !== undefined) return [edge.from, ...back];
   }
   return undefined;
+}
+
+function pathBetween(
+  edges: readonly { from: string; to: string }[],
+  start: string,
+  goal: string,
+): string[] | undefined {
+  const paths = [[start]];
+  const seen = new Set([start]);
+  for (const path of paths) {
+    const at = path[path.length - 1];
+    if (at === goal) return path;
+    for (const { from, to } of edges) {
+      if (from !== at || seen.has(to)) continue;
+      seen.add(to);
+      paths.push([...path, to]);
+    }
+  }
+  return undefined;
+}
+
+// times has no upper bound; a loop longer than this is left to the chain limits
+const MAX_STEPS_PER_START = 1_000;
+const MAX_TRIGGER_WALK_STEPS = 10_000;
+
+interface TriggerWalkPoint {
+  state: string;
+  counts?: Readonly<Record<string, number>>;
+}
+
+// a loop is the same state with the same counts; a move that keeps the state is trigger_keeps_state
+function limitedTriggerCycle(
+  lifecycle: LifecycleDefinition,
+  moves: readonly TriggerMove[],
+): string[] | undefined {
+  const edges = moves.flatMap((move) =>
+    leavesTo(move.transition)
+      .filter((to) => to !== move.from)
+      .map((to) => ({ from: move.from, to, move }))
+  );
+  const looping = new Set(
+    edges.filter(({ from, to }) => pathBetween(edges, to, from) !== undefined)
+      .map(({ move }) => move),
+  );
+  const limited = new Map(
+    [...looping].flatMap(({ method, transition }) =>
+      transition.limit === undefined ? [] : [[method, transition] as const]
+    ),
+  );
+  if (limited.size === 0) return undefined;
+
+  const movesFrom = ({ state, counts }: TriggerWalkPoint): TriggerWalkPoint[] =>
+    [...looping].flatMap(({ from, method, transition }) => {
+      if (from !== state) return [];
+      const to = targetOf(transition, method, counts);
+      if (to === undefined || to === state) return [];
+      const usedUp = limitUsedUp(transition, method, counts);
+      return [{
+        state: to,
+        counts: nextLifecycleCounts(lifecycle, counts, method, to, usedUp),
+      }];
+    });
+  const keyOf = ({ state, counts }: TriggerWalkPoint): string =>
+    JSON.stringify([
+      state,
+      [...limited.keys()].map((method) =>
+        counts !== undefined && Object.hasOwn(counts, method)
+          ? counts[method]
+          : 0
+      ),
+    ]);
+
+  const done = new Set<string>();
+  const states = [...new Set([...looping].map(({ from }) => from))];
+  let steps = 0;
+  for (const start of triggerWalkStarts(states, limited)) {
+    if (++steps > MAX_TRIGGER_WALK_STEPS) return undefined;
+    const startKey = keyOf(start);
+    if (done.has(startKey)) continue;
+    const path = [{
+      key: startKey,
+      state: start.state,
+      next: movesFrom(start),
+    }];
+    const depths = new Map([[startKey, 0]]);
+    const lastStep = steps + MAX_STEPS_PER_START;
+    while (path.length > 0 && steps < lastStep) {
+      const at = path[path.length - 1];
+      const move = at.next.shift();
+      if (move === undefined) {
+        path.pop();
+        depths.delete(at.key);
+        done.add(at.key);
+        continue;
+      }
+      const key = keyOf(move);
+      const seenAt = depths.get(key);
+      if (seenAt !== undefined) {
+        return [...path.slice(seenAt).map((p) => p.state), move.state];
+      }
+      if (done.has(key)) continue;
+      steps++;
+      depths.set(key, path.length);
+      path.push({ key, state: move.state, next: movesFrom(move) });
+    }
+  }
+  return undefined;
+}
+
+// every limit used up goes first, so a loop through then is found however large times is
+function* triggerWalkStarts(
+  states: readonly string[],
+  limited: ReadonlyMap<string, LifecycleTransition>,
+): Generator<TriggerWalkPoint> {
+  const methods = [...limited];
+  for (let mix = 0; mix < 2 ** methods.length; mix++) {
+    for (const state of states) {
+      const usedUp = methods.filter(([, { limit }], i) =>
+        Math.floor(mix / 2 ** i) % 2 === 0 && !limit?.resetOn?.includes(state)
+      );
+      yield {
+        state,
+        counts: Object.fromEntries(
+          usedUp.map(([method, { limit }]) => [method, limit!.times]),
+        ),
+      };
+    }
+  }
+}
+
+/** entering a resetOn state clears the count, so then is never taken from one */
+function limitKeepsState(
+  transition: LifecycleTransition,
+  state: string,
+): boolean {
+  const limit = transition.limit;
+  return limit !== undefined && limit.then === state &&
+    !limit.resetOn?.includes(state);
 }
 
 /** where a transition can move the item: its to, and its limit's then */

@@ -113,8 +113,9 @@ issue at once. Registration refuses an invalid lifecycle with
 - `timer_not_from_state`: the transition named by `run` cannot run from `in`.
   A `from` of `"*"` matches every state except a final one, as it does for any
   run.
-- `timer_keeps_state`: the transition has no `to`, or its `to` is `in`. A
-  timer must leave its state, so it can never re-arm itself.
+- `timer_keeps_state`: the transition has no `to`, its `to` is `in`, or its
+  limit's `then` is `in` and no `resetOn` state is. A timer must leave its state,
+  so it can never re-arm itself.
 - `timer_after_invalid`: `after` does not parse, or is shorter than the minimum
   of one minute.
 - `duplicate_timer`: two timers share both `in` and `run`.
@@ -425,6 +426,28 @@ its own `to`, or every run would reach `to` again and fire the trigger again:
 `run` reaches the next trigger's `to`, is refused as `trigger_cycle`. Both loops
 are visible inside one lifecycle, so load refuses them rather than leaving them
 to the depth limit.
+
+A transition's `limit` counts in both checks:
+
+- `then` equal to the trigger's own `to` is `trigger_keeps_state`: once the
+  limit is used up, every run would fire the trigger again. It is accepted when
+  `resetOn` holds that state, since the count is then always zero there and
+  `then` is never taken.
+- `trigger_cycle` first refuses a loop no limit can end: one with no limited
+  step, or one through `to` states with a trigger that names its own type. Such
+  a trigger runs on other definitions, whose counts load does not have.
+- It then follows the other loops with the gate's own counts (`targetOf` and
+  `nextLifecycleCounts`), from every state a trigger fires in and with each limit
+  used up or not. A loop is refused when it returns to the same state with the
+  same counts. A loop its limit ends is accepted. In an
+  unattended one whose `times` is 10 or more, the repeat limit stops the firings
+  before the item reaches `then`. A
+  trigger that names its own type is followed as if it targets the item that
+  fired it, when its method can run from that state.
+- `times` has no upper bound, so that second step gives up on a start after a
+  fixed number of steps, and altogether after a larger one. A loop longer than
+  that, or any loop in a lifecycle with many such long ones, can go unreported;
+  the chain limits still bound it.
 
 Load reports every trigger issue at once, as it does for timers:
 `trigger_state_unknown`, `trigger_method_unknown`, `trigger_not_from_state`,
