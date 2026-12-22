@@ -25,7 +25,7 @@ import {
 
 const QUERY_TIMEOUT_MS = 5_000;
 // the page asks every few seconds; one answer serves every tab in that time
-const FRESH_FOR_MS = 2_000;
+const FRESH_FOR_MS = 4_000;
 
 export interface ActiveRunsQuery {
   runs(workspacePath: string): Promise<WorkspaceActiveRun[]>;

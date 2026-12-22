@@ -39,7 +39,7 @@ type TerminalState = "connecting" | "running" | "exited" | "lost";
 const TRUST_SCAN_BYTES = 256 * 1024;
 /** output this soon after a key press is its echo */
 const ECHO_WINDOW_MS = 500;
-const ACTIVITY_POLL_MS = 2500;
+const ACTIVITY_POLL_MS = 5000;
 // Claude Code asks "Trust this folder?"; Codex asks whether you trust it
 const TRUST_QUESTION = /trust\s*(this|the\s*files\s*in\s*this)\s*folder/i;
 

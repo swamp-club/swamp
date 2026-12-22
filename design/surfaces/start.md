@@ -336,9 +336,9 @@ root help; each reads the gate where it is shown.
   found. Results stay fresh for five seconds per workspace. Today's
   pages never run it.
 - **What the agent is doing.** The terminal's bar polls `start.activity` every
-  few seconds, answered outside the request queue. In a trusted workspace it
+  five seconds, answered outside the request queue. In a trusted workspace it
   runs this binary's `swamp run history --active --json` (shared while in
-  flight, cached two seconds) and returns the running, live runs with how long
+  flight, cached four seconds) and returns the running, live runs with how long
   each has run on the server's clock. The bar names the newest workflow, else
   the newest method run, in the page's words for the Swampify steps and as
   `Running <method> on <type>` otherwise. With nothing running it reads the
