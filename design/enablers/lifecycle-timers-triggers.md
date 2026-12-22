@@ -539,9 +539,12 @@ changes only if remote transitions are supported first
 - `doctor extensions` reports timer cycles with the shortest time around each,
   trigger cycles across the types it has loaded, and timers no transition can
   arm. The commonest is a timer on the initial state that no transition returns
-  to: it arms only after `behavior lifecycle set`. These are advisory and never
-  fail the run. Failed firings and skipped triggers are in serve's audit log,
-  which doctor does not read: the audit sink is serve's, and may not be local.
+  to: it arms only after `behavior lifecycle set`. A state a transition limit's
+  `then` can enter counts as entered; a `then` whose `resetOn` holds every state
+  the transition runs from can never be taken, so it does not. These are
+  advisory and never fail the run. Failed firings and skipped triggers are in
+  serve's audit log, which doctor does not read: the audit sink is serve's, and
+  may not be local.
 - `behavior history` and the audit log show `initiatedBy` as the service
   principal.
 

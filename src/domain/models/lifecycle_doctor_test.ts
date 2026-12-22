@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import type { LifecycleDefinition, LifecycleTrigger } from "./lifecycle.ts";
+import type {
+  LifecycleDefinition,
+  LifecycleTransition,
+  LifecycleTrigger,
+} from "./lifecycle.ts";
 import {
   declaredSignalTriggers,
   lifecycleFindings,
@@ -78,6 +82,77 @@ Deno.test("lifecycleFindings: a timer on a state no transition enters never arms
   assertEquals(findings.map((f) => f.message), [
     'Timer on "parked" running "escalate" never arms: no transition enters "parked"; it arms only after behavior lifecycle set.',
   ]);
+});
+
+function parking(
+  from: LifecycleTransition["from"],
+  resetOn?: string[],
+): LifecycleDefinition {
+  return lifecycle({
+    states: ["draft", "review", "parked", "done"],
+    transitions: {
+      submit: {
+        from,
+        to: "review",
+        limit: { times: 3, then: "parked", ...(resetOn && { resetOn }) },
+      },
+      reopen: { from: ["review"], to: "draft" },
+      escalate: { from: ["review", "parked"], to: "done" },
+    },
+    timers: [{ in: "parked", after: "72h", run: "escalate" }],
+  });
+}
+
+Deno.test("lifecycleFindings: a timer on a state only a limit's then enters does arm", () => {
+  for (
+    const lifecycle of [
+      parking(["draft"]),
+      parking(["draft", "review"], ["draft"]),
+      parking("*", ["draft", "parked"]),
+    ]
+  ) {
+    assertEquals(lifecycleFindings([{ type: "@acme/change", lifecycle }]), []);
+  }
+});
+
+Deno.test("lifecycleFindings: a timer on the initial state does arm when only a limit's then returns to it", () => {
+  assertEquals(
+    lifecycleFindings([{
+      type: "@acme/change",
+      lifecycle: lifecycle({
+        transitions: {
+          submit: { from: ["draft"], to: "review" },
+          revise: {
+            from: ["review"],
+            to: "review",
+            limit: { times: 3, then: "draft" },
+          },
+          approve: { from: ["review"], to: "done" },
+        },
+        timers: [{ in: "draft", after: "72h", run: "submit" }],
+      }),
+    }]),
+    [],
+  );
+});
+
+Deno.test("lifecycleFindings: a timer never arms when its state is a limit's then that resetOn keeps from being taken", () => {
+  const all = parking("*", ["draft", "parked"]);
+  for (
+    const lifecycle of [
+      parking(["draft"], ["draft"]),
+      { ...all, final: ["review", "done"] },
+    ]
+  ) {
+    assertEquals(
+      lifecycleFindings([{ type: "@acme/change", lifecycle }]).map((f) =>
+        f.message
+      ),
+      [
+        'Timer on "parked" running "escalate" never arms: no transition enters "parked"; it arms only after behavior lifecycle set.',
+      ],
+    );
+  }
 });
 
 Deno.test("lifecycleFindings: a timer cycle is reported once, with the shortest time around it", () => {

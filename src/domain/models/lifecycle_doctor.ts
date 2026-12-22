@@ -19,6 +19,7 @@
 
 import { parseDataDuration } from "../data/duration.ts";
 import {
+  enteredStates,
   isInvalidLifecycle,
   type LifecycleDefinition,
   resolveLifecycle,
@@ -109,11 +110,7 @@ function timerCycles(
 }
 
 function neverArmed(of: LifecycleOfType): LifecycleFinding[] {
-  const entered = new Set(
-    Object.values(of.lifecycle.transitions).flatMap((t) =>
-      t.to === undefined ? [] : [t.to]
-    ),
-  );
+  const entered = enteredStates(of.lifecycle);
   const findings: LifecycleFinding[] = [];
   for (const timer of of.lifecycle.timers ?? []) {
     if (entered.has(timer.in)) continue;

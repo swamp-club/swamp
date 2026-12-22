@@ -259,3 +259,82 @@ Deno.test("lifecycleFindings: every trigger loop a run of the lifecycles repeats
     { numRuns: 1000, examples: [[RESTARTING]] },
   );
 });
+
+function enteredByRuns(lifecycle: LifecycleDefinition): Set<string> {
+  const entered = new Set<string>();
+  const seen = new Set<string>();
+  const queue = [recordAt(lifecycle.initial)];
+  for (const record of queue) {
+    const key = JSON.stringify([
+      record.state,
+      METHODS.map((method) => record.counts?.[method] ?? 0),
+    ]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    for (const method of METHODS) {
+      const decision = decideTransition({
+        resolved: { lifecycle, owner: OWNER },
+        record,
+        method,
+        kind: "action",
+      });
+      if (decision.outcome !== "allowed" || decision.to === undefined) continue;
+      entered.add(decision.to);
+      const limited = decision.limited === true;
+      queue.push(recordAt(
+        decision.to,
+        nextLifecycleCounts(
+          lifecycle,
+          record.counts,
+          method,
+          decision.to,
+          limited,
+        ),
+      ));
+    }
+  }
+  return entered;
+}
+
+const ENTERED_THROUGH_THEN: LifecycleDefinition = {
+  states: STATES,
+  initial: "s0",
+  final: [],
+  transitions: {
+    m0: { from: ["s0"], to: "s0", limit: { times: 2, then: "s1" } },
+    m1: { from: ["s1"], to: "s0" },
+  },
+};
+
+const arbLimitedLifecycle: fc.Arbitrary<LifecycleDefinition> = fc
+  .tuple(arbTransition, arbTransition, arbTransition)
+  .map((transitions) => ({
+    states: STATES,
+    initial: STATES[0],
+    final: [],
+    transitions: Object.fromEntries(
+      transitions.map((transition, i) => [METHODS[i], transition]),
+    ),
+  }))
+  .filter((lifecycle) =>
+    validateLifecycle(lifecycle).every((i) => !i.code.startsWith("limit_"))
+  );
+
+Deno.test("lifecycleFindings: a timer on a state a run can enter is never reported as never arming", () => {
+  assertEquals(enteredByRuns(ENTERED_THROUGH_THEN), new Set(["s0", "s1"]));
+  fc.assert(
+    fc.property(arbLimitedLifecycle, (lifecycle) => {
+      for (const state of enteredByRuns(lifecycle)) {
+        const timers = [{ in: state, after: "1h", run: METHODS[0] }];
+        const findings = lifecycleFindings([
+          { type: TYPES[0], lifecycle: { ...lifecycle, timers } },
+        ]);
+        assertEquals(
+          findings.filter((f) => f.kind === "timer_never_armed"),
+          [],
+        );
+      }
+    }),
+    { numRuns: 1000, examples: [[ENTERED_THROUGH_THEN]] },
+  );
+});
