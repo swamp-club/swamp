@@ -662,9 +662,9 @@ options, and freezes it. It names the immediate caller only, and is absent from
 a run that a person, a workflow step, a trigger or a timer starts. A method can
 use it to accept only some callers. It should refuse in its body, because a run
 flag can skip pre-flight checks and `behavior validate` runs them with no
-caller. The field tells a method who called it; it does
-not contain extension code, which is trusted in the swamp process (see
-**Runtime authorization** above).
+caller. The field tells a method who called it; it does not guard against
+extension code, which is trusted in the swamp process (see **Runtime
+authorization** above).
 
 **Remote execution:** `context.runModel()` is not available on remote workers.
 Behaviors that need it should run locally or use a workflow for orchestration.
