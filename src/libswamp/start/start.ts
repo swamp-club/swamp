@@ -695,7 +695,6 @@ async function loadWorkProfile(
   return text ? { workProfile: text } : {};
 }
 
-/** saves what the user said about their work; empty text removes it */
 /**
  * What swamp is running in a workspace, for the page to name. The query is a
  * swamp command in the workspace, which can load its own extension code, so a
@@ -711,6 +710,7 @@ export async function startActiveRuns(
   return await deps.activeRuns(workspacePath);
 }
 
+/** saves what the user said about their work; empty text removes it */
 export async function startSaveWorkProfile(
   deps: StartDeps,
   text: string,
