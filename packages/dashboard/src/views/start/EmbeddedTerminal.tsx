@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { pickMessage } from "./shell_word.ts";
-import { shellWord } from "./shell_word.ts";
+import { shellWord, workflowRerun } from "./shell_word.ts";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -418,9 +418,6 @@ function KeptPanel(
     swampify?.comparisons.find((c) =>
       c.target.kind === kind && c.target.name === target
     );
-  const inputsOf = (workflow: string) =>
-    (contents?.workflowInputs?.[workflow] ?? [])
-      .map((name) => ` --input ${shellWord(`${name}=<${name}>`)}`).join("");
   const workflows = contents?.workflowList ?? [];
   const built = behaviors.length + workflows.length > 0;
 
@@ -496,10 +493,7 @@ function KeptPanel(
                 Run it again yourself, no agent needed:
               </span>
               <CopyLine
-                text={`swamp workflow run ${shellWord(w)}${
-                  inputsOf(w)
-                } --repo-dir ${shellWord(repo)}`}
-                shown={`swamp workflow run ${w}${inputsOf(w)}`}
+                {...workflowRerun(w, contents?.workflowInputs?.[w] ?? [], repo)}
               />
             </li>
           ))}

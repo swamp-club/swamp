@@ -75,7 +75,10 @@ import {
 } from "../../serve/local/workspace_hub.ts";
 import { resolveFixedRepo } from "../../serve/local/fixed_repo.ts";
 import { TrustedHosts } from "../../serve/local/trusted_hosts.ts";
-import { createWorkspaceActivityQuery } from "../../infrastructure/process/swampify_progress_query.ts";
+import {
+  createWorkspaceActivityQuery,
+  type WorkspaceActivityQuery,
+} from "../../infrastructure/process/swampify_progress_query.ts";
 import { createExtensionPreparer } from "../../infrastructure/process/extension_preparer.ts";
 import {
   ListenHost,
@@ -125,6 +128,7 @@ async function buildDeps(
   prune: boolean,
   remoteBrowser = false,
   terminalLauncher?: TerminalLauncher,
+  activity: WorkspaceActivityQuery = createWorkspaceActivityQuery(),
 ) {
   return createStartDeps({
     remoteBrowser,
@@ -134,7 +138,7 @@ async function buildDeps(
     ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
       ? {
         guidedFlow: true,
-        workspaceRows: createWorkspaceActivityQuery(),
+        workspaceRows: activity.rows,
         prepareExtension: createExtensionPreparer(),
       }
       : {}),
@@ -437,12 +441,18 @@ export async function runStart(
   ) {
     embeddedTerminals = new EmbeddedTerminals();
   }
+  // the page re-reads status on its poll, so a status never waits out a
+  // slow datastore: it shows the last runs read while a fresh read runs
+  const activity = createWorkspaceActivityQuery(Deno.execPath(), {
+    firstWaitMs: 500,
+  });
   const deps = await buildDeps(
     true,
     listenHost.exposed,
     embeddedTerminals
       ? new EmbeddedTerminalLauncher(embeddedTerminals)
       : undefined,
+    activity,
   );
   const openBrowserEnabled = options.browser !== false;
 
@@ -653,6 +663,7 @@ export async function runStart(
     if (signalExitCode !== undefined) Deno.exitCode = signalExitCode;
   } finally {
     await server.shutdown();
+    await activity.close();
   }
 }
 

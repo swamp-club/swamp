@@ -33,18 +33,40 @@ function isRow(value: unknown): value is SwampifyProgressRow {
     "modelName" in value && "tags" in value;
 }
 
+export interface WorkspaceActivityQuery {
+  rows(workspacePath: string): Promise<SwampifyProgressRow[]>;
+  /** stops any query still running and waits for it */
+  close(): Promise<void>;
+}
+
+interface Entry {
+  rows: SwampifyProgressRow[] | null;
+  done: number | null;
+  refreshing: Promise<SwampifyProgressRow[]> | null;
+}
+
 /**
  * Runs this binary's own `data query`, so every datastore format reads the
  * same way; under `deno run` there is no swamp binary, so nothing is read.
  */
 export function createWorkspaceActivityQuery(
   execPath: string = Deno.execPath(),
-): (workspacePath: string) => Promise<SwampifyProgressRow[]> {
-  const cache = new Map<
-    string,
-    { done: number | null; rows: Promise<SwampifyProgressRow[]> }
-  >();
-  const run = async (workspacePath: string) => {
+  options: {
+    /**
+     * a long-lived caller gets the last rows at once while a refresh runs,
+     * and waits at most this long when a workspace has none yet; without
+     * it every read waits for the query
+     */
+    firstWaitMs?: number;
+    now?: () => number;
+  } = {},
+): WorkspaceActivityQuery {
+  const now = options.now ?? Date.now;
+  const cache = new Map<string, Entry>();
+  const stop = new AbortController();
+  const run = async (
+    workspacePath: string,
+  ): Promise<SwampifyProgressRow[] | null> => {
     if (basename(execPath).startsWith("deno")) return [];
     const output = await new Deno.Command(execPath, {
       args: [
@@ -61,9 +83,12 @@ export function createWorkspaceActivityQuery(
       stdin: "null",
       stdout: "piped",
       stderr: "null",
-      signal: AbortSignal.timeout(QUERY_TIMEOUT_MS),
+      signal: AbortSignal.any([
+        stop.signal,
+        AbortSignal.timeout(QUERY_TIMEOUT_MS),
+      ]),
     }).output();
-    if (!output.success) return [];
+    if (!output.success) return null;
     const parsed: unknown = JSON.parse(new TextDecoder().decode(output.stdout));
     const results = typeof parsed === "object" && parsed !== null &&
         "results" in parsed && Array.isArray(parsed.results)
@@ -72,20 +97,54 @@ export function createWorkspaceActivityQuery(
     return results.filter(isRow);
   };
   // a query still running is shared, so slow queries never pile up
-  return (workspacePath) => {
-    const hit = cache.get(workspacePath);
-    if (hit && (hit.done === null || Date.now() - hit.done < FRESH_FOR_MS)) {
-      return hit.rows;
-    }
-    const entry: {
-      done: number | null;
-      rows: Promise<SwampifyProgressRow[]>;
-    } = { done: null, rows: Promise.resolve([]) };
-    entry.rows = run(workspacePath).catch(() => []).then((rows) => {
-      entry.done = Date.now();
-      return rows;
+  const refresh = (workspacePath: string, entry: Entry) => {
+    entry.refreshing ??= run(workspacePath).catch(() => null).then((rows) => {
+      // a failed refresh keeps the rows read before it
+      entry.rows = rows ?? entry.rows ?? [];
+      entry.done = now();
+      entry.refreshing = null;
+      return entry.rows;
     });
-    cache.set(workspacePath, entry);
-    return entry.rows;
+    return entry.refreshing;
+  };
+  const waitAtMost = async (
+    rows: Promise<SwampifyProgressRow[]>,
+    ms: number,
+  ): Promise<SwampifyProgressRow[]> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<SwampifyProgressRow[]>((resolve) => {
+      timer = setTimeout(() => resolve([]), ms);
+    });
+    try {
+      return await Promise.race([rows, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return {
+    rows: (workspacePath) => {
+      if (stop.signal.aborted) return Promise.resolve([]);
+      let entry = cache.get(workspacePath);
+      if (!entry) {
+        entry = { rows: null, done: null, refreshing: null };
+        cache.set(workspacePath, entry);
+      }
+      if (
+        entry.rows !== null && entry.done !== null &&
+        now() - entry.done < FRESH_FOR_MS
+      ) {
+        return Promise.resolve(entry.rows);
+      }
+      const fresh = refresh(workspacePath, entry);
+      if (options.firstWaitMs === undefined) return fresh;
+      if (entry.rows !== null) return Promise.resolve(entry.rows);
+      return waitAtMost(fresh, options.firstWaitMs);
+    },
+    close: async () => {
+      stop.abort();
+      await Promise.allSettled(
+        [...cache.values()].flatMap((e) => e.refreshing ?? []),
+      );
+    },
   };
 }
