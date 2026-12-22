@@ -35,10 +35,12 @@ An operator stops them with `swamp serve --no-lifecycle-timers` and
 - Only the leading serve fires, one firing at a time, so a slow method delays
   the rest.
 - A transition recorded by a run on the leading serve reaches the trigger
-  service on its next tick. One written by another process, such as a CLI on a
-  shared datastore, is found on the next rebuild, so a transition trigger it
-  arms can fire up to about five minutes late. Timers notice any person's
-  transition on the rebuild.
+  service on its next tick, also for a behavior created since the last rebuild.
+  A trigger on another type's transition resolves its `target` at that look, so
+  a target created after it is audited as `target_missing` and not fired. A
+  transition written by another process, such as a CLI on a shared datastore, is
+  found on the next rebuild, so a transition trigger it arms can fire up to
+  about five minutes late. Timers notice any person's transition on the rebuild.
 - A new leader's first look fires transitions from up to 15 minutes before it
   took the lead (`LIFECYCLE_TRIGGER_LOOKBACK_MS`, below the four-hour claim
   TTL, or serve refuses to start); one the previous leader fired is skipped as

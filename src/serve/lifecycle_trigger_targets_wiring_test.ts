@@ -31,6 +31,7 @@ import type {
 } from "./lifecycle_timer_index.ts";
 import {
   LifecycleTriggerService,
+  triggerDeclarations,
   type TriggerFiring,
 } from "./lifecycle_trigger_service.ts";
 import { lifecycleTriggerTargetResolver } from "./lifecycle_trigger_target_resolver.ts";
@@ -115,6 +116,9 @@ async function run(target: string) {
             lifecycle: RELEASE_LIFECYCLE,
           },
         ]),
+      watchOf: () => Promise.resolve(undefined),
+      declarations: () =>
+        triggerDeclarations([[CHANGE, lifecycle.triggers ?? []]]),
       readRecord: (behavior) =>
         Promise.resolve(records.get(behavior.id) ?? { kind: "absent" }),
       readVersions: (behavior) => {

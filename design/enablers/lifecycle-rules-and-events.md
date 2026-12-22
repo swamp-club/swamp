@@ -266,7 +266,11 @@ the trigger service's `noteTransition`, so every run path on the serve
 (handlers, workflows, nested runs, timers, triggers) reaches it and the domain
 imports no serve code. The service keeps the behavior marked until its record
 version moves, because the notice can come before the run's unit of work
-commits.
+commits. A marked behavior created since the last rebuild is looked up by its
+type and id (`lifecycleTriggerWatch`) and observed as first seen, and so is a
+trigger's target the rebuild has not listed. A mark whose type declares no
+trigger, and that no other type's trigger names, is dropped without reading the
+repository.
 
 **Update the docs.** The "Known limits" in
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) list the

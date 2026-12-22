@@ -59,6 +59,7 @@ import {
   LifecycleTriggerService,
   type LifecycleTriggerServiceDeps,
   SIGNAL_RETRY_DELAYS_MS,
+  triggerDeclarations,
   type TriggerFireOutcome,
   type TriggerFiring,
   type TriggerWatch,
@@ -119,6 +120,8 @@ const LOOP_CAP = 30;
 const depthsTo = (last: number) =>
   Array.from({ length: last }, (_, i) => i + 1);
 const AT_0900 = new Date(SLOT.getTime() + 10_000);
+
+const noted = ({ id, type }: TimerBehavior) => ({ type, modelId: id });
 
 function watch(
   behavior: TimerBehavior,
@@ -194,6 +197,7 @@ function harness(options: {
   release?: LifecycleTriggerServiceDeps["release"];
   isClaimed?: LifecycleTriggerServiceDeps["isClaimed"];
   readRecord?: LifecycleTriggerServiceDeps["readRecord"];
+  watchOf?: LifecycleTriggerServiceDeps["watchOf"];
   unsentReadLimitMs?: number;
 }) {
   const store = options.store ?? memoryStore();
@@ -218,6 +222,7 @@ function harness(options: {
     denied: 0,
     released: [] as string[],
     watchedCalls: [] as boolean[],
+    lookups: [] as string[],
     reads: 0,
     versionReads: 0,
     claims: 0,
@@ -232,6 +237,19 @@ function harness(options: {
       state.watchedCalls.push(includeSources);
       return Promise.resolve(options.watches ?? [watch(B1)]);
     },
+    watchOf: (type, id) => {
+      state.lookups.push(id);
+      return options.watchOf
+        ? options.watchOf(type, id)
+        : Promise.resolve(options.watches?.find((w) => w.behavior.id === id));
+    },
+    declarations: () =>
+      triggerDeclarations(
+        (options.watches ?? [watch(B1)]).map((w) => [
+          w.behavior.type,
+          w.lifecycle.triggers ?? [],
+        ]),
+      ),
     readRecord: (behavior) => {
       state.reads++;
       if (options.readRecord) return options.readRecord(behavior);
@@ -721,7 +739,7 @@ Deno.test("LifecycleTriggerService: a transition recorded on this serve is obser
     records: new Map([["b1", read("review", 1, undefined, before(30))]]),
   });
   await service.atLead();
-  service.noteTransition("b1");
+  service.noteTransition(noted(B1));
   await service.tick();
   assertEquals(state.fired, []);
   records.set("b1", read("approved", 2, undefined, AT_0900));
@@ -730,6 +748,141 @@ Deno.test("LifecycleTriggerService: a transition recorded on this serve is obser
   const reads = state.reads;
   await service.tick();
   assertEquals(state.reads, reads);
+});
+
+const B2: TimerBehavior = { id: "b2", name: "change-2", type: "@test/change" };
+const S2: TimerBehavior = { id: "s2", name: "rel-2", type: "@test/release" };
+const targeting = (...targets: TimerBehavior[]): ResolveTriggerTargets => () =>
+  Promise.resolve({ kind: "targets", targets, missing: [] });
+
+Deno.test("LifecycleTriggerService: a behavior created since the last rebuild fires its trigger on the next tick, once", async () => {
+  const watches = [watch(B1)];
+  const { service, state, put } = harness({ watches });
+  await service.atLead();
+  watches.push(watch(B2));
+  service.noteTransition(noted(B2));
+  await service.tick();
+  assertEquals(state.fired, []);
+  put("b2", read("approved", 1, undefined, AT_0900));
+  await service.tick();
+  assertEquals(state.fired.map((f) => [f.behavior.id, f.event]), [
+    ["b2", "v1"],
+  ]);
+  assertEquals(state.watchedCalls.length, 1);
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.length, 1);
+  assertEquals(state.lookups, ["b2"]);
+});
+
+Deno.test("LifecycleTriggerService: a source created since the last rebuild fires a target created since it on the next tick, and so does a source seen before", async () => {
+  for (const source of [S1, S2]) {
+    const watches = [watch(B1, ON_RELEASE), watch(S1, RELEASE_LIFECYCLE)];
+    const { service, state, put } = harness({
+      watches,
+      resolveTargets: targeting(B2),
+    });
+    put("s1", read("open", 1));
+    await service.atLead();
+    watches.push(watch(B2, ON_RELEASE), watch(S2, RELEASE_LIFECYCLE));
+    put("b2", read("review", 1));
+    put(source.id, read("shipped", 2, undefined, AT_0900));
+    service.noteTransition(noted(source));
+    await service.tick();
+    assertEquals(state.fired.map((f) => [f.behavior.id, f.event]), [
+      ["b2", `${source.id}.v2`],
+    ]);
+    assertEquals(state.watchedCalls.length, 1);
+  }
+});
+
+Deno.test("LifecycleTriggerService: a target found since the last rebuild that does not carry the trigger is not fired", async () => {
+  const watches = [watch(B1, ON_RELEASE), watch(S1, RELEASE_LIFECYCLE)];
+  const { service, state, put } = harness({
+    watches,
+    resolveTargets: targeting(B2),
+  });
+  await service.atLead();
+  watches.push(watch(B2));
+  put("b2", read("review", 1));
+  put("s1", read("shipped", 1));
+  service.noteTransition(noted(S1));
+  await service.tick();
+  assertEquals([state.fired, state.lookups], [[], ["b2"]]);
+});
+
+Deno.test("LifecycleTriggerService: a mark for a type no trigger concerns is dropped without a lookup, a listing or a record read", async () => {
+  const other = { type: "@test/other", modelId: "o1" };
+  const release = harness({ watches: [watch(B1, ON_RELEASE)] });
+  for (
+    const [h, mark] of [
+      [harness({}), other],
+      // no resolver, so another type's transition fires nothing
+      [release, noted(S1)],
+    ] as const
+  ) {
+    await h.service.atLead();
+    const reads = h.state.reads;
+    h.service.noteTransition(mark);
+    await h.service.tick();
+    assertEquals(h.state.lookups, []);
+    assertEquals(h.state.reads, reads);
+    assertEquals(h.state.watchedCalls.length, 1);
+  }
+});
+
+Deno.test("LifecycleTriggerService: a marked behavior that is not found, or whose lookup fails, is looked up each tick until the rebuild", async () => {
+  for (const fails of [true, false]) {
+    const { service, state } = harness({
+      watchOf: () =>
+        fails ? Promise.reject(new Error("down")) : Promise.resolve(undefined),
+    });
+    await service.atLead();
+    service.noteTransition(noted(B2));
+    // the tick that rebuilds clears the mark
+    while (state.watchedCalls.length < 2) await service.tick();
+    const lookups = state.lookups.length;
+    assert(lookups > 1);
+    await service.tick();
+    assertEquals(state.lookups.length, lookups);
+    assertEquals(state.fired, []);
+  }
+});
+
+Deno.test("LifecycleTriggerService: a target whose lookup fails is audited as target_failed", async () => {
+  const { service, state, put } = harness({
+    watches: [watch(B1, ON_RELEASE), watch(S1, RELEASE_LIFECYCLE)],
+    resolveTargets: targeting(B2, B1),
+    watchOf: () => Promise.reject(new Error("down")),
+  });
+  await service.atLead();
+  put("s1", read("shipped", 1));
+  service.noteTransition(noted(S1));
+  await service.tick();
+  assertEquals(skips(state.audits), ["target_failed"]);
+  assertEquals(state.fired.map((f) => f.behavior.id), ["b1"]);
+});
+
+Deno.test("LifecycleTriggerService: the last look at stop resolves no other type's trigger and looks up no unseen behavior", async () => {
+  const resolved: string[] = [];
+  const { service, state, put } = harness({
+    watches: [
+      watch(B1, ON_RELEASE),
+      watch(S1, {
+        ...RELEASE_LIFECYCLE,
+        triggers: signalling(ON_REVIEW_SIGNAL).triggers,
+      }),
+    ],
+    resolveTargets: ({ source }) => {
+      resolved.push(source.name);
+      return Promise.resolve({ kind: "targets", targets: [B1], missing: [] });
+    },
+  });
+  await service.atLead();
+  put("s1", read("shipped", 1));
+  service.noteTransition(noted(S1));
+  service.noteTransition(noted(B2));
+  await service.stop();
+  assertEquals([resolved, state.lookups, state.fired], [[], [], []]);
 });
 
 // the chain counter over the harness's store, as serve wires it
@@ -1393,10 +1546,10 @@ Deno.test("LifecycleTriggerService: at stop, a transition's signal past the look
   assert(late.state.lost.every((l) => l.sendableUntil === undefined));
 });
 
-for (const noted of [true, false]) {
+for (const here of [true, false]) {
   Deno.test(
     `LifecycleTriggerService: a transition since the last tick, ${
-      noted ? "recorded by this serve" : "recorded elsewhere"
+      here ? "recorded by this serve" : "recorded elsewhere"
     }, has its signal told at stop, and a new leader sends it`,
     async () => {
       const h = harness({
@@ -1404,7 +1557,7 @@ for (const noted of [true, false]) {
         records: new Map([["b1", read("draft", 1)]]),
       });
       await h.service.atLead();
-      if (noted) h.service.noteTransition("b1");
+      if (here) h.service.noteTransition(noted(B1));
       h.put("b1", read("review", 2));
       await h.service.stop();
       assertEquals([h.state.fired, signalled(h.state.audits)], [[], []]);
