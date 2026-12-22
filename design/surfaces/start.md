@@ -330,7 +330,10 @@ root help; each reads the gate where it is shown.
   system `script` tool and streams over `/start/pty`; see Security.
 - **What the server reads.** For a workspace with behaviors, each status runs
   this binary's own `swamp data query` for method-summary reports (the last
-  run) and Swampify items, cached for three seconds per workspace. Today's
+  run) and Swampify items. A status never waits on it: start serves the
+  rows last read while a fresh read runs, and waits at most half a second on
+  a workspace's first read; the page's next poll shows what the fresh read
+  found. Results stay fresh for five seconds per workspace. Today's
   pages never run it.
 - **Swampify in the page.** The page's kick-off adds the line
   `Run: in the swamp start page, with the user's consent`, kept only when the

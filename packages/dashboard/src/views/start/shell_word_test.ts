@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { pickMessage, shellWord } from "./shell_word.ts";
+import { pickMessage, shellWord, workflowRerun } from "./shell_word.ts";
 
 Deno.test("shellWord: leaves a plain path alone", () => {
   assertEquals(
@@ -51,5 +51,25 @@ Deno.test("pickMessage: an option name reaches the terminal as one line of print
   assertEquals(
     pickMessage('evil\r\x1b[2Jrm -rf ~\u009b"x"'),
     "Build \"evil [2Jrm -rf ~ 'x'\" here in this session.",
+  );
+});
+
+Deno.test("workflowRerun: shows inputs plain and copies them quoted", () => {
+  assertEquals(
+    workflowRerun(
+      "verify-deno-changes",
+      ["repoPath"],
+      "/Users/ada/.swamp/workspaces/full path",
+    ),
+    {
+      shown:
+        "swamp workflow run verify-deno-changes --input repoPath=<repoPath>",
+      text:
+        "swamp workflow run verify-deno-changes --input 'repoPath=<repoPath>' --repo-dir '/Users/ada/.swamp/workspaces/full path'",
+    },
+  );
+  assertEquals(
+    workflowRerun("nightly", [], "/ws").shown,
+    "swamp workflow run nightly",
   );
 });

@@ -43,3 +43,23 @@ export function pickMessage(optionName: string): string {
     .replaceAll('"', "'");
   return `Build "${name}" here in this session.`;
 }
+
+/**
+ * shown plain for reading, copied quoted: a shell reads the `<name>`
+ * placeholder as a redirect
+ */
+export function workflowRerun(
+  workflow: string,
+  inputs: readonly string[],
+  repo: string,
+): { shown: string; text: string } {
+  const pairs = inputs.map((name) => `${name}=<${name}>`);
+  return {
+    shown: `swamp workflow run ${workflow}${
+      pairs.map((p) => ` --input ${p}`).join("")
+    }`,
+    text: `swamp workflow run ${shellWord(workflow)}${
+      pairs.map((p) => ` --input ${shellWord(p)}`).join("")
+    } --repo-dir ${shellWord(repo)}`,
+  };
+}
