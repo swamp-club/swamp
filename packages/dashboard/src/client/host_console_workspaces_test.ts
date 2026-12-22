@@ -21,22 +21,30 @@ import { assertEquals } from "@std/assert";
 import type { HostWorkspaceState } from "./host_workspace_list.ts";
 import type { HostConsoleViews } from "../../../../src/serve/protocol.ts";
 import {
+  arrangeWorkspaces,
   consoleViewsOf,
   type ConsoleWorkspace,
   creatorLabel,
   filterWorkspaces,
   heldByLabel,
+  lastRetryMs,
+  nextTryText,
   NO_CONSOLE_VIEWS,
+  noMatchText,
   parseConsoleViews,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
   restartsTone,
   retryText,
+  shownState,
   stateCounts,
+  stateFilterOf,
   stateLabel,
+  stateSince,
   stoppedAt,
   wantedLabel,
   whoseLabel,
+  type WorkspaceFilters,
   workspacePath,
 } from "./host_console_workspaces.ts";
 
@@ -184,10 +192,26 @@ Deno.test("whoseLabel: Your repo, Created here, and Unknown, never owner", () =>
 
 Deno.test("stateLabel and wantedLabel: words for each state, and not running before the host wrote one", () => {
   assertEquals(
-    (["ready", "starting", "backoff", "failed", "stopped", null] as const).map(
+    ([
+      "ready",
+      "starting",
+      "backoff",
+      "failed",
+      "refused",
+      "stopped",
+      "not_running",
+    ] as const).map(
       stateLabel,
     ),
-    ["Ready", "Starting", "Backing off", "Failed", "Stopped", "Not running"],
+    [
+      "Ready",
+      "Starting",
+      "Backing off",
+      "Failed",
+      "Refused",
+      "Stopped",
+      "Not running",
+    ],
   );
   assertEquals(wantedLabel("active"), "running");
   assertEquals(wantedLabel("deleted"), "removed");
@@ -214,33 +238,131 @@ function workspaceIn(
   };
 }
 
+const REFUSED: ConsoleWorkspace = {
+  ...workspaceIn("refused", "stopped"),
+  reason: "The host reported a problem with it.",
+};
+
+Deno.test("shownState: refused is a stop with a reason of a workspace wanted active, other than a closed terminal", () => {
+  assertEquals(shownState(REFUSED), "refused");
+  assertEquals(shownState({ ...REFUSED, heldBy: "terminal" }), "refused");
+  assertEquals(
+    shownState({ ...REFUSED, heldBy: "terminal_closed" }),
+    "stopped",
+  );
+  assertEquals(shownState({ ...REFUSED, reason: null }), "stopped");
+  for (const wanted of ["suspended", "deleted", null] as const) {
+    assertEquals(
+      shownState({ ...REFUSED, wanted }),
+      "stopped",
+      String(wanted),
+    );
+  }
+});
+
+Deno.test("shownState: any other state is the host's own, whatever the reason", () => {
+  for (const state of ["ready", "starting", "backoff", "failed"] as const) {
+    assertEquals(shownState({ ...REFUSED, state }), state);
+  }
+  assertEquals(shownState({ ...REFUSED, state: null }), "not_running");
+});
+
 Deno.test("filterWorkspaces: matches part of a name, case ignored, and a blank query keeps all", () => {
   const list = [
     workspaceIn("cost-reports", "ready"),
     workspaceIn("edge-dns", "ready"),
     workspaceIn("Infra", "backoff"),
   ];
-  assertEquals(filterWorkspaces(list, " DNS ").map((w) => w.name), [
-    "edge-dns",
-  ]);
-  assertEquals(filterWorkspaces(list, "inf").map((w) => w.name), ["Infra"]);
-  assertEquals(filterWorkspaces(list, "  "), list);
-  assertEquals(filterWorkspaces(list, "lake"), []);
+  const named = (query: string) =>
+    filterWorkspaces(list, { query, state: "all" }).map((w) => w.name);
+  assertEquals(named(" DNS "), ["edge-dns"]);
+  assertEquals(named("inf"), ["Infra"]);
+  assertEquals(named("  "), ["cost-reports", "edge-dns", "Infra"]);
+  assertEquals(named("lake"), []);
 });
 
-Deno.test("stateCounts: each state with workspaces, in a fixed order, not running last", () => {
+Deno.test("filterWorkspaces: a state narrows with the name, and a refused workspace is not a stopped one", () => {
+  const list = [
+    workspaceIn("edge-a", "failed"),
+    workspaceIn("edge-b", "stopped"),
+    workspaceIn("infra", "failed"),
+    REFUSED,
+  ];
+  const names = (filters: WorkspaceFilters) =>
+    filterWorkspaces(list, filters).map((w) => w.name);
+  assertEquals(names({ query: "", state: "failed" }), ["edge-a", "infra"]);
+  assertEquals(names({ query: "edge", state: "failed" }), ["edge-a"]);
+  assertEquals(names({ query: "", state: "stopped" }), ["edge-b"]);
+  assertEquals(names({ query: "", state: "refused" }), ["refused"]);
+});
+
+Deno.test("stateFilterOf: a state the console shows, and all for anything else", () => {
+  assertEquals(stateFilterOf("refused"), "refused");
+  assertEquals(stateFilterOf("not_running"), "not_running");
+  for (const raw of [null, "", "all", "Failed", "constructor"]) {
+    assertEquals(stateFilterOf(raw), "all", String(raw));
+  }
+});
+
+Deno.test("noMatchText: names each filter that is set", () => {
+  assertEquals(
+    noMatchText({ query: " lake ", state: "all" }),
+    "No workspaces match lake.",
+  );
+  assertEquals(
+    noMatchText({ query: "", state: "backoff" }),
+    "No workspaces are backing off.",
+  );
+  assertEquals(
+    noMatchText({ query: "lake", state: "failed" }),
+    "No workspaces that are failed match lake.",
+  );
+});
+
+Deno.test("stateCounts: each state with workspaces, what is broken first and not running last", () => {
   const list = [
     workspaceIn("a", "stopped"),
     workspaceIn("b", null),
     workspaceIn("c", "ready"),
     workspaceIn("d", "backoff"),
     workspaceIn("e", "ready"),
+    REFUSED,
   ];
   assertEquals(
     stateCounts(list).map((c) => [c.label, c.count]),
-    [["ready", 2], ["backing off", 1], ["stopped", 1], ["not running", 1]],
+    [
+      ["Refused", 1],
+      ["Backing off", 1],
+      ["Ready", 2],
+      ["Stopped", 1],
+      ["Not running", 1],
+    ],
   );
   assertEquals(stateCounts([]), []);
+});
+
+Deno.test("stateCounts: the chosen state stays with none in it", () => {
+  assertEquals(
+    stateCounts([workspaceIn("a", "ready")], "failed").map((c) => [
+      c.state,
+      c.count,
+    ]),
+    [["failed", 0], ["ready", 1]],
+  );
+});
+
+Deno.test("arrangeWorkspaces: failed, refused and backing off come first, by name in each, then the rest by name", () => {
+  const arranged = arrangeWorkspaces([
+    workspaceIn("a", "ready"),
+    workspaceIn("b", "backoff"),
+    { ...REFUSED, name: "c" },
+    workspaceIn("d", "failed"),
+    workspaceIn("e", "starting"),
+    workspaceIn("f", "failed"),
+    workspaceIn("g", null),
+  ]);
+  assertEquals(arranged.attention.map((w) => w.name), ["d", "f", "c", "b"]);
+  assertEquals(arranged.rest.map((w) => w.name), ["a", "e", "g"]);
 });
 
 Deno.test("creatorLabel: drops the user: prefix and keeps anything else as sent", () => {
@@ -329,22 +451,72 @@ Deno.test("stoppedAt: the wanted file's time for a terminal's stop, the status f
   }
 });
 
-Deno.test("restartsTone: failed for a failed workspace, a warning above none, else nothing", () => {
-  assertEquals(restartsTone(STOPPED), null);
-  assertEquals(restartsTone({ ...STOPPED, restarts: null }), null);
-  assertEquals(
-    restartsTone({ ...STOPPED, state: "backoff", restarts: 4 }),
-    "warning",
-  );
-  assertEquals(
-    restartsTone({ ...STOPPED, state: "failed", restarts: 5 }),
-    "failed",
-  );
-  assertEquals(
-    restartsTone({ ...STOPPED, state: "failed", restarts: 0 }),
-    "failed",
-  );
+Deno.test("restartsTone: failed for a failed workspace, a warning for restarts while it is coming up, else nothing", () => {
+  const tone = (state: HostWorkspaceState, restarts: number | null) =>
+    restartsTone({ ...STOPPED, state, restarts });
+  assertEquals(tone("failed", 5), "failed");
+  assertEquals(tone("failed", 0), "failed");
+  for (const state of ["backoff", "starting"] as const) {
+    assertEquals(tone(state, 4), "warning");
+    assertEquals(tone(state, 0), null);
+    assertEquals(tone(state, null), null);
+  }
+  for (const state of ["ready", "stopped", null] as const) {
+    assertEquals(tone(state, 4), null, String(state));
+  }
 });
+
+Deno.test("stateSince: the status file's time for a failure or a refusal, the wanted file's for a suspend", () => {
+  const observed = { at: "2026-11-17T11:00:00.000Z", suspended: false };
+  assertEquals(stateSince({ ...STOPPED, state: "failed" }), observed);
+  const refused = { ...REFUSED, observedAt: STOPPED.observedAt };
+  assertEquals(stateSince(refused), observed);
+  assertEquals(stateSince({ ...refused, observedAt: null }), null);
+  assertEquals(stateSince({ ...STOPPED, heldBy: "not_running" }), {
+    at: "2026-11-17T09:00:00.000Z",
+    suspended: true,
+  });
+});
+
+Deno.test("stateSince: nothing for a terminal's stop, a suspend with no time, or a workspace that is up", () => {
+  assertEquals(stateSince(STOPPED), null);
+  assertEquals(
+    stateSince({ ...STOPPED, heldBy: "not_running", changedAt: null }),
+    null,
+  );
+  assertEquals(
+    stateSince({ ...STOPPED, wanted: "active", heldBy: "terminal_closed" }),
+    null,
+  );
+  for (const state of ["ready", "starting", "backoff", null] as const) {
+    assertEquals(stateSince({ ...STOPPED, state }), null, String(state));
+  }
+});
+
+Deno.test("nextTryText: counts down in the table's words, and nothing outside backoff", () => {
+  const retryAt = "2026-11-17T10:00:08.000Z";
+  const at = Date.parse(retryAt);
+  const backoff = { ...workspaceIn("a", "backoff"), retryAt };
+  assertEquals(nextTryText(backoff, at - 7_001), "next try in 8s");
+  assertEquals(nextTryText(backoff, at), "trying again now");
+  assertEquals(nextTryText({ ...backoff, retryAt: null }, at), null);
+  assertEquals(nextTryText({ ...backoff, state: "ready" }, at), null);
+});
+
+Deno.test("lastRetryMs: the latest next try, from workspaces in backoff alone", () => {
+  const early = "2026-11-17T10:00:08.000Z";
+  const late = "2026-11-17T10:01:00.000Z";
+  assertEquals(
+    lastRetryMs([
+      { ...workspaceIn("a", "backoff"), retryAt: late },
+      { ...workspaceIn("b", "backoff"), retryAt: early },
+      { ...workspaceIn("c", "ready"), retryAt: "2999-01-01T00:00:00.000Z" },
+    ]),
+    Date.parse(late),
+  );
+  assertEquals(lastRetryMs([workspaceIn("a", "backoff")]), null);
+});
+
 Deno.test("parseConsoleWorkspaceList: reads a retry time, and anything that is not one as null", () => {
   const retryAtOf = (retryAt: unknown) =>
     parseConsoleWorkspaceList({

@@ -24,30 +24,37 @@ import { StatusPill } from "../../components/StatusPill.tsx";
 import {
   type ConsoleWorkspace,
   heldByLabel,
+  nextTryText,
   restartsTone,
+  shownState,
   stateLabel,
+  stateSince,
   stoppedAt,
   whoseLabel,
+  type WorkspaceArrangement,
+  type WorkspaceFilters,
   workspacePath,
 } from "../../client/host_console_workspaces.ts";
-import type { HostWorkspaceState } from "../../client/host_workspace_list.ts";
 import { consolePath } from "../../client/console_route.ts";
 import { isPlainLeftClick } from "../../routes.ts";
 import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
 
-/** The pill's colour for a workspace state; the text is always the state. */
-export function statePill(state: HostWorkspaceState): string {
-  switch (state) {
+/** The pill's colour for a workspace; the text is always its state. */
+export function statePill(workspace: ConsoleWorkspace): string {
+  switch (shownState(workspace)) {
     case "ready":
       return "healthy";
     case "starting":
-    case "backoff":
       return "pending";
+    case "backoff":
+      return "degraded";
     case "failed":
+    case "refused":
       return "failed";
     case "stopped":
-      return "suspended";
-    case null:
+      // a closed terminal may be an accident, any other stop was asked for
+      return workspace.heldBy === "terminal_closed" ? "suspended" : "idle";
+    case "not_running":
       return "idle";
   }
 }
@@ -58,12 +65,21 @@ export function WorkspaceState(
     children?: ReactNode;
   },
 ) {
+  const since = stateSince(workspace);
   return (
     <span className="host-console-state">
       <StatusPill
-        status={statePill(workspace.state)}
-        label={stateLabel(workspace.state)}
+        status={statePill(workspace)}
+        label={stateLabel(shownState(workspace))}
       />
+      {since !== null && (
+        <span className="host-console-since">
+          {since.suspended && "suspended "}
+          <time dateTime={since.at} title={formatAbsoluteTime(since.at)}>
+            {formatRelativeTime(since.at)}
+          </time>
+        </span>
+      )}
       {workspace.reason !== null && (
         <span className="host-console-reason">{workspace.reason}</span>
       )}
@@ -102,13 +118,71 @@ function Restarts({ workspace }: { workspace: ConsoleWorkspace }) {
   );
 }
 
+function GroupHeading({ label, count }: { label: string; count: number }) {
+  return (
+    <tr className="host-console-group">
+      <th colSpan={5} scope="rowgroup">
+        {label} <span className="panel-count">{count}</span>
+      </th>
+    </tr>
+  );
+}
+
 export function WorkspaceTable(
-  { workspaces, selected, onSelect }: {
-    workspaces: readonly ConsoleWorkspace[];
+  { arrangement, filters, selected, onSelect, now }: {
+    arrangement: WorkspaceArrangement;
+    /** kept in each row's link */
+    filters: WorkspaceFilters;
     selected: string | null;
     onSelect: (name: string) => void;
+    /** epoch ms the next try is counted from */
+    now: number;
   },
 ) {
+  const { attention, rest } = arrangement;
+  const row = (workspace: ConsoleWorkspace) => {
+    const nextTry = nextTryText(workspace, now);
+    return (
+      <tr
+        key={workspace.name}
+        className={workspace.name === selected ? "is-selected" : ""}
+        aria-selected={workspace.name === selected}
+      >
+        <td>
+          <div className="host-console-cell">
+            <a
+              className="host-console-name mono"
+              href={consolePath(workspace.name, filters)}
+              onClick={(e) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
+                onSelect(workspace.name);
+              }}
+            >
+              {workspace.name}
+            </a>
+            <span className="host-console-path mono">
+              {workspacePath(workspace.name)}
+            </span>
+          </div>
+        </td>
+        <td>
+          <WorkspaceState workspace={workspace}>
+            {nextTry !== null && (
+              <span className="host-console-since">{nextTry}</span>
+            )}
+          </WorkspaceState>
+        </td>
+        <td>
+          <HeldBy workspace={workspace} />
+        </td>
+        <td>{whoseLabel(workspace.whose)}</td>
+        <td>
+          <Restarts workspace={workspace} />
+        </td>
+      </tr>
+    );
+  };
   return (
     <div className="table-wrap">
       <table className="data-table host-console-table">
@@ -121,44 +195,20 @@ export function WorkspaceTable(
             <th>Restarts</th>
           </tr>
         </thead>
-        <tbody>
-          {workspaces.map((workspace) => (
-            <tr
-              key={workspace.name}
-              className={workspace.name === selected ? "is-selected" : ""}
-              aria-selected={workspace.name === selected}
-            >
-              <td>
-                <div className="host-console-cell">
-                  <a
-                    className="host-console-name mono"
-                    href={consolePath(workspace.name)}
-                    onClick={(e) => {
-                      if (!isPlainLeftClick(e)) return;
-                      e.preventDefault();
-                      onSelect(workspace.name);
-                    }}
-                  >
-                    {workspace.name}
-                  </a>
-                  <span className="host-console-path mono">
-                    {workspacePath(workspace.name)}
-                  </span>
-                </div>
-              </td>
-              <td>
-                <WorkspaceState workspace={workspace} />
-              </td>
-              <td>
-                <HeldBy workspace={workspace} />
-              </td>
-              <td>{whoseLabel(workspace.whose)}</td>
-              <td>
-                <Restarts workspace={workspace} />
-              </td>
-            </tr>
-          ))}
-        </tbody>
+        {attention.length > 0 && (
+          <tbody>
+            <GroupHeading label="Needs attention" count={attention.length} />
+            {attention.map(row)}
+          </tbody>
+        )}
+        {rest.length > 0 && (
+          <tbody>
+            {attention.length > 0 && (
+              <GroupHeading label="Everything else" count={rest.length} />
+            )}
+            {rest.map(row)}
+          </tbody>
+        )}
       </table>
     </div>
   );

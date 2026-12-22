@@ -199,20 +199,96 @@ export function parseConsoleWorkspaceDetail(
   };
 }
 
+/** whole seconds to the next try, 0 once it is due; null outside backoff or without a time */
+function secondsToRetry(
+  state: HostWorkspaceState,
+  retryAt: string | null,
+  nowMs: number,
+): number | null {
+  if (state !== "backoff" || retryAt === null) return null;
+  const at = Date.parse(retryAt);
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, Math.ceil((at - nowMs) / 1000));
+}
+
 export function retryText(
   state: HostWorkspaceState,
   retryAt: string | null,
   nowMs: number,
 ): string | null {
-  if (state !== "backoff" || retryAt === null) return null;
-  const at = Date.parse(retryAt);
-  if (Number.isNaN(at)) return null;
+  const seconds = secondsToRetry(state, retryAt, nowMs);
+  if (seconds === null) return null;
   // shown until a list read changes the state, which the host does at this time
-  if (at <= nowMs) return "The host is trying again now.";
-  return `The host tries again in ${Math.ceil((at - nowMs) / 1000)}s.`;
+  if (seconds === 0) return "The host is trying again now.";
+  return `The host tries again in ${seconds}s.`;
 }
 
-export function stateLabel(state: HostWorkspaceState): string {
+/** retryText in the few words a table cell has room for */
+export function nextTryText(
+  workspace: ConsoleWorkspace,
+  nowMs: number,
+): string | null {
+  const seconds = secondsToRetry(workspace.state, workspace.retryAt, nowMs);
+  if (seconds === null) return null;
+  return seconds === 0 ? "trying again now" : `next try in ${seconds}s`;
+}
+
+/** epoch ms of the last next try among the workspaces in backoff; null when there is none */
+export function lastRetryMs(
+  workspaces: readonly ConsoleWorkspace[],
+): number | null {
+  let last: number | null = null;
+  for (const { state, retryAt } of workspaces) {
+    if (state !== "backoff" || retryAt === null) continue;
+    const at = Date.parse(retryAt);
+    if (!Number.isNaN(at) && (last === null || at > last)) last = at;
+  }
+  return last;
+}
+
+/** The state as the console words it: the host's own, with a refusal told from a stop. */
+export type ShownState =
+  | "failed"
+  | "refused"
+  | "backoff"
+  | "starting"
+  | "ready"
+  | "stopped"
+  | "not_running";
+
+/** the order of the filter chips */
+const SHOWN_STATES: readonly ShownState[] = [
+  "failed",
+  "refused",
+  "backoff",
+  "starting",
+  "ready",
+  "stopped",
+  "not_running",
+];
+
+/** the order of the Needs attention group */
+const ATTENTION_STATES: readonly ShownState[] = [
+  "failed",
+  "refused",
+  "backoff",
+];
+
+/** Actions decide on the host's `state`, never on this: a refused workspace is stopped to them. */
+export function shownState(workspace: ConsoleWorkspace): ShownState {
+  const { state, wanted, reason, heldBy } = workspace;
+  if (state === null) return "not_running";
+  return state === "stopped" && wanted === "active" && reason !== null &&
+      heldBy !== "terminal_closed"
+    ? "refused"
+    : state;
+}
+
+export function needsAttention(workspace: ConsoleWorkspace): boolean {
+  return ATTENTION_STATES.includes(shownState(workspace));
+}
+
+export function stateLabel(state: ShownState): string {
   switch (state) {
     case "ready":
       return "Ready";
@@ -222,9 +298,11 @@ export function stateLabel(state: HostWorkspaceState): string {
       return "Backing off";
     case "failed":
       return "Failed";
+    case "refused":
+      return "Refused";
     case "stopped":
       return "Stopped";
-    case null:
+    case "not_running":
       return "Not running";
   }
 }
@@ -245,50 +323,115 @@ export function stoppedAt(workspace: ConsoleWorkspace): string | null {
   }
 }
 
+export interface StateSince {
+  readonly at: string;
+  /** the time is of a deliberate suspend, which the state's own word does not say */
+  readonly suspended: boolean;
+}
+
+/** when it failed or was refused, or was suspended; Held by gives the time of a terminal's stop */
+export function stateSince(workspace: ConsoleWorkspace): StateSince | null {
+  const { wanted, heldBy, observedAt, changedAt } = workspace;
+  switch (shownState(workspace)) {
+    case "failed":
+    case "refused":
+      return observedAt === null ? null : { at: observedAt, suspended: false };
+    case "stopped":
+      return wanted === "suspended" && heldBy !== "stopped_by_terminal" &&
+          changedAt !== null
+        ? { at: changedAt, suspended: true }
+        : null;
+    default:
+      return null;
+  }
+}
+
 export type RestartsTone = "failed" | "warning";
 
 export function restartsTone(workspace: ConsoleWorkspace): RestartsTone | null {
-  if (workspace.state === "failed") return "failed";
-  return workspace.restarts !== null && workspace.restarts > 0
+  const { state, restarts } = workspace;
+  if (state === "failed") return "failed";
+  // the count lasts until the host restarts, so on a settled workspace it is history
+  return (state === "starting" || state === "backoff") &&
+      restarts !== null && restarts > 0
     ? "warning"
     : null;
 }
 
-/** The workspaces whose name contains `query`, case ignored. */
+export type StateFilter = ShownState | "all";
+
+export interface WorkspaceFilters {
+  /** part of a name */
+  readonly query: string;
+  readonly state: StateFilter;
+}
+
+export const NO_FILTERS: WorkspaceFilters = { query: "", state: "all" };
+
+/** reads the filter from a URL; anything it does not know is all */
+export function stateFilterOf(raw: string | null): StateFilter {
+  return SHOWN_STATES.find((state) => state === raw) ?? "all";
+}
+
+export function isFiltering(filters: WorkspaceFilters): boolean {
+  return filters.query.trim() !== "" || filters.state !== "all";
+}
+
+/** The workspaces in the chosen state whose name contains the query, case ignored. */
 export function filterWorkspaces(
   workspaces: readonly ConsoleWorkspace[],
-  query: string,
+  filters: WorkspaceFilters,
 ): readonly ConsoleWorkspace[] {
-  const q = query.trim().toLowerCase();
+  const q = filters.query.trim().toLowerCase();
+  return workspaces.filter((w) =>
+    w.name.toLowerCase().includes(q) &&
+    (filters.state === "all" || shownState(w) === filters.state)
+  );
+}
+
+export function noMatchText(filters: WorkspaceFilters): string {
+  const q = filters.query.trim();
+  if (filters.state === "all") return `No workspaces match ${q}.`;
+  const state = stateLabel(filters.state).toLowerCase();
   return q === ""
-    ? workspaces
-    : workspaces.filter((w) => w.name.toLowerCase().includes(q));
+    ? `No workspaces are ${state}.`
+    : `No workspaces that are ${state} match ${q}.`;
 }
 
 export interface StateCount {
-  readonly state: HostWorkspaceState;
+  readonly state: ShownState;
   readonly label: string;
   readonly count: number;
 }
 
-const COUNT_ORDER: readonly HostWorkspaceState[] = [
-  "ready",
-  "starting",
-  "backoff",
-  "failed",
-  "stopped",
-  null,
-];
-
-/** How many workspaces are in each state, in a fixed order, leaving out states with none. */
+/** How many workspaces are in each state, leaving out states with none but the chosen one. */
 export function stateCounts(
   workspaces: readonly ConsoleWorkspace[],
+  chosen: StateFilter = "all",
 ): StateCount[] {
-  return COUNT_ORDER.map((state) => ({
+  return SHOWN_STATES.map((state) => ({
     state,
-    label: stateLabel(state).toLowerCase(),
-    count: workspaces.filter((w) => w.state === state).length,
-  })).filter((c) => c.count > 0);
+    label: stateLabel(state),
+    count: workspaces.filter((w) => shownState(w) === state).length,
+  })).filter((c) => c.count > 0 || c.state === chosen);
+}
+
+/** The table's rows in order, those that need attention first. */
+export interface WorkspaceArrangement {
+  readonly attention: readonly ConsoleWorkspace[];
+  readonly rest: readonly ConsoleWorkspace[];
+}
+
+/** Attention by state, failed first; `workspaces` is sorted by name, and each part keeps that order. */
+export function arrangeWorkspaces(
+  workspaces: readonly ConsoleWorkspace[],
+): WorkspaceArrangement {
+  return {
+    attention: ATTENTION_STATES.flatMap((state) =>
+      workspaces.filter((w) => shownState(w) === state)
+    ),
+    rest: workspaces.filter((w) => !needsAttention(w)),
+  };
 }
 
 export function heldByLabel(heldBy: ConsoleHeldBy | null): string {

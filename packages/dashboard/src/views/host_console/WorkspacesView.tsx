@@ -19,11 +19,15 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { useState } from "react";
 import {
   type ConsoleWorkspace,
-  filterWorkspaces,
+  isFiltering,
+  lastRetryMs,
+  noMatchText,
   stateCounts,
+  type StateFilter,
+  type WorkspaceArrangement,
+  type WorkspaceFilters,
 } from "../../client/host_console_workspaces.ts";
 import type { LogTail } from "../../client/host_console_log.ts";
 import type { HostRead } from "../../client/host_strip_read.ts";
@@ -31,6 +35,7 @@ import type {
   ActionEvent,
   ActionStep,
 } from "../../client/workspace_actions.ts";
+import { useNowUntil } from "../../hooks/useNowUntil.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import {
   AuthNoneBanner,
@@ -42,6 +47,80 @@ import {
 import { HostStrip } from "./HostStrip.tsx";
 import { WorkspaceDetails } from "./WorkspaceDetails.tsx";
 import { WorkspaceTable } from "./WorkspaceTable.tsx";
+
+function chipTone(state: StateFilter): string {
+  switch (state) {
+    case "failed":
+    case "refused":
+      return " is-failed";
+    case "backoff":
+      return " is-warning";
+    default:
+      return "";
+  }
+}
+
+function StateChips(
+  { list, filters, onFilters }: {
+    list: readonly ConsoleWorkspace[];
+    filters: WorkspaceFilters;
+    onFilters: (filters: WorkspaceFilters) => void;
+  },
+) {
+  const chip = (state: StateFilter, label: string, count: number) => (
+    <button
+      type="button"
+      key={state}
+      className={`host-console-chip${chipTone(state)}`}
+      aria-pressed={filters.state === state}
+      onClick={() =>
+        onFilters({
+          ...filters,
+          state: filters.state === state ? "all" : state,
+        })}
+    >
+      {label} <span className="host-console-chip-count">{count}</span>
+    </button>
+  );
+  return (
+    <div
+      className="host-console-chips"
+      role="group"
+      aria-label="Filter workspaces by state"
+    >
+      {chip("all", "All", list.length)}
+      {stateCounts(list, filters.state).map((c) =>
+        chip(c.state, c.label, c.count)
+      )}
+    </div>
+  );
+}
+
+export interface WorkspacesViewProps {
+  /** the last list read: undefined while unread; null when none could be read */
+  list: readonly ConsoleWorkspace[] | null | undefined;
+  /** the newest read failed, so list is an older one */
+  unreadable: boolean;
+  selected: string | null;
+  selectedCreator: string | null;
+  authMode: string | null;
+  /** the strip's last read of host.get */
+  host: HostRead;
+  onSelect: (name: string | null) => void;
+  copy: CopyFn;
+  actionStep: ActionStep;
+  onAction: (event: ActionEvent) => void;
+  onNewWorkspace: () => void;
+  /** the selected workspace's log */
+  log: LogTail;
+  onLogRetry: () => void;
+  filters: WorkspaceFilters;
+  onFilters: (filters: WorkspaceFilters) => void;
+  /** the rows the filters leave, in the order to show them */
+  arrangement: WorkspaceArrangement;
+  /** a mouse came over the table's panel, or left it */
+  onHover: (hovered: boolean) => void;
+}
 
 export function WorkspacesView(
   {
@@ -58,46 +137,32 @@ export function WorkspacesView(
     onNewWorkspace,
     log,
     onLogRetry,
-    initialFilter = "",
-  }: {
-    /** the last list read: undefined while unread; null when none could be read */
-    list: readonly ConsoleWorkspace[] | null | undefined;
-    /** the newest read failed, so list is an older one */
-    unreadable: boolean;
-    selected: string | null;
-    selectedCreator: string | null;
-    authMode: string | null;
-    /** the strip's last read of host.get */
-    host: HostRead;
-    onSelect: (name: string | null) => void;
-    copy: CopyFn;
-    actionStep: ActionStep;
-    onAction: (event: ActionEvent) => void;
-    onNewWorkspace: () => void;
-    /** the selected workspace's log */
-    log: LogTail;
-    onLogRetry: () => void;
-    initialFilter?: string;
-  },
+    filters,
+    onFilters,
+    arrangement,
+    onHover,
+  }: WorkspacesViewProps,
 ) {
-  const [filter, setFilter] = useState(initialFilter);
   const selectedWorkspace = selected === null || !list
     ? null
     : list.find((w) => w.name === selected) ?? null;
   const showsTable = !!list && (list.length > 0 || selected !== null);
-  const filtering = filter.trim() !== "";
-  const shown = list ? filterWorkspaces(list, filter) : [];
-  const counts = showsTable && list ? stateCounts(list) : [];
+  const filtering = isFiltering(filters);
+  const shown = [...arrangement.attention, ...arrangement.rest];
+  // a selected workspace the filter hides still counts down in its details
+  const now = useNowUntil(
+    lastRetryMs(
+      selectedWorkspace === null ? shown : [...shown, selectedWorkspace],
+    ),
+  );
   return (
     <>
       <HostStrip read={host} authMode={authMode} />
       <div className="page-header">
         <div className="host-console-heading">
           <h1>Workspaces</h1>
-          {counts.length > 0 && (
-            <p className="host-console-counts">
-              {counts.map((c) => `${c.count} ${c.label}`).join(" · ")}
-            </p>
+          {!!list && list.length > 0 && (
+            <StateChips list={list} filters={filters} onFilters={onFilters} />
           )}
         </div>
         <div className="header-right">
@@ -107,8 +172,8 @@ export function WorkspacesView(
               className="host-console-filter"
               placeholder="Filter by name"
               aria-label="Filter workspaces by name"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
+              value={filters.query}
+              onChange={(e) => onFilters({ ...filters, query: e.target.value })}
             />
           )}
           <button
@@ -146,7 +211,12 @@ export function WorkspacesView(
               selected === null ? "" : " has-details"
             }`}
           >
-            <div className="panel host-console-list">
+            <div
+              className="panel host-console-list"
+              // a touch enters and never leaves
+              onPointerEnter={(e) => onHover(e.pointerType === "mouse")}
+              onPointerLeave={() => onHover(false)}
+            >
               <div className="panel-header">
                 <div className="panel-title">
                   Workspaces{" "}
@@ -160,15 +230,17 @@ export function WorkspacesView(
               {filtering && shown.length === 0
                 ? (
                   <p className="host-console-no-match">
-                    No workspaces match {filter.trim()}.
+                    {noMatchText(filters)}
                   </p>
                 )
                 : (
                   <>
                     <WorkspaceTable
-                      workspaces={shown}
+                      arrangement={arrangement}
+                      filters={filters}
                       selected={selected}
                       onSelect={onSelect}
+                      now={now}
                     />
                     <HeldByLegend />
                   </>
@@ -186,6 +258,7 @@ export function WorkspacesView(
                 log={log}
                 onLogRetry={onLogRetry}
                 authMode={authMode}
+                now={now}
               />
             )}
           </div>

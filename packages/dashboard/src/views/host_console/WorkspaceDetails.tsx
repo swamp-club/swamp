@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { type ReactNode, useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import {
   type ConsoleWorkspace,
   heldByLabel,
@@ -47,23 +47,6 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
-function RetryCountdown({ workspace }: { workspace: ConsoleWorkspace }) {
-  const [now, setNow] = useState(() => Date.now());
-  const { state, retryAt } = workspace;
-  const counting = state === "backoff" && retryAt !== null &&
-    Date.parse(retryAt) > now;
-  useEffect(() => {
-    if (!counting) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [counting, retryAt]);
-  const shown = retryText(state, retryAt, now);
-  return shown === null
-    ? null
-    : <span className="host-console-reason">{shown}</span>;
-}
-
 /** creator is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
   {
@@ -77,6 +60,7 @@ export function WorkspaceDetails(
     log,
     onLogRetry,
     authMode,
+    now,
   }: {
     name: string;
     /** null once the list no longer has the selected name */
@@ -90,8 +74,13 @@ export function WorkspaceDetails(
     onLogRetry: () => void;
     /** the root's auth mode; null until known */
     authMode: string | null;
+    /** epoch ms the next try is counted from */
+    now: number;
   },
 ) {
+  const retry = workspace === null
+    ? null
+    : retryText(workspace.state, workspace.retryAt, now);
   return (
     <section
       className="panel host-console-details"
@@ -119,7 +108,9 @@ export function WorkspaceDetails(
             <dl className="host-console-facts">
               <Row term="State">
                 <WorkspaceState workspace={workspace}>
-                  <RetryCountdown workspace={workspace} />
+                  {retry !== null && (
+                    <span className="host-console-reason">{retry}</span>
+                  )}
                 </WorkspaceState>
               </Row>
               <Row term="Should be">{wantedLabel(workspace.wanted)}</Row>

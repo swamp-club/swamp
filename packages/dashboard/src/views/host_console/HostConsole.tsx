@@ -29,6 +29,7 @@ import {
   type ConsoleWhose,
   type ConsoleWorkspace,
   creatorLabel,
+  needsAttention,
   NO_CONSOLE_VIEWS,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
@@ -72,6 +73,7 @@ import { copyText } from "../../components/clipboard.ts";
 import { MobileTopbar } from "../../components/MobileTopbar.tsx";
 import { Sidebar } from "../../components/Sidebar.tsx";
 import type { ConsoleView } from "../../client/console_route.ts";
+import { useAttentionTitle } from "../../hooks/useAttentionTitle.ts";
 import { useConsoleRoute } from "../../hooks/useConsoleRoute.ts";
 import { useShellChrome } from "../../hooks/useShellChrome.ts";
 import { AccessPage } from "./AccessView.tsx";
@@ -79,7 +81,7 @@ import { ActivityPage } from "./ActivityView.tsx";
 import { NewWorkspaceDialog } from "./NewWorkspaceDialog.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
 import { HostPage } from "./HostView.tsx";
-import { WorkspacesView } from "./WorkspacesView.tsx";
+import { WorkspacesPage } from "./WorkspacesPage.tsx";
 import "../../styles/activity.css";
 import "../../styles/host_console.css";
 
@@ -379,6 +381,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   const list = read.kind === "loading" ? undefined : read.list;
   const listRef = useRef<readonly ConsoleWorkspace[] | null>(null);
   listRef.current = list ?? null;
+  useAttentionTitle(list?.filter(needsAttention).length ?? 0);
   const unreadable = read.kind === "read" && read.failed;
   const hostList = useMemo<RootListView>(
     () =>
@@ -474,7 +477,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
             />
           )
           : (
-            <WorkspacesView
+            <WorkspacesPage
               list={list}
               unreadable={unreadable}
               selected={selected}

@@ -24,14 +24,15 @@ import {
   consoleRoute,
   type ConsoleView,
   consoleViewPath,
+  workspaceFiltersOf,
 } from "../client/console_route.ts";
 import type { ConsoleViews } from "../client/host_console_workspaces.ts";
 
 export interface ConsoleRouter {
   route: ConsoleRoute;
-  /** shows the named workspace's details, or the table for null */
+  /** shows the named workspace's details, or the table for null, keeping the view's filters */
   select: (name: string | null) => void;
-  /** opens a view, the Workspaces view with nothing selected */
+  /** opens a view, the Workspaces view with nothing selected and, from another view, no filters */
   go: (view: ConsoleView) => void;
 }
 
@@ -60,16 +61,27 @@ export function useConsoleRoute(views: ConsoleViews | null): ConsoleRouter {
   );
 
   const push = useCallback((path: string) => {
-    if (location.pathname !== path) history.pushState(null, "", path);
-    setPlace({ pathname: path, rest: "" });
+    const { pathname, search } = new URL(path, location.origin);
+    if (location.pathname !== pathname) history.pushState(null, "", path);
+    setPlace({ pathname, rest: search });
   }, []);
+  const onWorkspaces = route.kind === "workspaces";
   const select = useCallback(
-    (name: string | null) => push(consolePath(name)),
-    [push],
+    (name: string | null) =>
+      push(consolePath(
+        name,
+        // another view's query is its own
+        onWorkspaces ? workspaceFiltersOf(location.search) : undefined,
+      )),
+    [push, onWorkspaces],
   );
   const go = useCallback(
-    (view: ConsoleView) => push(consoleViewPath(view)),
-    [push],
+    (view: ConsoleView) => {
+      // the view stays mounted with its filters, so the URL keeps them too
+      if (view === "workspaces" && onWorkspaces) select(null);
+      else push(consoleViewPath(view));
+    },
+    [push, select, onWorkspaces],
   );
 
   return { route, select, go };
