@@ -687,7 +687,13 @@ rule. Only the action changes:
   serve must lead for it to be sent. `serve --json` prints no log lines, so it
   prints each of these as a `lifecycle_signal_lost` line instead, with
   `sendableUntil` when a serve can still send it. An event already claimed is not
-  reported, since the lookback offers delivered events again. A caller outside serve is told only `not_found` when it may not
+  reported, since this serve or a newer leader may have delivered it. Before it
+  stops, a leading serve looks once more for signals that came due since its last
+  tick. Each step of that report is bounded (`UNSENT_READ_LIMIT_MS`): a claim it
+  cannot read in time counts as unclaimed, and a last look that runs out of time
+  is a warning. A transition recorded after that look, by a run finishing while
+  serve drains, is not reported. The next leader's lookback still sends its
+  signal. A caller outside serve is told only `not_found` when it may not
   signal a workflow; the sender inside serve is told `forbidden`, with the grant
   to add.
 - **What is tried again.** A refusal keeps its claim, so it is final. The
@@ -700,7 +706,8 @@ rule. Only the action changes:
   last refusal is audited. A new leader's lookback ends at the same age, so it
   takes over a transition's signal and offers none the old one had given up on. No leader offers a past schedule slot, so a
   scheduled signal still unsent when serve stops or loses the lead is audited as
-  refused, as `aborted` if it was never tried. A
+  refused, as `aborted` if it was never tried. One due since the last tick is
+  found at stop only. A
   send that serve's stop cancels releases its claim and uses up no try. A signal
   sent again can arrive after a newer one, and a burst past
   `--max-concurrent-signal-runs` whose runs outlast the tries loses the rest,

@@ -6516,8 +6516,10 @@ export const serveCommand = new Command()
             : Promise.resolve("unsupported"),
         release: (key) =>
           controlPlaneStore ? controlPlaneStore.delete(key) : Promise.resolve(),
-        isClaimed: async (key) =>
-          controlPlaneStore ? await controlPlaneStore.get(key) !== null : false,
+        isClaimed: async (key, signal) =>
+          controlPlaneStore
+            ? await controlPlaneStore.get(key, { signal }) !== null
+            : false,
         authorize: (firing) =>
           authorizeTriggerFiring(
             firing,
