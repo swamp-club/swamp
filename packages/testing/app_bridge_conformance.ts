@@ -72,6 +72,21 @@ export interface AppBridgeConformanceHarness {
     grant: AppBridgeGrant,
     options: { readonly personAction: boolean },
   ): AppBridgeClipboardHost;
+  /** Starts a host that offers downloads; `personAction` is whether a click or key press came just before each one. */
+  startDownloads?(
+    grant: AppBridgeGrant,
+    options: { readonly personAction: boolean },
+  ): AppBridgeDownloadHost;
+}
+
+export interface AppBridgeDownloadHost {
+  readonly port: AppBridgePort;
+  /** Each download the host started, oldest first. */
+  downloads(): readonly {
+    readonly name: string;
+    readonly type: string;
+    readonly bytes: ArrayBuffer;
+  }[];
 }
 
 export interface AppBridgeClipboardHost {
@@ -440,6 +455,58 @@ export function appBridgeConformanceSuite(
       await settleCopy();
       assertEquals(outcomes(session, "c1"), ["too_large"]);
       assertEquals(host.copied(), []);
+    });
+  }
+
+  const startDownloads = harness.startDownloads;
+  if (startDownloads !== undefined) {
+    const granted = { capabilities: ["downloads:write"], run: [] };
+    const download = async (
+      grant: AppBridgeGrant,
+      personAction: boolean,
+      name: string,
+      size: number,
+    ) => {
+      const host = startDownloads(grant, { personAction });
+      const session = open(host.port);
+      const bytes = new Uint8Array(size).fill(7).buffer;
+      session.port.postMessage({ kind: "download", id: "d1", name, bytes });
+      await deliverSent();
+      return {
+        features: session.received[0]?.features,
+        outcomes: session.received.flatMap((message) =>
+          message.kind === "download-result" && message.id === "d1"
+            ? [message.outcome]
+            : []
+        ),
+        started: host.downloads(),
+      };
+    };
+
+    test("starts a download under the safe name for an app with downloads:write", async () => {
+      const result = await download(granted, true, "../out/a.JSON", 3);
+      assert(result.features?.includes("download"));
+      assertEquals(result.outcomes, ["started"]);
+      assertEquals(result.started.length, 1);
+      const { name, type, bytes } = result.started[0];
+      assertEquals([name, type], ["a.json", "application/json"]);
+      assertEquals([...new Uint8Array(bytes)], [7, 7, 7]);
+    });
+
+    test("refuses a download and starts nothing", async () => {
+      const none = { capabilities: ["data:read"], run: [] };
+      for (
+        const [grant, acted, name, size, outcome] of [
+          [none, true, "a.json", 1, "denied"],
+          [granted, false, "a.json", 1, "no_action"],
+          [granted, true, "a.html", 1, "refused_name"],
+          [granted, true, "a.json", 32 * 1024 * 1024 + 1, "too_large"],
+        ] as const
+      ) {
+        const result = await download(grant, acted, name, size);
+        assertEquals(result.outcomes, [outcome]);
+        assertEquals(result.started, []);
+      }
     });
   }
 

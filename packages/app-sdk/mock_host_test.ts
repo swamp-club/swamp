@@ -62,6 +62,13 @@ appBridgeConformanceSuite({
     });
     return { port: host.port, copied: () => host.copied };
   },
+  startDownloads: (grant, { personAction }) => {
+    const host = createMockHost({
+      app: { capabilities: grant.capabilities, run: grant.run },
+      downloads: { personAction },
+    });
+    return { port: host.port, downloads: () => host.downloads };
+  },
 });
 
 Deno.test("connectApp: a SwampClient runs over the mock host", async () => {
@@ -478,4 +485,10 @@ Deno.test("createMockHost: an app with data:read reads model.lifecycle.history, 
     message,
     "This app has no capability that allows model.lifecycle.history.",
   );
+});
+
+Deno.test("createMockHost: without downloads it plays a dashboard that cannot start any", async () => {
+  const host = createMockHost({ app: { capabilities: ["downloads:write"] } });
+  const { session } = await connectApp({}, host.port);
+  assertEquals(session.features.includes("download"), false);
 });

@@ -33,6 +33,7 @@ import {
   type BridgeFeature,
   type BridgePort,
   type ClipboardWriteResult,
+  type DownloadResult,
   type HostMessage,
 } from "./bridge.ts";
 
@@ -44,6 +45,7 @@ export interface BridgeListeners {
   onPath?(path: string): void;
   onAudio?(message: AudioRecordState | AudioRecordResult): void;
   onClipboard?(message: ClipboardWriteResult): void;
+  onDownload?(message: DownloadResult): void;
 }
 
 /** What the host said in its `init` message. */
@@ -157,6 +159,9 @@ export class BridgeTransport implements SwampTransport, SwampConnection {
         return;
       case "clipboard-write-result":
         this.listeners.onClipboard?.(message);
+        return;
+      case "download-result":
+        this.listeners.onDownload?.(message);
         return;
     }
   }

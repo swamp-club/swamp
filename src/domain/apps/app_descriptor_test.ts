@@ -487,3 +487,11 @@ Deno.test("capabilityKey: asking for clipboard:write sends an approved app back 
     ),
   );
 });
+
+Deno.test("parseAppDescriptor: accepts the downloads:write capability", () => {
+  const descriptor = parseAppDescriptor(
+    VALID.replace("[runs:read]", "[runs:read, downloads:write]"),
+    "app.yaml",
+  );
+  assertEquals(descriptor.capabilities, ["runs:read", "downloads:write"]);
+});

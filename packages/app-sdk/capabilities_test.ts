@@ -358,3 +358,11 @@ Deno.test("isAppCapability: clipboard:write is a device capability that lets no 
     assertEquals(decideAppRequest(grant, type, {}).allowed, false, type);
   }
 });
+
+Deno.test("isAppCapability: downloads:write is a device capability that lets no serve request through", () => {
+  assertEquals(isAppDeviceCapability("downloads:write"), true);
+  assertEquals(isAppReadCapability("downloads:write"), false);
+  const grant = { capabilities: ["downloads:write"], run: [], methods: [] };
+  assertEquals(decideAppRequest(grant, "data.get", {}).allowed, false);
+  assertEquals(decideAppRequest(grant, "file.read", {}).allowed, false);
+});

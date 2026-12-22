@@ -192,6 +192,31 @@ Deno.test("appApprovePrompt: warns that a clipboard:write app chooses what it co
   assert(!plain.includes("clipboard"));
 });
 
+Deno.test("appApprovePrompt: warns that a downloads:write app chooses what it saves", () => {
+  const app = {
+    name: "@acme/studio",
+    title: "Studio",
+    state: "pending" as const,
+    origin: "local" as const,
+    built: true,
+    dev: false,
+    platform: "1.15",
+    capabilities: ["downloads:write"],
+    run: [],
+    files: [],
+    methods: [],
+    capabilityKey: "k",
+  };
+  const note =
+    "It can offer files to save to your computer when someone clicks or types in it; it chooses their names and contents.";
+  const details = (capabilities: string[]) =>
+    stripAnsiCode(
+      appApprovePrompt({ ...app, capabilities }).details.join("\n"),
+    );
+  assert(details(["downloads:write"]).includes(note));
+  assert(!details(["runs:read"]).includes("offer files"));
+});
+
 Deno.test("renderAppApproveCancelled: json mode says nothing was approved", () => {
   const out = captured(() => renderAppApproveCancelled("json", "@acme/cost"));
   assertEquals(JSON.parse(out), { name: "@acme/cost", approved: false });

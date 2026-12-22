@@ -80,7 +80,8 @@ export type HostMessage =
   | { readonly kind: "path"; readonly path: string }
   | AudioRecordState
   | AudioRecordResult
-  | ClipboardWriteResult;
+  | ClipboardWriteResult
+  | DownloadResult;
 
 export type AppMessage =
   | { readonly kind: "frame"; readonly frame: BridgeFrame }
@@ -90,7 +91,8 @@ export type AppMessage =
   | UnsavedMessage
   | AudioRecordStart
   | { readonly kind: "audio-record-stop"; readonly id: string }
-  | ClipboardWrite;
+  | ClipboardWrite
+  | DownloadRequest;
 
 /** A move inside the app; `replace` overwrites the current history entry instead of adding one. */
 export interface NavigateMessage {
@@ -114,9 +116,13 @@ export const AUDIO_RECORD_FEATURE = "audio-record";
 /** The host writes text to the clipboard for an app granted `clipboard:write`. */
 export const CLIPBOARD_WRITE_FEATURE = "clipboard-write";
 
+/** The host starts downloads for an app granted `downloads:write`. */
+export const DOWNLOAD_FEATURE = "download";
+
 export type BridgeFeature =
   | typeof AUDIO_RECORD_FEATURE
   | typeof CLIPBOARD_WRITE_FEATURE
+  | typeof DOWNLOAD_FEATURE
   | typeof NAVIGATION_GUARD_FEATURE;
 
 /** The most text one copy may carry, in UTF-16 code units. */
@@ -141,6 +147,33 @@ export interface ClipboardWriteResult {
   readonly kind: "clipboard-write-result";
   readonly id: string;
   readonly outcome: ClipboardWriteOutcome;
+  readonly reason?: string;
+}
+
+/** The largest file one download may carry. */
+export const DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024;
+
+export interface DownloadRequest {
+  readonly kind: "download";
+  readonly id: string;
+  readonly name: string;
+  readonly bytes: ArrayBuffer;
+}
+
+/** `started` means the browser was handed the file; it never says whether the person kept it. */
+export type DownloadOutcome =
+  | "started"
+  | "denied"
+  | "no_action"
+  | "too_large"
+  | "refused_name"
+  | "unsupported"
+  | "failed";
+
+export interface DownloadResult {
+  readonly kind: "download-result";
+  readonly id: string;
+  readonly outcome: DownloadOutcome;
   readonly reason?: string;
 }
 
@@ -230,6 +263,16 @@ export function isAppMessage(value: unknown): value is AppMessage {
     // length is the broker's call, so an oversized copy is answered, not dropped
     const { id, text } = value as { id?: unknown; text?: unknown };
     return isMessageId(id) && typeof text === "string";
+  }
+  if (kind === "download") {
+    // size and name are the broker's call, so a refusal is answered, not dropped
+    const { id, name, bytes } = value as {
+      id?: unknown;
+      name?: unknown;
+      bytes?: unknown;
+    };
+    return isMessageId(id) && typeof name === "string" &&
+      bytes instanceof ArrayBuffer;
   }
   if (kind === "audio-record-stop") {
     return isMessageId((value as { id?: unknown }).id);

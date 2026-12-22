@@ -75,6 +75,11 @@ function grantWarnings(app: Pick<AppSummary, "capabilities">): string[] {
         "It can put text it chooses on the clipboard when someone clicks or types in it; what it copies may differ from what it shows.",
       ]
       : []),
+    ...(app.capabilities.includes("downloads:write")
+      ? [
+        "It can offer files to save to your computer when someone clicks or types in it; it chooses their names and contents.",
+      ]
+      : []),
     ...(app.capabilities.includes("files:read")
       ? [
         "It can read every repository file its files: patterns match, apart from .git, .swamp, vaults/ and secret-looking files; check no secret file matches.",

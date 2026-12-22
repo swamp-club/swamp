@@ -111,6 +111,7 @@ export const CAPABILITY_PLATFORM: Readonly<
   "microphone": { major: 1, minor: 7 },
   "files:read": { major: 1, minor: 8 },
   "clipboard:write": { major: 1, minor: 9 },
+  "downloads:write": { major: 1, minor: 15 },
 };
 
 /** The platform that reads a `methods:` entry without a behavior. */

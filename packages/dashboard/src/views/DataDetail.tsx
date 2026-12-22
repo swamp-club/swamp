@@ -21,6 +21,7 @@ import { type ReactNode, useState } from "react";
 import { useRequest } from "../client/useRequest.ts";
 import { extractObject } from "../client/extract.ts";
 import { CodeBlock } from "../components/CodeBlock.tsx";
+import { downloadFile } from "../components/download.ts";
 import { Markdown } from "../components/Markdown.tsx";
 import { RouteLink } from "../components/RouteLink.tsx";
 import { ShareBar } from "../components/ShareBar.tsx";
@@ -731,18 +732,10 @@ function ContentPanel(
 
   const download = () => {
     if (content === undefined) return;
-    const blob = new Blob([
-      new Uint8Array(contentBytes(content, item.contentEncoding)),
-    ], {
+    downloadFile({
+      name: `${item.name}${extensionFor(kind)}`,
       type: item.contentType || "application/octet-stream",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${item.name}${extensionFor(kind)}`;
-    a.click();
-    // Revoking in the same tick can cancel the download in some browsers.
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    }, new Uint8Array(contentBytes(content, item.contentEncoding)).buffer);
   };
 
   return (

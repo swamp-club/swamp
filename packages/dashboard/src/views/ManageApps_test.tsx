@@ -114,6 +114,15 @@ Deno.test("AppRow: warns before enabling an app that can copy", () => {
   assert(!render(pending).includes("clipboard"));
 });
 
+Deno.test("AppRow: warns before enabling an app that can offer downloads", () => {
+  const pending = { ...APP, state: "pending" as const };
+  assertStringIncludes(
+    render({ ...pending, capabilities: ["downloads:write"] }),
+    "it chooses their names and contents",
+  );
+  assert(!render(pending).includes("offer files"));
+});
+
 Deno.test("AppRow: shows files: patterns and warns before enabling an app that reads files", () => {
   const pending = {
     ...APP,

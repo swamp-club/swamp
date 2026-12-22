@@ -155,6 +155,20 @@ default) or `error`. Outside React, `copyText(channel, text)` (from
 `@swamp-club/app-sdk`) resolves or rejects the same way.
 
 ```ts
+useSaveFile({ resetMs }); // { supported, status, error, save({ name, data }) } — platform "1.15"
+```
+
+The dashboard downloads a file for the app; needs `downloads:write`. Call
+`save()` from a click or key handler. `data` is a string, `Uint8Array` or
+`ArrayBuffer` of at most 32 MiB, and the name's extension must be an allowed one
+(see the guide). It resolves `true` when the download started, or `false` with
+`error` a `SaveFileError` whose `code` is `denied`, `no_action`, `too_large`,
+`refused_name`, `unsupported` or `failed`. `status` is `idle`, `started` (for
+`resetMs`, 2000 by default) or `error`. Outside React,
+`saveFile(channel, { name, data })` (from `@swamp-club/app-sdk`) resolves or
+rejects the same way.
+
+```ts
 useRepoFile(path, { as?, pollMs? }); // { file, loading, error, refetch }, needs files:read
 useRepoFiles(patterns?); // { files, truncated, loading, error, refetch }
 ```
@@ -279,6 +293,10 @@ the dashboard's rules, and `host.copied` lists what it copied.
 false` refuses every copy as `no_action`; `outcome: "failed"`
 plays a browser that refuses the write. Without `clipboard` it plays a dashboard
 that cannot copy.
+
+`downloads: { personAction?, outcome? }` does the same for downloads:
+`host.downloads` lists each one started as `{ name, type, bytes }`, under the
+name the dashboard would use.
 
 `connected: false` plays a dashboard whose socket has not opened: requests wait
 until `host.setConnected(true)` answers them in order, and `setConnected(false)`

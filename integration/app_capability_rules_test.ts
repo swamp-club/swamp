@@ -120,6 +120,8 @@ Deno.test("app capabilities: the frame is never given same-origin", () => {
     assert(token !== "allow-same-origin", token);
     assert(!token.startsWith("allow-top-navigation"), token);
     assert(token !== "allow-modals", token);
+    // the dashboard starts downloads, after a click and only with downloads:write
+    assert(!token.startsWith("allow-downloads"), token);
   }
   assertEquals([...tokens].sort(), [
     "allow-forms",
@@ -152,7 +154,11 @@ Deno.test("app capabilities: the dashboard frame takes its sandbox from APP_SAND
 });
 
 Deno.test("app capabilities: the device capabilities are exactly these; the dashboard acts for each", () => {
-  assertEquals([...APP_DEVICE_CAPABILITIES], ["microphone", "clipboard:write"]);
+  assertEquals([...APP_DEVICE_CAPABILITIES], [
+    "microphone",
+    "clipboard:write",
+    "downloads:write",
+  ]);
 });
 
 Deno.test("app capabilities: a device capability reaches no serve request", () => {

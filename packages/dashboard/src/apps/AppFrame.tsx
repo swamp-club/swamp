@@ -37,7 +37,9 @@ import {
 import { AppBroker } from "./broker.ts";
 import { browserAudioMedia } from "./audio_media.ts";
 import { frameClipboard } from "./host_clipboard.ts";
+import { frameDownload } from "./host_download.ts";
 import { copyText } from "../components/clipboard.ts";
+import { downloadFile } from "../components/download.ts";
 import {
   AppConnection,
   type AppConnectionDeps,
@@ -159,6 +161,13 @@ export function AppFrame(
             activeElement: () => document.activeElement,
             userActivation: () => navigator.userActivation,
             copy: copyText,
+          }),
+          downloads: frameDownload({
+            frame: () => frameRef.current,
+            activeElement: () => document.activeElement,
+            userActivation: () => navigator.userActivation,
+            now: () => performance.now(),
+            download: downloadFile,
           }),
           host: {
             sendFrame: (out, onFrame) => connection.sendFrame(out, onFrame),

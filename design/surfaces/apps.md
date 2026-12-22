@@ -115,7 +115,8 @@ per-address limit. Every response from this route, refusals included, carries
   allow-popups-to-escape-sandbox`) is in the CSP, not only on the iframe, so an
   app URL opened in its own tab stays off the serve origin. The dashboard's iframe
   uses the same constant, since browsers apply the intersection.
-  `allow-same-origin`, `allow-top-navigation` and `allow-modals` are never set.
+  `allow-same-origin`, `allow-top-navigation`, `allow-modals` and
+  `allow-downloads` are never set; see [Downloads](#downloads).
 - `allow-forms` is there only so `submit` events fire: a sandbox without it drops
   a submission before the event, so an app's `<form onSubmit>` never runs.
   `form-action 'none'` blocks every real submission, so forms add no way out of
@@ -277,6 +278,8 @@ the host opens the dialog.
   claim locks, and tags the run with `swamp.app`.
 - Records audio for an app granted `microphone` (see [Audio](#audio)).
 - Copies text for an app granted `clipboard:write` (see [Clipboard](#clipboard)).
+- Starts downloads for an app granted `downloads:write` (see
+  [Downloads](#downloads)).
 - Sends a file request on as only the checked path, or the app's own patterns
   (see [Repository files](#repository-files)).
 - Passes `replace` on a move, holds one inside the rate limit until the gap
@@ -299,6 +302,7 @@ the host opens the dialog.
 | `microphone` | No request: the dashboard records for the app; see [Audio](#audio) |
 | `files:read` | `file.read` and `file.list`, for paths its `files:` patterns match; see [Repository files](#repository-files) |
 | `clipboard:write` | No request: the dashboard copies text for the app; see [Clipboard](#clipboard) |
+| `downloads:write` | No request: the dashboard downloads a file for the app; see [Downloads](#downloads) |
 | `run:` list | `workflow.run` for the named workflows |
 | `methods:` list | `model.method.run` of the listed method names, on the named behaviors (or, with no behavior, on any behavior), of the named type |
 
@@ -422,6 +426,40 @@ still carries no `allow` attribute.
 - Loopback http and TLS serve use the Clipboard API. Plain-http serve on another
   host falls back to a selected textarea and the copy command, which takes focus;
   the dashboard hands it back to the frame. A refused write is `failed`.
+
+## Downloads
+
+The sandbox blocks a download started in the frame, and `allow-downloads` would
+let any approved app start one without a click or a capability that says so. So
+the app hands the file to the dashboard, which starts the download from its own
+document (`packages/dashboard/src/components/download.ts`). The capability is
+`downloads:write`, not `files:save`, because `files:read` means repository files.
+
+- The host's `init` lists `features: ["download"]`; an older dashboard sends
+  none, so the SDK rejects a save as `unsupported` at once.
+- The app sends `download` with an id, a name and the bytes; the host answers one
+  `download-result` with an `outcome`: `started`, `denied`, `no_action`,
+  `too_large`, `refused_name` or `failed`. `decideDownload`
+  (`packages/app-sdk/download.ts`) decides for the broker and the mock host
+  alike.
+- `started` means the browser has the file. No browser tells a page whether the
+  person kept, cancelled or blocked a download, so there is no `saved`.
+- A download needs a click or key press in that app, read as a copy's is (see
+  [Clipboard](#clipboard)). Unlike a copy, a browser without `userActivation`
+  gets none: nothing in the browser stops a page downloading from its own
+  document, so the broker's check is the only gate.
+- Activation outlives a click by seconds, so one app may start one download a
+  second (`MIN_DOWNLOAD_GAP_MS`); a sooner one is `no_action`.
+- `safeDownloadName` makes the only name used: the last path segment, without
+  control, bidi or zero-width characters or those Windows refuses, never a
+  Windows device name, its stem at most 200 bytes. The extension must be in a
+  fixed table, which also gives the content type, so the app never sends a type
+  and the two cannot disagree. Types that run when opened (html, svg, scripts,
+  executables) are `refused_name`. Adding an extension is additive; removing one
+  is breaking.
+- At most `DOWNLOAD_MAX_BYTES` (32 MiB).
+- The app chooses the name and contents, and an archive or spreadsheet can hold
+  anything; the approval says so.
 
 ## Repository files
 
@@ -653,6 +691,11 @@ and the `navigation-guard` feature (see [Unsaved changes](#unsaved-changes)).
 answers a path outside the app with its path, and takes `setPath()` to play
 Back; it applies no rate limit.
 
+Platform 1.15 adds the `downloads:write` capability, `saveFile()` and
+`SaveFileError`, and `useSaveFile()` (whose `status` is `started` for `resetMs`,
+two seconds by default); `createMockHost` takes `downloads` and records what it
+started in `downloads`.
+
 ## The app platform
 
 Swamp serves what apps share, so it moves with the server instead of being frozen
@@ -775,6 +818,7 @@ each app's audited dependencies.
 | `Origin: null` is refused | `src/serve/origin_test.ts` |
 | The recorder's grant check, ceilings and release | `packages/dashboard/src/apps/host_recorder_test.ts` |
 | A copy needs the grant, the cap, and a person's action in that frame | `packages/app-sdk/clipboard_test.ts`, `packages/dashboard/src/apps/host_clipboard_test.ts` |
+| A download needs the grant, the cap, a safe name, and a person's action in that frame | `packages/app-sdk/download_test.ts`, `download_property_test.ts`, `packages/dashboard/src/apps/host_download_test.ts` |
 | A device capability reaches no request, and the frame is delegated no feature | `integration/app_capability_rules_test.ts` |
 | Approvals hold across instances | `integration/apps_test.ts` |
 | Paths, patterns and exclusions agree everywhere | `packages/app-sdk/repo_files_test.ts`, `repo_files_property_test.ts` |

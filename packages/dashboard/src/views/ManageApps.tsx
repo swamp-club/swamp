@@ -135,6 +135,12 @@ export function AppRow(
           types in it; what it copies may differ from what it shows.
         </p>
       )}
+      {needsApproval && app.capabilities.includes("downloads:write") && (
+        <p className="app-warning">
+          It can offer files to save to your computer when someone clicks or
+          types in it; it chooses their names and contents.
+        </p>
+      )}
       {needsApproval && app.capabilities.includes("files:read") && (
         <p className="app-warning">
           It can read every repository file its files: patterns match, apart
