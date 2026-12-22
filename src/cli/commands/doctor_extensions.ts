@@ -55,6 +55,10 @@ import {
   type ReconcileTransition,
 } from "../../libswamp/extensions/reconcile_from_disk_service.ts";
 import { repairExtensions } from "../../libswamp/extensions/doctor_repair.ts";
+import type { SignalTriggerContext } from "../../libswamp/extensions/doctor_signal_triggers.ts";
+import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
+import { PolicySnapshotLoader } from "../../domain/access/policy_snapshot_loader.ts";
+import { EventBus } from "../../domain/events/event_bus.ts";
 import { EmbeddedDenoRuntime } from "../../infrastructure/runtime/embedded_deno_runtime.ts";
 import { pullExtension } from "./extension_pull.ts";
 import { loadIdentity } from "../load_identity.ts";
@@ -68,6 +72,7 @@ import { ExtensionRepository } from "../../infrastructure/persistence/extension_
 import { resolveMountedSourceDirs } from "../../infrastructure/persistence/swamp_sources_repository.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import type { OutputMode } from "../../presentation/output/output.ts";
 import { createDoctorExtensionsRenderer } from "../../presentation/renderers/doctor_extensions.ts";
 import {
   createContext,
@@ -85,6 +90,7 @@ import {
   assertManagedConfigWritable,
   ensureManagedConfigBase,
   ManagedConfigUnresolvedError,
+  requireInitializedRepoReadOnly,
   requireRepoMarker,
   resolveManagedConfigPaths,
 } from "../repo_context.ts";
@@ -132,6 +138,42 @@ export function rescanSkippedFor(
     if (!(error instanceof ManagedConfigUnresolvedError)) throw error;
     return { reason: error.message, repairSkipped: repair };
   }
+}
+
+/** resolves the datastore, which doctor otherwise never does */
+export async function openLocalSignalTriggerContext(
+  repoDir: string,
+  outputMode: OutputMode,
+): Promise<SignalTriggerContext> {
+  const { repoContext } = await requireInitializedRepoReadOnly({
+    repoDir,
+    outputMode,
+  });
+  const loader = new PolicySnapshotLoader(
+    repoContext.unifiedDataRepo,
+    new EventBus(),
+  );
+  let policy: SignalTriggerContext["policy"];
+  try {
+    policy = {
+      kind: "grants",
+      service: new GrantBasedAccessDecisionService(await loader.load()),
+      assumed: true,
+    };
+  } catch (error) {
+    policy = {
+      kind: "unavailable",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+  return {
+    workflowRepo: repoContext.workflowRepo,
+    policy,
+    dispose: async () => {
+      await loader.dispose();
+      repoContext.catalogStore.close();
+    },
+  };
 }
 
 export type RepullTarget =
@@ -461,6 +503,8 @@ export const doctorExtensionsCommand = withRemoteOptions(
             getWarnings: () => toDoctorWarnings(getExtensionLoadWarnings()),
             resetWarnings: resetExtensionLoadWarnings,
             ...extensionMemberDoctorDeps(sharedCatalog),
+            openSignalTriggerContext: () =>
+              openLocalSignalTriggerContext(repoDir, cliCtx.outputMode),
             ...missingExtensionsDoctorDep(
               repoDir,
               lockfilePath,

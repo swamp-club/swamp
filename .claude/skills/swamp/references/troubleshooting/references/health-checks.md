@@ -257,6 +257,16 @@ after its report when any pinned extension fails to install.
 `(truncated on disk)` or
 `(absent on disk, installed when one of its behavior types is next needed)`.
 
+### Lifecycle findings
+
+`lifecycleFindings` (in JSON only when there are any) lists advisory problems of
+lifecycle timers and triggers as `{ kind, type, message }`; they never fail the
+run. For what the `signal_*` kinds mean and how a local run differs from
+`--server`, see
+[lifecycle-timers-triggers.md](../../behavior/lifecycle-timers-triggers.md). A
+`SignalTriggerCheckSkipped` entry in `warnings` means the workflows or grants
+could not be read, so signal triggers were not fully checked.
+
 For the deeper "extension not in type search" walkthrough (stderr inspection,
 source registration, `deno.json` discovery), see
 [error-inspection.md](error-inspection.md).

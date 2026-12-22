@@ -147,6 +147,7 @@ import {
   missingExtensionsDoctorDep,
   toDoctorWarnings,
 } from "../../libswamp/extensions/doctor.ts";
+import type { SignalTriggerContext } from "../../libswamp/extensions/doctor_signal_triggers.ts";
 import {
   doctorWorkflowDirs,
   doctorWorkflows,
@@ -2364,6 +2365,19 @@ export async function handleDoctorWorkflows(
   }
 }
 
+function signalTriggerPolicy(
+  ctx: Pick<ConnectionContext, "authConfig" | "policySnapshotLoader">,
+): SignalTriggerContext["policy"] {
+  if (ctx.authConfig.mode === "none") return { kind: "open" };
+  return ctx.policySnapshotLoader
+    ? {
+      kind: "grants",
+      service: ctx.policySnapshotLoader.decisionService,
+      assumed: false,
+    }
+    : { kind: "unavailable", reason: "serve has no grants loaded" };
+}
+
 export async function handleDoctorExtensions(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -2486,6 +2500,11 @@ export async function handleDoctorExtensions(
       getWarnings: () => toDoctorWarnings(getExtensionLoadWarnings()),
       resetWarnings: resetExtensionLoadWarnings,
       ...extensionMemberDoctorDeps(sharedCatalog!),
+      openSignalTriggerContext: () =>
+        Promise.resolve({
+          workflowRepo: ctx.repoContext.workflowRepo,
+          policy: signalTriggerPolicy(ctx),
+        }),
       ...missingExtensionsDoctorDep(
         repoDir,
         lockfilePath,

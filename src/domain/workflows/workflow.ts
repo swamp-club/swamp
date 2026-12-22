@@ -427,6 +427,17 @@ export class Workflow {
     return this.trigger?.signal;
   }
 
+  /** whether a run of this definition can wait on the key or be started by it */
+  declaresSignalKey(key: string): boolean {
+    return this.signalTrigger?.key === key ||
+      this.jobs.some((job) =>
+        job.steps.some((step) => {
+          const task = step.task?.data;
+          return task?.type === "wait_for_signal" && task.key === key;
+        })
+      );
+  }
+
   /**
    * precedence is caller inputs, then trigger.inputs (trigger-fired runs only),
    * then schema defaults applied downstream; resolved trigger inputs replace

@@ -114,6 +114,12 @@ triggers: [
       resource: "workflow:deploy"
   ```
 
+- Before relying on a trigger, run `swamp doctor extensions --server <url>`. It
+  warns, without failing, of a missing or denied grant (`signal_grant_missing`),
+  a workflow that does not exist or load (`signal_workflow_missing`) and a key
+  the workflow does not declare (`signal_key_undeclared`). A local run cannot
+  see serve's settings: it warns under auth mode `none` and for a grants file
+  serve has not loaded, and misses `signal-requires-explicit-grant`.
 - A signal that is lost is a warning in serve's log, `Lifecycle signal lost`,
   with the reason. The audit log has it too, when serve audit is on. One still
   waiting when serve stops is warned of with the time by which serve must lead

@@ -915,3 +915,43 @@ Deno.test("doctor_extensions renderers: lifecycle findings show as advisory in l
   });
   assertFalse(cleanLog.includes("lifecycle timer and trigger"));
 });
+
+Deno.test("doctor_extensions renderers: a signal trigger finding and a skipped check show in log and JSON without failing the run", async () => {
+  const finding = {
+    kind: "signal_grant_missing" as const,
+    type: "@x/change",
+    message:
+      'Trigger "self reaching done -> signal deploy/go": no grant lets service:lifecycle-trigger signal workflow:deploy',
+  };
+  const warning = {
+    sourcePath: "/repo",
+    category: "SignalTriggerCheckSkipped",
+    message: "Cannot check lifecycle signal triggers: datastore unreachable",
+  };
+  const report = {
+    ...buildPassReport(),
+    lifecycleFindings: [finding],
+    warnings: [warning],
+  };
+  const log = createDoctorExtensionsRenderer("log");
+  const out = stripAnsiCode(
+    await captureStdout(async () => {
+      await log.handlers().completed({ kind: "completed", report });
+    }),
+  );
+  assertStringIncludes(out, `@x/change: ${finding.message}`);
+  assertStringIncludes(out, "[SignalTriggerCheckSkipped]");
+  assertStringIncludes(out, warning.message);
+  assertEquals(log.overallStatus, "pass");
+  const json = JSON.parse(
+    await captureStdout(async () => {
+      await createDoctorExtensionsRenderer("json").handlers().completed({
+        kind: "completed",
+        report,
+      });
+    }),
+  );
+  assertEquals(json.lifecycleFindings, [finding]);
+  assertEquals(json.warnings, [warning]);
+  assertEquals(json.overallStatus, "pass");
+});

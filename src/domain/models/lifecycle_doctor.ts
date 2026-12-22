@@ -24,12 +24,17 @@ import {
   resolveLifecycle,
   triggerStates,
 } from "./lifecycle.ts";
+import { triggerLabel } from "./lifecycle_trigger_firing.ts";
+import type { LifecycleAttachment } from "./model.ts";
 import { ModelType } from "./model_type.ts";
 
 export type LifecycleFindingKind =
   | "timer_cycle"
   | "trigger_cycle"
-  | "timer_never_armed";
+  | "timer_never_armed"
+  | "signal_workflow_missing"
+  | "signal_key_undeclared"
+  | "signal_grant_missing";
 
 export interface LifecycleFinding {
   kind: LifecycleFindingKind;
@@ -279,4 +284,48 @@ export function lifecyclesWithTimersOrTriggers(
     out.push({ type: type.normalized, lifecycle });
   }
   return out;
+}
+
+export interface DeclaredSignalTrigger {
+  type: string;
+  /** the trigger as its runs and audit events name it */
+  label: string;
+  workflow: string;
+  key: string;
+}
+
+/**
+ * reads every attached lifecycle itself, since resolveLifecycle has no answer
+ * for a type whose attachments select different behaviors
+ */
+export function declaredSignalTriggers(
+  types: readonly ModelType[],
+  lifecycleOf: (type: ModelType) => LifecycleDefinition | undefined,
+  attachmentsOf: (type: ModelType) => Iterable<LifecycleAttachment>,
+): DeclaredSignalTrigger[] {
+  const found = new Map<string, DeclaredSignalTrigger>();
+  for (const type of types) {
+    const own = lifecycleOf(type);
+    const lifecycles = own !== undefined
+      ? [own]
+      : [...attachmentsOf(type)].flatMap((a) =>
+        a.refusal === undefined && a.lifecycle !== undefined
+          ? [a.lifecycle]
+          : []
+      );
+    for (const lifecycle of lifecycles) {
+      for (const trigger of lifecycle.triggers ?? []) {
+        if (trigger.signal === undefined) continue;
+        const { workflow, key } = trigger.signal;
+        const label = triggerLabel(trigger);
+        found.set(JSON.stringify([type.normalized, label]), {
+          type: type.normalized,
+          label,
+          workflow,
+          key,
+        });
+      }
+    }
+  }
+  return [...found.values()];
 }

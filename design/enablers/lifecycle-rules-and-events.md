@@ -8,10 +8,10 @@ last-verified: 2026-12-21 @ 062da7302
 
 Proposed; slice 0a (`unknown_field` as a warning), L1 (reliable triggers), L2
 (transition limits), L3 (transition conditions), the chain (bounding a chain,
-points 1 to 4, with the depth backstop raised to 100), L4a and L4b (a trigger
-sends a signal), L5a (the graph on `behavior get`) and L5b (history) have
-landed. The push guard landed and was then removed by the user's decision (see
-slice 0). L4c, the `doctor extensions` warnings, has not. This document extends
+points 1 to 4, with the depth backstop raised to 100), L4 (a trigger sends a
+signal, and `doctor extensions` checks it can), L5a (the graph on
+`behavior get`) and L5b (history) have landed. The push guard landed and was
+then removed by the user's decision (see slice 0). This document extends
 [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
 can run a long process on its own: an item that moves through states over
@@ -525,8 +525,8 @@ the `requires_not_met` reason there, which covers both services. Leave
 
 ## L4: transitions send signals
 
-**Status.** Landed, but for the `doctor extensions` warnings (L4c). A trigger
-takes `run` or `signal` (`TriggerSchema`), `signalIssues`
+**Status.** Landed. A trigger takes `run` or `signal` (`TriggerSchema`),
+`signalIssues`
 (`src/domain/models/lifecycle_signal.ts`) checks the signal at load, and serve
 gives the trigger service its real `SignalSender`. `fireTrigger` and
 `authorizeTriggerFiring` (`src/serve/lifecycle_trigger_actions.ts`) choose by
@@ -634,7 +634,20 @@ rule. Only the action changes:
   unchanged and makes no permission check of its own on it.
 - `doctor extensions` warns when a `signal` trigger's workflow has no `signal`
   grant for `service:lifecycle-trigger`, because every firing would otherwise
-  be denied, and seen only in serve's log and audit.
+  be denied, and seen only in serve's log and audit. `checkSignalTriggers`
+  (`src/libswamp/extensions/doctor_signal_triggers.ts`) reports three advisory
+  findings per type and trigger: `signal_grant_missing` (no grant, or a deny,
+  on the workflow or on another with its id), `signal_workflow_missing` (absent,
+  or its file does not load) and `signal_key_undeclared` (neither a wait step
+  nor `trigger.signal` has the key).
+  - It decides as delivery does, on the canonical name, but asks the decision
+    service directly, so doctor writes no denial to the audit log.
+  - Over `--server` it uses that serve's auth mode, grants and signal rule. A
+    local run cannot see them: it takes grants from the datastore and assumes
+    they are enforced and that `run` implies `signal`, and its message says so.
+  - Doctor must run when the datastore cannot be resolved, so a local run opens
+    it only when a loaded lifecycle has a signal trigger, and a failure is a
+    `SignalTriggerCheckSkipped` warning.
 - **The signal's idempotency key comes from the event.** The claim key itself
   can't be used: it contains `/` and may contain `%`, and a signal's
   idempotency key is 1 to 128 letters, digits, dots, colons, hyphens and
@@ -907,7 +920,7 @@ Every command supports log and json output.
 | `behavior lifecycle check <behavior> <method>` | New: would the condition pass, and why | L3 |
 | `behavior lifecycle history <behavior>` | New: the item's transitions | L5 |
 | `behavior lifecycle set` | Help says it resets limit counts | L2 |
-| `doctor extensions` | Reports `unknown_field`; a trigger with `signal` whose workflow doesn't exist, or has no `signal` grant for `service:lifecycle-trigger` | 0, L4c |
+| `doctor extensions` | Reports `unknown_field`; a trigger with `signal` whose workflow doesn't exist, doesn't declare the key, or has no `signal` grant for `service:lifecycle-trigger` | 0, L4c |
 | Lifecycle record | `counts`, `limited`; `chain` | L2, chain |
 | Run tags | `swamp.lifecycle.trigger.chain` | chain |
 | `extension push` / `quality` | None: the push guard was removed by the user's decision; push never sets or refuses `minSwampVersion` for lifecycle fields | 0 (removed) |
