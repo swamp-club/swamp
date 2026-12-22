@@ -52,8 +52,10 @@ import {
   specifierKind,
   type UnauditedDependency,
   withUnauditedCode,
+  withWrittenUrlImports,
   writtenSpecifiers,
 } from "../dependency_audit/mod.ts";
+import { importedSpecifiers } from "../source/imports.ts";
 
 // The registry's path through the shared evaluator: no fetching, the
 // answers each vector gives handed straight to it.
@@ -480,7 +482,14 @@ function scoreV2Archive(v: CanonicalScoringVector) {
       )[0],
     });
   }
-  return scorecardResult(audits, [], record.unaudited);
+  return scorecardResult(
+    audits,
+    [],
+    withWrittenUrlImports(
+      record.unaudited,
+      importedSpecifiers(v.source, { path: v.path }),
+    ),
+  );
 }
 
 for (const v of vectors.canonicalScoring as CanonicalScoringVector[]) {
