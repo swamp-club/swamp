@@ -17,12 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals, assertNotEquals } from "@std/assert";
+import { type LifecycleTrigger, signalTriggerPosition } from "./lifecycle.ts";
 import {
   parseChainTags,
   TRIGGER_CHAIN_TAG,
   TRIGGER_DEPTH_TAG,
   TRIGGER_EVENT_TAG,
   TRIGGER_TAG,
+  triggerEventId,
   triggerId,
   triggerLabel,
   triggerRunTags,
@@ -92,6 +94,28 @@ Deno.test("triggerId: a signal's workflow, key and scope tell two triggers apart
     triggerLabel({ on, signal }),
     "self reaching approved -> signal deploy/ready",
   );
+});
+
+Deno.test("triggerEventId: signal triggers on one event differ by position, the first keeps the plain id, and an edited signal keeps its own", () => {
+  const on = { transition: { to: "approved" } };
+  const signal = { workflow: "deploy", key: "ready" };
+  const first: LifecycleTrigger = { on, signal };
+  const second: LifecycleTrigger = { on, signal: { ...signal, key: "other" } };
+  const elsewhere: LifecycleTrigger = {
+    on: { transition: { to: "draft" } },
+    signal,
+  };
+  const ids = (triggers: LifecycleTrigger[]) => {
+    return triggers.map((t) =>
+      triggerEventId(t, signalTriggerPosition({ triggers }, t))
+    );
+  };
+  const run: LifecycleTrigger = { on, run: "close" };
+  const [, a, , b] = ids([run, first, elsewhere, second]);
+  assertEquals(a, triggerEventId(first));
+  assertNotEquals(a, b);
+  const edited = { on, signal: { ...signal, workflow: "renamed" } };
+  assertEquals(ids([first, edited]), [a, b]);
 });
 
 Deno.test("triggerLabel and triggerRunTags: name the trigger, its event and its depth", () => {

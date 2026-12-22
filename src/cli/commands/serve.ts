@@ -6516,6 +6516,8 @@ export const serveCommand = new Command()
             : Promise.resolve("unsupported"),
         release: (key) =>
           controlPlaneStore ? controlPlaneStore.delete(key) : Promise.resolve(),
+        isClaimed: async (key) =>
+          controlPlaneStore ? await controlPlaneStore.get(key) !== null : false,
         authorize: (firing) =>
           authorizeTriggerFiring(
             firing,
@@ -6608,6 +6610,11 @@ export const serveCommand = new Command()
               ),
           }),
         audit: (event) => auditLifecycleTriggerEvent(connectionCtx, event),
+        ...(isJson
+          ? {
+            onSignalLost: (event) => writeServeJsonLine(JSON.stringify(event)),
+          }
+          : {}),
         ...(controlPlaneStore
           ? {
             countRepeat: (firing) =>

@@ -600,6 +600,21 @@ export function triggerEventKey(trigger: LifecycleTrigger): string {
   return JSON.stringify(eventParts(trigger));
 }
 
+/**
+ * its place among the signal triggers on the same event, 0 for the first: an
+ * edit to its action keeps it, so the event is not signalled again
+ */
+export function signalTriggerPosition(
+  lifecycle: Pick<LifecycleDefinition, "triggers">,
+  trigger: LifecycleTrigger,
+): number {
+  const event = triggerEventKey(trigger);
+  const alike = (lifecycle.triggers ?? []).filter((t) =>
+    t.signal !== undefined && triggerEventKey(t) === event
+  );
+  return Math.max(0, alike.indexOf(trigger));
+}
+
 function eventParts({ on }: LifecycleTrigger): (string | null)[] {
   return "schedule" in on ? [on.schedule, null, null, null] : [
     null,

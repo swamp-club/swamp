@@ -241,6 +241,8 @@ function triggers(
       claims.delete(key);
       return Promise.resolve();
     },
+    isClaimed: async (key) =>
+      store ? await store.get(key) !== null : claims.has(key),
     authorize: (firing) =>
       Promise.resolve({
         allowed: true,

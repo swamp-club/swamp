@@ -63,10 +63,15 @@ export function triggerId(trigger: LifecycleTrigger): string {
 
 /**
  * for a signal's idempotency key: delivery compares those within one workflow,
- * key and scope value, so an edit that reaches the same item is a duplicate
+ * key and scope value, so an edit that reaches the same item is a duplicate.
+ * position tells apart the signal triggers on one event; the first adds nothing
  */
-export function triggerEventId(trigger: LifecycleTrigger): string {
-  return shortHash(triggerEventKey(trigger));
+export function triggerEventId(
+  trigger: LifecycleTrigger,
+  position = 0,
+): string {
+  const event = triggerEventKey(trigger);
+  return shortHash(position === 0 ? event : JSON.stringify([event, position]));
 }
 
 // FNV-1a: a short key component, not a security boundary

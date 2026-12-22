@@ -139,6 +139,7 @@ async function run(target: string) {
         claims.delete(key);
         return Promise.resolve();
       },
+      isClaimed: (key) => Promise.resolve(claims.has(key)),
       authorize: (firing) =>
         Promise.resolve({
           allowed: true,
