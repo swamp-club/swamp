@@ -345,6 +345,11 @@ root help; each reads the gate where it is shown.
   terminal: output in the last 20 seconds is the agent thinking; silence asks
   whether it is waiting for an answer. Output within half a second of a key
   press is its echo and does not count.
+  The same read drives the Swampify panel's checklist until the offer is
+  written: getting ready, reading your past sessions, finding what repeats,
+  reading example sessions, writing up the options. Swampify's data marks a
+  step done, a run in progress marks it under way with its timer, and a step
+  seen running that no longer runs is done, so the next is under way.
 - **Swampify in the page.** The page's kick-off adds the line
   `Run: in the swamp start page, with the user's consent`, kept only when the
   page has a terminal of its own; see [swampify](./swampify.md#the-kick-off).

@@ -154,3 +154,18 @@ Deno.test("agentActivity: with no run, silence past the limit asks whether it wa
     },
   );
 });
+
+Deno.test("agentActivity: of several workflow runs at once, the earliest times the step", () => {
+  const batch = (elapsedMs: number): ActiveRun => ({
+    runKind: "workflow",
+    modelType: null,
+    methodName: null,
+    workflowName: "@swamp/agent-sessions/swampify-understand",
+    elapsedMs,
+  });
+  const activity = agentActivity({
+    ...base,
+    runs: [batch(26_000), batch(57_000), batch(40_000)],
+  });
+  assertEquals(activity.kind === "running" && activity.elapsed, "57s");
+});

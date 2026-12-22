@@ -31,6 +31,12 @@ import {
   agentActivity,
   QUIET_AFTER_MS,
 } from "./agent_activity.ts";
+import {
+  furthestRunning,
+  laterStep,
+  type LookStep,
+  lookSteps,
+} from "./look_steps.ts";
 import type { StartStatus, SwampifyProgress } from "./types.ts";
 import { copyText } from "../../components/clipboard.ts";
 
@@ -45,9 +51,11 @@ const TRUST_QUESTION = /trust\s*(this|the\s*files\s*in\s*this)\s*folder/i;
 
 /** the agent's terminal, running on this machine and drawn in the page */
 export function EmbeddedTerminal(
-  { client, name, onFirstInput, onTrustPrompt, onExit, typeRef }: {
+  { client, name, onFirstInput, onTrustPrompt, onExit, typeRef, runs }: {
     client: StartClient;
     name: string;
+    /** swamp's runs in progress, read for the whole launched screen */
+    runs: ActiveRuns;
     /** called once, on the first keystroke sent to the agent */
     onFirstInput?: () => void;
     /** called when the agent's process ends */
@@ -71,43 +79,11 @@ export function EmbeddedTerminal(
   const activity = useRef({ lastOutputAt: 0, workingSince: 0, inputAt: 0 });
   const [now, setNow] = useState(() => Date.now());
 
-  const [runs, setRuns] = useState<{
-    runs: readonly ActiveRun[];
-    readAt: number;
-  }>({ runs: [], readAt: 0 });
-
   useEffect(() => {
     if (state !== "running") return;
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, [state]);
-
-  // what swamp is running names the step; a server without the request, or
-  // a failed read, leaves the terminal alone to decide
-  useEffect(() => {
-    if (state !== "running") return;
-    let live = true;
-    // a late reply to an earlier poll never replaces a newer one
-    let asked = 0;
-    let shown = 0;
-    const read = () => {
-      const ask = ++asked;
-      const take = (found: readonly ActiveRun[]) => {
-        if (!live || ask < shown) return;
-        shown = ask;
-        setRuns({ runs: found, readAt: Date.now() });
-      };
-      client.request<{ runs?: ActiveRun[] }>("start.activity")
-        .then((reply) => take(reply?.runs ?? []))
-        .catch(() => take([]));
-    };
-    read();
-    const poll = setInterval(read, ACTIVITY_POLL_MS);
-    return () => {
-      live = false;
-      clearInterval(poll);
-    };
-  }, [state, client]);
 
   useEffect(() => {
     const el = host.current;
@@ -317,6 +293,7 @@ export function EmbeddedLaunched(
   const [stopped, setStopped] = useState(false);
   // a new session gets a new terminal, attached afresh
   const [generation, setGeneration] = useState(0);
+  const activity = useActiveRuns(client);
   const startAgain = async () => {
     setBusy(true);
     try {
@@ -409,12 +386,14 @@ export function EmbeddedLaunched(
           onFirstInput={hideNote}
           onTrustPrompt={() => setAsking(true)}
           typeRef={typeRef}
+          runs={activity}
         />
         <KeptPanel
           client={client}
           initial={status}
           dashboardHref={dashboardHref}
           tell={(text) => typeRef.current?.(text)}
+          runs={activity}
         />
       </div>
     </div>
@@ -422,6 +401,44 @@ export function EmbeddedLaunched(
 }
 
 const KEPT_POLL_MS = 4000;
+
+export interface ActiveRuns {
+  readonly runs: readonly ActiveRun[];
+  /** when they were read, on this clock */
+  readonly readAt: number;
+}
+
+/**
+ * swamp's runs in progress in the workspace, read once for the bar and the
+ * panel; a server without the request, or a failed read, reads as none
+ */
+function useActiveRuns(client: StartClient): ActiveRuns {
+  const [runs, setRuns] = useState<ActiveRuns>({ runs: [], readAt: 0 });
+  useEffect(() => {
+    let live = true;
+    // a late reply to an earlier poll never replaces a newer one
+    let asked = 0;
+    let shown = 0;
+    const read = () => {
+      const ask = ++asked;
+      const take = (found: readonly ActiveRun[]) => {
+        if (!live || ask < shown) return;
+        shown = ask;
+        setRuns({ runs: found, readAt: Date.now() });
+      };
+      client.request<{ runs?: ActiveRun[] }>("start.activity")
+        .then((reply) => take(reply?.runs ?? []))
+        .catch(() => take([]));
+    };
+    read();
+    const poll = setInterval(read, ACTIVITY_POLL_MS);
+    return () => {
+      live = false;
+      clearInterval(poll);
+    };
+  }, [client]);
+  return runs;
+}
 
 function agoLabel(iso: string): string {
   const ms = Date.now() - new Date(iso).getTime();
@@ -465,11 +482,12 @@ function CopyLine({ text, shown }: { text: string; shown: string }) {
  * the agent.
  */
 function KeptPanel(
-  { client, initial, dashboardHref, tell }: {
+  { client, initial, dashboardHref, tell, runs }: {
     client: StartClient;
     initial: StartStatus;
     dashboardHref?: string | null;
     tell: (text: string) => void;
+    runs: ActiveRuns;
   },
 ) {
   const [contents, setContents] = useState(initial.contents);
@@ -584,7 +602,14 @@ function KeptPanel(
           ))}
         </ul>
       )}
-      {looking && <LookPanel progress={swampify} tell={tell} built={built} />}
+      {looking && (
+        <LookPanel
+          progress={swampify}
+          tell={tell}
+          built={built}
+          runs={runs}
+        />
+      )}
       {built && !looking && (
         <ul className="kept-facts">
           <li>
@@ -650,15 +675,35 @@ function Savings(
 
 /** what the agent has found in your sessions, as it finds it */
 function LookPanel(
-  { progress, tell, built }: {
+  { progress, tell, built, runs }: {
     progress: SwampifyProgress | undefined;
     tell: (text: string) => void;
     built: boolean;
+    runs: ActiveRuns;
   },
 ) {
   const [open, setOpen] = useState<string | null>(null);
   const [asked, setAsked] = useState<string | null>(null);
   const offer = progress?.offer ?? null;
+  // once a step has been seen running, a later read can only move it on
+  const [furthest, setFurthest] = useState<LookStep["id"] | null>(null);
+  useEffect(() => {
+    setFurthest((seen) => laterStep(seen, furthestRunning(runs.runs)));
+  }, [runs]);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (offer) return;
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, [offer]);
+  const steps = offer ? [] : lookSteps({
+    assessed: progress?.assessed?.candidates ?? null,
+    offered: false,
+    runs: runs.runs,
+    now,
+    runsReadAt: runs.readAt,
+    furthest,
+  });
   const picked = offer?.pickedOptionId ?? asked;
   const rest = offer?.options.filter((o) => o.id !== picked) ?? [];
   const head = built && offer?.state === "built"
@@ -667,20 +712,39 @@ function LookPanel(
   return (
     <div className="look-panel">
       <h3>{head}</h3>
-      {!progress?.assessed && !offer && (
-        <p className="kept-empty">
-          Your agent is reading your past sessions to find what repeats. This
-          takes a few minutes; what it finds appears here.
-        </p>
-      )}
-      {progress?.assessed && !offer && (
-        <p className="kept-empty">
-          Found {progress.assessed.candidates >= 100
-            ? "100 or more"
-            : progress.assessed.candidates}{" "}
-          things that repeat. The agent is reading a few examples so it can
-          describe the best ones.
-        </p>
+      {!offer && (
+        <>
+          <ol className="look-steps">
+            {steps.map((step) => (
+              <li key={step.id} className={`is-${step.state}`}>
+                <span className="look-step-mark" aria-hidden="true" />
+                <span className="look-step-text">
+                  <span className="look-step-label">
+                    {step.label}
+                    <span className="visually-hidden">
+                      {step.state === "done"
+                        ? " (done)"
+                        : step.state === "now"
+                        ? " (in progress)"
+                        : ""}
+                    </span>
+                  </span>
+                  {(step.elapsed || step.usual) && (
+                    <span className="look-step-time">
+                      {[step.elapsed, step.usual].filter(Boolean).join(" · ")}
+                    </span>
+                  )}
+                  {step.detail && (
+                    <span className="look-step-detail">{step.detail}</span>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ol>
+          <p className="kept-empty">
+            This takes a few minutes; what it finds appears here.
+          </p>
+        </>
       )}
       {offer && offer.state === "declined" && (
         <p className="kept-empty">

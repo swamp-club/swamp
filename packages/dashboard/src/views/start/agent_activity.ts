@@ -92,9 +92,12 @@ export function agentActivity(input: {
   runsReadAt: number;
 }): AgentActivity {
   const { name, now } = input;
-  // a workflow's own steps run as methods; the workflow names the step
-  const run = input.runs.find((r) => r.runKind === "workflow") ??
-    input.runs[0];
+  // a workflow's own steps run as methods, so a workflow names the step; of
+  // several running at once (reader batches), the earliest began it
+  const workflows = input.runs.filter((r) => r.runKind === "workflow");
+  const run = workflows.length > 0
+    ? workflows.reduce((a, b) => b.elapsedMs > a.elapsedMs ? b : a)
+    : input.runs[0];
   if (run !== undefined) {
     const { label, usual } = describeRun(run);
     return {
