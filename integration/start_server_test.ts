@@ -1211,6 +1211,27 @@ Deno.test("startStartServer: a network error while polling keeps the code, and t
   );
 });
 
+Deno.test("startStartServer: a page from elsewhere cannot sign this machine in, so it cannot make itself the account to match", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      // behind a proxy this socket is not this machine's; it sends no https
+      // Origin, so it opens without a browser sign-in
+      const client = await Client.open(handle.port);
+      try {
+        const refused = await client.requestError("start.signin");
+        assertEquals(refused.code, "not_available");
+        assertStringIncludes(refused.message ?? "", "on the machine itself");
+      } finally {
+        await client.close();
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
 Deno.test("startStartServer: the sign-in routes need the page token", async () => {
   await withStartServer(
     async ({ handle }) => {

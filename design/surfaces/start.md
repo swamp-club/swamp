@@ -533,7 +533,10 @@ re-checks that the session's account is still this machine's, which is looked
 up at most every five minutes and kept as last known through an outage; a
 sweep each minute closes the sockets of a session that has idled out or whose
 account no longer matches, with close code 4401. A code still being polled
-survives a network error; only swamp-club's refusal ends it. The sign-in routes
+survives a network error; only swamp-club's refusal ends it. Signing this machine in
+from the page (`start.signin`) is refused to any page but a local one while
+browser sign-in is on: whoever signs the machine in decides whose account a
+browser must match. The sign-in routes
 (`/start/auth/status`, `begin`, `poll`) need the start token in a header, so
 another site cannot drive one; at most eight codes wait at once.
 

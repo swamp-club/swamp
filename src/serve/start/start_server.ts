@@ -868,6 +868,8 @@ export function startStartServer(
   const inFlight = new Map<string, Promise<StartStatus>>();
   // Where each page reached this server, for the Swampify page link.
   const socketOrigins = new WeakMap<WebSocket, string>();
+  // sockets from a page on this machine, with no proxy in front
+  const localSockets = new WeakSet<WebSocket>();
   const deduped = (
     action: string,
     run: (path: string) => Promise<StartStatus>,
@@ -1488,6 +1490,14 @@ export function startStartServer(
         });
         return respond({ ok: true });
       case "start.signin":
+        // signing this machine in decides whose account a browser must match,
+        // so a page from elsewhere may never do it
+        if (options.browserSignIn !== undefined && !localSockets.has(socket)) {
+          throw new StartServerError(
+            "not_available",
+            "Sign this machine in on the machine itself: run `swamp auth login` there.",
+          );
+        }
         return await joinSignIn({ socket, id: request.id });
       case "start.behaviors.search":
         return respond(await searchBehaviors(socket, request.payload));
@@ -1722,6 +1732,7 @@ export function startStartServer(
         }
         if (holdsTerminal) terminalSockets.add(upgraded.socket);
         if (sessionId !== null) holdRemote(upgraded.socket, sessionId);
+        if (connection === "local") localSockets.add(upgraded.socket);
         onSocket(upgraded.socket, pageOrigin);
         return upgraded.response;
       }
