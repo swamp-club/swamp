@@ -150,3 +150,56 @@
   align-items: center;
   gap: 8px;
 }
+
+.exec-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+.exec-kinds {
+  display: inline-flex;
+  padding: 2px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  border-radius: calc(6px * var(--radius-scale));
+}
+.exec-kinds button {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: calc(4px * var(--radius-scale));
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.exec-kinds button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: 0 0 0 1px var(--border);
+}
+.exec-kinds button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.exec-scope {
+  font-size: 0.75rem;
+}
+.exec-type {
+  display: block;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.7rem;
+  text-overflow: ellipsis;
+}
+.exec-kind {
+  color: var(--text-2);
+  font-size: 0.75rem;
+}
+.exec-live {
+  background: var(--surface-inset);
+}
+.run-row-static {
+  cursor: default;
+}

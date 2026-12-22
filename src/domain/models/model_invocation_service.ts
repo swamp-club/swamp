@@ -641,6 +641,7 @@ export class ModelInvocationService {
     if (tracker !== undefined) {
       childContext._registerNestedRun = (outputId) => {
         tracker.register(ActiveRun.createModelMethodRun({
+          triggeredBy: "model",
           ...run,
           id: outputId,
           pid: Deno.pid,

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { EXECUTION_SEARCH_MAX_LIMIT } from "../libswamp/executions/search.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -224,6 +225,7 @@ import {
   handleAccessTokenRotate,
   withServerTokenWriteLock,
 } from "./handlers/access_handlers.ts";
+import { handleExecutionSearch } from "./handlers/execution_handlers.ts";
 import {
   handleReportDescribe,
   handleReportGet,
@@ -924,6 +926,24 @@ const ModelOutputSearchRequestSchema = z.object({
     since: z.string().optional(),
     until: z.string().optional(),
     limit: z.number().int().nonnegative().optional(),
+  }).optional(),
+});
+
+const ExecutionSearchRequestSchema = z.object({
+  type: z.literal("execution.search"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    kinds: z.array(z.string().max(64)).max(8).optional(),
+    query: z.string().max(256).optional(),
+    since: z.string().max(64).optional(),
+    until: z.string().max(64).optional(),
+    statuses: z.array(z.string().max(64)).max(32).optional(),
+    workflows: z.array(z.string().max(1024)).max(1_000).optional(),
+    triggerSources: z.array(z.string().max(256)).max(32).optional(),
+    offset: z.number().int().nonnegative().optional(),
+    limit: z.number().int().nonnegative().max(EXECUTION_SEARCH_MAX_LIMIT)
+      .optional(),
+    timeline: z.boolean().optional(),
   }).optional(),
 });
 
@@ -2012,6 +2032,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   ModelOutputLogsRequestSchema,
   ModelOutputSearchRequestSchema,
   ModelUsageSummaryRequestSchema,
+  ExecutionSearchRequestSchema,
   ModelMethodHistoryGetRequestSchema,
   ModelMethodHistoryLogsRequestSchema,
   ModelMethodHistorySearchRequestSchema,
@@ -3772,6 +3793,21 @@ export function handleMessage(
             request.payload,
           ),
           auditOpts("data", "model", request.payload?.query ?? "*"),
+        )
+      );
+      break;
+    case "execution.search":
+      task = traced(() =>
+        audited(
+          handleExecutionSearch(
+            socket,
+            ctx,
+            request.id,
+            controller,
+            principal,
+            request.payload,
+          ),
+          auditOpts("data", "execution", request.payload?.query ?? "*"),
         )
       );
       break;

@@ -31,6 +31,7 @@ interface ActiveRun {
   runId: string;
   kind: string;
   resourceName: string;
+  methodName?: string;
   durationMs: number;
   principalId?: string;
 }

@@ -82,6 +82,7 @@ import {
 import { ModelType } from "../../domain/models/model_type.ts";
 import {
   createModelOutputId,
+  isDirectRun,
   isSettledStatus,
   ModelOutput,
   type ModelOutputData,
@@ -92,6 +93,7 @@ import {
   type OutputSummary,
   outputSummaryOf,
 } from "../../domain/models/output_summary.ts";
+import { DirectRunIndex } from "./direct_run_index.ts";
 import { lifetimeToMs } from "../../domain/data/data_metadata.ts";
 import {
   outputFileStamp as fileStamp,
@@ -388,6 +390,8 @@ export class YamlOutputRepository implements OutputRepository {
 
   private readonly summaries: OutputSummaryIndex;
 
+  private directRunIndex?: DirectRunIndex;
+
   private recordsInCheckout?: Promise<boolean>;
 
   private readonly listingOrders = new WeakMap<
@@ -405,6 +409,60 @@ export class YamlOutputRepository implements OutputRepository {
     this.localOutputsDir = swampPath(repoDir, SWAMP_SUBDIRS.outputs);
     this.baseDir = baseDir ?? this.localOutputsDir;
     this.summaries = new OutputSummaryIndex(repoDir, this.baseDir);
+  }
+
+  /** built on first use, so a one-shot command never pays for it */
+  get directRuns(): DirectRunIndex {
+    return this.directRunIndex ??= new DirectRunIndex({
+      types: async () => {
+        await modelRegistry.ensureLoaded();
+        return [...modelRegistry.types()];
+      },
+      typeDir: (type) => this.getTypeDir(type),
+      mtimeOf: (dir, signal) => this.dirMtime(dir, signal),
+      summariesOf: async (modelType, files, signal) => {
+        const listed = new Map<string, ListedOutput>();
+        for (const { method, name, path } of files) {
+          const match = OUTPUT_FILE_NAME.exec(name);
+          listed.set(path, {
+            modelType,
+            method,
+            path,
+            definitionId: match?.[1],
+            stamp: match?.[2],
+          });
+        }
+        const read = await this.readSummaries(listed, {
+          // what started a run never changes, and only direct runs are kept
+          unchecked: (summary) => !isDirectRun(summary.provenance.triggeredBy),
+        }, signal);
+        return new Map([...read].map(([path, { output }]) => [path, output]));
+      },
+      generation: () => this.summaries.generation(),
+      now: this.now,
+    });
+  }
+
+  private async dirMtime(
+    dir: string,
+    signal: AbortSignal,
+  ): Promise<number | null | undefined> {
+    try {
+      const info = await this.areRecordsInCheckout()
+        ? Deno.statSync(dir)
+        : await withScanPermit("lookup", () => Deno.stat(dir), signal);
+      return info.mtime?.getTime() ?? null;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    }
+  }
+
+  private areRecordsInCheckout(): Promise<boolean> {
+    return this.recordsInCheckout ??= assertSafePath(
+      this.baseDir,
+      swampPath(this.repoDir),
+    ).then(() => true, () => false);
   }
 
   private staged<T>(
@@ -1385,7 +1443,10 @@ export class YamlOutputRepository implements OutputRepository {
    */
   private async readSummaries(
     files: ReadonlyMap<string, ListedOutput>,
-    options: OutputSummaryOptions,
+    options: OutputSummaryOptions & {
+      /** rows used without checking their record is still the one they name */
+      unchecked?: (summary: OutputSummary) => boolean;
+    },
     signal: AbortSignal,
     shards: OpenShards = { generation: undefined, rows: new Map() },
   ): Promise<Map<string, GlobalSummary>> {
@@ -1468,6 +1529,15 @@ export class YamlOutputRepository implements OutputRepository {
             row !== undefined &&
             (!options.errorMessages || row.summary.status === "succeeded")
           ) {
+            if (options.unchecked?.(row.summary)) {
+              found.set(path, {
+                output: row.summary,
+                type: file.modelType,
+                method: row.summary.methodName,
+              });
+              tally.add("summary_rows_used");
+              continue;
+            }
             answerable.push([path, file, row]);
           } else {
             const unopenedShard = shard !== undefined && unopened.has(shard);
@@ -1571,11 +1641,7 @@ export class YamlOutputRepository implements OutputRepository {
     const tally = currentDiagnosticTally();
     const fingerprints = new Map<string, RecordFingerprint>();
     if (paths.length === 0) return fingerprints;
-    this.recordsInCheckout ??= assertSafePath(
-      this.baseDir,
-      swampPath(this.repoDir),
-    ).then(() => true, () => false);
-    if (await this.recordsInCheckout) {
+    if (await this.areRecordsInCheckout()) {
       let next = 0;
       await inTimeSlices(
         () => next < paths.length,
@@ -1717,6 +1783,9 @@ export class YamlOutputRepository implements OutputRepository {
         new TextEncoder().encode(content),
       ),
     ]);
+    if (method === output.methodName) {
+      this.directRunIndex?.saved(type, method, path, outputSummaryOf(output));
+    }
     if (method === output.methodName && isSettledStatus(output.status)) {
       // Not this save's size: another writer has replaced the record since, so
       // it gets no row and the next read reads whichever is there.

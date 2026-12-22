@@ -471,6 +471,11 @@ Deno.test("run index cache: the serve warm-up leaves each snapshot cached for th
       countRunRecords: (id, signal) =>
         serve.runRepo.countRunRecords(createWorkflowId(id), signal),
       maxRuns: RUN_INDEX_CACHE_MAX_RUNS,
+      directRuns: {
+        refresh: () => Promise.resolve(),
+        stop: () => {},
+        settled: () => Promise.resolve(),
+      },
       warm: async (id) => {
         warmed.set(
           id,

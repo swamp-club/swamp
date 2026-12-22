@@ -5817,6 +5817,7 @@ for (
     "workflow.run.summary",
     "model.output.search",
     "model.usage.summary",
+    "execution.search",
     "model.method.history.search",
   ]
 ) {

@@ -2008,3 +2008,41 @@ Deno.test("RunTrackerStore: a stale row whose pid a later process holds is reape
     store.close();
   }
 });
+
+Deno.test("RunTrackerStore: v11 migration adds what triggered a method run to a v10 database", () => {
+  using tempDb = makeTempDb();
+  const db = new DatabaseSync(tempDb.path);
+  db.exec(
+    `CREATE TABLE run_tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO run_tracker_meta VALUES ('schema_version', '10');
+    CREATE TABLE active_runs (id TEXT PRIMARY KEY, run_kind TEXT NOT NULL,
+      model_type TEXT, method_name TEXT, workflow_name TEXT,
+      pid INTEGER NOT NULL, hostname TEXT NOT NULL, started_at TEXT NOT NULL,
+      heartbeat_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+      completed_at TEXT, cancel_reason TEXT, initiated_by TEXT,
+      instance_id TEXT, definition_id TEXT, host_identity TEXT,
+      auto_continued TEXT, owner_start_time TEXT);
+    INSERT INTO active_runs (id, run_kind, pid, hostname, started_at,
+      heartbeat_at, status)
+      VALUES ('legacy', 'model_method', 1, 'h', '2026-01-01T00:00:00.000Z',
+        '2026-01-01T00:00:00.000Z', 'running');`,
+  );
+  db.close();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    assertEquals(store.findById("legacy")?.triggeredBy, null);
+    const run = ActiveRun.createModelMethodRun({
+      id: crypto.randomUUID(),
+      modelType: "command/shell",
+      definitionId: crypto.randomUUID(),
+      methodName: "execute",
+      pid: Deno.pid,
+      hostname: hostname(),
+      triggeredBy: "manual",
+    });
+    store.register(run);
+    assertEquals(store.findById(run.id)?.triggeredBy, "manual");
+  } finally {
+    store.close();
+  }
+});

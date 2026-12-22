@@ -343,6 +343,7 @@ export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "model.search",
   "model.type.describe",
   "model.type.search",
+  "execution.search",
   "model.usage.summary",
   "model.validate",
   "report.describe",

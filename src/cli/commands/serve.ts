@@ -5064,6 +5064,7 @@ export const serveCommand = new Command()
           createWorkflowId(id),
           signal,
         ),
+      directRuns: repoContext.outputRepo.directRuns,
       maxRuns: RUN_INDEX_CACHE_MAX_RUNS,
       warm: (id, signal) =>
         repoContext.workflowRunRepo.runIndexSnapshot(

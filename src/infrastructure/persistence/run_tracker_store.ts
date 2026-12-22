@@ -141,7 +141,7 @@ function ownHostIdentity(rowHostname: string): string | null {
 const RETENTION_DAYS = 7;
 /** backstop retention for an interrupted row that no path ever settles */
 const UNSETTLED_RETENTION_DAYS = 90;
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 
 /** the serve process that queued a pending run, judged before another replays it */
 export interface PendingRunOwner {
@@ -216,6 +216,7 @@ interface ActiveRunRow {
   host_identity: string | null;
   auto_continued?: string | null;
   owner_start_time?: string | null;
+  triggered_by?: string | null;
 }
 
 export class RunTrackerStore implements RunTrackerRepository {
@@ -423,6 +424,14 @@ export class RunTrackerStore implements RunTrackerRepository {
         );
       }
     }
+
+    if (currentVersion < 11) {
+      const columns = this.db.prepare("PRAGMA table_info(active_runs)")
+        .all() as unknown as { name: string }[];
+      if (columns.length && !columns.some((c) => c.name === "triggered_by")) {
+        this.db.exec("ALTER TABLE active_runs ADD COLUMN triggered_by TEXT");
+      }
+    }
     this.db.prepare(
       "INSERT OR REPLACE INTO run_tracker_meta (key, value) VALUES ('schema_version', ?)",
     ).run(String(SCHEMA_VERSION));
@@ -448,7 +457,8 @@ export class RunTrackerStore implements RunTrackerRepository {
         definition_id TEXT,
         host_identity TEXT,
         auto_continued TEXT,
-        owner_start_time TEXT
+        owner_start_time TEXT,
+        triggered_by TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_active_runs_status
@@ -497,8 +507,8 @@ export class RunTrackerStore implements RunTrackerRepository {
       INSERT INTO active_runs
         (id, run_kind, model_type, method_name, workflow_name,
          pid, hostname, started_at, heartbeat_at, status, initiated_by, instance_id,
-         definition_id, host_identity, owner_start_time)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         definition_id, host_identity, owner_start_time, triggered_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       data.id,
       data.runKind,
@@ -515,6 +525,7 @@ export class RunTrackerStore implements RunTrackerRepository {
       data.definitionId ?? null,
       ownHostIdentity(data.hostname),
       this.ownStartTime(data.pid, data.hostname),
+      data.triggeredBy ?? null,
     );
   }
 
@@ -828,6 +839,7 @@ export class RunTrackerStore implements RunTrackerRepository {
       hostIdentity: row.host_identity,
       autoContinuedFrom: row.auto_continued ?? null,
       ownerStartTime: row.owner_start_time ?? null,
+      triggeredBy: row.triggered_by ?? null,
     };
   }
 }
