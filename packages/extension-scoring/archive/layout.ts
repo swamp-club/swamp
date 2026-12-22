@@ -122,6 +122,7 @@ export const ENTRYPOINT_FIELDS = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
 ] as const;
 
 /** A manifest entrypoint that resolves outside the manifest root. */
