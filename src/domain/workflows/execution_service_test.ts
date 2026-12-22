@@ -128,7 +128,8 @@ import "../models/models.ts";
 import { runFileSink } from "../../infrastructure/logging/logger.ts";
 import { reportRegistry } from "../reports/report_registry.ts";
 import { processLockHolderMarker } from "../datastore/lock_holder_marker.ts";
-import { Workflow } from "./workflow.ts";
+import { Workflow, type WorkflowInput } from "./workflow.ts";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { Job } from "./job.ts";
 import { Step } from "./step.ts";
 import { StepTask } from "./step_task.ts";
@@ -30320,4 +30321,149 @@ Deno.test("fanOut jitter: a resume delays only the lanes it reruns, never the ke
     assertEquals(resumed.delays, [["w-b", 5_000]]);
     assertEquals(executor.count("deploy/push[w-a]"), 1);
   });
+});
+
+// a document as a file holds it, so keys the task schema strips reach fromData
+function workflowFromRaw(raw: Record<string, unknown>): Workflow {
+  return Workflow.fromData(raw as unknown as WorkflowInput);
+}
+
+async function ignoredTaskKeyWarnings(
+  workflows: Workflow[],
+  runName: string,
+): Promise<{ warnings: string[]; status: string; executed: string[] }> {
+  const records: LogRecord[] = [];
+  let result = {
+    warnings: [] as string[],
+    status: "",
+    executed: [] as string[],
+  };
+  await withTempDir(async (tempDir) => {
+    const workflowRepo = new InMemoryWorkflowRepository();
+    for (const workflow of workflows) await workflowRepo.save(workflow);
+    const executor = new MockStepExecutor();
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    await configure({
+      sinks: { capture: (record: LogRecord) => records.push(record) },
+      loggers: [
+        {
+          category: ["swamp", "workflow", "run"],
+          lowestLevel: "warning",
+          sinks: ["capture"],
+        },
+        { category: ["logtape", "meta"], lowestLevel: "warning", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      const service = new WorkflowExecutionService(
+        workflowRepo,
+        new InMemoryWorkflowRunRepository(),
+        tempDir,
+        executor,
+        undefined,
+        catalogStore,
+      );
+      const run = await service.execute(runName);
+      result = {
+        warnings: records.map((r) =>
+          r.message.map((part) => String(part)).join("")
+        ),
+        status: run.status,
+        executed: executor.executedSteps,
+      };
+    } finally {
+      await reset();
+      catalogStore.close();
+    }
+  });
+  return result;
+}
+
+Deno.test("WorkflowExecutionService.run: warns once per ignored task key and runs the step without it", async () => {
+  const workflow = workflowFromRaw({
+    id: crypto.randomUUID(),
+    name: "ignored-task-keys",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "model_method",
+          modelIdOrName: "test-model",
+          methodName: "run",
+          tags: { team: "alpha" },
+          inptus: {},
+        },
+      }],
+    }],
+  });
+
+  const { warnings, status, executed } = await ignoredTaskKeyWarnings(
+    [workflow],
+    workflow.name,
+  );
+
+  assertEquals(status, "succeeded");
+  assertEquals(executed, ["main/s"]);
+  assertEquals(warnings.length, 2);
+  assertStringIncludes(warnings[0], "tags");
+  assertStringIncludes(warnings[0], "jobs[0].steps[0].task.tags");
+  assertStringIncludes(warnings[1], "inptus");
+  assertStringIncludes(warnings[1], "Did you mean");
+  assertStringIncludes(warnings[1], "inputs");
+});
+
+Deno.test("WorkflowExecutionService.run: a workflow with no ignored task keys logs no warning", async () => {
+  const workflow = createSimpleWorkflow();
+  const { warnings, status } = await ignoredTaskKeyWarnings(
+    [workflow],
+    workflow.name,
+  );
+  assertEquals(status, "succeeded");
+  assertEquals(warnings, []);
+});
+
+Deno.test("WorkflowExecutionService.run: a nested child's ignored task key is warned under the child's name", async () => {
+  const child = workflowFromRaw({
+    id: crypto.randomUUID(),
+    name: "ignored-keys-child",
+    jobs: [{
+      name: "job1",
+      steps: [{
+        name: "child-step",
+        task: {
+          type: "model_method",
+          modelIdOrName: "some-model",
+          methodName: "run",
+          bogusKey: 1,
+        },
+      }],
+    }],
+  });
+  const parent = Workflow.create({
+    name: "ignored-keys-parent",
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({
+            name: "call-child",
+            task: StepTask.workflow("ignored-keys-child", {}),
+          }),
+        ],
+      }),
+    ],
+  });
+
+  const { warnings, status, executed } = await ignoredTaskKeyWarnings(
+    [child, parent],
+    parent.name,
+  );
+
+  assertEquals(status, "succeeded");
+  assertEquals(executed, ["job1/child-step"]);
+  assertEquals(warnings.length, 1);
+  assertStringIncludes(warnings[0], "ignored-keys-child");
+  assertStringIncludes(warnings[0], "bogusKey");
 });

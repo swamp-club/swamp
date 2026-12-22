@@ -19,7 +19,12 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
-import { rejectUnknownKeys } from "./unknown_keys.ts";
+import {
+  ignoredStepTaskKeys,
+  ignoredTaskKeyMessage,
+  rejectUnknownKeys,
+} from "./unknown_keys.ts";
+import { STEP_TASK_KEYS } from "./step_task.ts";
 
 const JOB_KEYS = [
   "name",
@@ -142,4 +147,157 @@ Deno.test("rejectUnknownKeys: reports every unknown key as its own issue (swamp-
   assertEquals(issues.map((issue) => issue.path), ["aaa", "bbb"]);
   assertStringIncludes(issues[0].message, "Unknown key 'aaa' on job 'build'");
   assertStringIncludes(issues[1].message, "Unknown key 'bbb' on job 'build'");
+});
+
+function rawWithTask(task: unknown): Record<string, unknown> {
+  return { jobs: [{ name: "main", steps: [{ name: "s", task }] }] };
+}
+
+Deno.test("ignoredStepTaskKeys: reports an unknown key with its path, suggestion and the task type's keys", () => {
+  const [ignored, ...rest] = ignoredStepTaskKeys(rawWithTask({
+    type: "behavior",
+    behaviorType: "command/shell",
+    behaviorName: "probe",
+    methodName: "execute",
+    inptus: {},
+  }));
+  assertEquals(rest, []);
+  assertEquals(ignored.key, "inptus");
+  assertEquals(ignored.path, "jobs[0].steps[0].task.inptus");
+  assertEquals(ignored.jobName, "main");
+  assertEquals(ignored.stepName, "s");
+  assertEquals(ignored.taskType, "behavior");
+  assertEquals(ignored.suggestion, "inputs");
+  assertEquals(ignored.validKeys, STEP_TASK_KEYS.behavior);
+});
+
+Deno.test("ignoredStepTaskKeys: reports every unknown key of every task type, and nothing for its own keys", () => {
+  const types = [
+    "model_method",
+    "behavior",
+    "workflow",
+    "manual_approval",
+    "assert",
+    "wait_for_signal",
+  ];
+  assertEquals(Object.keys(STEP_TASK_KEYS).sort(), [...types].sort());
+  for (const type of types) {
+    const known = Object.fromEntries(
+      STEP_TASK_KEYS[type].map((key) => [key, key === "type" ? type : 1]),
+    );
+    assertEquals(ignoredStepTaskKeys(rawWithTask(known)), [], type);
+    const found = ignoredStepTaskKeys(
+      rawWithTask({ ...known, tags: { team: "alpha" }, bogusKey: 1 }),
+    );
+    assertEquals(found.map((f) => f.key), ["tags", "bogusKey"], type);
+  }
+});
+
+Deno.test("STEP_TASK_KEYS: holds each task schema's own fields", () => {
+  assertEquals(STEP_TASK_KEYS.model_method, [
+    "type",
+    "modelIdOrName",
+    "modelType",
+    "modelName",
+    "methodName",
+    "inputs",
+    "globalArgs",
+  ]);
+  assertEquals(STEP_TASK_KEYS.behavior, [
+    "type",
+    "behavior",
+    "behaviorType",
+    "behaviorName",
+    "methodName",
+    "inputs",
+    "globalArgs",
+  ]);
+  for (
+    const key of ["timeout", "schema", "key", "scope", "acceptEarly"]
+  ) {
+    assertEquals(STEP_TASK_KEYS.wait_for_signal.includes(key), true, key);
+  }
+});
+
+Deno.test("ignoredStepTaskKeys: a behavior-spelled key on a model_method task is reported, since that schema drops it", () => {
+  const found = ignoredStepTaskKeys(rawWithTask({
+    type: "model_method",
+    modelIdOrName: "m",
+    methodName: "run",
+    behaviorName: "other",
+  }));
+  assertEquals(found.map((f) => f.key), ["behaviorName"]);
+});
+
+Deno.test("ignoredStepTaskKeys: counts positions across jobs and steps", () => {
+  const found = ignoredStepTaskKeys({
+    jobs: [
+      {
+        name: "a",
+        steps: [{
+          name: "a1",
+          task: { type: "assert", expr: "true", message: "m" },
+        }],
+      },
+      {
+        name: "b",
+        steps: [
+          { name: "b1", task: { type: "manual_approval", prompt: "p" } },
+          { name: "b2", task: { type: "assert", expr: "true", message: "m" } },
+          {
+            name: "b3",
+            task: { type: "workflow", workflowIdOrName: "w", tag: 1 },
+          },
+        ],
+      },
+    ],
+  });
+  assertEquals(found.map((f) => [f.jobName, f.stepName, f.path]), [
+    ["b", "b3", "jobs[1].steps[2].task.tag"],
+  ]);
+});
+
+Deno.test("ignoredStepTaskKeys: skips what the schema refuses or cannot hold a task", () => {
+  for (
+    const raw of [
+      null,
+      "text",
+      [],
+      {},
+      { jobs: "x" },
+      { jobs: [null, { steps: "x" }, { steps: [null, { task: "x" }] }] },
+      rawWithTask({ methodName: "run", bogusKey: 1 }),
+      rawWithTask({ type: "shell", bogusKey: 1 }),
+      rawWithTask({ type: "constructor", bogusKey: 1 }),
+      rawWithTask(["type"]),
+    ]
+  ) {
+    assertEquals(ignoredStepTaskKeys(raw), [], JSON.stringify(raw));
+  }
+});
+
+Deno.test("ignoredTaskKeyMessage: names the key, step, job and path, says the step runs without it, and offers a suggestion only when one is close", () => {
+  const [close] = ignoredStepTaskKeys(rawWithTask({
+    type: "workflow",
+    workflowIdOrName: "w",
+    inptus: {},
+  }));
+  const message = ignoredTaskKeyMessage(close);
+  assertStringIncludes(message, "Unknown key 'inptus'");
+  assertStringIncludes(message, "step 's' in job 'main'");
+  assertStringIncludes(message, "(jobs[0].steps[0].task.inptus)");
+  assertStringIncludes(message, "the step runs without it");
+  assertStringIncludes(message, "Did you mean 'inputs'?");
+  assertStringIncludes(
+    message,
+    "Valid workflow task keys: type, workflowIdOrName, inputs",
+  );
+
+  const [far] = ignoredStepTaskKeys(rawWithTask({
+    type: "workflow",
+    workflowIdOrName: "w",
+    zzzzzzzzzz: 1,
+  }));
+  assertEquals(far.suggestion, undefined);
+  assertEquals(ignoredTaskKeyMessage(far).includes("Did you mean"), false);
 });

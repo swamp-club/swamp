@@ -52,6 +52,7 @@ import { FOREIGN_TEMPLATE_WARNING_NAME } from "../models/validation_service.ts";
 import { literalSensitiveGlobalArgsMessage } from "../models/sensitive_field_extractor.ts";
 import { stampedRunTagNotices } from "../models/data_writer.ts";
 import { findForeignTaskText } from "./expression_evaluators.ts";
+import { ignoredTaskKeyMessage } from "./unknown_keys.ts";
 import {
   atSteps,
   type ReservedTagLookups,
@@ -359,6 +360,9 @@ export class DefaultWorkflowValidationService
     const results: WorkflowValidationResult[] = [];
 
     results.push(this.validateSchema(workflow));
+    for (const result of this.validateIgnoredTaskKeys(workflow)) {
+      results.push(result);
+    }
 
     for (const result of this.validateInputSchema(workflow)) {
       results.push(result);
@@ -573,6 +577,18 @@ export class DefaultWorkflowValidationService
       );
     }
     return results;
+  }
+
+  /** a warning, never a failure: a file that loads today must keep loading */
+  private validateIgnoredTaskKeys(
+    workflow: Workflow,
+  ): WorkflowValidationResult[] {
+    return workflow.ignoredTaskKeys.map((ignored) =>
+      WorkflowValidationResult.warning(
+        `Task keys for '${ignored.stepName}' in job '${ignored.jobName}'`,
+        ignoredTaskKeyMessage(ignored),
+      )
+    );
   }
 
   /** only the data's copy is dropped; the workflow keeps its tags */

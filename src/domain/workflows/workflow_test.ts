@@ -2005,3 +2005,50 @@ Deno.test("Workflow.declaresSignalKey: finds a key on a wait step or on trigger.
     false,
   );
 });
+
+function workflowWithIgnoredTaskKeys(): Workflow {
+  return Workflow.fromData({
+    id: crypto.randomUUID(),
+    name: "ignored-task-keys",
+    guidance: { description: "For agents", body: "Run it." },
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "behavior",
+          behaviorType: "command/shell",
+          behaviorName: "probe-shell",
+          methodName: "execute",
+          tags: { team: "alpha" },
+          inputs: { run: "echo hi" },
+        },
+      }],
+    }],
+  } as unknown as WorkflowInput);
+}
+
+Deno.test("Workflow.fromData: keeps the task keys its schema dropped, and never writes them back", () => {
+  const workflow = workflowWithIgnoredTaskKeys();
+  assertEquals(workflow.ignoredTaskKeys.map((k) => k.path), [
+    "jobs[0].steps[0].task.tags",
+  ]);
+  const task = workflow.toData().jobs[0].steps[0].task as Record<
+    string,
+    unknown
+  >;
+  assertEquals("tags" in task, false);
+  assertEquals(Workflow.fromData(workflow.toData()).ignoredTaskKeys, []);
+});
+
+Deno.test("Workflow: the ignored task keys survive a snapshot and withoutGuidance, and a created workflow has none", () => {
+  const workflow = workflowWithIgnoredTaskKeys();
+  const rebuilt = Workflow.fromSnapshot(workflow.snapshot());
+  assertEquals(rebuilt, workflow);
+  assertEquals(rebuilt.ignoredTaskKeys, workflow.ignoredTaskKeys);
+  assertEquals(
+    workflow.withoutGuidance().ignoredTaskKeys,
+    workflow.ignoredTaskKeys,
+  );
+  assertEquals(Workflow.create({ name: "built-in-code" }).ignoredTaskKeys, []);
+});

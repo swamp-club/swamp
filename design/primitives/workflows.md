@@ -2921,6 +2921,30 @@ which keeps its own migration message.
 - Any unknown key gets a did-you-mean suggestion (Levenshtein) and the list of
   valid keys for that entity.
 
+A step's `task` is the exception: its unknown keys are warned about, never
+refused (swamp-club#6276). The task schema always stripped them, so existing
+workflow files and published extension workflows may already hold one, and
+refusing would stop them loading. A stripped key still matters, though. A
+`tags` key meant to tag the behavior a step creates, for example, is dropped,
+and the step runs untagged, so anything that relied on the tag never applies.
+
+- `ignoredStepTaskKeys` in `unknown_keys.ts` reads the raw document before
+  parsing and reports each key that is not a field of that task type. The valid
+  keys come from the task schemas (`STEP_TASK_KEYS`), so a new field is never
+  reported. A task the schema refuses outright never gets this far, because no
+  `Workflow` is built from it.
+- `Workflow.fromData` keeps the result as `ignoredTaskKeys`. It is never
+  persisted: `toData` leaves it out and no file is rewritten. A snapshot (the
+  definition cache) and `withoutGuidance` carry it.
+- `workflow validate` shows each key as a warning naming the step, job and path
+  (`jobs[0].steps[0].task.tags`), and the workflow still passes. This is the
+  surface that always shows it, in log and JSON mode.
+- `WorkflowExecutionService.run` logs one warning per key when any run starts:
+  from the CLI, from serve (schedule, signal, webhook, `--server`) or as a
+  nested child. The run then goes ahead unchanged. JSON mode does not show the
+  warning. A run on serve logs it on the serve side, and a scheduled workflow
+  repeats it on every run. Resume and recover do not log it again.
+
 These guards — removed driver fields, unknown keys, string-form `dependsOn`
 entries and refused step tasks (e.g. `type: shell`) — report Zod issues rather
 than throwing, so each surfaces as a `WorkflowSchemaError`: one line per issue
