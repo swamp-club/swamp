@@ -368,7 +368,7 @@ async function readHostedWorkspace(
     ? "Its status file cannot be read."
     : found === null
     ? null
-    : reasonShown(found);
+    : reasonShown(found, deps.logs !== undefined);
   const wantedShown = wanted.kind === "found"
     ? wanted.workspace.wanted
     : wanted.kind === "absent"
@@ -424,14 +424,21 @@ function holderOf(
 
 // the host's reason can hold host paths and the serve's own stderr, which a
 // lifecycle caller may not read, so only the state it came with is described
-function reasonShown(status: HostedWorkspaceStatus): string | null {
+function reasonShown(
+  status: HostedWorkspaceStatus,
+  hasLog: boolean,
+): string | null {
   if (status.reason === null) return null;
+  const details = hasLog
+    ? "see its log, or run swamp serve host status on the host's machine, for the details."
+    : "run swamp serve host status on the host's machine for the details.";
   if (status.wanted === "deleted") {
-    return "Removing it failed, and the host tries again at every rescan. The host's status file for it has the details.";
+    // the host's own error, which the workspace's log never holds
+    return "Removing it failed, and the host tries again at every rescan; run swamp serve host status on the host's machine for the details.";
   }
   // the host writes no owner over the serve's own reason, so a serve that kept exiting is told by its state
   if (status.state === "failed") {
-    return "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; the host's status file for it has the details.";
+    return `Its serve kept exiting, so the host stopped restarting it. Resume it to try again; ${details}`;
   }
   if (status.reason === NO_OWNER_REASON) {
     return "Its terminal closed, so the host stopped it.";
@@ -439,7 +446,7 @@ function reasonShown(status: HostedWorkspaceStatus): string | null {
   if (status.state === "backoff") {
     return "Its serve exited, and the host starts it again shortly.";
   }
-  return "The host reported a problem with it. The host's status file for it has the details.";
+  return `The host reported a problem with it; ${details}`;
 }
 
 /** the summary of a name as list and get show it */

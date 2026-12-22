@@ -471,6 +471,20 @@ export function wantedLabel(wanted: ConsoleWanted | null): string {
   }
 }
 
+/** the state is not the one the host should keep, or the host did not say which that is */
+export function wantedDiffers(workspace: ConsoleWorkspace): boolean {
+  const { wanted, state } = workspace;
+  switch (wanted) {
+    case "active":
+      return state !== "ready" && state !== "starting";
+    case "suspended":
+      return state !== "stopped" && state !== null;
+    case "deleted":
+    case null:
+      return true;
+  }
+}
+
 // a creator is user:<name> in token mode and user:<sub> in oauth mode, where a sub the root has no name for is shown as is
 export function creatorLabel(
   creator: string,

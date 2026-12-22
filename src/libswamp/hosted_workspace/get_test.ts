@@ -68,7 +68,7 @@ Deno.test("hostedWorkspaceGet: reports the state and restarts, and describes the
       wanted: "active",
       reason: raw,
       shown:
-        "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; the host's status file for it has the details.",
+        "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; run swamp serve host status on the host's machine for the details.",
     },
     {
       state: "backoff",
@@ -81,14 +81,14 @@ Deno.test("hostedWorkspaceGet: reports the state and restarts, and describes the
       wanted: "deleted",
       reason: raw,
       shown:
-        "Removing it failed, and the host tries again at every rescan. The host's status file for it has the details.",
+        "Removing it failed, and the host tries again at every rescan; run swamp serve host status on the host's machine for the details.",
     },
     {
       state: "starting",
       wanted: "active",
       reason: raw,
       shown:
-        "The host reported a problem with it. The host's status file for it has the details.",
+        "The host reported a problem with it; run swamp serve host status on the host's machine for the details.",
     },
     { state: "ready", wanted: "active", reason: null, shown: null },
   ];
@@ -316,7 +316,7 @@ Deno.test("hostedWorkspaceGet: a failed workspace whose reason became no owner i
   const data = await getData(deps, "edge-dns");
   assertEquals(
     data.reason,
-    "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; the host's status file for it has the details.",
+    "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; run swamp serve host status on the host's machine for the details.",
   );
   assertEquals(data.heldBy, "terminal_closed");
 });

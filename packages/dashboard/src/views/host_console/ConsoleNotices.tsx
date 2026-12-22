@@ -40,7 +40,7 @@ export function AuthNoneBanner() {
 
 export function ListStale() {
   return (
-    <div className="host-console-banner" role="status">
+    <div className="host-console-banner host-console-stale" role="status">
       The host's workspaces could not be read just now, so this is the last list
       read. The console tries again every few seconds.
     </div>

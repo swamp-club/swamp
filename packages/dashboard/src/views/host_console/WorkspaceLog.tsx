@@ -19,25 +19,38 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { useEffect, useRef } from "react";
 import {
+  memo,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  logAnchorIndex,
+  logCopyText,
   logEndText,
+  type LogFilter,
+  logFiltering,
   logFollowing,
   type LogLine,
   logRefusalText,
   logRetryable,
   type LogTail,
-  logText,
+  logTone,
+  NO_LOG_FILTER,
+  shownLogLines,
 } from "../../client/host_console_log.ts";
-import { formatAbsoluteTime, pluralize } from "../../lib/format.ts";
-
-/** a class from a fixed set, so no server string reaches the markup's classes */
-function levelClass(level: string): string {
-  const lower = level.toLowerCase();
-  if (lower === "error" || lower === "fatal") return " is-error";
-  if (lower === "warning" || lower === "warn") return " is-warning";
-  return "";
-}
+import {
+  formatAbsoluteTime,
+  formatCount,
+  pluralize,
+} from "../../lib/format.ts";
+import type { CopyFn } from "../AuditStates.tsx";
+import { CopyButton } from "./CopyButton.tsx";
 
 function clockOf(time: string): string {
   const d = new Date(time);
@@ -49,45 +62,100 @@ function clockOf(time: string): string {
   });
 }
 
+const LogRow = memo(function LogRow({ line }: { line: LogLine }) {
+  const tone = logTone(line.level);
+  return (
+    <div
+      className={`host-console-log-line${tone === null ? "" : ` is-${tone}`}`}
+    >
+      <time dateTime={line.time} title={formatAbsoluteTime(line.time)}>
+        {clockOf(line.time)}
+      </time>{" "}
+      <span className="host-console-log-level">{line.level}</span>{" "}
+      <span className="host-console-log-source">{line.source}</span>{" "}
+      <span className="host-console-log-message">{line.message}</span>
+    </div>
+  );
+});
+
 // how close to the bottom still counts as reading the newest line
 const PINNED_SLACK_PX = 8;
 
-function LogLines({ lines }: { lines: readonly LogLine[] }) {
+interface Anchor {
+  readonly seq: number;
+  /** from the top of the box to the top of the line */
+  readonly offset: number;
+}
+
+interface LogScroll {
+  readonly box: RefObject<HTMLDivElement | null>;
+  readonly onScroll: () => void;
+  /** notes the line being read, to be called before the filter changes */
+  readonly beforeFilter: () => void;
+}
+
+/** follows the newest line while the box is at its end; a filter taken away leaves the line being read in place */
+function useLogScroll(
+  lines: readonly LogLine[],
+  filter: LogFilter,
+): LogScroll {
   const box = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
-  useEffect(() => {
+  const anchor = useRef<Anchor | null>(null);
+  const shown = useRef(lines);
+  useLayoutEffect(() => {
+    shown.current = lines;
     const el = box.current;
-    if (el !== null && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [lines]);
+    // the anchor is kept while nothing matches, for when lines show again
+    if (el === null) return;
+    const kept = anchor.current;
+    anchor.current = null;
+    if (kept !== null && !(logFiltering(filter) && pinned.current)) {
+      const row = el.children[logAnchorIndex(lines, kept.seq)];
+      if (row instanceof HTMLElement) {
+        el.scrollTop = row.offsetTop - kept.offset;
+      }
+      pinned.current = atEnd(el);
+    } else if (pinned.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [lines, filter]);
+  const onScroll = useCallback(() => {
+    if (box.current !== null) pinned.current = atEnd(box.current);
+  }, []);
+  const beforeFilter = useCallback(() => {
+    const el = box.current;
+    if (el === null) return;
+    const at = [...el.children].findIndex((row) =>
+      row instanceof HTMLElement &&
+      row.offsetTop + row.offsetHeight > el.scrollTop
+    );
+    const row = el.children[at];
+    const line = shown.current[at];
+    anchor.current = row instanceof HTMLElement && line !== undefined
+      ? { seq: line.seq, offset: row.offsetTop - el.scrollTop }
+      : null;
+  }, []);
+  return { box, onScroll, beforeFilter };
+}
+
+function atEnd(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= PINNED_SLACK_PX;
+}
+
+function LogLines(
+  { lines, scroll }: { lines: readonly LogLine[]; scroll: LogScroll },
+) {
   return (
     <div
-      ref={box}
+      ref={scroll.box}
       className="host-console-log-lines"
       role="log"
       aria-live="off"
       tabIndex={0}
-      onScroll={() => {
-        const el = box.current;
-        if (el === null) return;
-        pinned.current =
-          el.scrollHeight - el.scrollTop - el.clientHeight <= PINNED_SLACK_PX;
-      }}
+      onScroll={scroll.onScroll}
     >
-      {lines.map((line) => (
-        <div
-          key={line.seq}
-          className={`host-console-log-line${levelClass(line.level)}`}
-        >
-          <time dateTime={line.time} title={formatAbsoluteTime(line.time)}>
-            {clockOf(line.time)}
-          </time>
-          <span className="host-console-log-level">{line.level}</span>
-          <span className="host-console-log-source">{line.source}</span>
-          <span className="host-console-log-message">
-            {logText(line.message)}
-          </span>
-        </div>
-      ))}
+      {lines.map((line) => <LogRow key={line.seq} line={line} />)}
     </div>
   );
 }
@@ -128,29 +196,102 @@ function WhoMayRead(
   { name, authMode }: { name: string; authMode: string | null },
 ) {
   return (
-    <p className="host-console-note">
-      {authMode === "none"
-        ? "In auth mode none, anyone who can reach the host may read it."
-        : (
-          <>
-            Reading it needs read on{" "}
-            <span className="mono">workspace-log:{name}</span>; the root's
-            admins pass unless a deny refuses them.
-          </>
-        )} Each read is audited.
-    </p>
+    <details className="host-console-log-access">
+      <summary>Who can read this</summary>
+      <p>
+        {authMode === "none"
+          ? "In auth mode none, anyone who can reach the host may read it."
+          : (
+            <>
+              Reading it needs read on{" "}
+              <span className="mono">workspace-log:{name}</span>; the root's
+              admins pass unless a deny refuses them.
+            </>
+          )} Each read is audited.
+      </p>
+    </details>
   );
 }
 
-export function WorkspaceLog(
-  { name, tail, onRetry, authMode }: {
+function LogTools(
+  { filter, onFilter, shown, total, copy }: {
+    filter: LogFilter;
+    onFilter: (filter: LogFilter) => void;
+    shown: readonly LogLine[];
+    total: number;
+    copy: CopyFn;
+  },
+) {
+  return (
+    <>
+      <input
+        type="search"
+        className="host-console-filter"
+        placeholder="Find in log"
+        aria-label="Find in log"
+        value={filter.find}
+        onChange={(e) => onFilter({ ...filter, find: e.target.value })}
+        onKeyDown={(e) => {
+          // Escape clears the find first; with none it closes the inspector.
+          if (e.key !== "Escape" || filter.find === "") return;
+          e.preventDefault();
+          e.stopPropagation();
+          onFilter({ ...filter, find: "" });
+        }}
+      />
+      <label
+        className="host-console-log-problems"
+        title="Errors, warnings and everything written to stderr"
+      >
+        <input
+          type="checkbox"
+          checked={filter.problems}
+          onChange={(e) => onFilter({ ...filter, problems: e.target.checked })}
+        />
+        Problems only
+      </label>
+      {logFiltering(filter) && (
+        <span className="host-console-log-status">
+          {formatCount(shown.length)} of {pluralize(total, "line")}
+        </span>
+      )}
+      {shown.length > 0 && (
+        <CopyButton
+          text={() => logCopyText(shown)}
+          label={logFiltering(filter) ? "Copy shown lines" : "Copy log"}
+          copy={copy}
+        />
+      )}
+    </>
+  );
+}
+
+const NO_LINES: readonly LogLine[] = [];
+
+function Empty({ children }: { children: ReactNode }) {
+  return <p className="host-console-log-empty">{children}</p>;
+}
+
+/** memoised: the list is read every few seconds, and each read renders the console again */
+export const WorkspaceLog = memo(function WorkspaceLog(
+  { name, tail, onRetry, authMode, copy, initialFilter = NO_LOG_FILTER }: {
     name: string;
     tail: LogTail;
     onRetry: () => void;
     /** the root's auth mode; null until known */
     authMode: string | null;
+    copy: CopyFn;
+    initialFilter?: LogFilter;
   },
 ) {
+  const [filter, setFilter] = useState(initialFilter);
+  const lines = tail.kind === "lines" ? tail.lines : NO_LINES;
+  const shown = useMemo(() => shownLogLines(lines, filter), [lines, filter]);
+  const scroll = useLogScroll(shown, filter);
+  const onFilter = useCallback((next: LogFilter) => {
+    scroll.beforeFilter();
+    setFilter(next);
+  }, [scroll.beforeFilter]);
   const problem = problemOf(tail, name);
   const status = tail.kind === "loading"
     ? "Loading"
@@ -162,8 +303,17 @@ export function WorkspaceLog(
       <div className="host-console-log-header">
         <h3 className="host-console-log-title">Log</h3>
         <span className="host-console-log-status">{status}</span>
+        {lines.length > 0 && (
+          <LogTools
+            filter={filter}
+            onFilter={onFilter}
+            shown={shown}
+            total={lines.length}
+            copy={copy}
+          />
+        )}
+        <WhoMayRead name={name} authMode={authMode} />
       </div>
-      <WhoMayRead name={name} authMode={authMode} />
       <p className="sw-sr-only" role="status" aria-live="polite">
         {problem ?? ""}
       </p>
@@ -171,20 +321,28 @@ export function WorkspaceLog(
         ? <div className="loading">Loading log…</div>
         : tail.kind === "lines" && (
           <>
-            {tail.lines.length === 0
+            {lines.length === 0
               ? (
-                <p className="host-console-note">
+                <Empty>
                   No log lines yet. A workspace that has not run has no log.
-                </p>
+                </Empty>
               )
-              : <LogLines lines={tail.lines} />}
+              : shown.length === 0
+              ? (
+                <Empty>
+                  {filter.find.trim() === ""
+                    ? "No problems in these lines."
+                    : "No lines match."}
+                </Empty>
+              )
+              : <LogLines lines={shown} scroll={scroll} />}
             <Notes tail={tail} />
           </>
         )}
       {problem !== null && (
         <div className="host-console-log-problem">
           {/* the live region above carries the same text, so a screen reader hears it once */}
-          <p className="host-console-note" aria-hidden="true">{problem}</p>
+          <p aria-hidden="true">{problem}</p>
           {logRetryable(tail) && (
             <button type="button" className="btn-sm" onClick={onRetry}>
               Follow again
@@ -194,4 +352,4 @@ export function WorkspaceLog(
       )}
     </section>
   );
-}
+});

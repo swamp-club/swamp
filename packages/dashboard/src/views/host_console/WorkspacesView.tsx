@@ -19,6 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
+import { useEffect, useRef } from "react";
 import {
   type ConsoleWorkspace,
   isFiltering,
@@ -123,6 +124,29 @@ export interface WorkspacesViewProps {
   onHover: (hovered: boolean) => void;
 }
 
+/** focus follows a change of selection, so neither a page load nor a reconnect moves it */
+function useSelectionFocus(selected: string | null) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  const links = useRef(new Map<string, HTMLAnchorElement>());
+  const filter = useRef<HTMLInputElement>(null);
+  const create = useRef<HTMLButtonElement>(null);
+  const last = useRef(selected);
+  useEffect(() => {
+    const was = last.current;
+    last.current = selected;
+    if (was === selected) return;
+    if (selected !== null) {
+      heading.current?.focus({ preventScroll: true });
+    } else if (was !== null) {
+      const row = links.current.get(was);
+      // useRowInView has placed the list
+      if (row !== undefined) row.focus({ preventScroll: true });
+      else (filter.current ?? create.current)?.focus();
+    }
+  }, [selected]);
+  return { heading, links, filter, create };
+}
+
 export function WorkspacesView(
   {
     list,
@@ -144,10 +168,11 @@ export function WorkspacesView(
     onHover,
   }: WorkspacesViewProps,
 ) {
+  const focus = useSelectionFocus(selected);
   const selectedWorkspace = selected === null || !list
     ? null
     : list.find((w) => w.name === selected) ?? null;
-  const { listRef, detailsRef } = useRowInView(
+  const listRef = useRowInView(
     selected,
     selectedWorkspace !== null,
   );
@@ -160,62 +185,62 @@ export function WorkspacesView(
       selectedWorkspace === null ? shown : [...shown, selectedWorkspace],
     ),
   );
+  const inspecting = showsTable && selected !== null;
   return (
-    <>
-      <HostStrip read={host} authMode={authMode} />
-      <div className="page-header">
-        <div className="host-console-heading">
-          <h1>Workspaces</h1>
-          {!!list && list.length > 0 && (
-            <StateChips list={list} filters={filters} onFilters={onFilters} />
-          )}
-        </div>
-        <div className="header-right">
-          {showsTable && (
-            <input
-              type="search"
-              className="host-console-filter"
-              placeholder="Filter by name"
-              aria-label="Filter workspaces by name"
-              value={filters.query}
-              onChange={(e) => onFilters({ ...filters, query: e.target.value })}
-            />
-          )}
-          <button
-            type="button"
-            className="btn-sm host-console-primary"
-            onClick={onNewWorkspace}
-          >
-            <svg
-              aria-hidden="true"
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
+    <div className={`host-console-layout${inspecting ? " has-details" : ""}`}>
+      <div className="host-console-page">
+        <HostStrip read={host} authMode={authMode} />
+        <div className="page-header">
+          <div className="host-console-heading">
+            <h1>Workspaces</h1>
+            {!!list && list.length > 0 && (
+              <StateChips list={list} filters={filters} onFilters={onFilters} />
+            )}
+          </div>
+          <div className="header-right">
+            {showsTable && (
+              <input
+                ref={focus.filter}
+                type="search"
+                className="host-console-filter"
+                placeholder="Filter by name"
+                aria-label="Filter workspaces by name"
+                value={filters.query}
+                onChange={(e) =>
+                  onFilters({ ...filters, query: e.target.value })}
+              />
+            )}
+            <button
+              ref={focus.create}
+              type="button"
+              className="btn-sm host-console-primary"
+              onClick={onNewWorkspace}
             >
-              <path d="M12 5v14M5 12h14" />
-            </svg>
-            New workspace
-          </button>
+              <svg
+                aria-hidden="true"
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+              >
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              New workspace
+            </button>
+          </div>
         </div>
-      </div>
-      {authMode === "none" && <AuthNoneBanner />}
-      {unreadable && list && <ListStale />}
-      {list === undefined
-        ? <div className="loading">Loading workspaces…</div>
-        : list === null
-        ? <ListUnreadable />
-        : !showsTable
-        ? <EmptyWorkspaces copy={copy} />
-        : (
-          <div
-            className={`host-console-layout${
-              selected === null ? "" : " has-details"
-            }`}
-          >
+        {authMode === "none" && <AuthNoneBanner />}
+        {unreadable && list && <ListStale />}
+        {list === undefined
+          ? <div className="loading">Loading workspaces…</div>
+          : list === null
+          ? <ListUnreadable />
+          : !showsTable
+          ? <EmptyWorkspaces copy={copy} />
+          : (
             <div
               ref={listRef}
               className="panel host-console-list"
@@ -245,30 +270,31 @@ export function WorkspacesView(
                     filters={filters}
                     selected={selected}
                     onSelect={onSelect}
+                    links={focus.links}
                     actionSteps={actionSteps}
                     onAction={onAction}
                     now={now}
                   />
                 )}
             </div>
-            {selected !== null && (
-              <WorkspaceDetails
-                ref={detailsRef}
-                name={selected}
-                workspace={selectedWorkspace}
-                creator={selectedCreator}
-                onClose={() => onSelect(null)}
-                copy={copy}
-                actionStep={actionSteps[selected] ?? IDLE}
-                onAction={(event) => onAction(selected, event)}
-                log={log}
-                onLogRetry={onLogRetry}
-                authMode={authMode}
-                now={now}
-              />
-            )}
-          </div>
-        )}
-    </>
+          )}
+      </div>
+      {inspecting && (
+        <WorkspaceDetails
+          name={selected}
+          workspace={selectedWorkspace}
+          creator={selectedCreator}
+          heading={focus.heading}
+          onClose={() => onSelect(null)}
+          copy={copy}
+          actionStep={actionSteps[selected] ?? IDLE}
+          onAction={(event) => onAction(selected, event)}
+          log={log}
+          onLogRetry={onLogRetry}
+          authMode={authMode}
+          now={now}
+        />
+      )}
+    </div>
   );
 }

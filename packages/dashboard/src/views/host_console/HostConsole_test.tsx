@@ -390,7 +390,7 @@ Deno.test("statePill: red for failed and refused, amber for backing off and a cl
   );
 });
 
-Deno.test("WorkspacesView: the page header offers New workspace, and the details panel carries the actions", () => {
+Deno.test("WorkspacesView: the page header offers New workspace, and the inspector carries the actions", () => {
   const header = render().match(
     /<button type="button" class="[^"]*"><svg[^>]*>.*?<\/svg>New workspace<\/button>/,
   )?.[0] ?? "";
@@ -701,11 +701,43 @@ Deno.test("WorkspacesView: the details of a workspace in backoff count down to t
 });
 
 Deno.test("WorkspacesView: no countdown for a workspace out of backoff, whatever retry time it carries", () => {
-  const html = text(render({
+  const markup = render({
     list: [COST, { ...EDGE, retryAt: "2999-01-01T00:00:00.000Z" }],
     selected: "edge-dns",
-  }));
+  });
+  const html = text(markup);
   assert(!html.includes("The host tries again"), html);
+  assert(!markup.includes("host-console-inspector-reason"), markup);
   assert(!html.includes("trying again now"), html);
   assert(!html.includes("next try"), html);
+});
+
+Deno.test("WorkspacesView: Should be shows only when the state is not what the host should keep", () => {
+  assertStringIncludes(text(render({ selected: "cost" })), "Should be running");
+  assert(!text(render({ selected: "edge-dns" })).includes("Should be"));
+});
+
+Deno.test("WorkspacesView: the inspector sits beside the whole page, its heading focusable, with its actions before its log", () => {
+  const html = render({ selected: "edge-dns" });
+  const order = [
+    "host-console-strip",
+    "<h1>Workspaces</h1>",
+    "<table",
+    '<section class="panel host-console-inspector"',
+    '<h2 tabindex="-1" class="mono">edge-dns</h2>',
+    ">Open</a>",
+    "Restarts",
+    'aria-label="Log of edge-dns"',
+  ].map((part) => html.lastIndexOf(part));
+  assert(order.every((at) => at !== -1), order.join());
+  // Restarts is also a column, so its last place is the inspector's
+  assertEquals(order, [...order].sort((a, b) => a - b));
+  assertStringIncludes(html, "Back to workspaces");
+});
+
+Deno.test("WorkspacesView: the stale notice is marked, so a narrow window keeps it beside the inspector", () => {
+  assertStringIncludes(
+    render({ unreadable: true, selected: "edge-dns" }),
+    'class="host-console-banner host-console-stale"',
+  );
 });

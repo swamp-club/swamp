@@ -21,7 +21,9 @@ import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { assertErrors, collect } from "../testing.ts";
 import { hostedWorkspaceCreate } from "./create.ts";
+import { writeHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { hostedWorkspaceDelete } from "./delete.ts";
+import { hostedWorkspaceGet } from "./get.ts";
 import {
   type HostedWorkspaceDeps,
   type HostedWorkspaceLogBatch,
@@ -302,5 +304,40 @@ Deno.test("hostedWorkspaceLog: a follow ends once the registry moves its name to
   assertEquals(
     ends.slice(0, ends.indexOf("owner_changed")).every((e) => e === null),
     true,
+  );
+});
+
+Deno.test("hostedWorkspaceGet: a reader with logs is pointed to the log too, except for a failed removal", async () => {
+  await using host = await testHost();
+  const { deps } = await created(host, new FakeLogs());
+  const reasonFor = async (
+    state: "failed" | "starting" | "stopped",
+    wanted: "active" | "deleted",
+  ) => {
+    await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+      state,
+      wanted,
+      restarts: 5,
+      reason: "error: cannot open /srv/secret.yaml",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+    });
+    const all = await collect(
+      hostedWorkspaceGet(ctx, deps, { name: "edge-dns" }),
+    );
+    const last = all[all.length - 1];
+    assert(last.kind === "completed", JSON.stringify(last));
+    return last.data.reason;
+  };
+  assertEquals(
+    await reasonFor("failed", "active"),
+    "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; see its log, or run swamp serve host status on the host's machine, for the details.",
+  );
+  assertEquals(
+    await reasonFor("starting", "active"),
+    "The host reported a problem with it; see its log, or run swamp serve host status on the host's machine, for the details.",
+  );
+  assertEquals(
+    await reasonFor("stopped", "deleted"),
+    "Removing it failed, and the host tries again at every rescan; run swamp serve host status on the host's machine for the details.",
   );
 });

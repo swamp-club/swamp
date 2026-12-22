@@ -42,6 +42,7 @@ import {
   stateLabel,
   stateSince,
   stoppedAt,
+  wantedDiffers,
   wantedLabel,
   whoseLabel,
   type WorkspaceFilters,
@@ -560,4 +561,23 @@ Deno.test("retryText: nothing outside backoff or without a time", () => {
     assertEquals(retryText(state, retryAt, before), null, String(state));
   }
   assertEquals(retryText("backoff", null, before), null);
+});
+
+Deno.test("wantedDiffers: only a state the host should keep agrees", () => {
+  const states = [
+    "ready",
+    "starting",
+    "backoff",
+    "failed",
+    "stopped",
+    null,
+  ] as const;
+  const agreeing = (wanted: ConsoleWorkspace["wanted"]) =>
+    states.filter((state) =>
+      !wantedDiffers({ wanted, state } as ConsoleWorkspace)
+    );
+  assertEquals(agreeing("active"), ["ready", "starting"]);
+  assertEquals(agreeing("suspended"), ["stopped", null]);
+  assertEquals(agreeing("deleted"), []);
+  assertEquals(agreeing(null), []);
 });
