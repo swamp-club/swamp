@@ -786,12 +786,9 @@ Deno.test("handleServeReload: refreshes audit sinks after a local source refresh
     try {
       await writeLocalLockfile(repoDir, {});
       ctx.hotReload = true;
-      ctx.auditEmitter = {
-        replaceSinks: () => {},
-      } as unknown as ConnectionContext["auditEmitter"];
-      ctx.auditSinkRebuilder = () => {
+      ctx.auditSinkReloader = () => {
         rebuilt++;
-        return Promise.resolve([]);
+        return Promise.resolve(0);
       };
       modelRegistry.setSourceRefresher(() =>
         Promise.reject(new Error("local source unavailable"))

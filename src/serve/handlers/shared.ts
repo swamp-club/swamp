@@ -158,6 +158,7 @@ import type { LeaderSteppingDown } from "../leader_stepping_down.ts";
 import type { CommitHealthPort } from "../leader_commit_health.ts";
 import type { QuarantineStore } from "../../domain/datastore_v3/quarantine.ts";
 import { isAbsolute, relative, SEPARATOR } from "@std/path";
+import type { ServeConfigFile } from "../serve_config.ts";
 
 const pushLogger = getSwampLogger(["serve", "sync"]);
 const streamLogger = getSwampLogger(["serve", "stream"]);
@@ -524,11 +525,9 @@ export interface ConnectionContext {
   auditWebSocketSink?: import("../audit_sinks/websocket_sink.ts").WebSocketSink;
   auditNamespace?: string;
   /** from the reload's validated file, or read here when undefined */
-  auditSinkRebuilder?: (
-    config?: import("../serve_config.ts").ServeConfigFile | null,
-  ) => Promise<
-    import("../../domain/serve_audit/audit_sink.ts").AuditSink[]
-  >;
+  auditSinkReloader?: (
+    config?: ServeConfigFile | null,
+  ) => Promise<number>;
   auditVaultService?:
     import("../../domain/vaults/vault_service.ts").VaultService;
   auditHmacConfig?: { vaultName: string; keyName: string };

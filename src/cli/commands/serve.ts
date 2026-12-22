@@ -591,7 +591,6 @@ import {
   parseWebhookFlag,
   readBodyWithLimit,
   resolveExtensionWebhookEndpoints,
-  resolveSecret,
   type WebhookEndpoint,
   WebhookService,
 } from "../../serve/webhook.ts";
@@ -627,8 +626,7 @@ import {
 import { StoreSink } from "../../serve/audit_sinks/store_sink.ts";
 import { WalSink } from "../../serve/audit_sinks/wal_sink.ts";
 import { WebSocketSink } from "../../serve/audit_sinks/websocket_sink.ts";
-import { WebhookSink } from "../../serve/audit_sinks/webhook_sink.ts";
-import { SyslogSink } from "../../serve/audit_sinks/syslog_sink.ts";
+import { buildExternalAuditSinks } from "../../serve/audit_sinks/external_sinks.ts";
 import {
   AlertRuleEngine,
   AuditSinkHotReloader,
@@ -637,7 +635,6 @@ import {
   HmacKeyRegistry,
   type HmacKeyVersion,
   importHmacKey,
-  parseSinkFilter,
 } from "../../domain/serve_audit/mod.ts";
 import { RemoteAuditStore } from "../../infrastructure/persistence/remote_audit_store.ts";
 import { resolveDatastoreExpressions } from "../datastore_expression_resolver.ts";
@@ -5719,105 +5716,39 @@ export const serveCommand = new Command()
         }
 
         const webSocketSink = new WebSocketSink();
-        const auditSinks: AuditSink[] = [walSink, webSocketSink];
-
-        let auditVaultService: VaultService | null = null;
-        const needsVault = auditConfig.sinks.length > 0 ||
-          auditConfig.hmacEnabled;
-        if (needsVault) {
+        let openedAuditVault: VaultService | undefined;
+        const openAuditVault = async (): Promise<VaultService | undefined> => {
+          if (openedAuditVault) return openedAuditVault;
           try {
-            auditVaultService = await VaultService.fromRepository(
+            openedAuditVault = await VaultService.fromRepository(
               resolvedRepoDir,
               { defaultVaultName: repoMarker?.defaultVault },
             );
           } catch {
             logger.warn("Could not initialize vault for audit sinks/HMAC");
           }
+          return openedAuditVault;
+        };
+        const auditVaultService = auditConfig.hmacEnabled
+          ? await openAuditVault()
+          : undefined;
+        const sinkOptions = {
+          openVault: openAuditVault,
+          signal: ac.signal,
+          namespace: serveNamespace,
+        };
+        const externalSinks = await buildExternalAuditSinks(
+          auditConfig.sinks,
+          { ...sinkOptions, skipFailed: auditConfig.failOpen },
+        );
+        for (const sink of externalSinks) {
+          logger.info("Audit sink enabled: {sink}", { sink: sink.name });
         }
-
-        for (const sinkEntry of auditConfig.sinks) {
-          try {
-            if (sinkEntry.type === "webhook") {
-              const cfg = sinkEntry.config;
-              let auth: {
-                type: "bearer" | "basic" | "header";
-                value: string;
-                headerName?: string;
-              } | undefined;
-              const authCfg = cfg.auth as Record<string, unknown> | undefined;
-              if (authCfg) {
-                const authType = authCfg.type as string;
-                const rawValue =
-                  (authCfg.token ?? authCfg.value ?? authCfg.password ??
-                    "") as string;
-                const resolvedValue = await resolveSecret(
-                  rawValue,
-                  auditVaultService ?? undefined,
-                );
-                auth = {
-                  type: authType as "bearer" | "basic" | "header",
-                  value: resolvedValue,
-                  headerName: authCfg["header-name"] as string | undefined,
-                };
-              }
-              const batchCfg = cfg.batch as Record<string, unknown> | undefined;
-              const retryCfg = cfg.retry as Record<string, unknown> | undefined;
-              auditSinks.push(
-                new WebhookSink({
-                  url: cfg.url as string,
-                  format: (cfg.format as "json" | "cef") ?? "json",
-                  auth,
-                  filter: parseSinkFilter(cfg),
-                  batchSize: batchCfg?.size as number | undefined,
-                  batchIntervalMs: batchCfg?.["interval-ms"] as
-                    | number
-                    | undefined,
-                  maxAttempts: retryCfg?.["max-attempts"] as number | undefined,
-                  backoffMs: retryCfg?.["backoff-ms"] as number | undefined,
-                  maxPending: cfg["max-pending"] as number | undefined,
-                  signal: ac.signal,
-                  namespace: serveNamespace,
-                }),
-              );
-              logger.info("Audit webhook sink enabled: {url}", {
-                url: cfg.url,
-              });
-            } else if (sinkEntry.type === "syslog") {
-              const cfg = sinkEntry.config;
-              let caCert: string | undefined;
-              const transport = (cfg.transport as string | undefined) ?? "tcp";
-              if (transport === "tcp+tls" && cfg["ca-cert"]) {
-                caCert = await resolveSecret(
-                  cfg["ca-cert"] as string,
-                  auditVaultService ?? undefined,
-                );
-              }
-              auditSinks.push(
-                new SyslogSink({
-                  host: cfg.host as string,
-                  port: cfg.port as number,
-                  transport: transport as "tcp" | "tcp+tls" | "udp",
-                  filter: parseSinkFilter(cfg),
-                  caCert,
-                  signal: ac.signal,
-                }),
-              );
-              logger.info("Audit syslog sink enabled: {host}:{port}", {
-                host: cfg.host,
-                port: cfg.port,
-              });
-            }
-          } catch (error: unknown) {
-            const msg = error instanceof Error ? error.message : String(error);
-            if (auditConfig.failOpen) {
-              logger.warn("Failed to create audit sink, skipping: {error}", {
-                error: msg,
-              });
-            } else {
-              throw error;
-            }
-          }
-        }
+        const auditSinks: AuditSink[] = [
+          walSink,
+          webSocketSink,
+          ...externalSinks,
+        ];
 
         let hmacContext: HmacContext | undefined;
         let hmacKeyRegistry: HmacKeyRegistry | undefined;
@@ -5931,101 +5862,22 @@ export const serveCommand = new Command()
           };
         }
 
-        const capturedExternalSinks = auditSinks.filter(
-          (s) => s !== walSink && s !== webSocketSink,
+        const sinkReloader = new AuditSinkHotReloader(
+          connectionCtx.auditEmitter,
+          [walSink, webSocketSink],
+          externalSinks,
         );
-        let currentExternalSinks = capturedExternalSinks;
-        connectionCtx.auditSinkRebuilder = async (validated) => {
+        connectionCtx.auditSinkReloader = async (validated) => {
           const reloadedConfig = validated !== undefined
             ? validated
             : loadServeConfig(
               options.config as string | undefined,
               resolvedRepoDir,
             );
-          const reloadedAudit = parseAuditConfig(reloadedConfig);
-          const newExtSinks: AuditSink[] = [];
-          if (reloadedAudit) {
-            for (const sinkEntry of reloadedAudit.sinks) {
-              if (sinkEntry.type === "webhook") {
-                const cfg = sinkEntry.config;
-                let auth: {
-                  type: "bearer" | "basic" | "header";
-                  value: string;
-                  headerName?: string;
-                } | undefined;
-                const authCfg = cfg.auth as
-                  | Record<string, unknown>
-                  | undefined;
-                if (authCfg) {
-                  const rawValue =
-                    (authCfg.token ?? authCfg.value ?? authCfg.password ??
-                      "") as string;
-                  const resolvedValue = await resolveSecret(
-                    rawValue,
-                    auditVaultService ?? undefined,
-                  );
-                  auth = {
-                    type: authCfg.type as "bearer" | "basic" | "header",
-                    value: resolvedValue,
-                    headerName: authCfg["header-name"] as string | undefined,
-                  };
-                }
-                const batchCfg = cfg.batch as
-                  | Record<string, unknown>
-                  | undefined;
-                const retryCfg = cfg.retry as
-                  | Record<string, unknown>
-                  | undefined;
-                newExtSinks.push(
-                  new WebhookSink({
-                    url: cfg.url as string,
-                    format: (cfg.format as "json" | "cef") ?? "json",
-                    auth,
-                    filter: parseSinkFilter(cfg),
-                    batchSize: batchCfg?.size as number | undefined,
-                    batchIntervalMs: batchCfg?.["interval-ms"] as
-                      | number
-                      | undefined,
-                    maxAttempts: retryCfg?.["max-attempts"] as
-                      | number
-                      | undefined,
-                    backoffMs: retryCfg?.["backoff-ms"] as number | undefined,
-                    maxPending: cfg["max-pending"] as number | undefined,
-                    signal: ac.signal,
-                    namespace: serveNamespace,
-                  }),
-                );
-              } else if (sinkEntry.type === "syslog") {
-                const cfg = sinkEntry.config;
-                const transport = (cfg.transport as string | undefined) ??
-                  "tcp";
-                let caCert: string | undefined;
-                if (transport === "tcp+tls" && cfg["ca-cert"]) {
-                  caCert = await resolveSecret(
-                    cfg["ca-cert"] as string,
-                    auditVaultService ?? undefined,
-                  );
-                }
-                newExtSinks.push(
-                  new SyslogSink({
-                    host: cfg.host as string,
-                    port: cfg.port as number,
-                    transport: transport as "tcp" | "tcp+tls" | "udp",
-                    filter: parseSinkFilter(cfg),
-                    caCert,
-                    signal: ac.signal,
-                  }),
-                );
-              }
-            }
-          }
-          const hotReloader = new AuditSinkHotReloader();
-          const result = await hotReloader.reload(
-            currentExternalSinks,
-            () => Promise.resolve(newExtSinks),
+          const reloadedSinks = parseAuditConfig(reloadedConfig)?.sinks ?? [];
+          return await sinkReloader.reload(() =>
+            buildExternalAuditSinks(reloadedSinks, sinkOptions)
           );
-          currentExternalSinks = result;
-          return [walSink, webSocketSink, ...result];
         };
 
         if (auditConfig.alerts.length > 0) {
@@ -8128,16 +7980,8 @@ export const serveCommand = new Command()
       trustedCollectivesUpdater,
       configPath: serveConfigPath,
       settingsReloader,
-      ...(connectionCtx.auditEmitter && connectionCtx.auditSinkRebuilder
-        ? {
-          auditSinkReloader: async (config) => {
-            const sinks = await connectionCtx.auditSinkRebuilder!(config);
-            // a sink this reload removes still records the reload itself
-            await connectionCtx.auditEmitter!.flush();
-            connectionCtx.auditEmitter!.replaceSinks(sinks);
-            return sinks.length;
-          },
-        }
+      ...(connectionCtx.auditSinkReloader
+        ? { auditSinkReloader: connectionCtx.auditSinkReloader }
         : {}),
     });
     connectionCtx.serveReloadOptions = buildServeReloadOptions;

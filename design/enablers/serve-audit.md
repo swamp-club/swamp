@@ -147,6 +147,11 @@ other sink:
   sink. `flush` and `close` respect it, so events still pending for a sink
   that is backing off at shutdown are not delivered to that sink; they do not
   appear in its drop count.
+- **Reload swaps before it closes.** A reload builds the new external sinks,
+  flushes the emitter, swaps the sinks, and only then flushes and closes the old
+  ones, because a closed sink accepts events and drops them. If any new sink
+  cannot be built, those already built are closed and the running ones stay. An
+  event whose write is in flight at the swap may reach the destination twice.
 
 ## Configuration
 
