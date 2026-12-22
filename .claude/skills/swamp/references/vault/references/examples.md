@@ -60,7 +60,7 @@ There are three ways to provide a secret value:
 # 1. Interactive prompt (recommended — value is hidden)
 #    Just provide the key without a value — you'll be prompted:
 #    $ swamp vault put dev-secrets API_KEY
-#    Enter value for API_KEY: [input received |]
+#    Enter value for API_KEY: ********
 swamp vault put dev-secrets API_KEY
 
 # 2. Piped from stdin (recommended for scripts/CI)

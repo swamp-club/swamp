@@ -18,11 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../../domain/errors.ts";
-import {
-  indicatorSeparator,
-  SecretInputIndicator,
-} from "./secret_input_indicator.ts";
 import { SecretLine } from "./secret_line.ts";
+import { SecretMask } from "./secret_mask.ts";
 import { type TerminalInput, terminalInput } from "./terminal_input.ts";
 
 /**
@@ -63,7 +60,6 @@ export async function readStdin(): Promise<string | null> {
   return decoder.decode(result);
 }
 
-const INDICATOR_TICK_MS = 250;
 const FALLBACK_COLUMNS = 80;
 const DISCARD_QUIET_MS = 100;
 const BRACKETED_PASTE_ON = "\x1b[?2004h";
@@ -79,12 +75,12 @@ export class MultilineSecretError extends UserError {
 }
 
 /**
- * With `indicator`, shows whether anything was typed, never how much. Refuses
- * input of several lines with MultilineSecretError.
+ * With `mask`, shows an asterisk per character; otherwise shows nothing.
+ * Refuses input of several lines with MultilineSecretError.
  */
 export async function readSecretFromTty(
   prompt: string,
-  options: { indicator?: boolean } = {},
+  options: { mask?: boolean } = {},
 ): Promise<string> {
   if (!Deno.stdin.isTerminal()) {
     throw new Error("Cannot read secret: stdin is not a TTY");
@@ -95,32 +91,22 @@ export async function readSecretFromTty(
     Deno.stderr.writeSync(encoder.encode(text));
   };
   const line = new SecretLine();
-  const indicator = options.indicator && Deno.stderr.isTerminal()
-    ? new SecretInputIndicator()
+  const mask = options.mask && Deno.stderr.isTerminal()
+    ? new SecretMask(prompt, terminalColumns())
     : undefined;
-  const redraw = () => {
-    if (indicator) write(indicator.draw());
-  };
   const bracketedPaste = supportsBracketedPaste();
-  let timer: ReturnType<typeof setInterval> | undefined;
 
   // Raw before the prompt shows, so nothing typed early is echoed.
   Deno.stdin.setRaw(true);
   try {
     if (bracketedPaste) write(BRACKETED_PASTE_ON);
-    write(prompt);
-    if (indicator) {
-      write(indicatorSeparator(prompt, terminalColumns()) + indicator.draw());
-      timer = setInterval(() => {
-        if (indicator.tick()) redraw();
-      }, INDICATOR_TICK_MS);
-    }
+    write(prompt + (mask?.separator ?? ""));
 
     const read = terminalInput();
     let text: string | null;
     while ((text = await read()) !== null) {
       const status = line.push(text);
-      if (status !== "unchanged" && indicator?.edited(line.isEmpty)) redraw();
+      if (mask) write(mask.resize(line.length));
       if (status === "submitted") break;
       if (status === "cancelled") {
         write("\n");
@@ -135,7 +121,6 @@ export async function readSecretFromTty(
     write("\n");
     return line.value;
   } finally {
-    clearInterval(timer);
     try {
       if (bracketedPaste) write(BRACKETED_PASTE_OFF);
     } finally {

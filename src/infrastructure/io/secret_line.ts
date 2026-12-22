@@ -47,6 +47,10 @@ export class SecretLine {
     return this.#characters.length === 0;
   }
 
+  get length(): number {
+    return this.#characters.length;
+  }
+
   get value(): string {
     return this.#characters.join("");
   }

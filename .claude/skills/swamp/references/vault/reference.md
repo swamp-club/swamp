@@ -127,7 +127,7 @@ If a vault's YAML no longer parses, address it by id with `--type`; see
 
 ```bash
 swamp vault put dev-secrets API_KEY
-# Enter value for API_KEY: [input received |]
+# Enter value for API_KEY: ********
 ```
 
 **Piped value (recommended for scripts/CI — keeps secrets out of shell
@@ -146,17 +146,17 @@ logs; use only for non-sensitive test data):**
 swamp vault put dev-secrets API_KEY=test-placeholder --json
 ```
 
-Interactive mode (TTY, no `=`, no pipe) hides the value and shows `[empty]` or
-`[input received]` beside the prompt, so a paste that did nothing is visible;
-the length is never shown. An existing key asks about overwriting before asking
-for the value; both answers are hidden, and anything but yes or no to the
-question is an error. An empty value is refused, and so is a multi-line paste:
-pipe multiline content. Ctrl+U clears the line and Ctrl+W erases a word. Piped
-stdin reads the value and strips a trailing newline for single-line values (the
-`echo` artifact). Multiline content (PEM keys, certificates) is preserved
-exactly. Interactive mode is not available in `--json` mode. An empty value on
-stdin (an unset variable, or a pipe with no bytes) is refused and nothing is
-stored; pass `KEY=` to store an empty value on purpose.
+Interactive mode (TTY, no `=`, no pipe) shows one asterisk per character, up to
+the end of the row, so a paste that did nothing is visible. An existing key asks
+about overwriting before asking for the value; that answer is hidden, and
+anything but yes or no to it is an error. An empty value is refused, and so is a
+multi-line paste: pipe multiline content. Ctrl+U clears the line and Ctrl+W
+erases a word. Piped stdin reads the value and strips a trailing newline for
+single-line values (the `echo` artifact). Multiline content (PEM keys,
+certificates) is preserved exactly. Interactive mode is not available in
+`--json` mode. An empty value on stdin (an unset variable, or a pipe with no
+bytes) is refused and nothing is stored; pass `KEY=` to store an empty value on
+purpose.
 
 **IMPORTANT — agent security:** Never ask the user to paste or type a secret
 value into conversation. Instead, instruct them to run `vault put` directly in

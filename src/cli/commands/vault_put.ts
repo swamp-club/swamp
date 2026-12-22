@@ -139,7 +139,7 @@ import { writeHeldOutput } from "../committed_output.ts";
 export interface SecretPromptIO {
   readHidden: (
     prompt: string,
-    options: { indicator: boolean },
+    options: { mask: boolean },
   ) => Promise<string>;
 }
 
@@ -180,7 +180,7 @@ async function confirmOverwrite(
   try {
     answer = await io.readHidden(
       `${overwriteQuestion(vaultName, key)} [y/N] (answer is hidden) `,
-      { indicator: false },
+      { mask: false },
     );
   } catch (err) {
     if (!(err instanceof MultilineSecretError)) throw err;
@@ -212,7 +212,7 @@ async function readValue(
   let value: string;
   try {
     value = await io.readHidden(`Enter value for ${key}: `, {
-      indicator: true,
+      mask: true,
     });
   } catch (err) {
     if (!(err instanceof MultilineSecretError)) throw err;
@@ -273,7 +273,7 @@ The value can be provided in several ways:
   - As a third argument:   swamp vault put <vault> <key> <value>
   - Inline with KEY=VALUE: swamp vault put <vault> KEY=VALUE
   - Piped via stdin:       echo "val" | swamp vault put <vault> <key>
-  - Interactive prompt:    swamp vault put <vault> <key>  (prompts with hidden input)
+  - Interactive prompt:    swamp vault put <vault> <key>  (shows an asterisk per character)
 
 Piping via stdin is recommended for scripts and CI to avoid exposing secrets in the process argument list.
 
@@ -293,7 +293,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
       "printf '%s' \"$SECRET\" | swamp vault put my-vault API_KEY --server wss://swamp.example.com --force",
     )
     .example(
-      "Interactive prompt (value is hidden)",
+      "Interactive prompt (value shows as asterisks)",
       "swamp vault put my-vault API_KEY",
     )
     .example(

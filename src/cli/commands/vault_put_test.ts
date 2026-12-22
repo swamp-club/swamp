@@ -304,12 +304,12 @@ Deno.test("vaultPutCommand: help advertises piping the value with --server", () 
 });
 
 function scriptedPrompt(...answers: (string | Error)[]) {
-  const asked: { prompt: string; indicator: boolean }[] = [];
+  const asked: { prompt: string; mask: boolean }[] = [];
   return {
     asked,
     io: {
-      readHidden: (prompt: string, { indicator }: { indicator: boolean }) => {
-        asked.push({ prompt, indicator });
+      readHidden: (prompt: string, { mask }: { mask: boolean }) => {
+        asked.push({ prompt, mask });
         const answer = answers.shift() ?? new Error("asked too often");
         return answer instanceof Error
           ? Promise.reject(answer)
@@ -324,9 +324,9 @@ const EXISTING_KEY = { ...NEW_KEY, confirmOverwrite: true };
 const OVERWRITE_QUESTION = {
   prompt:
     "Secret 'KEY' already exists in vault 'v'. Overwrite? [y/N] (answer is hidden) ",
-  indicator: false,
+  mask: false,
 };
-const VALUE_PROMPT = { prompt: "Enter value for KEY: ", indicator: true };
+const VALUE_PROMPT = { prompt: "Enter value for KEY: ", mask: true };
 
 Deno.test("promptForSecretValue: asks to overwrite before asking for the value", async () => {
   for (const yes of ["y", "Y", "yes", " YES "]) {
