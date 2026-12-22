@@ -64,8 +64,10 @@ import {
   type TriggerFiring,
 } from "../src/serve/lifecycle_trigger_service.ts";
 import {
+  lifecycleTriggerDeclarations,
   lifecycleTriggerRecordReader,
   lifecycleTriggerVersionReader,
+  lifecycleTriggerWatch,
   lifecycleTriggerWatches,
 } from "../src/serve/lifecycle_trigger_wiring.ts";
 import { lifecycleTriggerTargetResolver } from "../src/serve/lifecycle_trigger_target_resolver.ts";
@@ -223,6 +225,8 @@ function triggers(
         lifecycle: { ...watch.lifecycle, triggers: [trigger] },
       }));
     },
+    watchOf: lifecycleTriggerWatch(modelRegistry, ctx.repoContext),
+    declarations: () => lifecycleTriggerDeclarations(modelRegistry),
     readRecord: lifecycleTriggerRecordReader(ctx.repoContext),
     ...lifecycleTriggerVersionReader(ctx.repoContext),
     resolveTargets: lifecycleTriggerTargetResolver(
@@ -470,8 +474,8 @@ Deno.test("lifecycle trigger service: a person's run on this serve is observed o
     const fired: TriggerFiring[] = [];
     const service = triggers(ctx, type, audits, fired);
     await service.atLead();
-    const stop = onTransitionRecorded(({ modelId }) =>
-      service.noteTransition(modelId)
+    const stop = onTransitionRecorded((transition) =>
+      service.noteTransition(transition)
     );
     try {
       assertEquals(
@@ -486,6 +490,85 @@ Deno.test("lifecycle trigger service: a person's run on this serve is observed o
       ["deactivate", "v1"],
     ]);
   });
+});
+
+Deno.test("lifecycle trigger service: a behavior created since the last rebuild, as a file or by running a method by type, fires its trigger on the next tick", async () => {
+  for (const auto of [false, true]) {
+    await withTriggeredRepo(async (ctx, type) => {
+      const fired: TriggerFiring[] = [];
+      const service = triggers(ctx, type, [], fired);
+      await service.atLead();
+      const stop = onTransitionRecorded((transition) =>
+        service.noteTransition(transition)
+      );
+      try {
+        const created = Definition.create({
+          name: "created-later",
+          globalArguments: {},
+        });
+        if (auto) await saveAutoDefinition(ctx, type, created);
+        else await ctx.repoContext.definitionRepo.save(type, created);
+        await run(ctx, type, created.id, "activate");
+        await service.tick();
+        assertEquals(fired.map((f) => [f.behavior.id, f.event]), [
+          [created.id, "v1"],
+        ]);
+      } finally {
+        stop();
+      }
+    });
+  }
+});
+
+Deno.test("lifecycle trigger service: another type's transition fires a target created since the last rebuild on the next tick, whether or not its source or another target was there", async () => {
+  for (const sourceFirst of [true, false]) {
+    for (const otherTarget of [true, false]) {
+      await withTriggeredRepo(async (ctx, type) => {
+        const { releaseType, changeType } = registerReleaseAndChange();
+        const { definitionRepo } = ctx.repoContext;
+        const change = Definition.create({
+          name: "change-1",
+          globalArguments: {},
+        });
+        const release = Definition.create({
+          name: "rel-1",
+          globalArguments: { change: "change-1" },
+        });
+        const fired: TriggerFiring[] = [];
+        const audits: LifecycleTriggerAuditEvent[] = [];
+        const service = triggers(ctx, type, audits, fired);
+        const stop = onTransitionRecorded((transition) =>
+          service.noteTransition(transition)
+        );
+        try {
+          if (otherTarget) {
+            await definitionRepo.save(
+              changeType,
+              Definition.create({ name: "change-0", globalArguments: {} }),
+            );
+          }
+          if (sourceFirst) await definitionRepo.save(releaseType, release);
+          await service.atLead();
+          await definitionRepo.save(changeType, change);
+          if (!sourceFirst) await definitionRepo.save(releaseType, release);
+          await run(ctx, releaseType, release.id, "ship");
+          await service.tick();
+          assertEquals(
+            fired.map((f) => [f.behavior.id, f.event]),
+            [[change.id, `${release.id}.v1`]],
+            `source first: ${sourceFirst}, other target: ${otherTarget}`,
+          );
+          for (let i = 0; i < 20; i++) await service.tick();
+          assertEquals(fired.length, 1);
+          assertEquals(audits.map((a) => a.kind), ["trigger_fired"]);
+        } finally {
+          stop();
+          modelRegistry.invalidateType(releaseType);
+          modelRegistry.invalidateType(changeType);
+        }
+      });
+    }
+  }
 });
 
 Deno.test("lifecycle trigger service: two transitions of another type between looks fire its trigger for each version, oldest first", async () => {

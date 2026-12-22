@@ -212,8 +212,10 @@ import { LifecycleTriggerService } from "../../serve/lifecycle_trigger_service.t
 import { onTransitionRecorded } from "../../domain/models/lifecycle_runs.ts";
 import { lifecycleTriggerTargetResolver } from "../../serve/lifecycle_trigger_target_resolver.ts";
 import {
+  lifecycleTriggerDeclarations,
   lifecycleTriggerRecordReader,
   lifecycleTriggerVersionReader,
+  lifecycleTriggerWatch,
   lifecycleTriggerWatches,
 } from "../../serve/lifecycle_trigger_wiring.ts";
 import {
@@ -6509,6 +6511,8 @@ export const serveCommand = new Command()
         leads: () => leaderWorkStarted && leadsScheduledFires(),
         now: () => new Date(),
         watched: lifecycleTriggerWatches(modelRegistry, repoContext),
+        watchOf: lifecycleTriggerWatch(modelRegistry, repoContext),
+        declarations: () => lifecycleTriggerDeclarations(modelRegistry),
         resolveTargets: lifecycleTriggerTargetResolver(
           modelRegistry,
           repoContext,
@@ -6645,8 +6649,8 @@ export const serveCommand = new Command()
       })
       : undefined;
     const stopNoticingTransitions = lifecycleTriggers
-      ? onTransitionRecorded(({ modelId }) =>
-        lifecycleTriggers.noteTransition(modelId)
+      ? onTransitionRecorded((transition) =>
+        lifecycleTriggers.noteTransition(transition)
       )
       : undefined;
     lifecycleTriggers?.start();

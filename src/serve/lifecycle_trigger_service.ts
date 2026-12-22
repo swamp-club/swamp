@@ -19,6 +19,7 @@
 import { Cron } from "croner";
 import type { Definition } from "../domain/definitions/definition.ts";
 import type { FiringAnchor } from "../domain/models/firing_anchor.ts";
+import type { RecordedTransition } from "../domain/models/lifecycle_runs.ts";
 import {
   type LifecycleChain,
   type LifecycleDefinition,
@@ -83,6 +84,42 @@ export interface TriggerWatch {
   lifecycle: LifecycleDefinition;
 }
 
+export interface TriggerDeclarations {
+  /** types whose own or attached lifecycle has triggers, with or without behaviors */
+  types: ReadonlySet<string>;
+  /** the run triggers on another type's transition, by that type, then by the type declaring them */
+  onOtherType: ReadonlyMap<string, ReadonlyMap<string, LifecycleTrigger[]>>;
+}
+
+export const NO_DECLARATIONS: TriggerDeclarations = {
+  types: new Set(),
+  onOtherType: new Map(),
+};
+
+export function triggerDeclarations(
+  declared: Iterable<readonly [string, readonly LifecycleTrigger[]]>,
+): TriggerDeclarations {
+  const types = new Set<string>();
+  const onOtherType = new Map<string, Map<string, LifecycleTrigger[]>>();
+  for (const [type, triggers] of declared) {
+    if (triggers.length > 0) types.add(type);
+    for (const trigger of triggers) {
+      // a target names behaviors, and a signal goes to a workflow
+      if (!("transition" in trigger.on) || trigger.signal !== undefined) {
+        continue;
+      }
+      const source = normalizedType(trigger.on.transition.type);
+      if (source === undefined) continue;
+      const byType = onOtherType.get(source) ?? new Map();
+      const known: LifecycleTrigger[] = byType.get(type) ?? [];
+      if (known.some((t) => triggerId(t) === triggerId(trigger))) continue;
+      byType.set(type, [...known, trigger]);
+      onOtherType.set(source, byType);
+    }
+  }
+  return { types, onOtherType };
+}
+
 export interface TriggerFiring {
   key: string;
   behavior: TimerBehavior;
@@ -143,6 +180,10 @@ export interface LifecycleTriggerServiceDeps {
   now(): Date;
   /** behaviors whose lifecycle declares triggers, and with sources, their source types' too */
   watched(includeSources: boolean): Promise<TriggerWatch[]>;
+  /** one behavior, read without listing any other; undefined when it has no valid lifecycle or is not there */
+  watchOf(type: string, id: string): Promise<TriggerWatch | undefined>;
+  /** what the types watched() loaded declare */
+  declarations(): TriggerDeclarations;
   readRecord(behavior: TimerBehavior): Promise<VersionedLifecycleRead>;
   /** every version of the behavior's lifecycle record, ascending */
   readVersions(behavior: TimerBehavior): Promise<number[]>;
@@ -203,8 +244,9 @@ export class LifecycleTriggerService {
   #cancelEvery: (() => void) | undefined;
   #tick: Promise<void> = Promise.resolve();
   #observed = new Map<string, Observed>();
-  // the latest rebuild's watches, so a look mid-rebuild finds every target
+  // the latest rebuild's watches and the targets found since, so a look mid-rebuild finds every target
   #watching = new Map<string, TriggerWatch>();
+  #declarations = NO_DECLARATIONS;
   #nextSlot = new Map<string, Date>();
   #retry = new Map<string, TriggerFiring>();
   // what the tick has still to fire; a tick that is cut short leaves the rest here
@@ -214,8 +256,8 @@ export class LifecycleTriggerService {
     UnsentSignal & { dueAt: number; giveUpAt: number }
   >();
   #deniedAudited = new Set<string>();
-  // behavior id to the version seen when this serve recorded its transition
-  #marked = new Map<string, number | undefined>();
+  // by behavior id, with the version seen when this serve recorded its transition
+  #marked = new Map<string, { type: string; version: number | undefined }>();
   readonly #lookbackMs: number;
   readonly #unsentReadLimitMs: number;
 
@@ -248,9 +290,12 @@ export class LifecycleTriggerService {
   }
 
   /** a transition this serve recorded: the behavior is observed on the next tick */
-  noteTransition(behaviorId: string): void {
-    if (this.#marked.has(behaviorId)) return;
-    this.#marked.set(behaviorId, this.#observed.get(behaviorId)?.version);
+  noteTransition({ type, modelId }: RecordedTransition): void {
+    if (this.#marked.has(modelId)) return;
+    this.#marked.set(modelId, {
+      type,
+      version: this.#observed.get(modelId)?.version,
+    });
   }
 
   /** runs atLead after any tick in progress, without holding up the lead */
@@ -314,7 +359,8 @@ export class LifecycleTriggerService {
     if (!this.deps.leads()) return found;
     try {
       await withDeadline(async () => {
-        this.#watching.clear();
+        // so no other type's run trigger is offered, nor an unseen behavior looked up
+        this.#declarations = NO_DECLARATIONS;
         for (const [id, seen] of this.#observed) {
           const watch = signalsOnly(seen.watch);
           if (watch === undefined) this.#observed.delete(id);
@@ -382,6 +428,7 @@ export class LifecycleTriggerService {
       this.deps.resolveTargets !== undefined,
     );
     this.#watching = new Map(watches.map((w) => [w.behavior.id, w]));
+    this.#declarations = this.deps.declarations();
     for (const watch of watches) {
       const seen = await this.#observe(watch, firings);
       if (seen !== undefined) next.set(watch.behavior.id, seen);
@@ -393,17 +440,36 @@ export class LifecycleTriggerService {
 
   // a mark stays until the record moves, since the run's unit may not have committed
   async #observeMarked(firings: TriggerFiring[]): Promise<void> {
-    for (const [id, markedAt] of [...this.#marked]) {
-      const watch = this.#observed.get(id)?.watch;
+    for (const [id, marked] of [...this.#marked]) {
+      let watch = this.#observed.get(id)?.watch;
       if (watch === undefined) {
-        this.#marked.delete(id);
-        continue;
+        if (!this.#concerns(marked.type)) {
+          this.#marked.delete(id);
+          continue;
+        }
+        try {
+          watch = await this.deps.watchOf(marked.type, id);
+        } catch (error) {
+          logger
+            .warn`Finding behavior ${id} of ${marked.type} for its lifecycle triggers failed: ${error}`;
+        }
+        // the mark stays for the next tick, until a rebuild clears it
+        if (watch === undefined) continue;
       }
       const seen = await this.#observe(watch, firings);
       if (seen === undefined) continue;
       this.#observed.set(id, seen);
-      if (seen.version !== markedAt) this.#marked.delete(id);
+      if (seen.version !== marked.version) this.#marked.delete(id);
     }
+  }
+
+  /** whether a transition of this type can fire any trigger */
+  #concerns(type: string): boolean {
+    const { types, onOtherType } = this.#declarations;
+    const normalized = normalizedType(type);
+    if (normalized === undefined) return false;
+    return types.has(normalized) ||
+      (this.deps.resolveTargets !== undefined && onOtherType.has(normalized));
   }
 
   /** reads the behavior's record; each version newer than the one seen is a transition */
@@ -660,7 +726,24 @@ export class LifecycleTriggerService {
           });
         }
         for (const target of resolution.targets) {
-          const watch = this.#watching.get(target.id);
+          let watch = this.#watching.get(target.id);
+          if (watch === undefined) {
+            try {
+              watch = await this.deps.watchOf(type, target.id);
+            } catch (error) {
+              // the source's version counts as seen, so this firing is not offered again
+              this.deps.audit({
+                kind: "trigger_skipped",
+                behaviorName: target.name,
+                trigger: label,
+                event: sourceEvent,
+                reason: "target_failed",
+                message: error instanceof Error ? error.message : String(error),
+              });
+              continue;
+            }
+            if (watch !== undefined) this.#watching.set(target.id, watch);
+          }
           // a target whose own lifecycle does not carry this trigger is not one
           if (
             watch === undefined ||
@@ -702,28 +785,17 @@ export class LifecycleTriggerService {
   #triggersOn(
     source: TriggerWatch,
     state: string,
-  ): Map<string, LifecycleTrigger[]> {
-    const byType = new Map<string, Map<string, LifecycleTrigger>>();
-    for (const watch of this.#watching.values()) {
-      for (const trigger of watch.lifecycle.triggers ?? []) {
-        if (
-          !("transition" in trigger.on) ||
-          // a target names behaviors, and a signal goes to a workflow
-          trigger.signal !== undefined ||
-          trigger.on.transition.type === undefined ||
-          trigger.on.transition.to !== state ||
-          !sameType(trigger.on.transition.type, source.behavior.type)
-        ) {
-          continue;
-        }
-        const triggers = byType.get(watch.behavior.type) ?? new Map();
-        triggers.set(triggerId(trigger), trigger);
-        byType.set(watch.behavior.type, triggers);
-      }
-    }
-    return new Map(
-      [...byType].map(([type, triggers]) => [type, [...triggers.values()]]),
-    );
+  ): Array<[string, LifecycleTrigger[]]> {
+    const type = normalizedType(source.behavior.type);
+    const byType = type === undefined
+      ? undefined
+      : this.#declarations.onOtherType.get(type);
+    return [...byType ?? []].map(([target, triggers]) => [
+      target,
+      triggers.filter((t) =>
+        "transition" in t.on && t.on.transition.to === state
+      ),
+    ]);
   }
 
   async #scheduleFirings(now: Date, firings: TriggerFiring[]): Promise<void> {
@@ -1117,10 +1189,11 @@ function inWindow(read: RecordVersion, cutoff: number): boolean {
   return Date.parse(read.value.transitionedAt) >= cutoff;
 }
 
-function sameType(a: string, b: string): boolean {
+function normalizedType(type: string | undefined): string | undefined {
+  if (type === undefined) return undefined;
   try {
-    return ModelType.create(a).normalized === ModelType.create(b).normalized;
+    return ModelType.create(type).normalized;
   } catch {
-    return false;
+    return undefined;
   }
 }

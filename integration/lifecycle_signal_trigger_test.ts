@@ -74,8 +74,10 @@ import {
 } from "../src/serve/lifecycle_trigger_chains.ts";
 import { LifecycleTriggerService } from "../src/serve/lifecycle_trigger_service.ts";
 import {
+  lifecycleTriggerDeclarations,
   lifecycleTriggerRecordReader,
   lifecycleTriggerVersionReader,
+  lifecycleTriggerWatch,
   lifecycleTriggerWatches,
 } from "../src/serve/lifecycle_trigger_wiring.ts";
 import { checkPeerCapability } from "../src/serve/peer_capability_check.ts";
@@ -259,6 +261,8 @@ function serveOf(fixture: Fixture, grants: Grant[]) {
     leads: () => true,
     now,
     watched: lifecycleTriggerWatches(modelRegistry, repo.repoContext),
+    watchOf: lifecycleTriggerWatch(modelRegistry, repo.repoContext),
+    declarations: () => lifecycleTriggerDeclarations(modelRegistry),
     readRecord: lifecycleTriggerRecordReader(repo.repoContext),
     ...lifecycleTriggerVersionReader(repo.repoContext),
     claim: (key) => claimTimerFire(store, key, "test-instance"),
@@ -599,6 +603,31 @@ Deno.test({
     }),
 });
 
+Deno.test({
+  name:
+    "lifecycle signal trigger: a behavior created since the last rebuild sends its signal on the next tick",
+  ...opts,
+  fn: () =>
+    withFixture({}, async (fixture) => {
+      const workflow = await saveWaiting(fixture);
+      const serve = serveOf(fixture, [SIGNAL_GRANT]);
+      await serve.service.atLead();
+      const stop = onTransitionRecorded((transition) =>
+        serve.service.noteTransition(transition)
+      );
+      try {
+        const item = await saveItem(fixture, "item-1");
+        await startWaiting(fixture, workflow, "item-1");
+        await runMethod(fixture, item, "activate");
+        await serve.service.tick();
+      } finally {
+        stop();
+      }
+      assertEquals(serve.outcomes(), ["accepted"]);
+      await serve.settled();
+    }),
+});
+
 /** ticks until nothing more is signalled: the run moves the item back into the signalling state */
 async function loop(
   options: { limit?: unknown },
@@ -613,8 +642,8 @@ async function loop(
     const item = await saveItem(fixture, "item-1");
     await saveStarted(fixture, "item-1", ["deactivate", "activate"]);
     const serve = serveOf(fixture, [SIGNAL_GRANT, START_GRANT]);
-    const stop = onTransitionRecorded(({ modelId }) =>
-      serve.service.noteTransition(modelId)
+    const stop = onTransitionRecorded((transition) =>
+      serve.service.noteTransition(transition)
     );
     try {
       await serve.service.atLead();

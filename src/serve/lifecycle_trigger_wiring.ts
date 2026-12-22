@@ -19,6 +19,7 @@
 import {
   isInvalidLifecycle,
   type LifecycleDefinition,
+  type LifecycleTrigger,
   resolveLifecycle,
 } from "../domain/models/lifecycle.ts";
 import {
@@ -26,7 +27,11 @@ import {
   readLifecycleRecordVersion,
   readLifecycleRecordVersioned,
 } from "../domain/models/lifecycle_store.ts";
-import type { ModelRegistry } from "../domain/models/model.ts";
+import {
+  createDefinitionId,
+  type Definition,
+} from "../domain/definitions/definition.ts";
+import type { ModelDefinition, ModelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
@@ -34,7 +39,11 @@ import type {
   TimerBehavior,
   VersionedLifecycleRead,
 } from "./lifecycle_timer_index.ts";
-import type { TriggerWatch } from "./lifecycle_trigger_service.ts";
+import {
+  type TriggerDeclarations,
+  triggerDeclarations,
+  type TriggerWatch,
+} from "./lifecycle_trigger_service.ts";
 
 const logger = getSwampLogger(["serve", "lifecycle-triggers"]);
 
@@ -59,17 +68,64 @@ export async function loadedTriggerTypes(
         .warn`Loading ${type} to find its lifecycle triggers failed: ${error}`;
     }
   }
-  const types: string[] = [];
+  return [...lifecycleTriggerDeclarations(registry).types];
+}
+
+/** read from the types already loaded, so it loads none */
+export function lifecycleTriggerDeclarations(
+  registry: ModelRegistry,
+): TriggerDeclarations {
+  const declared: Array<[string, LifecycleTrigger[]]> = [];
   for (const type of registry.types()) {
     const definition = registry.get(type);
     if (definition === undefined) continue;
     const attached = [...registry.lifecycleAttachmentsOf(type).applied.values()]
-      .some((attachment) => triggersOf(attachment.lifecycle).length > 0);
-    if (triggersOf(definition.lifecycle).length > 0 || attached) {
-      types.push(type.normalized);
-    }
+      .flatMap((attachment) => triggersOf(attachment.lifecycle));
+    declared.push([
+      type.normalized,
+      [...triggersOf(definition.lifecycle), ...attached],
+    ]);
   }
-  return types;
+  return triggerDeclarations(declared);
+}
+
+function watchOfDefinition(
+  source: ModelDefinition,
+  definition: Definition,
+): TriggerWatch | undefined {
+  const resolved = resolveLifecycle(source, {
+    name: definition.name,
+    tags: definition.tags,
+  });
+  if (resolved === undefined || isInvalidLifecycle(resolved)) return undefined;
+  return {
+    behavior: {
+      id: definition.id,
+      name: definition.name,
+      type: source.type.normalized,
+      tags: definition.tags,
+    },
+    definition,
+    lifecycle: resolved.lifecycle,
+  };
+}
+
+/** the watch of one behavior, for one created since the behaviors were last listed */
+export function lifecycleTriggerWatch(
+  registry: ModelRegistry,
+  repoContext: Pick<RepositoryContext, "definitionRepo">,
+): (type: string, id: string) => Promise<TriggerWatch | undefined> {
+  return async (type, id) => {
+    const source = await registry.getOrLoad(type);
+    if (source === undefined) return undefined;
+    const definition = await repoContext.definitionRepo.findById(
+      ModelType.create(type),
+      createDefinitionId(id),
+    );
+    return definition === null
+      ? undefined
+      : watchOfDefinition(source, definition);
+  };
 }
 
 /**
@@ -82,7 +138,6 @@ export function lifecycleTriggerWatches(
 ): (includeSources: boolean) => Promise<TriggerWatch[]> {
   return async (includeSources) => {
     const watches: TriggerWatch[] = [];
-    const sourceTypes = new Set<string>();
     const watchType = async (type: string, needTriggers: boolean) => {
       const source = registry.get(type);
       if (source === undefined) return;
@@ -97,37 +152,19 @@ export function lifecycleTriggerWatches(
         return;
       }
       for (const definition of definitions) {
-        const resolved = resolveLifecycle(source, {
-          name: definition.name,
-          tags: definition.tags,
-        });
-        if (resolved === undefined || isInvalidLifecycle(resolved)) continue;
-        const triggers = triggersOf(resolved.lifecycle);
-        if (needTriggers && triggers.length === 0) continue;
-        for (const trigger of triggers) {
-          if ("transition" in trigger.on && trigger.on.transition.type) {
-            sourceTypes.add(
-              ModelType.create(trigger.on.transition.type).normalized,
-            );
-          }
-        }
-        watches.push({
-          behavior: {
-            id: definition.id,
-            name: definition.name,
-            type: ModelType.create(type).normalized,
-            tags: definition.tags,
-          },
-          definition,
-          lifecycle: resolved.lifecycle,
-        });
+        const watch = watchOfDefinition(source, definition);
+        if (watch === undefined) continue;
+        if (needTriggers && triggersOf(watch.lifecycle).length === 0) continue;
+        watches.push(watch);
       }
     };
     const triggerTypes = await loadedTriggerTypes(registry);
     for (const type of triggerTypes) await watchType(type, true);
     if (includeSources) {
       const watched = new Set(triggerTypes);
-      for (const type of sourceTypes) {
+      // named by declaration, so a source is watched before its first target exists
+      const { onOtherType } = lifecycleTriggerDeclarations(registry);
+      for (const type of onOtherType.keys()) {
         if (watched.has(type)) continue;
         try {
           await registry.getOrLoad(type);

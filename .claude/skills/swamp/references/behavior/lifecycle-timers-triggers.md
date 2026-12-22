@@ -206,9 +206,11 @@ listing every issue:
 
 - Firings run one at a time, so a slow method delays the others.
 - A transition recorded through the leading serve reaches its transition
-  triggers on the next tick (about 30 seconds). One written by another process,
-  such as a CLI on a shared datastore, and any transition a timer waits on, is
-  noticed within about five minutes.
+  triggers on the next tick (about 30 seconds), also for a behavior just
+  created. Create a trigger's `target` before its source transitions: a target
+  missing at that tick is skipped as `target_missing`. A transition written by
+  another process, such as a CLI on a shared datastore, and any transition a
+  timer waits on, is noticed within about five minutes.
 - A new leader fires transitions from up to 15 minutes before it took the lead;
   one the previous leader already fired is not fired again. Each version of the
   record fires its triggers, newest 50 per look; a same-type trigger for a
