@@ -37,10 +37,16 @@ import type { ExtensionLoadWarningEvent } from "../../infrastructure/logging/ext
 import { modelRegistry } from "../../domain/models/model.ts";
 import { getExtensionMemberCollisions } from "../../domain/extensions/model_kind_adapter.ts";
 import {
+  type DeclaredSignalTrigger,
+  declaredSignalTriggers,
   type LifecycleFinding,
   lifecycleFindings,
   lifecyclesWithTimersOrTriggers,
 } from "../../domain/models/lifecycle_doctor.ts";
+import {
+  checkSignalTriggers,
+  type SignalTriggerContext,
+} from "./doctor_signal_triggers.ts";
 
 /**
  * extension is a sub-kind of the model loader and folds into the model row, so
@@ -210,6 +216,9 @@ export interface DoctorExtensionsDeps {
   getMemberCollisions?: () => readonly DoctorMemberCollision[];
   getLifecycleRefusals?: () => readonly DoctorLifecycleRefusal[];
   getLifecycleFindings?: () => readonly LifecycleFinding[];
+  getSignalTriggers?: () => readonly DeclaredSignalTrigger[];
+  /** called only when a loaded lifecycle declares a signal trigger */
+  openSignalTriggerContext?: () => Promise<SignalTriggerContext>;
   loadLifecycleTypes?: () => Promise<void>;
   findMissingExtensions?: () => Promise<DoctorMissingExtensionsResult>;
   rescanSkipped?: DoctorRescanSkipped;
@@ -405,13 +414,27 @@ export async function* doctorExtensions(
   ];
 
   if (!deps.abortSignal.aborted) await deps.loadLifecycleTypes?.();
-  const findings = deps.getLifecycleFindings?.() ?? [];
+  const findings = [...(deps.getLifecycleFindings?.() ?? [])];
   // lifecycle types load late; only their unknown_field warnings join here
   const seen = new Set(warnings.map((w) => `${w.sourcePath}\0${w.message}`));
   for (const w of deps.getWarnings?.() ?? []) {
     if (w.category !== "LifecycleUnknownField") continue;
     if (seen.has(`${w.sourcePath}\0${w.message}`)) continue;
     warnings.push(w);
+  }
+  if (!deps.abortSignal.aborted && deps.openSignalTriggerContext) {
+    const check = await checkSignalTriggers(
+      deps.getSignalTriggers?.() ?? [],
+      deps.openSignalTriggerContext,
+    );
+    for (const finding of check.findings) findings.push(finding);
+    if (check.skipped !== undefined) {
+      warnings.push({
+        sourcePath: deps.repoDir,
+        category: "SignalTriggerCheckSkipped",
+        message: check.skipped,
+      });
+    }
   }
 
   const results: DoctorRegistryResult[] = DOCTOR_REGISTRY_ORDER.map((name) => ({
@@ -469,6 +492,7 @@ export function extensionMemberDoctorDeps(
   | "getMemberCollisions"
   | "getLifecycleRefusals"
   | "getLifecycleFindings"
+  | "getSignalTriggers"
   | "loadLifecycleTypes"
 > {
   return {
@@ -512,6 +536,12 @@ export function extensionMemberDoctorDeps(
           modelRegistry.types(),
           (type) => modelRegistry.get(type)?.lifecycle,
         ),
+      ),
+    getSignalTriggers: () =>
+      declaredSignalTriggers(
+        modelRegistry.types(),
+        (type) => modelRegistry.get(type)?.lifecycle,
+        (type) => modelRegistry.lifecycleAttachmentsOf(type).applied.values(),
       ),
     getLifecycleRefusals: () =>
       modelRegistry.lifecycleAttachmentRefusals().map((r) => ({

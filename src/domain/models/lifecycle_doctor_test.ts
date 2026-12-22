@@ -19,7 +19,12 @@
 
 import { assertEquals } from "@std/assert";
 import type { LifecycleDefinition, LifecycleTrigger } from "./lifecycle.ts";
-import { lifecycleFindings } from "./lifecycle_doctor.ts";
+import {
+  declaredSignalTriggers,
+  lifecycleFindings,
+} from "./lifecycle_doctor.ts";
+import type { LifecycleAttachment } from "./model.ts";
+import { ModelType } from "./model_type.ts";
 
 function lifecycle(
   extra: Partial<LifecycleDefinition> = {},
@@ -337,4 +342,75 @@ Deno.test("lifecycleFindings: a lifecycle without timers or triggers has nothing
     lifecycleFindings([{ type: "@acme/change", lifecycle: lifecycle() }]),
     [],
   );
+});
+
+const CHANGE = ModelType.create("@acme/change");
+
+function signalling(workflow: string, scope?: string): LifecycleTrigger {
+  return {
+    on: { transition: { to: "done" } },
+    signal: { workflow, key: "go", ...(scope === undefined ? {} : { scope }) },
+  };
+}
+
+function attachment(
+  extra: Partial<LifecycleAttachment>,
+): LifecycleAttachment {
+  return { sourcePath: "a.ts", owner: "@acme/a", ...extra };
+}
+
+Deno.test("declaredSignalTriggers: lists a type's own signal triggers, leaving out run triggers", () => {
+  assertEquals(
+    declaredSignalTriggers(
+      [CHANGE],
+      () =>
+        lifecycle({
+          triggers: [
+            { on: { schedule: "0 9 * * *" }, run: "submit" },
+            signalling("deploy"),
+          ],
+        }),
+      () => [],
+    ),
+    [{
+      type: "@acme/change",
+      label: "self reaching done -> signal deploy/go",
+      workflow: "deploy",
+      key: "go",
+    }],
+  );
+});
+
+Deno.test("declaredSignalTriggers: lists every usable attached lifecycle's triggers, and none of a refused one", () => {
+  const triggers = declaredSignalTriggers(
+    [CHANGE],
+    () => undefined,
+    () => [
+      attachment({ lifecycle: lifecycle({ triggers: [signalling("one")] }) }),
+      attachment({ lifecycle: lifecycle({ triggers: [signalling("two")] }) }),
+      attachment({
+        lifecycle: lifecycle({ triggers: [signalling("three")] }),
+        refusal: "invalid",
+      }),
+      attachment({}),
+    ],
+  );
+  assertEquals(triggers.map((t) => t.workflow), ["one", "two"]);
+});
+
+Deno.test("declaredSignalTriggers: a type's own lifecycle leaves attached ones out, and triggers alike but for scope are listed once", () => {
+  const triggers = declaredSignalTriggers(
+    [CHANGE],
+    () =>
+      lifecycle({
+        triggers: [
+          signalling("deploy"),
+          signalling("deploy", "${{ self.name }}"),
+        ],
+      }),
+    () => [
+      attachment({ lifecycle: lifecycle({ triggers: [signalling("one")] }) }),
+    ],
+  );
+  assertEquals(triggers.map((t) => t.workflow), ["deploy"]);
 });

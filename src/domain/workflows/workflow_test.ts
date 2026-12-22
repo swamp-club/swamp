@@ -1965,3 +1965,43 @@ Deno.test("WorkflowObjectSchema: a refused cron schedule reports the same issue 
     }],
   );
 });
+
+Deno.test("Workflow.declaresSignalKey: finds a key on a wait step or on trigger.signal, and no other", () => {
+  const data = createTestWorkflowData();
+  const waiting = Workflow.fromData(
+    {
+      ...data,
+      trigger: { signal: { key: "start" } },
+      jobs: [{
+        name: "main",
+        steps: [
+          {
+            name: "gate",
+            task: {
+              type: "wait_for_signal",
+              timeout: 60,
+              key: "approved",
+              schema: { type: "object", properties: {} },
+            },
+          },
+          {
+            name: "unkeyed",
+            task: {
+              type: "wait_for_signal",
+              timeout: 60,
+              schema: { type: "object", properties: {} },
+            },
+          },
+        ],
+      }],
+    } as unknown as Parameters<typeof Workflow.fromData>[0],
+  );
+  assert(waiting.declaresSignalKey("approved"));
+  assert(waiting.declaresSignalKey("start"));
+  assertEquals(waiting.declaresSignalKey("other"), false);
+  assertEquals(
+    Workflow.create({ name: "plain", jobs: [createTestJob("job1")] })
+      .declaresSignalKey("approved"),
+    false,
+  );
+});

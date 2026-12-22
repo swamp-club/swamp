@@ -1578,6 +1578,8 @@ export {
   toDoctorWarnings,
 } from "./extensions/doctor.ts";
 
+export type { SignalTriggerContext } from "./extensions/doctor_signal_triggers.ts";
+
 export {
   ROW_STATE_TAGS,
   type RowStateTag,

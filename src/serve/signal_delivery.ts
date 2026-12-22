@@ -55,7 +55,10 @@ import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../domain/workflows/signal_wait_store.ts";
 import { declaredEarlyWait } from "../domain/workflows/early_signal.ts";
 import type { Workflow } from "../domain/workflows/workflow.ts";
-import { findWorkflowById } from "../domain/workflows/workflow_lookup.ts";
+import {
+  findWorkflowById,
+  workflowsSharingId,
+} from "../domain/workflows/workflow_lookup.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   type AccessCaller,
@@ -402,20 +405,13 @@ async function authorizeKeyTarget(
   if (resolution.status !== "found") return NOT_FOUND;
 
   // Asked only of a caller who may signal the workflow they named: one
-  // listing of the workflow files, never of runs. A repository that can
-  // find the workflows with an ID without building every workflow is asked
-  // for just those.
+  // listing of the workflow files, never of runs.
   let sharing: AccessResource[];
   try {
-    const repo = ctx.repoContext.workflowRepo;
-    const sameId = repo.findAllById
-      ? await repo.findAllById(createWorkflowId(resolution.id))
-      : (await repo.findAll()).filter((other) => other.id === resolution.id);
-    sharing = sameId
-      .filter((other) =>
-        other.id === resolution.id && other.name !== resolution.name
-      )
-      .map(workflowAccessResource);
+    sharing = (await workflowsSharingId(
+      ctx.repoContext.workflowRepo,
+      resolution,
+    )).map(workflowAccessResource);
   } catch (error) {
     logger.warn(
       "Signal by key refused: workflows could not be listed: {error}",

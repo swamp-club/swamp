@@ -1217,3 +1217,66 @@ Deno.test(
     }
   },
 );
+
+Deno.test("doctorExtensions: signal trigger findings join the lifecycle findings and leave the status alone", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  const clean = await completedReport(deps);
+  let loaded = false;
+  deps.loadLifecycleTypes = () => {
+    loaded = true;
+    return Promise.resolve();
+  };
+  deps.getSignalTriggers = () =>
+    loaded
+      ? [{
+        type: "@x/change",
+        label: "self reaching done -> signal absent/go",
+        workflow: "absent",
+        key: "go",
+      }]
+      : [];
+  deps.openSignalTriggerContext = () =>
+    Promise.resolve({
+      workflowRepo: {
+        findByName: () => Promise.resolve(null),
+        findById: () => Promise.resolve(null),
+        findAll: () => Promise.resolve([]),
+      },
+      policy: { kind: "open" as const },
+    });
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, clean.overallStatus);
+  assertEquals(report.lifecycleFindings?.map((f) => f.kind), [
+    "signal_workflow_missing",
+  ]);
+  assertEquals(report.warnings, clean.warnings);
+});
+
+Deno.test("doctorExtensions: a signal trigger check that cannot run is a warning, and without a signal trigger nothing is opened", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  let opened = 0;
+  deps.openSignalTriggerContext = () => {
+    opened++;
+    return Promise.reject(new Error("datastore unreachable"));
+  };
+  deps.getSignalTriggers = () => [];
+  const clean = await completedReport(deps);
+  assertEquals(opened, 0);
+  deps.getSignalTriggers = () => [{
+    type: "@x/change",
+    label: "l",
+    workflow: "w",
+    key: "go",
+  }];
+  const report = await completedReport(deps);
+  assertEquals(opened, 1);
+  assertEquals(report.overallStatus, clean.overallStatus);
+  assertEquals("lifecycleFindings" in report, false);
+  assertEquals(
+    report.warnings.filter((w) => w.category === "SignalTriggerCheckSkipped")
+      .map((w) => w.message),
+    ["Cannot check lifecycle signal triggers: datastore unreachable"],
+  );
+});
