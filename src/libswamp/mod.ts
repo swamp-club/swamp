@@ -980,6 +980,7 @@ export {
 } from "../domain/data/namespace.ts";
 
 export {
+  type CollectiveRegistryCheck,
   DEFAULT_TRUSTED,
   resolveExtensionInstallPolicy,
   resolveTrustedCollectives,

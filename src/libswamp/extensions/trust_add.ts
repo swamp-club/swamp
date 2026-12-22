@@ -19,30 +19,74 @@
 
 import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
+import type { ClientIdentity } from "../../infrastructure/http/client_identity.ts";
+import { ExtensionApiClient } from "../../infrastructure/http/extension_api_client.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import type { LibSwampContext } from "../context.ts";
 import { alreadyExists, validationFailed } from "../errors.ts";
-import { DEFAULT_TRUSTED, type TrustModifyEvent } from "./trust.ts";
+import { resolveServerUrl } from "./pull.ts";
+import {
+  type CollectiveRegistryCheck,
+  DEFAULT_TRUSTED,
+  type TrustModifyEvent,
+} from "./trust.ts";
 
 const COLLECTIVE_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
+const REGISTRY_CHECK_TIMEOUT_MS = 5_000;
 
 export interface TrustAddDeps {
   readMarker: () => Promise<RepoMarkerData | null>;
   writeMarker: (data: RepoMarkerData) => Promise<void>;
+  countVisibleExtensions: (
+    collective: string,
+    signal: AbortSignal,
+  ) => Promise<number>;
 }
 
-export function createTrustAddDeps(repoDir: string): TrustAddDeps {
+export function createTrustAddDeps(
+  repoDir: string,
+  identity: ClientIdentity,
+): TrustAddDeps {
   const markerRepo = new RepoMarkerRepository();
   const repoPath = RepoPath.create(repoDir);
 
   return {
     readMarker: () => markerRepo.read(repoPath),
     writeMarker: (data) => markerRepo.write(repoPath, data),
+    countVisibleExtensions: async (collective, signal) => {
+      const client = new ExtensionApiClient(resolveServerUrl(), identity);
+      const { meta } = await client.searchExtensions(
+        { collective, channel: ["stable", "rc", "beta"], perPage: 1 },
+        identity.bearerToken,
+        signal,
+      );
+      if (!Number.isFinite(meta.total)) {
+        throw new Error("The registry search reply has no total");
+      }
+      return meta.total;
+    },
   };
 }
 
+async function checkRegistry(
+  ctx: LibSwampContext,
+  deps: TrustAddDeps,
+  collective: string,
+): Promise<CollectiveRegistryCheck> {
+  try {
+    const total = await deps.countVisibleExtensions(
+      collective,
+      ctx.withTimeout(REGISTRY_CHECK_TIMEOUT_MS).signal,
+    );
+    return total > 0 ? "found" : "no_extensions";
+  } catch (error) {
+    ctx.logger.debug`Could not check collective ${collective}: ${error}`;
+    return "unavailable";
+  }
+}
+
 export async function* trustAdd(
-  _ctx: LibSwampContext,
+  ctx: LibSwampContext,
   deps: TrustAddDeps,
   collective: string,
 ): AsyncIterable<TrustModifyEvent> {
@@ -89,6 +133,7 @@ export async function* trustAdd(
       action: "added",
       collective,
       trustedCollectives: updated,
+      registryCheck: await checkRegistry(ctx, deps, collective),
     },
   };
 }

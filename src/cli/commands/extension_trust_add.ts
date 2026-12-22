@@ -23,6 +23,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
+import { loadIdentity } from "../load_identity.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -52,7 +53,10 @@ export const extensionTrustAddCommand = new Command()
     cliCtx.logger.debug`Adding trusted collective: ${collective}`;
 
     const ctx = createLibSwampContext({ logger: cliCtx.logger });
-    const deps = createTrustAddDeps(resolveRepoDir(options.repoDir));
+    const deps = createTrustAddDeps(
+      resolveRepoDir(options.repoDir),
+      await loadIdentity(),
+    );
 
     const renderer = createTrustModifyRenderer(cliCtx.outputMode);
     await consumeStream(trustAdd(ctx, deps, collective), renderer.handlers());

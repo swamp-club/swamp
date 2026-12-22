@@ -142,7 +142,7 @@ Manage trusted collectives via the CLI:
 
 ```bash
 swamp extension trust list                # Show trusted collectives
-swamp extension trust add <collective>    # Add a collective
+swamp extension trust add <collective>    # Add a collective; warns if the registry shows none of its extensions
 swamp extension trust rm <collective>     # Remove a collective
 swamp extension trust auto-trust <on|off> # Toggle membership auto-trust
 ```
