@@ -17,13 +17,19 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Command } from "@cliffy/command";
 import { assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
 import "../src/domain/models/models.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
-import { modelSearchAction } from "../src/cli/commands/model_search.ts";
+import {
+  BEHAVIOR_SEARCH_SYNTAX,
+  createModelSearchCommand,
+  MODEL_SEARCH_SYNTAX,
+  modelSearchAction,
+} from "../src/cli/commands/model_search.ts";
 import { captureLog } from "../src/presentation/renderers/search_list_test_helpers.ts";
 
 await initializeLogging({});
@@ -143,4 +149,127 @@ Deno.test("behavior search --all-workspaces: with no registry, JSON is an empty 
       warnings: [],
     });
   });
+});
+
+async function searchCommand(
+  home: string,
+  args: string[],
+  extraEnv: Record<string, string | undefined> = {},
+  syntax = BEHAVIOR_SEARCH_SYNTAX,
+): Promise<{ query: string; names: string[] }> {
+  const root = new Command()
+    .name("swamp")
+    .noExit()
+    .globalOption("--json", "JSON output")
+    .command("search", createModelSearchCommand(syntax));
+  const lines = await withMockedEnv(
+    { ...env(home), ...extraEnv },
+    () =>
+      captureLog(async () => {
+        await root.parse(["search", ...args, "--json"]);
+      }),
+  );
+  const parsed = JSON.parse(lines.join("\n"));
+  return {
+    query: parsed.query,
+    names: parsed.results.map((r: { name: string }) => r.name),
+  };
+}
+
+async function makeTaggedRepo(home: string): Promise<string> {
+  const repo = join(home, "repos", "infra");
+  const definition = (name: string, tier: string) =>
+    `id: ${crypto.randomUUID()}\nname: ${name}\nversion: 1\ntags:\n  tier: ${tier}\n`;
+  await makeRepo(repo, {
+    "command/shell/aws-web.yaml": definition("aws-web", "web tier"),
+    "command/shell/aws-db.yaml": definition("aws-db", "db tier"),
+    "command/shell/gcp-web.yaml": definition("gcp-web", "web tier"),
+  });
+  await new WorkspaceRegistryFileRepository(join(home, "config")).update(
+    (r) => {
+      r.register({
+        name: "infra",
+        path: repo,
+        createdAt: "2026-10-14T10:00:00.000Z",
+        origin: "imported",
+      });
+    },
+  );
+  return repo;
+}
+
+Deno.test("behavior search: a query of several arguments is one query in this repo and across workspaces", async () => {
+  await withTempHome(async (home) => {
+    const repo = await makeTaggedRepo(home);
+    const expected = { query: 'aws tag:tier="web tier"', names: ["aws-web"] };
+    for (
+      const scope of [
+        ["--repo-dir", repo],
+        ["--all-workspaces"],
+        ["--workspace", "infra"],
+      ]
+    ) {
+      for (const syntax of [BEHAVIOR_SEARCH_SYNTAX, MODEL_SEARCH_SYNTAX]) {
+        assertEquals(
+          await searchCommand(
+            home,
+            ["aws", "tag:tier=web tier", ...scope],
+            {},
+            syntax,
+          ),
+          expected,
+        );
+      }
+    }
+  });
+});
+
+Deno.test("behavior search: one argument is still the whole query, and none lists everything", async () => {
+  await withTempHome(async (home) => {
+    const repo = await makeTaggedRepo(home);
+    assertEquals(
+      await searchCommand(home, ["web aws", "--repo-dir", repo]),
+      { query: "web aws", names: ["aws-web"] },
+    );
+    const all = await searchCommand(home, ["--repo-dir", repo]);
+    assertEquals(all.query, "");
+    assertEquals(all.names.sort(), ["aws-db", "aws-web", "gcp-web"]);
+  });
+});
+
+Deno.test("behavior search: serve gets several arguments as one query, and no query for a bare search", async () => {
+  const payloads: Record<string, unknown>[] = [];
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    (req) => {
+      const { socket, response } = Deno.upgradeWebSocket(req);
+      socket.onmessage = (event) => {
+        const request = JSON.parse(event.data as string);
+        if (request.type === "model.search") payloads.push(request.payload);
+        socket.send(JSON.stringify({
+          type: request.type,
+          id: request.id,
+          payload: { data: { query: "", results: [] } },
+        }));
+      };
+      return response;
+    },
+  );
+  try {
+    await withTempHome(async (home) => {
+      const serve = {
+        SWAMP_SERVE_URL: `ws://127.0.0.1:${server.addr.port}`,
+      };
+      const token = ["--token", "test-token"];
+      await searchCommand(home, ["aws", "tag:tier=web tier", ...token], serve);
+      await searchCommand(home, token, serve);
+    });
+  } finally {
+    await server.shutdown();
+  }
+  assertEquals(payloads.map((p) => p.query), [
+    'aws tag:tier="web tier"',
+    undefined,
+  ]);
+  assertEquals("query" in payloads[1], false);
 });

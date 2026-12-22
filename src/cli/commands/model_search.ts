@@ -50,6 +50,7 @@ import {
   crossWorkspaceBehaviorSearch,
 } from "../../libswamp/workspace/cross_workspace_search.ts";
 import {
+  behaviorQueryTextOf,
   emptyBehaviorQuery,
   parseBehaviorQuery,
 } from "../../domain/models/behavior_query.ts";
@@ -332,6 +333,11 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
       )
       .example(`Browse all ${syntax.surface}s`, syntax.invocation)
       .example("Search by keyword", `${syntax.invocation} aws`)
+      .example(
+        "Every word must match; quote a phrase",
+        `${syntax.invocation} aws "web tier"`,
+      )
+      .example("Filter by tag", `${syntax.invocation} aws tag:env=prod`)
       .example("Include internal types", `${syntax.invocation} --all`)
       .example(
         "Search every registered workspace",
@@ -345,7 +351,7 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
         "Search named workspaces",
         `${syntax.invocation} aws --workspace infra --workspace apps`,
       )
-      .arguments("[query:string]")
+      .arguments("[...query:string]")
       .option(
         "--repo-dir <dir:string>",
         "Repository directory (env: SWAMP_REPO_DIR)",
@@ -370,8 +376,12 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
         `With --state, run adopt for ${syntax.surface}s with no lifecycle record, one call each`,
       ),
     syntax,
-  )).action((options: AnyOptions, query?: string) =>
-    modelSearchAction(options, query, syntax.surface)
+  )).action((options: AnyOptions, ...queryParts: string[]) =>
+    modelSearchAction(
+      options,
+      queryParts.length > 0 ? behaviorQueryTextOf(queryParts) : undefined,
+      syntax.surface,
+    )
   );
   return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }

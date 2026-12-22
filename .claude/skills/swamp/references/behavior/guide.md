@@ -111,6 +111,12 @@ swamp behavior type describe <type> --compact --json  # see available methods
 If a type exists, use its methods instead of shelling out — methods produce
 versioned data, wire into workflows, and compose with CEL expressions.
 
+A search query may span several arguments, quoted as you would type them:
+`swamp behavior search aws "web tier" tag:tier="web tier"` keeps the phrase and
+the filter value. A single argument is the whole query, so
+`swamp behavior search "web tier"` is two words; write `'"web tier"'` for the
+phrase alone.
+
 To check whether another registered workspace already has a behavior for the
 task, search with `--all-workspaces` (or `--workspace <name>`, repeatable). It
 needs no current repo and refuses `--repo-dir` and `--server`. Each result names
