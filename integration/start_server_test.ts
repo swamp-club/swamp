@@ -258,6 +258,7 @@ async function withStartServer(
     | "embeddedTerminals"
     | "browserSignIn"
     | "windowLauncher"
+    | "proxyHosts"
   > = {},
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-start-server-" });
@@ -866,7 +867,7 @@ Deno.test("startStartServer: a page over HTTPS from elsewhere must sign in befor
   await withStartServer(
     async ({ handle }) => {
       const status = await rawRequest(handle.port, {
-        method: "GET",
+        method: "POST",
         path: "/start/auth/status",
         host: PROXY,
         origin: `https://${PROXY}`,
@@ -923,7 +924,7 @@ Deno.test("startStartServer: signing in as this machine's account opens the sock
       assertEquals(await through("/start/ws"), 101);
       assertEquals(await through("/start/pty"), 101);
       const status = await rawRequest(handle.port, {
-        method: "GET",
+        method: "POST",
         path: "/start/auth/status",
         host: PROXY,
         origin: `https://${PROXY}`,
@@ -964,7 +965,7 @@ Deno.test("startStartServer: no sign-in on this machine or over plain HTTP, and 
   await withStartServer(
     async ({ handle }) => {
       const local = await rawRequest(handle.port, {
-        method: "GET",
+        method: "POST",
         path: "/start/auth/status",
         host: `127.0.0.1:${handle.port}`,
         token: TOKEN,
@@ -999,12 +1000,67 @@ Deno.test("startStartServer: no sign-in on this machine or over plain HTTP, and 
   );
 });
 
+Deno.test("startStartServer: the sign-in status is a POST, so a browser always sends its Origin", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const asGet = await rawRequest(handle.port, {
+        method: "GET",
+        path: "/start/auth/status",
+        host: PROXY,
+        token: TOKEN,
+      });
+      assertEquals(asGet.status, 405);
+    },
+    LONG,
+    undefined,
+    undefined,
+    proxiedServing(fakeBrowserSignIn()),
+  );
+});
+
+Deno.test("startStartServer: this machine's own names are not a proxy, so its own page still holds the terminal", async () => {
+  await withStartServer(
+    async ({ handle }) => {
+      const status = await rawRequest(handle.port, {
+        method: "POST",
+        path: "/start/auth/status",
+        host: `127.0.0.1:${handle.port}`,
+        origin: `http://127.0.0.1:${handle.port}`,
+        token: TOKEN,
+      });
+      assertEquals(status.body, { required: false, signedIn: false });
+      assertEquals(
+        await rawStatus(
+          handle.port,
+          upgradeHeaders(handle.port, {
+            path: "/start/pty",
+            origin: `http://127.0.0.1:${handle.port}`,
+            protocol: "bearer." + TOKEN,
+          }),
+        ),
+        101,
+      );
+    },
+    LONG,
+    undefined,
+    undefined,
+    {
+      newFlow: true,
+      embeddedTerminals: new EmbeddedTerminals(),
+      // a bind off this machine trusts its own names; no proxy was given
+      trustedHosts: TrustedHosts.parse("studio.local,192.168.1.20"),
+      proxyHosts: TrustedHosts.NONE,
+      browserSignIn: fakeBrowserSignIn(),
+    },
+  );
+});
+
 Deno.test("startStartServer: the sign-in routes need the page token", async () => {
   await withStartServer(
     async ({ handle }) => {
       for (const path of ["/start/auth/status", "/start/auth/begin"]) {
         const refused = await rawRequest(handle.port, {
-          method: path.endsWith("status") ? "GET" : "POST",
+          method: "POST",
           path,
           host: PROXY,
           origin: `https://${PROXY}`,

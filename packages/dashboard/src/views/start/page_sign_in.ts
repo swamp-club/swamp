@@ -49,7 +49,9 @@ export async function pageSignInStatus(
   token: string,
 ): Promise<PageSignInStatus> {
   try {
+    // a POST, so the browser sends the Origin start reads behind a proxy
     const response = await fetchFn("/start/auth/status", {
+      method: "POST",
       headers: { [START_PING_TOKEN_HEADER]: token },
       cache: "no-store",
     });

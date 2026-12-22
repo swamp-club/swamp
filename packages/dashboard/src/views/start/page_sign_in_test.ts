@@ -43,6 +43,7 @@ Deno.test("pageSignInStatus: reads whether sign-in is needed, sending the page t
   );
   assertEquals(status, { required: true, signedIn: false });
   assertEquals(seen[0].url, "/start/auth/status");
+  assertEquals(seen[0].init?.method, "POST");
   assertEquals(
     (seen[0].init?.headers as Record<string, string>)["x-swamp-start-token"],
     "tok",

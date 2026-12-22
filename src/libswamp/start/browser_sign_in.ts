@@ -111,6 +111,8 @@ export async function pollBrowserSignIn(
   const now = deps.now();
   if (now >= pending.expiresAt) return { kind: "expired" };
   if (now < pending.nextPollAt) return { kind: "pending" };
+  // claimed before asking, so a second poll meanwhile waits its turn
+  pending.nextPollAt = now + pending.intervalMs;
   let sessionToken: string;
   try {
     sessionToken = (await deps.pollDeviceToken(

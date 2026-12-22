@@ -197,3 +197,22 @@ Deno.test("beginBrowserSignIn: a code's lifetime is bounded, and one with none i
     );
   }
 });
+
+Deno.test("pollBrowserSignIn: two polls at once ask swamp-club once", async () => {
+  let release = () => {};
+  const { deps, calls, advance } = fakes({
+    pollDeviceToken: async () => {
+      calls.polls++;
+      await new Promise<void>((resolve) => release = resolve);
+      return { accessToken: "sess" };
+    },
+  });
+  const pending = await beginBrowserSignIn(deps);
+  advance(5_000);
+  const first = pollBrowserSignIn(deps, pending);
+  const second = await pollBrowserSignIn(deps, pending);
+  assertEquals(second.kind, "pending");
+  release();
+  assertEquals((await first).kind, "signed_in");
+  assertEquals(calls.polls, 1);
+});

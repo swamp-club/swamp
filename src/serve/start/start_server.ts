@@ -161,6 +161,11 @@ export interface StartServerOptions {
   readonly listenHost?: ListenHost;
   readonly trustedHosts?: TrustedHosts;
   /**
+   * the --trusted-hosts a proxy in front sends, without this machine's own
+   * names; trustedHosts when not given
+   */
+  readonly proxyHosts?: TrustedHosts;
+  /**
    * swamp dashboard turns it off: a long-running page server does not stop
    * itself when no tab is open
    */
@@ -509,7 +514,8 @@ export function startStartServer(
     ownAddress,
   );
   const idleStop = options.idleStop ?? true;
-  const proxyHosts = options.trustedHosts ?? TrustedHosts.NONE;
+  const proxyHosts = options.proxyHosts ?? options.trustedHosts ??
+    TrustedHosts.NONE;
   const tlsListener = options.tls !== undefined;
   // a trusted name may be a proxy on this machine, even one in front of
   // start's own certificate, so with any no peer counts as this machine
@@ -1656,9 +1662,14 @@ export function startStartServer(
     if (offered === null || !timingSafeEqual(offered, token)) {
       return new Response("Unauthorized", { status: 401 });
     }
+    if (req.method !== "POST") {
+      return new Response("Method not allowed", { status: 405 });
+    }
     const connection = connectionOf(req, info);
     const signIn = options.browserSignIn;
-    if (path === "/start/auth/status" && req.method === "GET") {
+    // a POST, so the browser sends its Origin: a same-origin GET carries
+    // none, and behind a proxy the Origin is what says the page is HTTPS
+    if (path === "/start/auth/status") {
       const account = signedInAs(req);
       return Response.json({
         required: needsSignIn(connection),
@@ -1668,9 +1679,6 @@ export function startStartServer(
     }
     if (!needsSignIn(connection) || signIn === undefined) {
       return new Response("Not found", { status: 404 });
-    }
-    if (req.method !== "POST") {
-      return new Response("Method not allowed", { status: 405 });
     }
     const now = Date.now();
     for (const [id, pending] of pendingSignIns) {

@@ -555,6 +555,7 @@ export async function runStart(
     port: served.port,
     listenHost,
     trustedHosts,
+    proxyHosts,
     ...(embeddedTerminals
       ? {
         embeddedTerminals,
