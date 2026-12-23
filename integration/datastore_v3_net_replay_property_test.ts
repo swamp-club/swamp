@@ -37,6 +37,7 @@ import {
   versionOp,
 } from "../src/domain/datastore_v3/v3_test_helpers.ts";
 import { SOLO_NAMESPACE } from "../src/domain/data/namespace.ts";
+import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
 import { DurableWriteBatch } from "../src/infrastructure/datastore_v3/atomic_stream_write.ts";
 import {
   type ReadableSpan,
@@ -188,13 +189,18 @@ async function buildConfigOp(
   });
 }
 
+interface Appended {
+  readonly seqs: Map<string, number>;
+  ordinal: number;
+}
+
 async function append(
   env: V3Env,
   history: readonly CommitSpec[],
+  so: Appended = { seqs: new Map(), ordinal: 0 },
 ): Promise<number> {
-  const seqs = new Map<string, number>();
+  const { seqs } = so;
   let landed = 0;
-  let ordinal = 0;
   for (const spec of history) {
     const partition = spec.kind === "config"
       ? partitionFor(spec.name)
@@ -204,7 +210,7 @@ async function append(
     const ops: Op[] = [];
     if (spec.kind === "config") {
       for (const op of spec.ops) {
-        ops.push(await buildConfigOp(env, spec.name, op, ordinal++));
+        ops.push(await buildConfigOp(env, spec.name, op, so.ordinal++));
       }
     } else if (spec.remove) {
       ops.push(deleteVersion(spec.name, spec.version));
@@ -287,6 +293,11 @@ interface Scenario {
   readonly compactAt: number | undefined;
   /** the tail a base's net plan needs, scaled to these short histories */
   readonly baseNetMin: number;
+  /** a checkout that caught up this many commits before the replay */
+  readonly held?: {
+    readonly commits: number;
+    readonly replay: "catch-up" | "recovery";
+  };
 }
 
 interface Skipped {
@@ -296,11 +307,15 @@ interface Skipped {
   base: number;
   loads: number;
   plans: number;
+  configPlans: number;
 }
 
 function skippedIn(spans: readonly ReadableSpan[]): Skipped {
   const sum = (name: string) =>
-    spans.filter((span) => span.name === "swamp.datastore.v3.readmodel.catchup")
+    spans.filter((span) =>
+      span.name === "swamp.datastore.v3.readmodel.catchup" ||
+      span.name === "swamp.datastore.v3.readmodel.recover"
+    )
       .reduce(
         (total, span) =>
           total +
@@ -319,6 +334,11 @@ function skippedIn(spans: readonly ReadableSpan[]): Skipped {
     plans:
       spans.filter((span) =>
         span.name === "swamp.datastore.v3.readmodel.base_net_plan"
+      ).length,
+    configPlans:
+      spans.filter((span) =>
+        span.name === "swamp.datastore.v3.readmodel.config_net_plan" ||
+        span.name === "swamp.datastore.v3.readmodel.base_config_net_plan"
       ).length,
   };
 }
@@ -339,7 +359,18 @@ async function run(
 async function runNow(scenario: Scenario, net: boolean): Promise<unknown> {
   let result: unknown;
   await withV3Env(async (env) => {
-    await append(env, scenario.history);
+    const { held } = scenario;
+    const appended: Appended = { seqs: new Map(), ordinal: 0 };
+    await append(env, scenario.history.slice(0, held?.commits ?? 0), appended);
+    if (held !== undefined) {
+      const before = env.openReadModel({ netReplay: false });
+      try {
+        await before.catchUp(AbortSignal.timeout(30_000));
+      } finally {
+        await before.close();
+      }
+    }
+    await append(env, scenario.history.slice(held?.commits ?? 0), appended);
     if (scenario.compactAt !== undefined) {
       await env.store.compactHistory(scenario.compactAt);
     }
@@ -350,6 +381,20 @@ async function runNow(scenario: Scenario, net: boolean): Promise<unknown> {
       await Deno.mkdir(join(stray, ".."), { recursive: true });
       await Deno.writeTextFile(stray, "local");
     }
+    if (held?.replay === "catch-up") {
+      const catalog = new CatalogStore(catalogV3Path(env));
+      catalog.invalidate();
+      catalog.close();
+    }
+    const replay = (readModel: SqliteReadModel): Promise<unknown> =>
+      held?.replay === "recovery"
+        ? readModel.recover("", {
+          since: 0,
+          admits: () => true,
+          signal: AbortSignal.timeout(30_000),
+          entry: "interrupted_writer",
+        })
+        : readModel.catchUp(AbortSignal.timeout(30_000));
     const control = { pages: 0, at: scenario.crashAt };
     const first = env.openReadModel({
       pageSize: scenario.pageSize,
@@ -358,7 +403,7 @@ async function runNow(scenario: Scenario, net: boolean): Promise<unknown> {
       writeBatch: () => new CrashAtPage(control),
     });
     try {
-      await first.catchUp(AbortSignal.timeout(30_000)).catch((error) => {
+      await replay(first).catch((error) => {
         if (!/injected crash/.test(String(error))) throw error;
       });
     } finally {
@@ -370,7 +415,7 @@ async function runNow(scenario: Scenario, net: boolean): Promise<unknown> {
       baseNetMinCommits: scenario.baseNetMin,
     });
     try {
-      await next.catchUp(AbortSignal.timeout(30_000));
+      await replay(next);
       result = await observe(env, next);
     } finally {
       await next.close();
@@ -435,6 +480,7 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
           base: 0,
           loads: 0,
           plans: 0,
+          configPlans: 0,
         };
         const net = await run(scenario, true, skipped);
         assertEquals(net, full);
@@ -459,4 +505,61 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
   );
   console.error(`net replay property coverage: ${JSON.stringify(coverage)}`);
   assert(coverage.baseNetBelowMin > 0);
+});
+
+Deno.test("read model: a replay over a checkout that holds files ends where a full replay ends, whether it catches up or recovers (swamp-club#6307)", async () => {
+  const coverage = {
+    catchUps: 0,
+    recoveries: 0,
+    skippedWrites: 0,
+    skippedRemovals: 0,
+    baseSkipped: 0,
+    crashed: 0,
+  };
+  await fc.assert(
+    fc.asyncProperty(
+      fc.record({
+        history: fc.array(arbCommit, { minLength: 2, maxLength: 14 }),
+        pageSize: fc.integer({ min: 1, max: 4 }),
+        stray: fc.constantFrom(
+          "none" as const,
+          "key" as const,
+          "beside" as const,
+        ),
+        crashAt: fc.option(fc.integer({ min: 1, max: 6 }), { nil: undefined }),
+        compactAt: fc.option(fc.integer({ min: 1, max: 14 }), {
+          nil: undefined,
+        }),
+        baseNetMin: fc.integer({ min: 0, max: 8 }),
+        held: fc.record({
+          commits: fc.integer({ min: 1, max: 14 }),
+          replay: fc.constantFrom("catch-up" as const, "recovery" as const),
+        }),
+      }),
+      async (scenario) => {
+        const full = await run(scenario, false);
+        const skipped: Skipped = {
+          writes: 0,
+          chunked: 0,
+          removals: 0,
+          base: 0,
+          loads: 0,
+          plans: 0,
+          configPlans: 0,
+        };
+        assertEquals(await run(scenario, true, skipped), full);
+        if (scenario.held.replay === "recovery") {
+          coverage.recoveries++;
+          assert(skipped.configPlans > 0, "a recovery planned config files");
+        } else coverage.catchUps++;
+        if (skipped.writes > 0) coverage.skippedWrites++;
+        if (skipped.removals > 0) coverage.skippedRemovals++;
+        if (skipped.base > 0) coverage.baseSkipped++;
+        if (scenario.crashAt !== undefined) coverage.crashed++;
+      },
+    ),
+    { numRuns: 150 },
+  );
+  console.error(`held checkout coverage: ${JSON.stringify(coverage)}`);
+  assert(coverage.skippedWrites > 0 && coverage.skippedRemovals > 0);
 });

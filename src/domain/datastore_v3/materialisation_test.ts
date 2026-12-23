@@ -130,6 +130,7 @@ function planOf(
   options: {
     readonly ignored?: (key: string) => boolean;
     readonly present?: readonly string[];
+    readonly foreign?: readonly string[];
   } = {},
 ): NetReplayPlan {
   const planner = new NetReplayPlanner((_, key) =>
@@ -139,7 +140,10 @@ function planOf(
     planner.add({ namespace: "", partition, position: i + 1, changes })
   );
   const present = new Set(options.present ?? []);
-  return planner.finish((_, segment) => !present.has(segment));
+  return planner.finish(
+    (_, segment) => !present.has(segment),
+    (_, key) => !(options.foreign ?? []).includes(key),
+  );
 }
 
 Deno.test("NetReplayPlanner: skips a write a later put or the owner's tombstone replaces, never the final one (swamp-club#3803)", () => {
@@ -192,6 +196,57 @@ Deno.test("NetReplayPlanner: a key whose directory was there before replays in f
   assertEquals(plan.skipsRemoval("", "outputs/z", 3), true);
 });
 
+Deno.test("NetReplayPlanner: a config file whose directory was there skips what a later write replaces, and no last change", () => {
+  const plan = planOf([
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/k", false), change("config/gone", true)]],
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/gone", false)]],
+  ], { present: ["config"] });
+  assertEquals(plan.skipsWrite("", "config/k", 1), true);
+  assertEquals(plan.skipsRemoval("", "config/k", 2), true);
+  assertEquals(plan.skipsWrite("", "config/k", 3), true);
+  assertEquals(plan.skipsWrite("", "config/k", 4), false);
+  assertEquals(plan.skipsWrite("", "config/gone", 2), true);
+  assertEquals(plan.skipsRemoval("", "config/gone", 5), false);
+  assertEquals(plan.leavesInPlace("", "config/k", 2), true);
+  assertEquals(plan.leavesInPlace("", "config/k", 4), false);
+  assertEquals(plan.keptForDirectory, 0);
+});
+
+Deno.test("NetReplayPlanner: a config file the read model did not put there replays in full", () => {
+  const plan = planOf([
+    ["p", [change("config/k", true)]],
+    ["p", [change("config/k", true)]],
+  ], { present: ["config"], foreign: ["config/k"] });
+  assertEquals(plan.skipsWrite("", "config/k", 1), false);
+  assertEquals(plan.leavesInPlace("", "config/k", 1), false);
+  assertEquals(plan.keptForDirectory, 1);
+});
+
+Deno.test("NetReplayPlanner: a removal with no later write in the plan runs, whichever partition wrote the config file", () => {
+  const plan = planOf([
+    ["p", [change("config/k", true)]],
+    ["q", [change("config/k", true)]],
+    ["p", [change("config/k", false)]],
+    ["q", [change("config/k", false)]],
+  ], { present: ["config"] });
+  assertEquals(plan.skipsWrite("", "config/k", 2), true);
+  assertEquals(plan.skipsRemoval("", "config/k", 4), false);
+});
+
+Deno.test("NetReplayPlanner.seed: a config file the base lacks and the tail writes is left in place at the base's position", () => {
+  const plan = basePlanOf(
+    [["config/old", "p", 3, true]],
+    [["p", [change("config/new", true), change("config/old", true)]]],
+    { present: ["config"] },
+  );
+  assertEquals(plan.leavesInPlace("", "config/new", 10), true);
+  assertEquals(plan.skipsWrite("", "config/old", 3), true);
+  assertEquals(plan.leavesInPlace("", "config/other", 10), false);
+});
+
 Deno.test("NetReplayPlanner: skips nothing past its bound, and nothing of a key it leaves alone (swamp-club#3803)", () => {
   const plan = planOf([
     ["p", [change("data/x", true)]],
@@ -236,7 +291,10 @@ function basePlanOf(
     planner.add({ namespace: "", partition, position: i + 11, changes })
   );
   const present = new Set(options.present ?? []);
-  return planner.finish((_, segment) => !present.has(segment));
+  return planner.finish(
+    (_, segment) => !present.has(segment),
+    () => true,
+  );
 }
 
 Deno.test("NetReplayPlanner.seed: a base file the tail replaces or its owner removes is skipped, one it leaves is not (swamp-club#3916)", () => {

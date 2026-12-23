@@ -4427,11 +4427,30 @@ only when its top directory was absent before the catch-up and no other key
 the first pass read is its path prefix or lies under it, so its file can never
 decide another key's file and directory conflict, and no other key's directory
 differs from one of its own only by case or composition, since whichever write
-makes a directory spells it. A recovery, a partition
+makes a directory spells it. Managed config files are the exception to the
+absent directory (below). For every other key a recovery, a partition
 catch-up and the rest of a catch-up that meets a compacted base after it has
 applied commits replay in full, and so does one resumed after a crash: from
 the bound on, every file is where a full replay leaves it. On the dogfood
 repos a clone wrote 13.7k files instead of 40-48k.
+
+**Managed config stays put in a replay (swamp-club#6307).** The config
+poller, the workflow watcher and definition loads read `config/` while a
+replay runs, and a follower whose copy is restored replays in place under a
+running serve. So a catch-up that starts with the index incomplete (after a
+reset, in a full recovery, or resuming either) leaves a `config/` file as it
+stands until the last change the plan holds for it: it skips each write a later
+commit replaces and each removal a later write undoes. The last change always
+runs, through the checkout-copy guard, so a definition deleted for good is
+removed and never reappears on the way. This applies only to a key the read
+model showed (or whose path holds nothing), so a file it did not put there
+replays in full, as does a key the prefix, case or composition rules exclude.
+Where no net plan covers them, `#planConfigNet` reads the feed once more from
+the cursor and holds only `config/` keys. A key left in place is not listed as
+unsynced: the state then names an older version than the file, and the reboot
+check would put that version back. A file already at its latest version records
+no edit base, since the replay did not replace what the user saw.
+`auto-definitions/` and the data files still step through their history.
 
 A catch-up from a later cursor nets its tail too (`#planTailNet`, for a tail
 of `TAIL_NET_MIN_COMMITS` to `TAIL_NET_MAX_COMMITS` commits, so a write's own
@@ -4508,8 +4527,10 @@ ownership (`seed`), reads the tail once from the point to a bound, and lets
 the load leave off disk each base file a later tail change replaces or
 removes, under the same directory and prefix rules. The same plan is the
 tail replay's net plan, so the replay also skips the removal of a file the
-load never wrote. The state, index and catalog take the whole base as
-before. A skipped file always has a later tail change at or below the bound,
+load never wrote. In a replay the load keeps managed config files in place by
+the rule above, whatever the length of the tail: it neither writes one the tail
+replaces nor removes one the base lacks and the tail writes. The state, index
+and catalog take the whole base as before. A skipped file always has a later tail change at or below the bound,
 which the replay applies after the load: a crash in between resumes the
 replay at the point, where that change still is. A load retried after a
 crash finds its own written directories present, and loads those in full. A

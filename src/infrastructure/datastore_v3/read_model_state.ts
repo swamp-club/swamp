@@ -1629,6 +1629,17 @@ export class ReadModelState {
     return window;
   }
 
+  /** config files the state shows present, or showed before a reset */
+  shownConfigKeys(): LoadKey[] {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT namespace, record_key FROM materialised_keys " +
+        "WHERE present = 1 AND record_key GLOB 'config/*' " +
+        "UNION SELECT namespace, record_key FROM load_touched_keys " +
+        "WHERE record_key GLOB 'config/*'",
+    ).all() as unknown as LoadKey[];
+  }
+
   stagedFiles(): StagedFile[] {
     this.#requireOpen();
     return (this.#db.prepare(
