@@ -235,7 +235,7 @@ Deno.test({
       const txid = await breakLineage(env, first);
       const copy = (await readCopyState(paths))!;
       await writeCopyState(paths, { ...copy, txid });
-      // a head above the broken replica's own TXIDs makes the next write restore it
+      // level with the copy: a write restores the lineage when its copy is behind
       const registry = lineageRegistryFor(env.datastorePath);
       const { head } = (await registry.read(
         replicaRootOf({ type: "file", path: env.replicaRoot }),
