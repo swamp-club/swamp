@@ -40,6 +40,11 @@ import {
   recoverPulledExtensionStagingLocked,
 } from "./recover_staging.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { ownCopyPaths } from "../../domain/extensions/own_copy_paths.ts";
+import {
+  hasOwnCopies,
+  installDirsOf,
+} from "../../infrastructure/persistence/own_copies.ts";
 import { inManagedLockfileTransaction } from "./managed_lockfile_transaction.ts";
 import { PER_EXTENSION_SCAFFOLD_DIRS } from "./layout.ts";
 
@@ -134,6 +139,22 @@ export class RemoveExtensionService {
     );
   }
 
+  /**
+   * follows a path recorded under the other pulled-extensions root to where this
+   * checkout keeps it. Skill dirs are left out: a copy there may be the user's
+   */
+  async #installedPaths(file: string): Promise<string[]> {
+    const own = installDirsOf(this.repoDir, [], this.pulledExtensionsRoot);
+    if (!await hasOwnCopies(this.repoDir, file, own)) return [file];
+    const copies = ownCopyPaths(file, own);
+    try {
+      await Deno.lstat(join(this.repoDir, file));
+      return [file, ...copies];
+    } catch {
+      return copies;
+    }
+  }
+
   private async removeLocked(name: string): Promise<RemoveExtensionResult> {
     // both the catalog and the lockfile must confirm absence before this counts
     // as not installed; either being non-empty means there is cleanup to do.
@@ -144,7 +165,9 @@ export class RemoveExtensionService {
     }
 
     const version = lockfileEntry?.version ?? extensions[0]?.version ?? "";
-    const trackedFiles = lockfileEntry?.files ?? [];
+    const trackedFiles = (await Promise.all(
+      (lockfileEntry?.files ?? []).map((file) => this.#installedPaths(file)),
+    )).flat();
     // Read the other entries' claims before this entry is removed. A
     // skill dir lives in a shared tool dir, so another extension may
     // have merged its files into it; deleting it recursively would take

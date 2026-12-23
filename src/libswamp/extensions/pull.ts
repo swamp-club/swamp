@@ -87,6 +87,16 @@ import {
   MAX_EXTENSION_ARCHIVE_DECOMPRESSED_BYTES,
 } from "../../domain/extensions/extension_archive_limits.ts";
 import { readInstalledExtensionDigest } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
+import {
+  hasOwnCopies,
+  installDirsOf,
+} from "../../infrastructure/persistence/own_copies.ts";
+import type { CheckoutInstallDirs } from "../../domain/extensions/own_copy_paths.ts";
+import {
+  ownSkillPaths,
+  recordedSkillsDirs,
+} from "../../domain/repo/skill_dirs.ts";
+import { classifyExtensionFile } from "./layout.ts";
 import { otherLockfileNames } from "../../infrastructure/persistence/installed_entries.ts";
 import {
   readManifestAppsAt,
@@ -285,6 +295,11 @@ export interface InstallContext {
    * this version is kept as it is, and an extension without one is refused
    */
   keepLockfileEntry?: boolean;
+  /**
+   * an entry already pinning this archive is not rewritten, though it may
+   * record another checkout's skill dirs; any other entry is written
+   */
+  keepMatchingLockfileEntry?: boolean;
   /** the binary checked against an extension's minSwampVersion; defaults to VERSION */
   runningSwampVersion?: string;
   /** required so every site that starts an install decides; null when off */
@@ -1022,7 +1037,13 @@ async function chooseDependencyInstall(
   const lockedEntry = ctx.lockfileRepository.getEntry(depRef.name);
   const isInstalled = lockedEntry !== null &&
     (!isManagedLockfile(ctx.lockfileRepository.lockfilePath) ||
-      await lockedFilesPresent(lockedEntry.files ?? [], ctx.repoDir));
+      await lockedFilesPresent(
+        lockedEntry.files ?? [],
+        ctx.repoDir,
+        ctx.keepMatchingLockfileEntry
+          ? installDirsOf(ctx.repoDir, ctx.skillsDirs)
+          : undefined,
+      ));
   if (isInstalled) return { kind: "installed" };
   if (lockedEntry !== null) {
     return {
@@ -2151,6 +2172,10 @@ export async function applyInstall(
   assertNoBlockingJournal(recovery, repoDir, ref.name, "install");
 
   const oldEntry = ctx.lockfileRepository.getEntry(ref.name);
+  const keepsMatching = ctx.keepMatchingLockfileEntry === true &&
+    pinsArchive(oldEntry, version, localChecksum) &&
+    !recordsLegacyLayout(oldEntry?.files ?? []);
+  const keepsEntry = ctx.keepLockfileEntry === true || keepsMatching;
   const oldFiles = oldEntry?.files ?? [];
 
   if (ctx.installPolicy) {
@@ -2665,7 +2690,10 @@ export async function applyInstall(
     // is kept.
     const otherEntries = ctx.lockfileRepository.getAllEntries();
     const orphanDiff = computeOrphanDiff(oldFiles, extractedFiles).filter(
-      (f) => findClaimants(f, ref.name, otherEntries).length === 0,
+      (f) =>
+        findClaimants(f, ref.name, otherEntries).length === 0 &&
+        // another tool's skill dir the kept entry still lists is no orphan
+        !(keepsMatching && ownSkillPaths(f, ownSkillsDirs(ctx)).length > 0),
     );
     const swappedRoots = tx.journal.roots.map((r) => ({
       live: canonicalClaimPath(relative(repoDir, r.live)),
@@ -2698,7 +2726,7 @@ export async function applyInstall(
     }
     const keptStaleFiles = ctx.keepLockfileEntry === true &&
       !sameFileSet(oldEntry?.files ?? [], extractedFiles);
-    if (!ctx.keepLockfileEntry) {
+    if (!keepsEntry) {
       await ctx.lockfileRepository.writeEntry(
         ref.name,
         version,
@@ -2748,6 +2776,13 @@ export async function applyInstall(
       if (logger && keptStaleFiles) {
         logger
           .warn`Restored ${ref.name}@${version}, but its lockfile entry lists other files than the archive ships; the entry was left as it is. Run 'swamp extension install --server <url>' to rewrite it.`;
+      }
+      if (
+        logger && keepsMatching && oldEntry?.filesChecksum !== undefined &&
+        oldEntry.filesChecksum !== filesChecksum
+      ) {
+        logger
+          .warn`Installed ${ref.name}@${version}, but the files under ${extRootRel} differ from those its shared lockfile entry records, so the next 'swamp extension install' installs it again. Remove any files you added there, or have an admin run 'swamp extension pull' for the team.`;
       }
       if (logger && extraFiles.carried.length > 0) {
         logger
@@ -2889,6 +2924,29 @@ export async function applyInstall(
   }
 }
 
+function ownSkillsDirs(ctx: InstallContext): string[] {
+  return ctx.skillsDirs.map((dir) =>
+    relative(ctx.repoDir, resolve(ctx.repoDir, dir))
+  );
+}
+
+/** an entry with no checksum pins by version alone */
+function pinsArchive(
+  entry: UpstreamExtensionEntry | null,
+  version: string,
+  checksum: string,
+): boolean {
+  return entry !== null && entry.version === version &&
+    (entry.checksum === undefined || entry.checksum === checksum);
+}
+
+function recordsLegacyLayout(files: readonly string[]): boolean {
+  return files.some((file) =>
+    recordedSkillsDirs([file]).length === 0 &&
+    classifyExtensionFile(file) !== "current"
+  );
+}
+
 /** compared in the form writeEntry records, which drops bundle cache paths */
 function sameFileSet(
   recorded: readonly string[],
@@ -2905,6 +2963,7 @@ function sameFileSet(
 async function lockedFilesPresent(
   files: readonly string[],
   repoDir: string,
+  own: CheckoutInstallDirs | undefined,
 ): Promise<boolean> {
   for (const file of files) {
     try {
@@ -2913,7 +2972,12 @@ async function lockedFilesPresent(
       if (error instanceof PathTraversalError) return true;
       throw error;
     }
-    if (!await pathExistsNoFollow(join(repoDir, file))) return false;
+    if (
+      !await pathExistsNoFollow(join(repoDir, file)) &&
+      !await hasOwnCopies(repoDir, file, own)
+    ) {
+      return false;
+    }
   }
   return true;
 }

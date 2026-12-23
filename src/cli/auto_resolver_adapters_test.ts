@@ -2089,3 +2089,34 @@ Deno.test("auto_resolver_adapters: a skill dir linking outside the repo is refus
     await Deno.remove(outside, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("auto_resolver_adapters: inspectInstallation finds a shared entry's skill in this checkout's own tool dir", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const kept = [".swamp/pulled-extensions/@fake/skilled/models/x.ts"];
+    const lockfilePath = await seedLockfile(tmpDir, {
+      "@fake/skilled": [...kept, ".claude/skills/skilled"],
+    });
+    await seedPulledTree(tmpDir, "@fake/skilled", kept);
+    await ensureDir(join(tmpDir, ".kiro", "skills", "skilled"));
+    await Deno.writeTextFile(
+      join(tmpDir, ".swamp.yaml"),
+      `swampVersion: "1"\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `tools:\n  - kiro\ndatastore:\n  type: filesystem\n  path: store\n` +
+        `  format: 3\n  managedConfig: true\n`,
+    );
+    const adapter = createAutoResolveInstallerAdapter({
+      ...stubCallbacks,
+      lockfilePath,
+      repoDir: tmpDir,
+      denoRuntime: stubDenoRuntime,
+    });
+
+    assertEquals(
+      (await adapter.inspectInstallation("@fake/skilled")).state,
+      "intact",
+    );
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});

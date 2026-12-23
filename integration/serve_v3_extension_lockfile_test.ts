@@ -20,6 +20,8 @@
 import "../src/domain/models/models.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
+import { Command } from "@cliffy/command";
+import { repoUpgradeCommand } from "../src/cli/commands/repo_init.ts";
 import { withMockedFetch } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
@@ -67,9 +69,10 @@ const registry = (
 async function withV3Registry(
   latest: { version: string },
   fn: (repos: RowRepos, datastorePath: string) => Promise<void>,
+  v1Archive?: Uint8Array,
 ): Promise<void> {
   const archives = new Map([
-    [V1, await buildArchive(V1)],
+    [V1, v1Archive ?? await buildArchive(V1)],
     [V2, await buildArchive(V2)],
   ]);
   const home = await Deno.makeTempDir({ prefix: "swamp_3279_home_" });
@@ -357,5 +360,60 @@ Deno.test({
         `${EXTENSION}@${V2}`,
       ]);
     });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 extension lockfile: repo upgrade restores into this checkout's own tool dir and leaves the shared entry as it is (swamp-club#6291)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const skill = "lockpub-skill";
+    const archive = await buildExtensionArchive(
+      EXTENSION,
+      V1,
+      [],
+      undefined,
+      skill,
+    );
+    await withV3Registry({ version: V1 }, async (repos) => {
+      const marker = join(repos.repoA, ".swamp.yaml");
+      const setTool = async (tool: string) =>
+        await Deno.writeTextFile(
+          marker,
+          (await Deno.readTextFile(marker)).replace(
+            /^tools:.*\n(?: +- .*\n)*/m,
+            `tools:\n  - ${tool}\n`,
+          ),
+        );
+      await setTool("claude");
+      await runCli({
+        args: cli(repos, "extension", "pull", `${EXTENSION}@${V1}`),
+      });
+      const lockfile = swampPath(
+        repos.repoA,
+        "config",
+        "upstream_extensions.json",
+      );
+      const shared = await Deno.readTextFile(lockfile);
+      assertStringIncludes(shared, `.claude/skills/${skill}`);
+
+      await setTool("kiro");
+      await Deno.remove(join(repos.repoA, ".claude"), { recursive: true });
+      const upgrade = new Command()
+        .globalOption("--json", "JSON output")
+        .command("cmd", repoUpgradeCommand);
+      const log = console.log;
+      console.log = () => {};
+      try {
+        await upgrade.parse(["cmd", repos.repoA, "--json"]);
+      } finally {
+        console.log = log;
+      }
+
+      await Deno.stat(join(repos.repoA, ".kiro", "skills", skill, "SKILL.md"));
+      assertEquals(await Deno.readTextFile(lockfile), shared);
+    }, archive);
   },
 });

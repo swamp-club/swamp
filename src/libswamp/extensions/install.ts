@@ -23,6 +23,14 @@ import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/pa
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { cleanupEmptyParentDirs } from "../../infrastructure/persistence/directory_cleanup.ts";
 import { installedDigestMatches } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
+import {
+  hasOwnCopies,
+  installDirsOf,
+} from "../../infrastructure/persistence/own_copies.ts";
+import {
+  type CheckoutInstallDirs,
+  ownCopyPaths,
+} from "../../domain/extensions/own_copy_paths.ts";
 import { otherLockfileNames } from "../../infrastructure/persistence/installed_entries.ts";
 import { nestedEntryRelDirs } from "../../domain/extensions/install_journal.ts";
 import {
@@ -119,6 +127,11 @@ export interface ExtensionInstallDeps {
   onlyNames?: ReadonlySet<string>;
   /** a restore: entries are kept as they are and no new entry is added */
   keepLockfileEntries?: boolean;
+  /**
+   * an entry already pinning what is installed is kept, so a shared lockfile
+   * changes only when a pin does; any other entry is still written
+   */
+  keepMatchingLockfileEntries?: boolean;
 }
 
 /**
@@ -169,6 +182,13 @@ export async function* extensionInstall(
           originalFiles,
           deps.repoDir,
           deps.skillsDirsRelative,
+          deps.keepMatchingLockfileEntries
+            ? installDirsOf(
+              deps.repoDir,
+              deps.skillsDirsRelative ?? [],
+              deps.pulledExtensionsRoot,
+            )
+            : undefined,
         );
 
         // presence alone says nothing about which version is sitting on disk,
@@ -252,6 +272,9 @@ export async function* extensionInstall(
           if (deps.keepLockfileEntries) {
             installCtx.keepLockfileEntry = true;
             installCtx.refuseUnlockedInstalls = true;
+          }
+          if (deps.keepMatchingLockfileEntries) {
+            installCtx.keepMatchingLockfileEntry = true;
           }
           const ref = parseExtensionRef(`${name}@${version}`);
           const install = deps.installExtensionFn ?? installExtension;
@@ -360,20 +383,24 @@ export async function needsInstallOrMigration(
   files: string[],
   repoDir: string,
   skillsDirsRelative?: string[],
+  own?: CheckoutInstallDirs,
 ): Promise<"install" | "migrate" | "up_to_date"> {
   let hasLegacy = false;
   for (const file of files) {
     assertContainedPath(file, repoDir);
     const absolutePath = join(repoDir, file);
+    const recordedElsewhere = own !== undefined &&
+      ownCopyPaths(file, own).length > 0;
     try {
       await Deno.stat(absolutePath);
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) {
+        if (await hasOwnCopies(repoDir, file, own)) continue;
         return "install";
       }
       throw error;
     }
-    if (isSkillDirEntryMulti(file, skillsDirsRelative)) {
+    if (recordedElsewhere || isSkillDirEntryMulti(file, skillsDirsRelative)) {
       continue;
     }
     const generation = classifyExtensionFile(file);

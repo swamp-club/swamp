@@ -1808,3 +1808,62 @@ Deno.test(
     );
   },
 );
+
+Deno.test("RemoveExtensionService.execute: deletes the extension's files where this checkout keeps them when the entry records the other pulled root", async () => {
+  await withFixtureRepo(
+    async ({ repoDir, repository, lockfileRepository }) => {
+      const extName = `@test/relocated-${crypto.randomUUID().slice(0, 8)}`;
+      await stageModel(
+        repoDir,
+        extName,
+        "model.ts",
+        MINIMAL_MODEL_CODE(`${extName}/m`),
+      );
+      const live = join(repoDir, ".swamp", "pulled-extensions", extName);
+      await Deno.stat(join(live, "models", "model.ts"));
+      await lockfileRepository.writeEntry(extName, "1.0.0", [
+        `.swamp/config/pulled-extensions/${extName}/models/model.ts`,
+      ]);
+
+      const result = await new RemoveExtensionService({
+        repository,
+        lockfileRepository,
+        repoDir,
+      }).execute(extName);
+
+      assertEquals([result.filesDeleted, result.filesSkipped], [1, 0]);
+      await assertRejects(() => Deno.stat(live), Deno.errors.NotFound);
+    },
+  );
+});
+
+Deno.test("RemoveExtensionService.execute: refuses a recorded path that leaves the repo, though it would land inside under the other pulled root", async () => {
+  await withFixtureRepo(
+    async ({ repoDir, repository, lockfileRepository }) => {
+      const extName = `@test/escape-${crypto.randomUUID().slice(0, 8)}`;
+      const kept = join(repoDir, "kept");
+      await Deno.mkdir(kept);
+      await lockfileRepository.writeEntry(extName, "1.0.0", [
+        ".swamp/pulled-extensions/@x/../../../../kept",
+      ]);
+
+      await assertRejects(
+        () =>
+          new RemoveExtensionService({
+            repository,
+            lockfileRepository,
+            repoDir,
+            pulledExtensionsRoot: join(
+              repoDir,
+              ".swamp",
+              "config",
+              "pulled-extensions",
+            ),
+          }).execute(extName),
+        UserError,
+        "Nothing was removed",
+      );
+      await Deno.stat(kept);
+    },
+  );
+});

@@ -31,6 +31,11 @@ import {
   realCanonicalPath,
 } from "../infrastructure/persistence/canonicalize_path.ts";
 import { recordedSkillsDirs } from "../domain/repo/skill_dirs.ts";
+import type { CheckoutInstallDirs } from "../domain/extensions/own_copy_paths.ts";
+import {
+  hasOwnCopies,
+  sharedLockfileInstallDirs,
+} from "../infrastructure/persistence/own_copies.ts";
 import type { DenoRuntime } from "../domain/runtime/deno_runtime.ts";
 import { isAbsolute, join, relative, resolve, SEPARATOR } from "@std/path";
 import { readInstalledEntries } from "../infrastructure/persistence/installed_entries.ts";
@@ -259,6 +264,7 @@ export function createAutoResolveInstallerAdapter(
       const skillDirs = recordedSkillsDirs(files);
       const existingFiles: string[] = [];
       const missing: string[] = [];
+      let own: Promise<CheckoutInstallDirs | undefined> | undefined;
       for (const relPath of files) {
         // Lockfiles are repository-controlled input. Validate before statting
         // so inspection cannot probe paths outside the repository.
@@ -268,6 +274,8 @@ export function createAutoResolveInstallerAdapter(
           await Deno.stat(join(repoDir, relPath));
           if (!isUnderAny(relPath, skillDirs)) existingFiles.push(relPath);
         } catch {
+          own ??= sharedLockfileInstallDirs(repoDir);
+          if (await hasOwnCopies(repoDir, relPath, await own)) continue;
           missing.push(relPath);
         }
       }

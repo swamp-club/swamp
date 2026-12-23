@@ -783,3 +783,38 @@ Deno.test("findStalePulledExtensions: a name outside the pulled root is never re
     await removeTempDir(repo);
   }
 });
+
+Deno.test("findMissingPulledExtensions: a shared entry's skill under another tool's dir counts where this checkout keeps it", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const marker = (managed: boolean) =>
+      `swampVersion: "1"\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+      `tools:\n  - kiro\ndatastore:\n  type: filesystem\n  path: store\n` +
+      `  format: 3\n  managedConfig: ${managed}\n`;
+    await writeRepoFile(repo, pulled("@a/skilled", "manifest.yaml"));
+    const installed = {
+      entries: {
+        "@a/skilled": {
+          ...entry("1"),
+          files: [
+            ".claude/skills/foo",
+            pulled("@a/skilled", "manifest.yaml"),
+          ],
+        },
+      },
+      localOnly: new Set<string>(),
+    };
+    const missing = async () =>
+      (await findMissingPulledExtensions(repo, installed, undefined))
+        .flatMap((m) => m.missingFiles);
+
+    await Deno.writeTextFile(join(repo, ".swamp.yaml"), marker(true));
+    assertEquals(await missing(), [".claude/skills/foo"]);
+    await writeRepoFile(repo, ".kiro/skills/foo/SKILL.md");
+    assertEquals(await missing(), []);
+    await Deno.writeTextFile(join(repo, ".swamp.yaml"), marker(false));
+    assertEquals(await missing(), [".claude/skills/foo"]);
+  } finally {
+    await Deno.remove(repo, { recursive: true });
+  }
+});

@@ -73,6 +73,7 @@ import {
 } from "../libswamp/extensions/install.ts";
 import { consumeStream } from "../libswamp/stream.ts";
 import { createLibSwampContext } from "../libswamp/context.ts";
+import { LockfilePublishRefusedError } from "../domain/extensions/lockfile_publish_refused_error.ts";
 import { createExtensionInstallDeps } from "./create_extension_install_deps.ts";
 
 /**
@@ -265,7 +266,6 @@ export function buildManagedLockfileTransaction(
     lockfilePath,
     markDirty,
   });
-  const logger = getSwampLogger(["cli", "managed-config"]);
   return new ManagedLockfileTransaction({
     lockfilePath,
     inRoot: (fn) =>
@@ -292,11 +292,7 @@ export function buildManagedLockfileTransaction(
       },
       release: () => deps.lock.release(),
     },
-    onWarning: (message, error) =>
-      error === undefined ? logger.warn(message) : logger.warn(
-        `${message}: {error}`,
-        { error: error instanceof Error ? error.message : String(error) },
-      ),
+    onWarning: warnOfLockfile,
     sync: {
       hydrate: async () => {
         try {
@@ -399,6 +395,19 @@ function isV3ManagedConfigDatastore(
     datastoreBlockEngine(repoDir, marker.datastore) === "v3";
 }
 
+function warnOfLockfile(message: string, error?: unknown): void {
+  const logger = getSwampLogger(["cli", "managed-config"]);
+  // the message can carry serve's own text, which must not read as a placeholder
+  const text = message.replaceAll("{", "{{").replaceAll("}", "}}");
+  if (error === undefined) {
+    logger.warn(text);
+  } else {
+    logger.warn(`${text}: {error}`, {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 /** the writer lock the repo context holds stands in for the global lock */
 export function buildV3ManagedLockfileTransaction(
   repoContext: RepositoryContext,
@@ -413,25 +422,46 @@ export function buildV3ManagedLockfileTransaction(
       "the datastore's managed config is v3, but the repository did not open as v3",
     );
   }
+  const sync = createV3LockfileSync({
+    markDirty,
+    lockfilePath,
+    configBase,
+    commitLog: repoContext.commitLog,
+  });
+  // one flag for all runs: a command makes its lockfile changes one at a time
+  let refused = false;
   return new ManagedLockfileTransaction({
     lockfilePath,
-    inRoot: (fn) =>
-      runInRootUnitOfWork(
+    inRoot: (fn) => {
+      refused = false;
+      return runInRootUnitOfWork(
         repoContext,
-        { flush: undefined, checkpoint: () => Promise.resolve() },
+        {
+          flush: undefined,
+          checkpoint: () => Promise.resolve(),
+          // committing at the end would send the refused change again
+          commitLog: { disposition: () => refused ? "discard" : "commit" },
+        },
         () => fn(),
-      ),
+      );
+    },
     // The global lock serialises lockfile changes, as on v2, unless this
     // command already holds it.
     lock: getRegisteredLockKeys().includes(GLOBAL_LOCK_KEY)
       ? HELD_LOCK
       : coordinatedGlobalLock(datastoreConfig),
-    sync: createV3LockfileSync({
-      markDirty,
-      lockfilePath,
-      configBase,
-      commitLog: repoContext.commitLog,
-    }),
+    onWarning: warnOfLockfile,
+    sync: {
+      hydrate: () => sync.hydrate(),
+      publish: async (options) => {
+        try {
+          await sync.publish(options);
+        } catch (error) {
+          refused = error instanceof LockfilePublishRefusedError;
+          throw error;
+        }
+      },
+    },
     pending: createRepoPendingLockfileStore(repoDir),
   });
 }

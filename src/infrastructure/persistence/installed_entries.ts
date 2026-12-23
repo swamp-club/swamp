@@ -34,6 +34,8 @@ import {
 import { LOCKFILE_NAME } from "./extension_lockfile_paths.ts";
 import { readManifestIdentityAt } from "./local_manifest_reader.ts";
 import { isVersionConstraint } from "../../domain/extensions/extension_version_argument.ts";
+import type { CheckoutInstallDirs } from "../../domain/extensions/own_copy_paths.ts";
+import { hasOwnCopies, sharedLockfileInstallDirs } from "./own_copies.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { assertContainedPath } from "./safe_path.ts";
 import {
@@ -234,12 +236,15 @@ export async function findMissingPulledExtensions(
 ): Promise<MissingPulledExtension[]> {
   const pulledRoot = resolvePulledExtensionsRoot(repoDir);
   const found: MissingPulledExtension[] = [];
+  let own: Promise<CheckoutInstallDirs | undefined> | undefined;
   for (const [name, entry] of Object.entries(installed.entries)) {
     if (!isContained(name, pulledRoot)) continue;
     const missing: string[] = [];
     for (const file of trackedFiles(entry)) {
       if (isBundleArtifactPath(file) || !isContained(file, repoDir)) continue;
       if (await isMissing(join(repoDir, file))) {
+        own ??= sharedLockfileInstallDirs(repoDir);
+        if (await hasOwnCopies(repoDir, file, await own)) continue;
         missing.push(toForwardSlashes(file));
       }
     }

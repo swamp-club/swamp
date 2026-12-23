@@ -2741,3 +2741,35 @@ Deno.test("extensionInstall: keepLockfileEntries leaves a lockfile written on Wi
     assertEquals(await Deno.readTextFile(lockfilePath), written);
   });
 });
+
+Deno.test("needsInstallOrMigration: a path another checkout records elsewhere is up to date only where this checkout's copy is accepted", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const files = [
+      ".claude/skills/foo",
+      ".swamp/pulled-extensions/skills/bar",
+      ".swamp/pulled-extensions/@x/y/manifest.yaml",
+    ];
+    const own = [join(".kiro", "skills")];
+    const needs = (accept: boolean) =>
+      needsInstallOrMigration(
+        files,
+        tmpDir,
+        own,
+        accept
+          ? { skillsDirs: own, pulledRoot: ".swamp/config/pulled-extensions" }
+          : undefined,
+      );
+    await ensureDir(join(tmpDir, ".kiro", "skills", "foo"));
+    assertEquals(await needs(true), "install");
+    await ensureDir(join(tmpDir, ".kiro", "skills", "bar"));
+    assertEquals(await needs(true), "install");
+    const root = join(tmpDir, ".swamp", "config", "pulled-extensions");
+    await ensureDir(join(root, "@x", "y"));
+    await Deno.writeTextFile(join(root, "@x", "y", "manifest.yaml"), "");
+    assertEquals(await needs(true), "up_to_date");
+    assertEquals(await needs(false), "install");
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});

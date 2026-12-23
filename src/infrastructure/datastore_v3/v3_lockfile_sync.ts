@@ -31,6 +31,8 @@ import {
 } from "../../domain/datastore_v3/repository_changes.ts";
 import type { PutExpect } from "../../domain/datastore_v3/op.ts";
 import type { ManagedLockfileSyncPort } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
+import { LockfilePublishRefusedError } from "../../domain/extensions/lockfile_publish_refused_error.ts";
+import { ServeCommitRefusedError } from "./serve_upstream_errors.ts";
 import { sha256Hex } from "../persistence/config_staging.ts";
 import {
   type CommitLogEngine,
@@ -79,7 +81,14 @@ export function createV3LockfileSync(
         markDirty,
         () => [new LockfileChanges().write(key, bytes, replaces)],
       );
-      await root.checkpoint();
+      try {
+        await root.checkpoint();
+      } catch (error) {
+        throw error instanceof ServeCommitRefusedError &&
+            error.reason === "forbidden"
+          ? new LockfilePublishRefusedError(error)
+          : error;
+      }
       replaces = { sha256: await sha256Hex(bytes) };
     },
   };

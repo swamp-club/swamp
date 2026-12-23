@@ -256,6 +256,9 @@ export const repoUpgradeCommand = new Command()
         { lockfilePath, publish: true },
       )
       : undefined;
+    if (extensionInstallDeps && lockfileTransaction) {
+      extensionInstallDeps.keepMatchingLockfileEntries = true;
+    }
 
     const renderer = createRepoUpgradeRenderer(cliCtx.outputMode);
     await withManagedLockfileTransaction(
