@@ -182,6 +182,7 @@ import type {
 } from "./protocol.ts";
 import type { WorkflowApprovalsData } from "../libswamp/workflows/approvals.ts";
 import type { WorkflowApproveData } from "../libswamp/workflows/approve.ts";
+import type { WorkflowRecoverData } from "../libswamp/workflows/recover.ts";
 import type { WorkflowRejectData } from "../libswamp/workflows/reject.ts";
 import type { WorkflowCreateData } from "../libswamp/workflows/create.ts";
 import type { WorkflowDeleteData } from "../libswamp/workflows/delete.ts";
@@ -2437,6 +2438,31 @@ const workflowNestedRuns = z.array(
   z.object({ runId: text, workflowName: text }),
 )
   .nullish();
+
+export const WorkflowRecoverReplySchema = dataOf(
+  accepting<WorkflowRecoverData>()(z.discriminatedUnion("outcome", [
+    z.object({
+      outcome: z.literal("assessed"),
+      workflowName: text,
+      assessment: z.object({
+        canAutoRecover: z.boolean(),
+        reason: optText,
+        guardedSteps: texts,
+        unguardedSteps: texts,
+        runId: optText,
+        workflowId: optText,
+        fingerprintMismatch: flag,
+      }),
+    }),
+    z.object({
+      outcome: z.literal("recovered"),
+      workflowName: text,
+      runId: text,
+      resumesOnServe: flag,
+      tookOverFrom: optText,
+    }),
+  ])),
+);
 
 export const WorkflowRejectReplySchema = dataOf(
   accepting<WorkflowRejectData>()(z.object({

@@ -229,6 +229,7 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   "src/serve/handlers/data_handlers.ts: handleDataRename",
   "src/serve/handlers/data_handlers.ts: handleRunGc",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowApprove",
+  "src/serve/handlers/workflow_handlers.ts: handleWorkflowRecover",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowReject",
   "src/serve/nested_run_cascade.ts: cascadeEndedRunUnderGate",
   "src/serve/suspended_run_cancel.ts: cancelLocatedRunAndPush",

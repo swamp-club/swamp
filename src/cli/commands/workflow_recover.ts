@@ -19,36 +19,32 @@
 
 import { Command } from "@cliffy/command";
 import {
+  type CommandContext,
   createContext,
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
-import { requireInitializedRepoUnlocked } from "../repo_context.ts";
+import {
+  requireInitializedRepoReadOnly,
+  requireInitializedRepoUnlocked,
+} from "../repo_context.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
-import { UserError } from "../../domain/errors.ts";
 import {
-  createWorkflowId,
-  createWorkflowRunId,
-} from "../../domain/workflows/workflow_id.ts";
-import type { Workflow } from "../../domain/workflows/workflow.ts";
-import { refuseFanOutRecover } from "../../domain/workflows/resume_reset.ts";
-import type { WorkflowRunRepository } from "../../domain/workflows/repositories.ts";
+  formatCommandTarget,
+  requestNewerServerResponse,
+  resolveServerTokenFromOptions,
+  TOKEN_DESCRIPTION,
+  withRemoteOptions,
+} from "../remote_run.ts";
 import {
-  assessRecoveryForRun,
-  findInterruptedRun,
-} from "../../domain/workflows/recovery_assessment.ts";
-import {
-  findDeadOwnerRuns,
-  type MethodRunOutputs,
-  settleDeadOwnerRun,
-} from "../../domain/workflows/orphaned_run_reaper.ts";
-import type { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
-import {
-  claimForOperatorRecover,
-  OPERATOR_CLAIM_STALE_MS,
-  type OperatorRecoverClaim,
-  suspensionKeyOf,
-} from "../../domain/workflows/continuation_claim.ts";
+  workflowRecover,
+  type WorkflowRecoverData,
+  type WorkflowRecoverInput,
+} from "../../libswamp/workflows/recover.ts";
+import type { WorkflowRecoverResponse } from "../../serve/protocol.ts";
+import { WorkflowRecoverReplySchema } from "../../serve/reply_schemas.ts";
+import { OPERATOR_CLAIM_STALE_MS } from "../../domain/workflows/continuation_claim.ts";
+import type { RecoveryAssessment } from "../../domain/workflows/recovery_assessment.ts";
 import {
   localOwnerLiveness,
   RunTrackerStore,
@@ -59,267 +55,200 @@ import { writeOutput } from "../../infrastructure/logging/logger.ts";
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
 
-async function findRecoverableRun(
-  repoDir: string,
-  workflow: Workflow,
-  runRepo: WorkflowRunRepository,
-  outputRepo: MethodRunOutputs,
-  runId: string | undefined,
-  assessOnly: boolean,
-): Promise<WorkflowRun | null> {
-  const tracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
-  const liveness = localOwnerLiveness();
+const RECOVER_SERVER_DESCRIPTION =
+  "Recover the run on the 'swamp serve' server (ws:// or http://) that holds it; no local repo required. Only this flag sends the recovery to serve: an address from SWAMP_SERVE_URL, SWAMP_SERVER_URL or .swamp.yaml does not. For proxy/tunnel pass-through headers see SWAMP_SERVE_EXTRA_HEADERS.";
+
+async function recoverLocally(
+  cliCtx: CommandContext,
+  repoDirOption: string | undefined,
+  input: WorkflowRecoverInput,
+): Promise<WorkflowRecoverData> {
+  const opened = {
+    repoDir: resolveRepoDir(repoDirOption),
+    outputMode: cliCtx.outputMode,
+  };
+  // an assessment writes nothing, so it takes no v3 writer lease and answers
+  // while serve holds it
+  const { repoDir, repoContext } = input.assessOnly
+    ? await requireInitializedRepoReadOnly(opened)
+    : await requireInitializedRepoUnlocked(opened);
+  const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+  let result: WorkflowRecoverData | undefined;
   try {
-    const deadOwnerRuns = await findDeadOwnerRuns(
-      runRepo,
-      tracker,
-      workflow.id,
-      liveness,
-      runId,
-    );
-    if (!assessOnly) {
-      for (const run of deadOwnerRuns) {
-        await settleDeadOwnerRun(
-          runRepo,
-          tracker,
-          workflow.id,
-          run.id,
-          liveness,
-          outputRepo,
-        );
-      }
-      return await findInterruptedRun(workflow, runRepo, runId);
-    }
-    for (const run of deadOwnerRuns) {
-      run.interruptOrphaned(
-        "owner_process_dead",
-        await runRepo.findStepStarts(workflow.id, run.id),
-      );
-    }
-    const interrupted = await findInterruptedRun(workflow, runRepo, runId);
-    const candidates = [
-      ...deadOwnerRuns,
-      ...(interrupted ? [interrupted] : []),
-    ];
-    return newestFirst(candidates)[0] ?? null;
-  } finally {
-    tracker.close();
-  }
-}
-
-function newestFirst(runs: WorkflowRun[]): WorkflowRun[] {
-  return [...runs].sort((a, b) =>
-    (b.startedAt?.getTime() ?? 0) - (a.startedAt?.getTime() ?? 0)
-  );
-}
-
-async function resetNeverLanded(
-  repo: WorkflowRunRepository,
-  workflowId: Workflow["id"],
-  claim: OperatorRecoverClaim["claim"],
-): Promise<boolean> {
-  try {
-    const current = await repo.findById(
-      workflowId,
-      createWorkflowRunId(claim.runId),
-    );
-    return current?.status === "interrupted" &&
-      await suspensionKeyOf(current) === claim.suspensionKey;
-  } catch {
-    // unreadable, so the claim is kept: the safe side of not knowing
-    return false;
-  }
-}
-
-export const workflowRecoverCommand = new Command()
-  .name("recover")
-  .description(
-    "Recover an interrupted workflow run from its last checkpoint. " +
-      "Resets unknown steps to pending so 'swamp workflow resume' can re-execute them.",
-  )
-  .example(
-    "Assess recovery eligibility",
-    "swamp workflow recover deploy-pipeline --assess-only",
-  )
-  .example(
-    "Recover and prepare for resume",
-    "swamp workflow recover deploy-pipeline",
-  )
-  .example(
-    "Acknowledge re-execution risk for unguarded steps",
-    "swamp workflow recover deploy-pipeline --acknowledge-unknown",
-  )
-  .arguments("<workflow_id_or_name:string>")
-  .option(
-    "--repo-dir <dir:string>",
-    "Repository directory (env: SWAMP_REPO_DIR)",
-  )
-  .option("--run <run_id:string>", "Target a specific interrupted run ID")
-  .option(
-    "--acknowledge-unknown",
-    "Accept re-execution risk for steps without guard expressions",
-    { default: false },
-  )
-  .option(
-    "--assess-only",
-    "Show recovery assessment without modifying the run",
-    { default: false },
-  )
-  .action(
-    async function (
-      options: AnyOptions,
-      workflowIdOrName: string,
+    for await (
+      const event of workflowRecover({
+        workflowRepo: repoContext.workflowRepo,
+        runRepo: repoContext.workflowRunRepo,
+        outputRepo: repoContext.outputRepo,
+        runTracker,
+        ownerLiveness: localOwnerLiveness(),
+        claims: repoContext.continuationClaims,
+        // no push, so the run saves stage into the root instead of reaching
+        // the hook through signalChange's fallback
+        inRootUnit: (fn) =>
+          input.assessOnly
+            ? fn()
+            : runCommandInRootUnit(repoContext, { push: undefined }, fn),
+      }, input)
     ) {
-      const cliCtx = createContext(options as GlobalOptions, [
-        "workflow",
-        "recover",
-      ]);
+      if (event.kind === "completed") result = event.data;
+    }
+  } finally {
+    runTracker.close();
+  }
+  return result!;
+}
 
-      const { repoDir, repoContext } = await requireInitializedRepoUnlocked({
-        repoDir: resolveRepoDir(options.repoDir),
-        outputMode: cliCtx.outputMode,
-      });
-
-      const claims = repoContext.continuationClaims;
-      let held = undefined as OperatorRecoverClaim | undefined;
-      let workflowId = undefined as Workflow["id"] | undefined;
-      // root unit of work with no push, so the run saves stage into it instead
-      // of reaching the hook through signalChange's fallback
-      await runCommandInRootUnit(repoContext, { push: undefined }, async () => {
-        const workflow =
-          await repoContext.workflowRepo.findByName(workflowIdOrName) ??
-            await repoContext.workflowRepo.findById(
-              createWorkflowId(workflowIdOrName),
-            );
-        if (!workflow) {
-          throw new UserError(`Workflow not found: ${workflowIdOrName}`);
-        }
-
-        const run = await findRecoverableRun(
-          repoDir,
-          workflow,
-          repoContext.workflowRunRepo,
-          repoContext.outputRepo,
-          options.run as string | undefined,
-          !!options.assessOnly,
-        );
-        if (!run) {
-          throw new UserError(
-            options.run
-              ? `Interrupted run ${options.run} not found`
-              : `No interrupted runs found for workflow "${workflow.name}"`,
-          );
-        }
-
-        const assessment = await assessRecoveryForRun(workflow, run);
-
-        if (options.assessOnly) {
-          if (cliCtx.outputMode === "json") {
-            writeOutput(JSON.stringify(assessment, null, 2));
-          } else {
-            writeOutput(`Recovery assessment for "${workflow.name}":`);
-            writeOutput(`  Run ID: ${run.id}`);
-            writeOutput(`  Can auto-recover: ${assessment.canAutoRecover}`);
-            if (assessment.reason) {
-              writeOutput(`  Reason: ${assessment.reason}`);
-            }
-            // A failed definition check refuses recovery outright, so the
-            // per-step hints would point at flags that cannot help; the reason
-            // already names the way forward.
-            const showStepHints = !assessment.fingerprintMismatch;
-            if (assessment.guardedSteps.length > 0) {
-              writeOutput(
-                `  Guarded steps${
-                  showStepHints ? " (auto-recoverable)" : ""
-                }: ${assessment.guardedSteps.join(", ")}`,
-              );
-            }
-            if (assessment.unguardedSteps.length > 0) {
-              writeOutput(
-                `  Unguarded steps${
-                  showStepHints ? " (require --acknowledge-unknown)" : ""
-                }: ${assessment.unguardedSteps.join(", ")}`,
-              );
-            }
-          }
-          return;
-        }
-
-        if (assessment.fingerprintMismatch) {
-          throw new UserError(assessment.reason!);
-        }
-        // before the record is touched, so a refused recover leaves it as it was
-        refuseFanOutRecover(workflow, run);
-
-        if (!assessment.canAutoRecover && !options.acknowledgeUnknown) {
-          throw new UserError(
-            `Cannot auto-recover: ${assessment.reason}\n` +
-              `Unguarded steps: ${assessment.unguardedSteps.join(", ")}\n` +
-              `Use --acknowledge-unknown to accept re-execution risk.`,
-          );
-        }
-
-        // the claim serve's own continuation takes, so the two never both
-        // reset this interruption
-        held = await claimForOperatorRecover(claims, run, new Date());
-        workflowId = workflow.id;
-        if (held?.replaced !== undefined && cliCtx.outputMode !== "json") {
-          writeOutput(
-            `Took over run ${run.id} from ${held.replaced}, which is not known to be running and held it for more than ${
-              OPERATOR_CLAIM_STALE_MS / 60_000
-            } minutes.`,
-          );
-        }
-        await repoContext.workflowRunRepo.withdrawSettledStepStarts(
-          workflow.id,
-          run.id,
-          run.unknownSteps(),
-        );
-        run.resetUnknownStepsForRecovery();
-        await repoContext.workflowRunRepo.save(workflow.id, run);
-        // a fan-out job plans and dispatches only through serve
-        const resumeCommand =
-          `swamp workflow resume ${workflowIdOrName} --run ${run.id}${
-            workflow.jobs.some((job) => job.fanOut !== undefined)
-              ? " --server <url>"
-              : ""
-          }`;
-
-        if (cliCtx.outputMode === "json") {
-          writeOutput(JSON.stringify(
-            {
-              recovered: true,
-              runId: run.id,
-              resumeCommand,
-              ...(held?.replaced !== undefined
-                ? { tookOverFrom: held.replaced }
-                : {}),
-            },
-            null,
-            2,
-          ));
-        } else {
-          writeOutput(
-            `Recovered run ${run.id} — unknown steps reset to pending.`,
-          );
-          writeOutput(
-            `Resume with: ${resumeCommand}`,
-          );
-        }
-      }).catch(async (error) => {
-        // kept once the reset reached this copy, which may not be published
-        // yet; a failed release must not hide the error itself
-        if (
-          held !== undefined && workflowId !== undefined &&
-          await resetNeverLanded(
-            repoContext.workflowRunRepo,
-            workflowId,
-            held.claim,
-          )
-        ) {
-          await claims!.store.release(held.claim).catch(() => {});
-        }
-        throw error;
-      });
-    },
+async function recoverOnServer(
+  server: string,
+  options: AnyOptions,
+  input: WorkflowRecoverInput,
+): Promise<WorkflowRecoverData> {
+  const token = await resolveServerTokenFromOptions(server, options);
+  const response = await requestNewerServerResponse<WorkflowRecoverResponse>(
+    "recovering a run through serve",
+    { server, token },
+    { type: "workflow.recover", payload: input },
+    WorkflowRecoverReplySchema,
   );
+  return response.data;
+}
+
+function renderAssessment(
+  cliCtx: CommandContext,
+  workflowName: string,
+  assessment: RecoveryAssessment,
+): void {
+  if (cliCtx.outputMode === "json") {
+    writeOutput(JSON.stringify(assessment, null, 2));
+    return;
+  }
+  writeOutput(`Recovery assessment for "${workflowName}":`);
+  writeOutput(`  Run ID: ${assessment.runId}`);
+  writeOutput(`  Can auto-recover: ${assessment.canAutoRecover}`);
+  if (assessment.reason) {
+    writeOutput(`  Reason: ${assessment.reason}`);
+  }
+  // A failed definition check refuses recovery outright, so the
+  // per-step hints would point at flags that cannot help; the reason
+  // already names the way forward.
+  const showStepHints = !assessment.fingerprintMismatch;
+  if (assessment.guardedSteps.length > 0) {
+    writeOutput(
+      `  Guarded steps${showStepHints ? " (auto-recoverable)" : ""}: ${
+        assessment.guardedSteps.join(", ")
+      }`,
+    );
+  }
+  if (assessment.unguardedSteps.length > 0) {
+    writeOutput(
+      `  Unguarded steps${
+        showStepHints ? " (require --acknowledge-unknown)" : ""
+      }: ${assessment.unguardedSteps.join(", ")}`,
+    );
+  }
+}
+
+function renderRecoverResult(
+  cliCtx: CommandContext,
+  workflowIdOrName: string,
+  data: WorkflowRecoverData,
+  server: string | undefined,
+): void {
+  if (data.outcome === "assessed") {
+    renderAssessment(cliCtx, data.workflowName, data.assessment);
+    return;
+  }
+  const { runId, tookOverFrom } = data;
+  const target = server !== undefined
+    ? formatCommandTarget({ server })
+    : data.resumesOnServe
+    ? " --server <url>"
+    : "";
+  const resumeCommand =
+    `swamp workflow resume ${workflowIdOrName} --run ${runId}${target}`;
+  if (cliCtx.outputMode === "json") {
+    writeOutput(JSON.stringify(
+      {
+        recovered: true,
+        runId,
+        resumeCommand,
+        ...(tookOverFrom !== undefined ? { tookOverFrom } : {}),
+      },
+      null,
+      2,
+    ));
+    return;
+  }
+  if (tookOverFrom !== undefined) {
+    writeOutput(
+      `Took over run ${runId} from ${tookOverFrom}, which is not known to be running and held it for more than ${
+        OPERATOR_CLAIM_STALE_MS / 60_000
+      } minutes.`,
+    );
+  }
+  writeOutput(`Recovered run ${runId} — unknown steps reset to pending.`);
+  writeOutput(`Resume with: ${resumeCommand}`);
+}
+
+export const workflowRecoverCommand = withRemoteOptions(
+  new Command()
+    .name("recover")
+    .description(
+      "Recover an interrupted workflow run from its last checkpoint. " +
+        "Resets unknown steps to pending so 'swamp workflow resume' can re-execute them.",
+    )
+    .example(
+      "Assess recovery eligibility",
+      "swamp workflow recover deploy-pipeline --assess-only",
+    )
+    .example(
+      "Recover and prepare for resume",
+      "swamp workflow recover deploy-pipeline",
+    )
+    .example(
+      "Acknowledge re-execution risk for unguarded steps",
+      "swamp workflow recover deploy-pipeline --acknowledge-unknown",
+    )
+    .example(
+      "Recover a run on a running swamp serve",
+      "swamp workflow recover deploy-pipeline --run <run-id> --server <url>",
+    )
+    .arguments("<workflow_id_or_name:string>")
+    .option(
+      "--repo-dir <dir:string>",
+      "Repository directory (env: SWAMP_REPO_DIR)",
+    )
+    .option("--run <run_id:string>", "Target a specific interrupted run ID")
+    .option(
+      "--acknowledge-unknown",
+      "Accept re-execution risk for steps without guard expressions",
+      { default: false },
+    )
+    .option(
+      "--assess-only",
+      "Show recovery assessment without modifying the run",
+      { default: false },
+    ),
+  { server: RECOVER_SERVER_DESCRIPTION, token: TOKEN_DESCRIPTION },
+).action(
+  async function (options: AnyOptions, workflowIdOrName: string) {
+    const cliCtx = createContext(options as GlobalOptions, [
+      "workflow",
+      "recover",
+    ]);
+    const input: WorkflowRecoverInput = {
+      workflowIdOrName,
+      runId: options.run as string | undefined,
+      acknowledgeUnknown: options.acknowledgeUnknown === true,
+      assessOnly: options.assessOnly === true,
+    };
+    // explicit only: a serve named by the environment must not move a
+    // recovery that works on the local repository
+    const server = options.server as string | undefined;
+    const data = server !== undefined
+      ? await recoverOnServer(server, options, input)
+      : await recoverLocally(cliCtx, options.repoDir, input);
+    renderRecoverResult(cliCtx, workflowIdOrName, data, server);
+  },
+);

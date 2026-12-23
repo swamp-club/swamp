@@ -331,9 +331,12 @@ export type RunRecordCurrency = (
 ) => Promise<boolean>;
 
 export class RunRecordStaleError extends UserError {
-  constructor(readonly runId: string) {
+  constructor(
+    readonly runId: string,
+    refused: "resumed" | "recovered" = "resumed",
+  ) {
     super(
-      `This copy of run ${runId} differs from the one in the datastore, so it was not resumed from here. ` +
+      `This copy of run ${runId} differs from the one in the datastore, so it was not ${refused} from here. ` +
         `Check the run before trying again (swamp workflow history get ${runId}).`,
     );
     this.name = "RunRecordStaleError";
@@ -461,6 +464,13 @@ export async function claimForOperatorRecover(
   claims: ContinuationClaims | undefined,
   run: WorkflowRun,
   now: Date,
+  options: {
+    /**
+     * serve's own continuation claims as the same holder, so a claim of this
+     * holder is judged by its age alone
+     */
+    readonly sharedHolder?: boolean;
+  } = {},
 ): Promise<OperatorRecoverClaim | undefined> {
   if (!claims || (claims.usable && !(await claims.usable()))) return undefined;
   const suspensionKey = await suspensionKeyOf(run);
@@ -481,8 +491,9 @@ export async function claimForOperatorRecover(
     if (await claims.store.create(first)) return { claim: first };
     throw raced();
   }
-  if (held.holder === claims.holder) return { claim: held };
-  if (await claims.liveness(held.holder) === "alive") {
+  const own = held.holder === claims.holder;
+  if (own && options.sharedHolder !== true) return { claim: held };
+  if (!own && await claims.liveness(held.holder) === "alive") {
     throw new UserError(
       `${held.holder} is continuing run ${run.id} and holds it until that run ends; see 'swamp workflow history get ${run.id}'.`,
     );
@@ -498,7 +509,7 @@ export async function claimForOperatorRecover(
   }
   const next = mine(held.generation + 1);
   if (await claims.store.create(next)) {
-    return { claim: next, replaced: held.holder };
+    return own ? { claim: next } : { claim: next, replaced: held.holder };
   }
   throw raced();
 }

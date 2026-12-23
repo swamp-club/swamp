@@ -690,6 +690,24 @@ const CASES: Record<string, Case> = {
     },
     deniedAs: "workflow:prod-gated",
   },
+  "workflow.recover": {
+    send: async (f, t) => {
+      const target = workflow(f, t);
+      const run = WorkflowRun.create(target);
+      run.start();
+      run.interrupt("server_crash");
+      await f.repo.repoContext.workflowRunRepo.save(target.id, run);
+      return await sendRequest(
+        f.ctx,
+        request("workflow.recover", {
+          workflowIdOrName: target.id,
+          runId: run.id,
+          acknowledgeUnknown: true,
+        }),
+      );
+    },
+    deniedAs: "workflow:prod-flow",
+  },
   "workflow.resume": {
     send: async (f, t) => {
       const runId = await suspend(f, gated(f, t));

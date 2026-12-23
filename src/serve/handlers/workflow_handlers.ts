@@ -78,6 +78,11 @@ import {
   type WorkflowRejectData,
 } from "../../libswamp/workflows/reject.ts";
 import {
+  workflowRecover,
+  type WorkflowRecoverDeps,
+} from "../../libswamp/workflows/recover.ts";
+import { localOwnerLiveness } from "../../infrastructure/persistence/run_tracker_store.ts";
+import {
   createWorkflowValidateDeps,
   pulledExtensionWorkflowScope,
   workflowValidate,
@@ -156,6 +161,7 @@ import type {
   WorkflowHistoryGetPayload,
   WorkflowHistoryLogsPayload,
   WorkflowHistorySearchPayload,
+  WorkflowRecoverPayload,
   WorkflowRejectPayload,
   WorkflowResumePayload,
   WorkflowRunPayload,
@@ -271,6 +277,7 @@ import {
   autoResumeAfterApproval,
   autoResumeParentAfterChild,
   ownerResumesRun,
+  serveMayActOnRun,
   startDetachedResume,
 } from "../resume_launcher.ts";
 import {
@@ -3076,6 +3083,70 @@ async function abortActiveWorkflowRun(
   ) return undefined;
   ctx.activeRunRegistry?.cancel(payload.runId, reason);
   return workflowName;
+}
+
+export async function handleWorkflowRecover(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: WorkflowRecoverPayload,
+  principal: Principal | null,
+): Promise<void> {
+  const failed = "workflow_recover_failed";
+  const target = await resolveWorkflowRequest(ctx, payload.workflowIdOrName);
+  if (
+    !authorizeResolved(
+      socket,
+      requestId,
+      principal,
+      "run",
+      target,
+      payload.workflowIdOrName,
+      "workflow",
+      ctx,
+      failed,
+    )
+  ) return;
+  const workflow = targetArgument(target, payload.workflowIdOrName);
+  const registry = ctx.activeRunRegistry;
+  const deps: WorkflowRecoverDeps = {
+    workflowRepo: ctx.repoContext.workflowRepo,
+    runRepo: ctx.repoContext.workflowRunRepo,
+    outputRepo: ctx.repoContext.outputRepo,
+    runTracker: ctx.runTracker,
+    ownerLiveness: localOwnerLiveness(ctx.instanceId),
+    claims: ctx.repoContext.continuationClaims,
+    reserveRun: registry ? (runId) => registry.reserve(runId) : undefined,
+    mayRecover: (run) => serveMayActOnRun(ctx, run),
+    recordCurrency: ctx.repoContext.runRecordCurrency,
+    inRootUnit: (fn) =>
+      payload.assessOnly ? fn() : runInRootUnitOfWork(
+        ctx.repoContext,
+        { flush: () => pushChangedToRemote(ctx) },
+        fn,
+      ),
+  };
+  try {
+    for await (
+      const event of workflowRecover(deps, {
+        workflowIdOrName: workflow.idOrName,
+        byId: workflow.byId,
+        expectedName: workflow.expectedName,
+        runId: payload.runId,
+        acknowledgeUnknown: payload.acknowledgeUnknown,
+        assessOnly: payload.assessOnly,
+      })
+    ) {
+      if (event.kind !== "completed") continue;
+      send(socket, {
+        type: "workflow.recover",
+        id: requestId,
+        payload: { data: event.data },
+      });
+    }
+  } catch (error) {
+    sendError(socket, requestId, failed, sanitizeErrorForClient(error));
+  }
 }
 
 export async function handleWorkflowResume(

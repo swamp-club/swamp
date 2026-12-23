@@ -105,7 +105,7 @@ Deno.test("decideAutoContinuation: an unguarded step cut off is refused and name
   assertStringIncludes(verdict.refusal.message, "step1");
   assertStringIncludes(
     verdict.refusal.message,
-    `swamp workflow recover kept --run ${run.id}`,
+    `swamp workflow recover kept --run ${run.id} --server <url>`,
   );
 });
 

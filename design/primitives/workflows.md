@@ -5772,6 +5772,16 @@ acknowledgement.
 When unknown steps have no guards, `--acknowledge-unknown` accepts the risk of
 re-running steps whose external side effects may already have happened.
 
+Both forms of the command run `workflowRecover`
+(`src/libswamp/workflows/recover.ts`). `--server <url>` sends a
+`workflow.recover` request, which needs `run` on the workflow, also to assess.
+On a v3 datastore it is the only way to recover while serve runs, because serve
+holds the writer lease. Unlike `resume`, only the flag sends it to serve, never
+an address from the environment or `.swamp.yaml`, so a recovery that works on
+the local repository does not move. Serve does not recover a run a team member
+drives: the refusal names the command to run in that member's checkout. A local
+`--assess-only` opens the repository read-only, so it takes no writer lease.
+
 **Automatic continuation by serve (swamp-club#4693):** serve runs the same
 recovery itself, without an operator, when the rule above needs no
 acknowledgement. Only a run serve interrupted is a candidate: the boot reaper,
@@ -5870,7 +5880,10 @@ takes over an older one, saying so
 (`tookOverFrom` in `--json`). A recover that fails, its commit included,
 releases its claim when the run still reads interrupted on the claimed key; once
 its reset has reached the record, which may not be published yet, the claim
-stays. A local command's claim left on the interrupted record (a recover
+stays. A recover through serve claims as the same holder as that serve's own
+continuation, so there the active run registry's reservation of the run id keeps
+the two apart: each holds it while it claims and saves, and the other refuses or
+defers. A claim of its own serve is judged by age alone. A local command's claim left on the interrupted record (a recover
 killed before it could release, or a reset not yet published) defers the run
 while it is under five minutes old. After that, where serve's copy of the run
 is current, serve leaves the run to the operator and logs that once with the

@@ -168,6 +168,7 @@ import {
   handleWorkflowHistoryGet,
   handleWorkflowHistoryLogs,
   handleWorkflowHistorySearch,
+  handleWorkflowRecover,
   handleWorkflowReject,
   handleWorkflowResume,
   handleWorkflowRun,
@@ -1187,6 +1188,17 @@ const WorkflowCancelRequestSchema = z.object({
   }),
 });
 
+const WorkflowRecoverRequestSchema = z.object({
+  type: z.literal("workflow.recover"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    workflowIdOrName: z.string(),
+    runId: z.string().optional(),
+    acknowledgeUnknown: z.boolean().optional(),
+    assessOnly: z.boolean().optional(),
+  }),
+});
+
 const WorkflowResumeRequestSchema = z.object({
   type: z.literal("workflow.resume"),
   id: z.string().min(1).max(256),
@@ -2054,6 +2066,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   WorkflowSignalRequestSchema,
   WorkflowWaitsRequestSchema,
   WorkflowCancelRequestSchema,
+  WorkflowRecoverRequestSchema,
   WorkflowResumeRequestSchema,
   VaultDescribeRequestSchema,
   VaultInspectRequestSchema,
@@ -4129,6 +4142,21 @@ export function handleMessage(
             controller,
             principal,
           )
+        ),
+        auditOpts("execution", "workflow", request.payload?.runId ?? "*"),
+      );
+      break;
+    case "workflow.recover":
+      task = audited(
+        confirmed(() =>
+          withSyncGate(ctx.syncGate, () =>
+            handleWorkflowRecover(
+              socket,
+              ctx,
+              request.id,
+              request.payload,
+              principal,
+            ))
         ),
         auditOpts("execution", "workflow", request.payload?.runId ?? "*"),
       );

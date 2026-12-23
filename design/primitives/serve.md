@@ -1635,6 +1635,11 @@ server needs an upgrade (`requestNewerServerResponse`,
   same `No cancellable run with id <id>` reply, and never holds the gate or
   blocks another operation on the run. Only an allowed cancel takes the gate
   and the reservation, then re-reads, saves and pushes the run.
+- The WebSocket `workflow.recover` request assesses or resets an interrupted
+  run (`handleWorkflowRecover`; see Recovery in
+  `design/primitives/workflows.md`). It never resumes the run. A follower
+  forwards it to the leader, and it is not offered over the HTTP action route,
+  MCP or the app broker.
 - A cancel or reject of a run that waited on nested runs cancels those runs
   in the same gated unit of work, so one push carries the parent and its
   children (`serveNestedCascade` in `src/serve/nested_run_cascade.ts`; see

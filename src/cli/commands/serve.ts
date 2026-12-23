@@ -5310,7 +5310,7 @@ export const serveCommand = new Command()
       );
       if (reapResult.reaped > 0) {
         logger.warn(
-          "Boot: {reaped} workflow run(s) interrupted by crash — serve continues each one that is safe to repeat once boot settles; each one it leaves is logged with the 'swamp workflow recover' command that decides it",
+          "Boot: {reaped} workflow run(s) interrupted by crash — serve continues each one that is safe to repeat once boot settles; each one it leaves is logged with the 'swamp workflow recover --server <url>' command that decides it",
           { reaped: reapResult.reaped },
         );
       }
@@ -10238,7 +10238,7 @@ export const serveCommand = new Command()
         }
       } catch (err: unknown) {
         logger.warn(
-          "Continuing interrupted runs failed: {error}. Recover them with 'swamp workflow recover <workflow>'",
+          "Continuing interrupted runs failed: {error}. Recover them with 'swamp workflow recover <workflow> --server <url>'",
           { error: err instanceof Error ? err.message : String(err) },
         );
       }

@@ -763,7 +763,7 @@ Deno.test({
       assertStringIncludes(warned[0].text, "recover");
       assertStringIncludes(
         warned[0].text,
-        `swamp workflow recover ${workflow.name} --run ${runId}`,
+        `swamp workflow recover ${workflow.name} --run ${runId} --server <url>`,
       );
       assertEquals(claims.claims.length, 1);
       assertEquals(await ranSteps(counter), []);

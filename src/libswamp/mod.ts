@@ -594,6 +594,13 @@ export {
   type WorkflowRejectInput,
 } from "./workflows/reject.ts";
 export {
+  workflowRecover,
+  type WorkflowRecoverData,
+  type WorkflowRecoverDeps,
+  type WorkflowRecoverEvent,
+  type WorkflowRecoverInput,
+} from "./workflows/recover.ts";
+export {
   CANCEL_SUSPENDED_NOT_FOUND,
   CANCEL_SUSPENDED_NOT_SUSPENDED,
   type CancelTargetWorkflow,
