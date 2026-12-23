@@ -201,6 +201,10 @@ mapping, an unknown key, a list given as a single value, or an unknown
 category, tier or outcome. The config still loads, and the sink filters by the
 value as written, so a misspelt `tier` still means the sink receives nothing.
 
+A syslog sink's `hostname` is sent as the RFC 5424 HOSTNAME field, `swamp-serve`
+when absent. It is taken literally, and a value the field cannot carry refuses
+the config: it must be 1 to 255 printable ASCII characters without spaces.
+
 Sinks receive events only while audit is on, which needs at least one entry in
 `audit.stores`. `audit.sinks` without stores does nothing.
 
