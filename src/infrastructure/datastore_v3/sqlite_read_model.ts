@@ -82,6 +82,7 @@ import {
 import {
   decideFile,
   finalKeyStates,
+  isManagedConfigKey,
   type KeyChange,
   type NetReplayCommit,
   type NetReplayPlan,
@@ -242,6 +243,23 @@ function pageTargets(
       item: pageTarget(commit, change),
     }))
   );
+}
+
+/** leaves off disk what either plan does */
+function eitherPlan(
+  first: NetReplayPlan | undefined,
+  second: NetReplayPlan | undefined,
+): NetReplayPlan | undefined {
+  if (first === undefined || second === undefined) return first ?? second;
+  return {
+    ...first,
+    bound: Math.max(first.bound, second.bound),
+    skipsWrite: (...at) => first.skipsWrite(...at) || second.skipsWrite(...at),
+    skipsRemoval: (...at) =>
+      first.skipsRemoval(...at) || second.skipsRemoval(...at),
+    leavesInPlace: (...at) =>
+      first.leavesInPlace(...at) || second.leavesInPlace(...at),
+  };
 }
 
 /** consecutive parts of at most PAGE_OPS ops; a larger commit stands alone */
@@ -468,8 +486,8 @@ export interface SqliteReadModelOptions {
   };
   readonly os?: typeof Deno.build.os;
   /**
-   * false replays every commit in full from the start of the feed, as a
-   * recovery does; a net replay by default
+   * false replays every commit in full; by default a replay leaves off disk
+   * what a later commit replaces, and a recovery does so for config files only
    */
   readonly netReplay?: boolean;
   readonly baseNetMinCommits?: number;
@@ -906,6 +924,8 @@ export class SqliteReadModel implements ReadModel {
    * meets first is netted with the tail after it
    */
   #netBase = false;
+  /** set while a catch-up runs over an incomplete index: config files stay put */
+  #keepsConfig = false;
   /**
    * a catch-up's inline writes under way, set only for a batch that does not
    * sync; anything else on the disk that could meet one waits for it first
@@ -3472,27 +3492,33 @@ export class SqliteReadModel implements ReadModel {
     }
   }
 
-  /** a recovery is never a net replay, since it replays over files already there */
   async #catchUpFeed(
     signal: AbortSignal,
     options: { readonly net?: boolean } = {},
   ): Promise<CatchUpResult> {
-    if (options.net === true && this.#netReplay) {
-      if (this.#state.cursor() === 0) {
-        this.#netBase = true;
-        this.#net = await this.#planNetReplay(signal);
-      } else {
-        this.#net = await this.#time(
-          "tail_plan",
-          () => this.#planTailNet(signal),
-        );
-      }
-    }
     try {
+      this.#keepsConfig = this.#netReplay &&
+        (this.#replaying || !this.#state.isComplete());
+      if (options.net === true && this.#netReplay) {
+        if (this.#state.cursor() === 0) {
+          this.#netBase = true;
+          this.#net = await this.#planNetReplay(signal);
+        } else {
+          this.#net = await this.#time(
+            "tail_plan",
+            () => this.#planTailNet(signal),
+          );
+        }
+      }
+      // a plan from the start of the feed already covers config files
+      if (this.#keepsConfig && !this.#netBase) {
+        this.#net = eitherPlan(await this.#planConfigNet(signal), this.#net);
+      }
       return await this.#catchUpFeedNow(signal);
     } finally {
       this.#net = undefined;
       this.#netBase = false;
+      this.#keepsConfig = false;
       this.#readAhead = [];
     }
   }
@@ -3506,6 +3532,21 @@ export class SqliteReadModel implements ReadModel {
       "swamp.datastore.v3.readmodel.net_plan",
       {},
       (span) => this.#readNetPlan(this.#netPlanner(), 0, signal, span),
+    );
+  }
+
+  /** undefined when the feed was compacted past the cursor: the base load plans */
+  #planConfigNet(signal: AbortSignal): Promise<NetReplayPlan | undefined> {
+    return withSpan(
+      "swamp.datastore.v3.readmodel.config_net_plan",
+      {},
+      (span) =>
+        this.#readNetPlan(
+          this.#netPlanner({ configOnly: true }),
+          this.#state.cursor(),
+          signal,
+          span,
+        ),
     );
   }
 
@@ -3525,12 +3566,15 @@ export class SqliteReadModel implements ReadModel {
   #planBaseNet(
     point: number,
     signal: AbortSignal,
+    options: { readonly configOnly?: boolean } = {},
   ): Promise<NetReplayPlan | undefined> {
     return withSpan(
-      "swamp.datastore.v3.readmodel.base_net_plan",
+      options.configOnly === true
+        ? "swamp.datastore.v3.readmodel.base_config_net_plan"
+        : "swamp.datastore.v3.readmodel.base_net_plan",
       {},
       (span) => {
-        const planner = this.#netPlanner();
+        const planner = this.#netPlanner(options);
         for (const file of this.#state.stagedFiles()) {
           planner.seed(file.namespace, file.record_key, {
             owner: file.owner,
@@ -3664,8 +3708,11 @@ export class SqliteReadModel implements ReadModel {
     }
   }
 
-  #netPlanner(): NetReplayPlanner {
+  #netPlanner(
+    options: { readonly configOnly?: boolean } = {},
+  ): NetReplayPlanner {
     return new NetReplayPlanner((namespace, key) =>
+      (options.configOnly === true && !isManagedConfigKey(key)) ||
       unprojectedReason(namespace, key, this.#checkout) !== undefined ||
       refusedKeyReason(
           RecordKey.create(key),
@@ -3674,6 +3721,61 @@ export class SqliteReadModel implements ReadModel {
           this.#os,
         ) !== undefined
     );
+  }
+
+  /**
+   * a file the read model never showed, or one standing under another spelling,
+   * is not the key's own to leave in place
+   */
+  async #leavableConfig(
+    planner: NetReplayPlanner,
+    slice: TimeSlice,
+  ): Promise<Set<string>> {
+    const leavable = new Set<string>();
+    if (!this.#keepsConfig) return leavable;
+    const shown = new Set(
+      this.#state.shownConfigKeys().map((key) =>
+        `${key.namespace}\0${key.record_key}`
+      ),
+    );
+    for (const { namespace, key } of planner.managedConfigKeys()) {
+      if (slice.over) await slice.next();
+      const id = `${namespace}\0${key}`;
+      if (
+        await this.#nothingAt(namespace, key) ||
+        (shown.has(id) && await this.#standsAsSpelled(namespace, key))
+      ) {
+        leavable.add(id);
+      }
+    }
+    // a tail may name only one of two keys that are one file on this disk
+    for (const id of shown) {
+      const at = id.indexOf("\0");
+      planner.note(id.slice(0, at), id.slice(at + 1));
+    }
+    return leavable;
+  }
+
+  async #standsAsSpelled(namespace: string, key: string): Promise<boolean> {
+    const root = this.#cacheRoot(namespace);
+    const path = join(root, ...key.split("/"));
+    try {
+      if (!(await Deno.lstat(path)).isFile) return false;
+      const real = relative(
+        await Deno.realPath(root),
+        await Deno.realPath(path),
+      );
+      return real.split(SEPARATOR).join("/").normalize("NFC") ===
+        key.normalize("NFC");
+    } catch (error) {
+      if (
+        error instanceof Deno.errors.NotFound ||
+        error instanceof Deno.errors.NotADirectory
+      ) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async #readNetPlan(
@@ -3717,9 +3819,11 @@ export class SqliteReadModel implements ReadModel {
         absent.add(`${namespace}\0${segment}`);
       }
     }
+    const leavable = await this.#leavableConfig(planner, slice);
     const plan = await planner.finishInSlices(
       (namespace, segment) => absent.has(`${namespace}\0${segment}`),
       () => slice.over ? slice.next() : undefined,
+      (namespace, key) => leavable.has(`${namespace}\0${key}`),
     );
     span.setAttributes({
       "swamp.datastore.v3.commits": commits,
@@ -5631,6 +5735,17 @@ export class SqliteReadModel implements ReadModel {
         () =>
           this.#catalog.apply(namespace, commit.partition, projection.actions),
       );
+      const unwritten = new Set(owed.map((file) => file.recordKey));
+      const leftInPlace: LoadKey[] = [];
+      for (const key of touched) {
+        if (this.#net?.leavesInPlace(namespace, key, change.cursor) === true) {
+          unwritten.add(key);
+          leftInPlace.push({ namespace, record_key: key });
+        }
+      }
+      // the state may now show no file where one stands, so a base met before
+      // the key's last change must still find it to remove
+      if (leftInPlace.length > 0) this.#state.touchKeys(leftInPlace);
       this.#timeSync("state", () =>
         this.#state.recordApplied({
           namespace,
@@ -5640,10 +5755,11 @@ export class SqliteReadModel implements ReadModel {
           records,
           versions: projection.versions,
           files,
-          // an owed file was not written, so it has nothing to sync
+          // an owed file was not written, so it has nothing to sync, and one
+          // left in place would be put back to an older version by the check
           unsynced: this.#boot === undefined ? undefined : {
-            keys: owed.length === 0 ? touched : touched.difference(
-              new Set(owed.map((file) => file.recordKey)),
+            keys: unwritten.size === 0 ? touched : touched.difference(
+              unwritten,
             ),
             boot: this.#boot,
           },
@@ -5750,7 +5866,6 @@ export class SqliteReadModel implements ReadModel {
       return decision.next;
     }
     if (decision.kind === "remove" || change.put === null) {
-      // nothing of the key is on disk in a net replay
       if (this.#net?.skipsRemoval(commit.namespace, key, position) === true) {
         this.#stats?.bump("removals_skipped");
         return decision.kind === "remove" ? decision.next : undefined;
@@ -6334,6 +6449,8 @@ export class SqliteReadModel implements ReadModel {
     const planStarted = performance.now();
     if (net && await this.#tailAtLeast(point, this.#baseNetMinCommits)) {
       this.#net = await this.#planBaseNet(point, signal);
+    } else if (this.#keepsConfig) {
+      this.#net = await this.#planBaseNet(point, signal, { configOnly: true });
     }
     this.#stats?.bump(
       "base_net_plan_ms",
@@ -6345,7 +6462,14 @@ export class SqliteReadModel implements ReadModel {
     const resume: LoadResume | undefined = this.#boot === undefined
       ? undefined
       : { point, boot: this.#boot };
-    const removals = this.#state.loadRemovals(resume);
+    // a file the tail writes again stays, though the base lacks it
+    const { left = [], removals = [] } = Object.groupBy(
+      this.#state.loadRemovals(resume),
+      (key) =>
+        this.#net?.leavesInPlace(key.namespace, key.record_key, point) === true
+          ? "left"
+          : "removals",
+    );
     const writes = this.#state.loadWrites(resume);
     this.#stats?.bump(
       "base_list_ms",
@@ -6473,6 +6597,7 @@ export class SqliteReadModel implements ReadModel {
         ],
         boot: this.#boot,
       },
+      left,
     );
     this.#stats?.bump(
       "base_finish_ms",

@@ -439,6 +439,59 @@ Deno.test("ReadModelState.loadStage: keeps how far the base at a point was stage
   });
 });
 
+Deno.test("ReadModelState.shownConfigKeys: lists the config files shown present, and those a reset forgot, but no other key", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    const key = (record_key: string) => ({ namespace: "", record_key });
+    try {
+      state.recordApplied({
+        namespace: "",
+        partition: "p",
+        seq: 1,
+        records: new Map(),
+        versions: new Map(),
+        files: new Map([
+          ["config/a.yaml", { owner: "p", mark: 1, present: true }],
+          ["config/gone.yaml", { owner: "p", mark: 1, present: false }],
+          ["configs/b.yaml", { owner: "p", mark: 1, present: true }],
+          ["data/c/1/raw", { owner: "p", mark: 1, present: true }],
+        ]),
+      });
+      assertEquals(state.shownConfigKeys(), [key("config/a.yaml")]);
+      state.reset(2);
+      assertEquals(state.shownConfigKeys(), [key("config/a.yaml")]);
+      state.markComplete();
+      assertEquals(state.shownConfigKeys(), []);
+    } finally {
+      state.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.finishLoad: a key left in place stays a removal candidate until the feed is applied", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    const left = { namespace: "", record_key: "config/a.yaml" };
+    try {
+      state.beginLoad();
+      state.stageBase(baseEntries(1), { point: 3, next: undefined });
+      state.finishLoad(3, [], undefined, [left]);
+      state.beginLoad();
+      assertEquals(
+        state.loadRemovals().filter((k) => k.record_key === left.record_key),
+        [left],
+      );
+      state.markComplete();
+      assertEquals(
+        state.loadRemovals().filter((k) => k.record_key === left.record_key),
+        [],
+      );
+    } finally {
+      state.close();
+    }
+  });
+});
+
 Deno.test("ReadModelState.loadRemovals: leaves out what this boot removed at this point, lists it again for another boot or point, and a finished load counts it unsynced (swamp-club#5234)", async () => {
   await withStatePath((path) => {
     const state = ReadModelState.open(path);

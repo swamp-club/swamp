@@ -164,9 +164,19 @@ export interface NetReplayPlan {
   readonly bound: number;
   skipsWrite(namespace: string, key: string, position: number): boolean;
   skipsRemoval(namespace: string, key: string, position: number): boolean;
+  /**
+   * the change is left off disk though the key's directory was there, so what
+   * stands at its path is not what the state then says
+   */
+  leavesInPlace(namespace: string, key: string, position: number): boolean;
   readonly replaceable: number;
   readonly keptForPrefix: number;
   readonly keptForDirectory: number;
+}
+
+/** what a running serve reads from the checkout while a replay runs */
+export function isManagedConfigKey(key: string): boolean {
+  return key.startsWith("config/");
 }
 
 /**
@@ -203,6 +213,14 @@ export class NetReplayPlanner {
     }
   }
 
+  /** a key no planned commit need name, which another may still collide with */
+  note(namespace: string, key: string): void {
+    if (this.ignored(namespace, key)) return;
+    const keys = this.#keys.get(namespace) ?? new Set<string>();
+    keys.add(key);
+    this.#keys.set(namespace, keys);
+  }
+
   add(commit: NetReplayCommit): void {
     this.#bound = Math.max(this.#bound, commit.position);
     for (const change of commit.changes) {
@@ -237,10 +255,17 @@ export class NetReplayPlanner {
     return found;
   }
 
+  managedConfigKeys(): { namespace: string; key: string }[] {
+    return [...this.#keys].flatMap(([namespace, keys]) =>
+      [...keys].filter(isManagedConfigKey).map((key) => ({ namespace, key }))
+    );
+  }
+
   finish(
     directoryAbsent: (namespace: string, segment: string) => boolean,
+    leavable: (namespace: string, key: string) => boolean = () => false,
   ): NetReplayPlan {
-    const steps = this.#plan(directoryAbsent);
+    const steps = this.#plan(directoryAbsent, leavable);
     for (;;) {
       const step = steps.next();
       if (step.done) return step.value;
@@ -250,8 +275,9 @@ export class NetReplayPlanner {
   async finishInSlices(
     directoryAbsent: (namespace: string, segment: string) => boolean,
     pause: () => Promise<void> | undefined,
+    leavable: (namespace: string, key: string) => boolean = () => false,
   ): Promise<NetReplayPlan> {
-    const steps = this.#plan(directoryAbsent);
+    const steps = this.#plan(directoryAbsent, leavable);
     for (;;) {
       const step = steps.next();
       if (step.done) return step.value;
@@ -260,8 +286,10 @@ export class NetReplayPlanner {
     }
   }
 
+  /** leavable: a managed config key whose file, if any, the read model put there */
   *#plan(
     directoryAbsent: (namespace: string, segment: string) => boolean,
+    leavable: (namespace: string, key: string) => boolean,
   ): Generator<void, NetReplayPlan> {
     const prefixed = new Set<string>();
     for (const [namespace, keys] of this.#keys) {
@@ -311,6 +339,8 @@ export class NetReplayPlanner {
       }
     }
     const eligible = new Set<string>();
+    // position of the last write, 0 for a key that ends removed
+    const inPlace = new Map<string, number>();
     const skipped = new Set<string>();
     let replaceable = 0;
     let keptForPrefix = 0;
@@ -326,11 +356,14 @@ export class NetReplayPlanner {
         keptForPrefix += replaced.length;
         continue;
       }
-      if (!directoryAbsent(namespace, key.split("/")[0])) {
+      if (directoryAbsent(namespace, key.split("/")[0])) {
+        eligible.add(id);
+      } else if (isManagedConfigKey(key) && leavable(namespace, key)) {
+        inPlace.set(id, final ?? 0);
+      } else {
         keptForDirectory += replaced.length;
         continue;
       }
-      eligible.add(id);
       for (const position of replaced) skipped.add(`${id}\0${position}`);
     }
     // A key only ever removed is eligible as well: nothing of it is on disk.
@@ -343,13 +376,25 @@ export class NetReplayPlanner {
       }
     }
     const bound = this.#bound;
+    const leavesInPlace = (
+      namespace: string,
+      key: string,
+      position: number,
+    ) => {
+      const id = idOf(namespace, key);
+      const last = inPlace.get(id);
+      return last !== undefined && position <= bound &&
+        (position < last || skipped.has(`${id}\0${position}`));
+    };
     return {
       bound,
       skipsWrite: (namespace, key, position) =>
         position <= bound &&
         skipped.has(`${idOf(namespace, key)}\0${position}`),
       skipsRemoval: (namespace, key, position) =>
-        position <= bound && eligible.has(idOf(namespace, key)),
+        (position <= bound && eligible.has(idOf(namespace, key))) ||
+        leavesInPlace(namespace, key, position),
+      leavesInPlace,
       replaceable,
       keptForPrefix,
       keptForDirectory,
