@@ -19,6 +19,7 @@
 
 import type { LogLevel } from "@logtape/logtape";
 import type { ServeId } from "../../domain/serve/managed_serve.ts";
+import type { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import { OAUTH_CLIENT_SECRET_FILE_FLAG } from "../oauth_client_secret_source.ts";
 import type { HostOAuthClient } from "./host_config.ts";
@@ -94,9 +95,14 @@ export interface ServeChild {
   release(): Promise<void>;
 }
 
+export interface ServeChildEvents {
+  /** each report of how its repo is set up, however often the child sends one */
+  readonly onRepoFacts?: (facts: HostedRepoFacts) => void;
+}
+
 export interface ServeProcessPort {
   /** never throws: a child that cannot start exits at once with code null */
-  spawn(spec: ServeChildSpec): ServeChild;
+  spawn(spec: ServeChildSpec, events?: ServeChildEvents): ServeChild;
 }
 
 export function serveChildArgs(spec: ServeChildSpec): string[] {

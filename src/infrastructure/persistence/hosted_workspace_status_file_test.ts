@@ -20,20 +20,38 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 import {
   type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
   MAX_FACTS_FILE_BYTES,
+  MAX_REPO_FILE_BYTES,
   MAX_RETRY_FILE_BYTES,
   MAX_STATUS_FILE_BYTES,
   readHostedWorkspaceFacts,
+  readHostedWorkspaceRepo,
   readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
   removeHostedWorkspaceStatus,
   writeHostedWorkspaceFacts,
+  writeHostedWorkspaceRepo,
   writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "./hosted_workspace_status_file.ts";
+
+const REPO_DIR = "/repos/edge-dns";
+const REPO_FACTS = HostedRepoFacts.parse({
+  deploymentMode: "durable (limited)",
+  datastoreKind: "@swamp/s3-datastore",
+  datastoreFormat: "v3",
+  vaultKinds: ["local_encryption"],
+  // each would read back as another type if it were written unquoted
+  extensions: ["2026-10-23", "1.0", "null", "0x1f", "~", "yes", "#1"].map(
+    (version, i) => ({ name: `@acme/e${i}`, version }),
+  ),
+  extensionsTotal: 9,
+})!;
+const REPO = { facts: REPO_FACTS, reportedAt: "2026-11-17T10:00:00.000Z" };
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
@@ -219,7 +237,7 @@ Deno.test("readHostedWorkspaceRetryAt: a file it cannot use reads as null, never
   });
 });
 
-Deno.test("removeHostedWorkspaceStatus: removes the retry and facts files with the status file", async () => {
+Deno.test("removeHostedWorkspaceStatus: removes the retry, facts and repo files with the status file", async () => {
   await withTempDir(async (dir) => {
     await writeHostedWorkspaceRetry(dir, "edge-dns", {
       retryAt: RETRY_AT,
@@ -231,15 +249,22 @@ Deno.test("removeHostedWorkspaceStatus: removes the retry and facts files with t
       BACKOFF.updatedAt,
       FACTS,
     );
+    await writeHostedWorkspaceRepo(dir, "edge-dns", REPO_DIR, REPO);
     await writeHostedWorkspaceStatus(dir, "edge-dns", BACKOFF);
     await removeHostedWorkspaceStatus(dir, "edge-dns");
     assertEquals([...Deno.readDirSync(dir)], []);
   });
 });
 
-Deno.test("removeHostedWorkspaceStatus: a retry or facts file it cannot remove does not stop the removal", async () => {
+Deno.test("removeHostedWorkspaceStatus: a retry, facts or repo file it cannot remove does not stop the removal", async () => {
   await withTempDir(async (dir) => {
-    for (const file of ["edge-dns.retry.yaml", "edge-dns.facts.yaml"]) {
+    for (
+      const file of [
+        "edge-dns.retry.yaml",
+        "edge-dns.facts.yaml",
+        "edge-dns.repo.yaml",
+      ]
+    ) {
       await Deno.mkdir(join(dir, file));
       await Deno.writeTextFile(join(dir, file, "inside"), "x");
     }
@@ -319,5 +344,34 @@ Deno.test("readHostedWorkspaceFacts: a time is sent as a time, without other tex
       await readHostedWorkspaceFacts(dir, "edge-dns", BACKOFF),
       FACTS,
     );
+  });
+});
+
+Deno.test("readHostedWorkspaceRepo: reads back what was written for the folder, and null for another folder or no file", async () => {
+  await withTempDir(async (dir) => {
+    const read = (folder: string) =>
+      readHostedWorkspaceRepo(dir, "edge-dns", folder);
+    assertEquals(await read(REPO_DIR), null);
+    await writeHostedWorkspaceRepo(dir, "edge-dns", REPO_DIR, REPO);
+    const found = await read(REPO_DIR);
+    assertEquals(found?.reportedAt, REPO.reportedAt);
+    assertEquals(found?.facts.toJSON(), REPO_FACTS.toJSON());
+    assertEquals(await read("/repos/other"), null);
+  });
+});
+
+Deno.test("readHostedWorkspaceRepo: null for a link and for a file over its limit", async () => {
+  await withTempDir(async (dir) => {
+    await writeHostedWorkspaceRepo(dir, "real", REPO_DIR, REPO);
+    const real = join(dir, "real.repo.yaml");
+    await Deno.symlink(real, join(dir, "edge-dns.repo.yaml"), { type: "file" });
+    assertEquals(
+      await readHostedWorkspaceRepo(dir, "edge-dns", REPO_DIR),
+      null,
+    );
+    await Deno.writeTextFile(real, `#${"x".repeat(MAX_REPO_FILE_BYTES)}`, {
+      append: true,
+    });
+    assertEquals(await readHostedWorkspaceRepo(dir, "real", REPO_DIR), null);
   });
 });

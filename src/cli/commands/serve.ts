@@ -267,6 +267,7 @@ import {
 } from "../../serve/federation/hub_routes.ts";
 import { buildServeFederationHub } from "./serve_federation_hub.ts";
 import { buildServeFederationMember } from "./serve_federation_member.ts";
+import { buildServeHostedRepoReporter } from "./serve_hosted_repo_reporter.ts";
 import {
   federationHubEnabled,
   federationMemberEnabled,
@@ -6003,6 +6004,19 @@ export const serveCommand = new Command()
         joinTokenFileSet: federationMember.joinTokenFileSet,
       };
     }
+    const hostedRepoReporter = buildServeHostedRepoReporter({
+      hostedWorkspace: options.hostedWorkspace === true,
+      json: isJson,
+      writeLine: writeServeJsonLine,
+      serveYamlVersion: configFile?.version ?? 1,
+      repoDir: resolvedRepoDir,
+      repoContext,
+      datastoreConfig,
+      datastoreEngine,
+      lockfilePath: extensionLockfilePath,
+      settings: () => connectionCtx.serveOptions ?? merged,
+    });
+    const reportRepoToHost = () => hostedRepoReporter?.report();
 
     let telemetryFlushService: DaemonTelemetryFlushService | null = null;
     const enableSchedule = merged.schedule;
@@ -6554,6 +6568,7 @@ export const serveCommand = new Command()
           extensionDiscoverer: changeDiscoverer,
           workflowReloader: reloadExtensionWorkflows,
           trustedCollectivesUpdater,
+          onReloaded: reportRepoToHost,
         });
     }
 
@@ -7999,6 +8014,7 @@ export const serveCommand = new Command()
       ...(connectionCtx.auditSinkReloader
         ? { auditSinkReloader: connectionCtx.auditSinkReloader }
         : {}),
+      onReloaded: reportRepoToHost,
     });
     connectionCtx.serveReloadOptions = buildServeReloadOptions;
     sharedServeReloadOptions = buildServeReloadOptions;
@@ -9773,6 +9789,9 @@ export const serveCommand = new Command()
         const { service } = federationMember;
         await stages.run("federation member", () => service.stop(), "left");
       }
+      if (hostedRepoReporter) {
+        await stages.run("repo report", () => hostedRepoReporter.stop());
+      }
       // Before the heartbeat stops: a claim taken by a pass in flight must
       // still be a live instance's.
       if (continuationSweepService) {
@@ -11284,6 +11303,7 @@ export const serveCommand = new Command()
       logger.info("Startup complete — /ready is now serving 200");
       // joins and checks in in the background; serve never waits on its hub
       federationMember?.service.start();
+      hostedRepoReporter?.start();
     }
 
     runIndexWarmup.start();

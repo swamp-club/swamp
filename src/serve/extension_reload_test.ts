@@ -2713,3 +2713,26 @@ Deno.test("performServeReload: without a settings reloader the sink rebuild read
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("performServeReload: calls onReloaded once each reload has ended, failed or not, and not for one refused as busy", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(join(tmpDir, ".swamp"), { recursive: true });
+    const reloading: boolean[] = [];
+    const options = { onReloaded: () => reloading.push(isReloading()) };
+    const missing = join(tmpDir, "missing.json");
+    const running = performServeReload(tmpDir, missing, options);
+    const busy = await performServeReload(tmpDir, missing, options);
+    assertEquals(serveReloadStatus(busy), "busy");
+    await running;
+    assertEquals(reloading, [false]);
+    const failed = await performServeReload(tmpDir, missing, {
+      ...options,
+      settingsReloader: () => Promise.reject(new Error("bad serve.yaml")),
+    });
+    assertEquals(failed.errors.length > 0, true);
+    assertEquals(reloading, [false, false]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});

@@ -270,6 +270,7 @@ Deno.test("hostedWorkspaceList: never names a creator, a folder or a fact other 
           "lastExit",
           "refusal",
           "registeredAt",
+          "repo",
         ]
       ) assert(!(key in summary), `${key} is sent`);
       assertEquals("authMode" in summary, deps === gated);

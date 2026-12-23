@@ -32,6 +32,7 @@ import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
 import {
   removeHostedWorkspaceStatus,
   writeHostedWorkspaceFacts,
+  writeHostedWorkspaceRepo,
   writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
@@ -39,6 +40,7 @@ import {
   statusFileName,
   wantedFileName,
 } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 import { assertCompletes, assertErrors, collect } from "../testing.ts";
 import { hostedWorkspaceCreate } from "./create.ts";
 import { hostedWorkspaceGet, type HostedWorkspaceGetEvent } from "./get.ts";
@@ -400,6 +402,7 @@ Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change ti
       "refusal",
       "registeredAt",
       "folder",
+      "repo",
     ]
   ) {
     assert(!(key in data), `${key} is sent`);
@@ -564,4 +567,38 @@ Deno.test("hostedWorkspaceGet: a registry time that is not one is not repeated",
   });
   const data = await getData(host.deps({ attachedStart: true }), "outside");
   assertEquals(data.registeredAt, null);
+});
+
+Deno.test("hostedWorkspaceGet: a gated root sends how the repo is set up with no status file needed, never the folder it was written for, and null once the name has another folder", async () => {
+  await using host = await testHost();
+  const outside = join(host.dir, "..", "projects", "outside");
+  await Deno.mkdir(outside, { recursive: true });
+  await Deno.writeTextFile(join(outside, ".swamp.yaml"), "");
+  await host.store.registry.update((registry) => {
+    registry.register({
+      name: "outside",
+      path: outside,
+      createdAt: "2026-11-17T10:00:00.000Z",
+    });
+  });
+  const deps = host.deps({ attachedStart: true });
+  assertEquals((await getData(deps, "outside")).repo, null);
+  const facts = {
+    deploymentMode: "local",
+    datastoreKind: "filesystem",
+    datastoreFormat: "v2",
+    vaultKinds: ["local_encryption"],
+    extensions: [{ name: "@swamp/git", version: "2026.10.23.1" }],
+    extensionsTotal: 1,
+  };
+  const reportedAt = "2026-11-17T11:00:00.000Z";
+  const folder = await Deno.realPath(outside);
+  const report = { facts: HostedRepoFacts.parse(facts)!, reportedAt };
+  await writeHostedWorkspaceRepo(host.dir, "outside", folder, report);
+  const data = await getData(deps, "outside");
+  assertEquals(data.repo, { ...facts, reportedAt });
+  assert(!JSON.stringify(data).includes(folder));
+
+  await writeHostedWorkspaceRepo(host.dir, "outside", "/elsewhere", report);
+  assertEquals((await getData(deps, "outside")).repo, null);
 });

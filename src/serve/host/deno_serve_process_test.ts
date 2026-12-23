@@ -24,13 +24,16 @@ import {
   workspaceServe,
 } from "../../domain/serve/managed_serve.ts";
 import {
+  childOf,
   exitCode,
   linesOf,
   pollReady,
   readListening,
   StderrTail,
 } from "./deno_serve_process.ts";
-import { serveChildArgs } from "./serve_process.ts";
+import { type ChildOutputLine, serveChildArgs } from "./serve_process.ts";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
+import { formatRepoReportLine } from "../repo_report_line.ts";
 
 function bytes(...chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -305,4 +308,41 @@ Deno.test("linesOf: keeps a U+FEFF that starts a later chunk", async () => {
   const lines = linesOf(bytes("a\n", "﻿b\n"));
   assertEquals((await lines.read()).value, "a");
   assertEquals((await lines.read()).value, "﻿b");
+});
+
+Deno.test("childOf: hands on each repo report before and after the listening line, and logs the rest", async () => {
+  const facts = HostedRepoFacts.parse({
+    deploymentMode: "local",
+    datastoreKind: "filesystem",
+    datastoreFormat: "v2",
+    vaultKinds: [],
+    extensions: [],
+    extensionsTotal: 0,
+  });
+  assert(facts !== null);
+  const report = `${formatRepoReportLine(facts)}\n`;
+  const output: ChildOutputLine[] = [];
+  const reports: HostedRepoFacts[] = [];
+  const child = childOf(
+    {
+      stdin: new WritableStream<Uint8Array>(),
+      stdout: bytes(
+        report,
+        '{"status":"listening","port":7,"authMode":"none"}\n',
+        '{"status":"log","level":"info","message":"hello"}\n',
+        report,
+        '{"status":"repo","repo":{}}\n',
+      ),
+      stderr: bytes(),
+      status: Promise.resolve({ success: true, code: 0, signal: null }),
+      kill: () => {},
+    } as unknown as Parameters<typeof childOf>[0],
+    "edge-dns",
+    (line) => output.push(line),
+    { onRepoFacts: (seen) => reports.push(seen) },
+  );
+  await child.exited;
+  await child.release();
+  assertEquals(reports.map((seen) => seen.equals(facts)), [true, true]);
+  assertEquals(output.map((line) => line.message), ["hello"]);
 });

@@ -32,6 +32,7 @@ import {
   serveIdKey,
   type WantedServeState,
 } from "../../domain/serve/managed_serve.ts";
+import type { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 import type { WorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { ListenedServe } from "../listening_line.ts";
@@ -47,6 +48,8 @@ const logger = getSwampLogger(["serve", "host", "supervisor"]);
 export const DEFAULT_READY_TIMEOUT_MS = 120_000;
 // must exceed a default serve shutdown, drain timeout included
 export const DEFAULT_STOP_GRACE_MS = 120_000;
+// each report writes a status file, which wakes a rescan of every workspace
+export const REPO_REPORT_INTERVAL_MS = 5_000;
 
 export interface SupervisorClock {
   now(): number;
@@ -78,6 +81,15 @@ export interface ServeSupervisorOptions {
   readonly onStatus?: (status: ServeStatus) => void;
 }
 
+/** how a serve's repo is set up, as its child last said */
+export interface ServeRepoReport {
+  readonly facts: HostedRepoFacts;
+  /** the folder the child ran in */
+  readonly repoDir: string;
+  /** epoch ms the host took it */
+  readonly at: number;
+}
+
 export interface ServeStatus {
   readonly id: ServeId;
   readonly wanted: WantedServeState;
@@ -86,6 +98,8 @@ export interface ServeStatus {
   readonly port: number | null;
   /** what its last child to listen in this folder reported, kept once that child exits */
   readonly authMode: AuthMode | null;
+  /** what its last child to report from this folder said, kept once that child exits */
+  readonly repo: ServeRepoReport | null;
   /** why admission stopped the serve; cleared when it is wanted running */
   readonly refusal: WorkspaceRefusal | null;
   readonly crashCount: number;
@@ -122,6 +136,10 @@ interface LiveChild {
   terminating: boolean;
   /** a stop the caller asked for; any other exit is logged as a crash */
   requested: boolean;
+  repoFacts: HostedRepoFacts | null;
+  /** the latest report since the last one taken, while cancelRepoWait is set */
+  repoWaiting: HostedRepoFacts | null;
+  cancelRepoWait: (() => void) | null;
 }
 
 interface Entry {
@@ -132,6 +150,7 @@ interface Entry {
   lastExitAt: number | null;
   readyAt: number | null;
   reportedAuth: { readonly mode: AuthMode; readonly repoDir: string } | null;
+  reportedRepo: ServeRepoReport | null;
   refusal: WorkspaceRefusal | null;
   cancelRetry: (() => void) | null;
   /** the ready deadline, then the kill escalation, of the live child */
@@ -192,11 +211,12 @@ export function createServeSupervisor(
     settle(entry);
   };
 
-  // a name can be given another repo, whose mode this is not
-  const authModeOf = ({ reportedAuth, child, spec }: Entry): AuthMode | null =>
-    reportedAuth?.repoDir === (child?.repoDir ?? spec.repoDir)
-      ? reportedAuth.mode
-      : null;
+  // a name can be given another repo, which an earlier report is not about
+  const reportedHere = <T extends { readonly repoDir: string }>(
+    report: T | null,
+    { child, spec }: Entry,
+  ): T | null =>
+    report?.repoDir === (child?.repoDir ?? spec.repoDir) ? report : null;
 
   const statusOf = (entry: Entry): ServeStatus => {
     const { serve, child } = entry;
@@ -205,7 +225,8 @@ export function createServeSupervisor(
       wanted: serve.wanted,
       observed: serve.observed,
       port: serve.observed === "ready" ? child?.port ?? null : null,
-      authMode: authModeOf(entry),
+      authMode: reportedHere(entry.reportedAuth, entry)?.mode ?? null,
+      repo: reportedHere(entry.reportedRepo, entry),
       refusal: entry.refusal,
       crashCount: serve.crashCount,
       restarts: entry.restarts,
@@ -233,6 +254,7 @@ export function createServeSupervisor(
       status.restarts,
       status.retryAt,
       entry.child === null ? status.authMode : null,
+      status.repo?.at ?? null,
     ]);
     if (key === entry.notified) return;
     entry.notified = key;
@@ -267,12 +289,44 @@ export function createServeSupervisor(
     }
   };
 
+  const takeRepoFacts = (
+    entry: Entry,
+    child: LiveChild,
+    facts: HostedRepoFacts,
+  ) => {
+    if (child.repoFacts?.equals(facts)) return;
+    child.repoFacts = facts;
+    entry.reportedRepo = { facts, repoDir: child.repoDir, at: clock.now() };
+  };
+
+  const onRepoFacts = (
+    entry: Entry,
+    child: LiveChild,
+    facts: HostedRepoFacts,
+  ) => {
+    if (entry.child !== child) return;
+    if (child.cancelRepoWait !== null) {
+      child.repoWaiting = facts;
+      return;
+    }
+    takeRepoFacts(entry, child, facts);
+    child.cancelRepoWait = clock.setTimer(() => {
+      child.cancelRepoWait = null;
+      const waiting = child.repoWaiting;
+      child.repoWaiting = null;
+      if (waiting !== null) onRepoFacts(entry, child, waiting);
+    }, REPO_REPORT_INTERVAL_MS);
+    settle(entry);
+  };
+
   const spawn = (entry: Entry) => {
     if (entry.unrequestedExit) entry.restarts++;
     entry.unrequestedExit = false;
     let handle: ServeChild;
     try {
-      handle = processPort.spawn(entry.spec);
+      handle = processPort.spawn(entry.spec, {
+        onRepoFacts: (facts) => onRepoFacts(entry, child, facts),
+      });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       entry.lastExit = { code: null, stderrTail: [reason] };
@@ -287,6 +341,9 @@ export function createServeSupervisor(
       port: null,
       terminating: false,
       requested: false,
+      repoFacts: null,
+      repoWaiting: null,
+      cancelRepoWait: null,
     };
     entry.child = child;
     entry.cancelStopTimer?.();
@@ -346,6 +403,11 @@ export function createServeSupervisor(
     const wasReady = entry.serve.observed === "ready";
     entry.cancelStopTimer?.();
     entry.cancelStopTimer = null;
+    child.cancelRepoWait?.();
+    child.cancelRepoWait = null;
+    if (child.repoWaiting !== null) {
+      takeRepoFacts(entry, child, child.repoWaiting);
+    }
     entry.child = null;
     entry.lastExit = exit;
     entry.lastExitAt = clock.now();
@@ -400,6 +462,7 @@ export function createServeSupervisor(
         lastExitAt: null,
         readyAt: null,
         reportedAuth: null,
+        reportedRepo: null,
         refusal: null,
         cancelRetry: null,
         cancelStopTimer: null,

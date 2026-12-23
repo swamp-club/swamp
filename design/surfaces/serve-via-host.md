@@ -396,6 +396,10 @@ other reader passes over the name, and it is removed with the status file.
 `<name>.facts.yaml` works the same way in every state: the auth mode the serve
 last reported, when it became ready, its last exit and why the host refused it
 ([The host's facts](./host-console.md#the-hosts-facts)).
+`<name>.repo.yaml` holds how the repo is set up, as its serve last reported it.
+It names the folder it is about and no status write, so it outlives a restart of
+the host
+([How the repo is set up](./host-console.md#how-the-repo-is-set-up)).
 
 ### A second `swamp serve`
 

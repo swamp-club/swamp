@@ -33,6 +33,7 @@ import {
   NO_OWNER_REASON,
 } from "../../domain/serve/workspace_held_by.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
+import type { HostedRepoFactsProps } from "../../domain/serve/hosted_repo_facts.ts";
 import type { HostedWorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
@@ -46,6 +47,7 @@ import {
   type HostedWorkspaceStatus,
   type HostedWorkspaceStatusRead,
   readHostedWorkspaceFacts,
+  readHostedWorkspaceRepo,
   readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
@@ -359,6 +361,12 @@ export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
   readonly registeredAt?: string | null;
   /** sent by a gated host's root to its admins only: the one host path a reply holds */
   readonly folder?: string | null;
+  /** sent by a gated host's root only: how its repo is set up, as its serve last reported, running or not */
+  readonly repo?: HostedWorkspaceRepo | null;
+}
+
+export interface HostedWorkspaceRepo extends HostedRepoFactsProps {
+  readonly reportedAt: string;
 }
 
 export async function summarizeHostedWorkspace(
@@ -534,6 +542,9 @@ export async function describeListedName(
     owner,
   );
   if (!deps.attachedStart) return summary;
+  const repo = listing === undefined
+    ? null
+    : await readHostedWorkspaceRepo(deps.workspacesDir, name, listing.folder);
   const creator = owner === "host" && wanted.kind === "found"
     ? wanted.workspace.creator
     : null;
@@ -545,6 +556,9 @@ export async function describeListedName(
     refusal: facts?.refusal ?? null,
     registeredAt: instantOf(listing?.registeredAt),
     ...(rootAdmin ? { folder: listing?.folder ?? null } : {}),
+    repo: repo === null
+      ? null
+      : { ...repo.facts.toJSON(), reportedAt: repo.reportedAt },
   };
 }
 

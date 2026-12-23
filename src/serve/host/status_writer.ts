@@ -23,12 +23,13 @@ import {
   type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
   writeHostedWorkspaceFacts,
+  writeHostedWorkspaceRepo,
   writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { Semaphore } from "../../infrastructure/stream/semaphore.ts";
-import type { ServeStatus } from "./supervisor.ts";
+import type { ServeRepoReport, ServeStatus } from "./supervisor.ts";
 
 const logger = getSwampLogger(["serve", "host", "status"]);
 
@@ -39,6 +40,8 @@ export type StatusFileWrite = (
   retryAt: string | null,
   /** null when there is nothing to say; written only by a writer with consoleFiles */
   facts: HostedWorkspaceFacts | null,
+  /** null before its serve has reported from this folder; written only by a writer with consoleFiles */
+  repo: ServeRepoReport | null,
 ) => Promise<void>;
 
 export const DEFAULT_STATUS_RETRY_MS = 5_000;
@@ -87,9 +90,10 @@ interface Slot {
 
 export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
   const now = options.now ?? (() => new Date());
+  const reposWritten = new Map<string, ServeRepoReport>();
   const write: StatusFileWrite = options.write ??
-    (async (name, status, retryAt, facts) => {
-      // both first, so a reader that sees this status also sees them
+    (async (name, status, retryAt, facts, repo) => {
+      // all three first, so a reader that sees this status also sees them
       if (options.consoleFiles === true && facts !== null) {
         try {
           await writeHostedWorkspaceFacts(
@@ -115,6 +119,28 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
           // a hint: one never written reads as null, and must not hold back the status
           logger.warn(
             "Writing the retry time of workspace {name} failed: {error}",
+            { name, error },
+          );
+        }
+      }
+      if (
+        options.consoleFiles === true && repo !== null &&
+        reposWritten.get(name) !== repo
+      ) {
+        try {
+          await writeHostedWorkspaceRepo(
+            options.workspacesDir,
+            name,
+            repo.repoDir,
+            {
+              facts: repo.facts,
+              reportedAt: new Date(repo.at).toISOString(),
+            },
+          );
+          reposWritten.set(name, repo);
+        } catch (error) {
+          logger.warn(
+            "Writing how the repo of workspace {name} is set up failed: {error}",
             { name, error },
           );
         }
@@ -228,6 +254,7 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
             contentOf(slot, slot.latest),
             retryAtOf(slot.latest),
             factsOf(slot, slot.latest),
+            slot.latest.repo,
           );
           slot.failure = null;
         } catch (caught) {
@@ -289,6 +316,8 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
       const slot = slotOf(name);
       slot.forgotten = false;
       slot.latest = null;
+      // its file was removed since
+      reposWritten.delete(name);
       if (slot.dequeue.signal.aborted) slot.dequeue = new AbortController();
     },
 

@@ -63,6 +63,7 @@ const EDGE_DETAIL: ConsoleWorkspaceDetail = {
   refusal: null,
   registeredAt: null,
   folder: null,
+  repo: null,
 };
 
 const COST: ConsoleWorkspace = {
@@ -840,6 +841,53 @@ Deno.test("WorkspacesView: the inspector shows how a serve lets people in, where
   assertStringIncludes(moved, "Folder /srv/repos/edge");
   assert(!moved.includes("Up since"), "read for an earlier status");
   assert(!moved.includes("Last exit"), "read for an earlier status");
+});
+
+Deno.test("WorkspacesView: the inspector shows how the repo is set up and when that was reported, running or not", () => {
+  const repo = {
+    deploymentMode: "durable",
+    datastoreKind: "@swamp/s3-datastore",
+    datastoreFormat: "v3",
+    vaultKinds: ["local_encryption", "<b>odd</b>"],
+    extensions: [{ name: "@swamp/git", version: "2026.10.23.1" }],
+    extensionsTotal: 3,
+    reportedAt: "2026-11-17T10:00:00.000Z",
+  };
+  const shown = (
+    workspace: ConsoleWorkspace,
+    shownRepo: ConsoleWorkspaceDetail["repo"],
+  ) =>
+    render({
+      list: [workspace],
+      selected: "edge-dns",
+      selectedDetail: { ...EDGE_DETAIL, ...workspace, repo: shownRepo },
+    });
+  for (const state of ["ready", "stopped"] as const) {
+    const html = shown({ ...EDGE, state }, repo);
+    assert(!html.includes("<b>odd"), "shown as text");
+    assertStringIncludes(html, 'dateTime="2026-11-17T10:00:00.000Z"');
+    const words = text(html);
+    for (
+      const fact of [
+        "Repo reported",
+        "Datastore @swamp/s3-datastore (v3)",
+        "Deployment mode durable",
+        "Vaults local_encryption,",
+        "3 extensions",
+        "@swamp/git 2026.10.23.1",
+        "2 more not listed",
+      ]
+    ) assertStringIncludes(words, fact);
+  }
+  const bare = text(shown(EDGE, {
+    ...repo,
+    vaultKinds: [],
+    extensions: [],
+    extensionsTotal: 0,
+  }));
+  assertStringIncludes(bare, "Vaults None");
+  assertStringIncludes(bare, "Extensions None");
+  assert(!text(shown(EDGE, null)).includes("Datastore"));
 });
 
 Deno.test("WorkspacesView: a refused workspace's inspector names the cause", () => {

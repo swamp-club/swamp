@@ -64,6 +64,7 @@ import {
   RegistryProblemLog,
 } from "../src/serve/host/workspace_registration.ts";
 import { createWorkspaceRoster } from "../src/serve/host/workspace_roster.ts";
+import { HostedRepoFacts } from "../src/domain/serve/hosted_repo_facts.ts";
 import type { ListenedServe } from "../src/serve/listening_line.ts";
 import { loadServeConfig } from "../src/serve/serve_config.ts";
 import type {
@@ -113,12 +114,22 @@ const CHANGES = [
   "workspace.delete",
 ] as const;
 
-/** a spawned child is ready at once and exits when asked */
+const REPO_FACTS = HostedRepoFacts.parse({
+  deploymentMode: "durable",
+  datastoreKind: "@swamp/s3-datastore",
+  datastoreFormat: "v3",
+  vaultKinds: ["local_encryption"],
+  extensions: [{ name: "@swamp/git", version: "2026.10.23.1" }],
+  extensionsTotal: 1,
+})!;
+
+/** a spawned child reports its repo, is ready at once and exits when asked */
 class CountingPort implements ServeProcessPort {
   spawned: string[] = [];
-  spawn(spec: Parameters<ServeProcessPort["spawn"]>[0]): ServeChild {
+  spawn(...[spec, events]: Parameters<ServeProcessPort["spawn"]>): ServeChild {
     this.spawned.push(spec.id.kind === "workspace" ? spec.id.name : "root");
     const exited = Promise.withResolvers<ServeChildExit>();
+    queueMicrotask(() => events?.onRepoFacts?.(REPO_FACTS));
     const exit = () => exited.resolve({ code: 0, stderrTail: [] });
     return {
       listening: Promise.resolve<ListenedServe>({
@@ -1376,7 +1387,7 @@ Deno.test("serve workspace requests: workspace.log is audited once its tail is s
   });
 });
 
-Deno.test("serve workspace requests: a console root sends what the host knows of a serve, and its folder to a root admin alone", async () => {
+Deno.test("serve workspace requests: a console root sends what the host knows of a serve and its repo, and its folder to a root admin alone", async () => {
   await withRoot(async (root) => {
     const folder = await root.importRepo("data-x");
     const ctx = root.ctx({
@@ -1412,6 +1423,9 @@ Deno.test("serve workspace requests: a console root sends what the host knows of
     assertEquals(seen.authMode, "oauth");
     assertEquals(typeof seen.upSince, "string");
     assertEquals([seen.lastExit, seen.refusal], [null, null]);
+    const { reportedAt, ...repo } = seen.repo as Record<string, unknown>;
+    assertEquals(repo, { ...REPO_FACTS.toJSON() });
+    assertEquals(typeof reportedAt, "string");
     assertEquals("folder" in seen, false, "read alone does not show a path");
     assertEquals(JSON.stringify(seen).includes(folder), false);
     assertEquals((await get(ALICE)).folder, folder);
@@ -1422,5 +1436,6 @@ Deno.test("serve workspace requests: a console root sends what the host knows of
     );
     const listed = await sendRequest(ctx, request("workspace.list"), ALICE);
     assertEquals(JSON.stringify(listed).includes(folder), false);
+    assertEquals(JSON.stringify(listed).includes("s3-datastore"), false);
   });
 });

@@ -450,6 +450,50 @@
   overflow-wrap: anywhere;
 }
 
+.host-console-repo {
+  padding-bottom: 12px;
+  font-size: 12px;
+}
+
+.host-console-repo h3 {
+  margin: 0;
+  padding: 0 16px 2px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.host-console-repo-when {
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.host-console-repo .host-console-facts {
+  padding-bottom: 2px;
+}
+
+.host-console-extensions {
+  padding: 0 16px;
+}
+
+.host-console-extensions summary {
+  width: max-content;
+  cursor: pointer;
+}
+
+.host-console-extensions ul {
+  max-height: 160px;
+  margin: 4px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.host-console-extensions p {
+  margin: 4px 0 0;
+  color: var(--text-3);
+}
+
 .host-console-warn {
   color: var(--warning);
 }
