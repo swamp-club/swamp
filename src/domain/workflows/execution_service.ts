@@ -260,6 +260,7 @@ import {
   type HydrateFileHook,
   isUnpublishedDataError,
   type MarkDirtyHook,
+  StepWritesRefusedError,
   type UnreadableContentLookup,
   type WrittenVersion,
 } from "../datastore/datastore_sync_service.ts";
@@ -1601,7 +1602,11 @@ async function flushStepLock(
   try {
     await flush(written);
   } catch (error) {
-    if (!stepFailed || !isUnpublishedDataError(error)) {
+    if (
+      !stepFailed ||
+      !(isUnpublishedDataError(error) ||
+        error instanceof StepWritesRefusedError)
+    ) {
       throw error;
     }
     logger.error("{message}", { message: error.message });

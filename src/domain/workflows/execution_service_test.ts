@@ -44,6 +44,7 @@ import {
 import type { ModelDefinition } from "../models/model.ts";
 import {
   ModelLockLostError,
+  StepWritesRefusedError,
   UnpublishedDataVersionError,
   type WrittenVersion,
 } from "../datastore/datastore_sync_service.ts";
@@ -23828,6 +23829,22 @@ Deno.test("DefaultStepExecutor: a failed step keeps its own error when its versi
 
   assert(error instanceof Error);
   assertStringIncludes(error.message, "the method's own failure");
+});
+
+Deno.test("DefaultStepExecutor: refused writes fail a step that succeeded, and a failed step keeps its own error (swamp-club#6300)", async () => {
+  const refused = new StepWritesRefusedError("test/x/m");
+  const succeeded = await runStepUnderLockHook(
+    () => recordingLockHook(refused).hook,
+    "execute",
+  );
+  assertEquals(succeeded.error, refused);
+  const failed = await runStepUnderLockHook(
+    () => recordingLockHook(refused).hook,
+    "execute",
+    () => Promise.reject(new Error("the method's own failure")),
+  );
+  assert(failed.error instanceof Error);
+  assertStringIncludes(failed.error.message, "the method's own failure");
 });
 
 Deno.test("DefaultStepExecutor: a step that succeeded fails when its versions cannot be published (swamp-club#3146)", async () => {

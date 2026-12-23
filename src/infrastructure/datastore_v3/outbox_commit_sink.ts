@@ -27,10 +27,12 @@ import type { CommitSink } from "./commit_log_unit_of_work.ts";
 import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
 
 export interface OutboxCommitSinkOptions {
-  readonly commitStore: Pick<
-    SqliteCommitStore,
-    "append" | "head" | "headIdentity" | "dataHighWater" | "landedSeq"
-  >;
+  readonly commitStore:
+    & Pick<
+      SqliteCommitStore,
+      "append" | "head" | "headIdentity" | "dataHighWater" | "landedSeq"
+    >
+    & Partial<Pick<SqliteCommitStore, "liveDataVersions">>;
   readonly outbox: CommitOutbox;
   readonly sweepBatch?: () => Promise<void>;
   readonly assertWriterCurrent?: () => void;
@@ -71,6 +73,9 @@ export function createOutboxCommitSink(
     head: (namespace, partition) => commitStore.head(namespace, partition),
     dataHighWater: (namespace, partition, name) =>
       commitStore.dataHighWater(namespace, partition, name),
+    ...(commitStore.liveDataVersions === undefined ? {} : {
+      liveVersions: commitStore.liveDataVersions.bind(commitStore),
+    }),
     append: (commit: Commit): Promise<CommitStoreAppendResult> => {
       assertWriterCurrent();
       return commitStore.append(commit);

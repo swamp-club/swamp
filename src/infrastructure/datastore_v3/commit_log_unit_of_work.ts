@@ -54,6 +54,7 @@ import {
   type DirectAppendOutcome,
   MayLandLaterError,
   type PartitionRefusal,
+  type PartitionSettlement,
   PartitionsRefusedError,
   type PendingPut,
   RunPartlyCommittedError,
@@ -121,6 +122,16 @@ export type CommitSink = Pick<CommitStore, "append" | "head"> & {
     partition: PartitionKey,
     name: string,
   ) => Promise<number>;
+  /**
+   * the name's committed live versions; a sink giving them never commits a save
+   * whose latest is below one. A bare store does not: a migration carries v2's
+   * latest as it stands
+   */
+  readonly liveVersions?: (
+    namespace: string,
+    partition: PartitionKey,
+    name: string,
+  ) => Promise<readonly number[]>;
   readonly outbox?: SinkOutbox;
   /**
    * 2 when absent; serve's sink catches up and retries a stale seq, which other
@@ -614,6 +625,8 @@ export function createCommitLogUnitOfWork(
    * run partitions stay pending
    */
   let refusals: PartitionRefusal[] = [];
+  let refusalCount = 0;
+  const lastRefusedAt = new Map<string, number>();
   let flushing: Promise<void> = Promise.resolve();
   /**
    * a refusal whose entries could be neither discarded nor marked abandoned:
@@ -722,6 +735,28 @@ export function createCommitLogUnitOfWork(
       all.push(change);
       const slot = streamPutSlot(change);
       if (slot !== undefined) streamPuts.set(slot, { batch, change });
+    }
+  };
+
+  let finished = false;
+  let settlers: { keys: ReadonlySet<string>; fn: () => Promise<void> }[] = [];
+
+  const unsettled = (keys: ReadonlySet<string>): boolean =>
+    pending.some((group) => keys.has(group.partition.toString())) ||
+    staged.some((batch) =>
+      batch.some((change) => keys.has(change.partition.toString()))
+    );
+
+  const runSettlers = async (): Promise<void> => {
+    const due = settlers.filter(({ keys }) => finished || !unsettled(keys));
+    settlers = settlers.filter((settler) => !due.includes(settler));
+    for (const { fn } of due) {
+      try {
+        await fn();
+      } catch (error) {
+        logger
+          .warn`Releasing what was kept until a commit settled failed: ${error}`;
+      }
     }
   };
 
@@ -856,7 +891,10 @@ export function createCommitLogUnitOfWork(
             versions: dropped.flatMap((other) => recordedVersions(other)),
           };
           refusedNow.push(refusal);
-          if (runRank(group) === 0) refusals = [...refusals, refusal];
+          if (runRank(group) === 0) {
+            refusals = [...refusals, refusal];
+            lastRefusedAt.set(group.partition.toString(), ++refusalCount);
+          }
           dropWork([group.partition]);
         }
         if (stop !== undefined) {
@@ -873,7 +911,7 @@ export function createCommitLogUnitOfWork(
       if (refusedNow.length > 0 || refusals.length > 0) {
         throw refusedError(refusedNow);
       }
-    });
+    }).finally(runSettlers);
     flushing = run.catch(() => {});
     return run;
   };
@@ -938,6 +976,8 @@ export function createCommitLogUnitOfWork(
       // a root's end settles every version its tree allocated, landed or not
       if (parent === undefined) allocationsOf(options.sink).delete(journalId);
       options.tracker?.ended();
+      finished = true;
+      await runSettlers();
     }
   };
 
@@ -1190,6 +1230,27 @@ export function createCommitLogUnitOfWork(
         !keys.has(refusal.partition.toString())
       );
     },
+    settlementOf(partitions, whenSettled, since = 0): PartitionSettlement {
+      if (parent !== undefined) {
+        throw new Error(
+          "settlementOf called on a child unit of work; its root commits",
+        );
+      }
+      const keys = new Set(partitions.map((partition) => partition.toString()));
+      if (!finished && unsettled(keys)) {
+        settlers.push({ keys, fn: whenSettled });
+        return "unsettled";
+      }
+      return refusals.some(({ partition }) => {
+          const key = partition.toString();
+          return keys.has(key) && lastRefusedAt.get(key)! > since;
+        })
+        ? "refused"
+        : "settled";
+    },
+    refusalCount: () => refusalCount,
+    keptFor: (partition) =>
+      settlers.some(({ keys }) => keys.has(partition.toString())),
     commit: () => end("committed"),
     abandon: () => end("abandoned"),
     staged: () => Object.freeze([]),
@@ -1728,9 +1789,13 @@ async function appendGroupIn(
           // Asked on each attempt, since the writer that moved the head may be
           // the owner this group's puts yield to, and after the head read, so
           // an owner landing after this check leaves a seq gap that asks again.
-          const kept = withoutVersionDirs(
-            opsNotWithdrawn(group, ops, storedOps),
-            refusedDirs,
+          const kept = await withoutLateLatest(
+            withoutVersionDirs(
+              opsNotWithdrawn(group, ops, storedOps),
+              refusedDirs,
+            ),
+            group,
+            options,
           );
           if (kept.length === 0) {
             withdrawn = true;
@@ -1921,6 +1986,59 @@ function opsNotWithdrawn(
     }
   }
   return dropped.size === 0 ? ops : ops.filter((op) => !dropped.has(op));
+}
+
+/**
+ * a save that commits after a greater version did must not move latest back;
+ * removals and renames may lower it on purpose, so their markers pass. A
+ * forwarded commit lands as its client built it
+ */
+async function withoutLateLatest(
+  ops: readonly Op[],
+  group: Group,
+  options: CommitLogUnitOptions,
+): Promise<readonly Op[]> {
+  const { sink } = options;
+  if (sink.liveVersions === undefined || group.expectedSeq !== undefined) {
+    return ops;
+  }
+  const removed = new Set<string>();
+  for (const op of ops) {
+    if (op.kind !== "tombstone") continue;
+    const { intent } = op;
+    if (
+      (intent.kind === "data.delete" || intent.kind === "data.gc") &&
+      intent.version !== undefined
+    ) {
+      removed.add(JSON.stringify([intent.name, intent.version]));
+    }
+  }
+  const kept: Op[] = [];
+  for (const op of ops) {
+    if (op.kind === "put") {
+      const { intent } = op;
+      if (
+        (intent.kind === "data.save" || intent.kind === "data.append") &&
+        op.key.toString().endsWith(`/${intent.name}/latest`)
+      ) {
+        const live = await sink.liveVersions(
+          options.namespace.toString(),
+          group.partition,
+          intent.name,
+        );
+        if (
+          live.some((version) =>
+            version > intent.version &&
+            !removed.has(JSON.stringify([intent.name, version]))
+          )
+        ) {
+          continue;
+        }
+      }
+    }
+    kept.push(op);
+  }
+  return kept.length === ops.length ? ops : kept;
 }
 
 /**

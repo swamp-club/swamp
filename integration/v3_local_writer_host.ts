@@ -46,6 +46,7 @@ import {
   runUnderModelLocks,
   tryBehaviorLockOf,
 } from "../src/cli/repo_context.ts";
+import { workflowStepLockHook } from "../src/cli/commands/workflow_run.ts";
 import {
   catchUpV3HandlesAt,
   closeV3Datastores,
@@ -58,7 +59,10 @@ import { recordV3LeaseWaitsForTesting } from "../src/infrastructure/datastore_v3
 import { isCustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 import { dirname, join } from "@std/path";
 import { modelLockKey } from "../src/libswamp/datastores/lock.ts";
-import { flushDatastoreSync } from "../src/infrastructure/persistence/datastore_sync_coordinator.ts";
+import {
+  flushDatastoreSync,
+  releaseRegisteredLocks,
+} from "../src/infrastructure/persistence/datastore_sync_coordinator.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import {
   checkpointOpenUnitOfWork,
@@ -70,6 +74,9 @@ import type { ProcessHost } from "./process_host.ts";
 const OUTPUT_METHOD = "touch";
 
 export type RunAction = "seed" | "resume" | "suspend" | "cancel";
+
+/** both: two steps saving at once, the second waiting for the first's lock */
+export type StepAction = "save" | "delete" | "both";
 
 export type LocalWriterRequest =
   | {
@@ -96,6 +103,22 @@ export type LocalWriterRequest =
     readonly checkpointOnly?: boolean;
     /** padding past the inline limit, so the content is stored as chunks */
     readonly pad?: string;
+  }
+  /**
+   * one workflow run of steps on one behavior, each under the step lock the CLI
+   * gives it; paused, the run stays open after its last step
+   */
+  | {
+    readonly kind: "steps";
+    readonly id: string;
+    readonly model: string;
+    /** of a definition another checkout created; its data is shared */
+    readonly modelId?: string;
+    readonly data: string;
+    readonly actions: readonly StepAction[];
+    readonly pause?: boolean;
+    /** the run ends by a throw, discarding what it has not committed */
+    readonly discard?: boolean;
   }
   /** a method run's output, saved as its owner would */
   | {
@@ -151,6 +174,8 @@ export type LocalWriterRequest =
   | { readonly kind: "catchUp" }
   /** killed: its units never finish and its token is no longer live */
   | { readonly kind: "die" }
+  /** a second stop signal: its locks are released, then it exits at once */
+  | { readonly kind: "forceExit" }
   /** this process's writer token */
   | { readonly kind: "token" }
   /** records this process's lease waits from now on */
@@ -168,6 +193,12 @@ export type LocalWriterMessage =
     readonly count: number;
     readonly modelId: string;
   }
+  | {
+    readonly stepped: string;
+    readonly count: number;
+    readonly version: number;
+  }
+  | { readonly ended: string; readonly error?: string }
   | { readonly read: string; readonly content: string | null }
   | { readonly saved: string }
   | {
@@ -187,6 +218,7 @@ export type LocalWriterMessage =
     readonly turns: readonly string[];
   }
   | { readonly closed: true }
+  | { readonly exited: true }
   | { readonly caughtUp: true }
   | { readonly leaseWaits: readonly number[] }
   | { readonly token: string }
@@ -276,39 +308,12 @@ export const localWriterHost: ProcessHost<
           const model = await definitionOf(request.model);
           modelId = model.id;
           const saveOnce = async () => {
-            const latest = await context.repoContext.unifiedDataRepo.getContent(
-              type,
-              model.id,
+            ({ count, version } = await saveCount(
+              model,
               request.data,
-            );
-            count = latest === null
-              ? 1
-              : (JSON.parse(new TextDecoder().decode(latest)).count as number) +
-                1;
-            const data = Data.create({
-              name: request.data,
-              contentType: "application/json",
-              lifetime: "infinite",
-              garbageCollection: 1000,
-              tags: { type: "resource", modelName: model.name },
-              ownerDefinition: {
-                ownerType: "model-method",
-                ownerRef: `${type.normalized}:${model.id}`,
-              },
-            });
-            const saved = await context.repoContext.unifiedDataRepo.save(
-              type,
-              model.id,
-              data,
-              new TextEncoder().encode(
-                JSON.stringify({
-                  by: request.id,
-                  count,
-                  ...(request.pad === undefined ? {} : { pad: request.pad }),
-                }),
-              ),
-            );
-            version = saved.version;
+              request.id,
+              request.pad,
+            ));
           };
           await saveOnce();
           if (request.checkpointOnly === true) {
@@ -339,6 +344,111 @@ export const localWriterHost: ProcessHost<
       await lock.release();
     }
     return { version, count, modelId };
+  }
+
+  async function steps(
+    request: Extract<LocalWriterRequest, { kind: "steps" }>,
+  ): Promise<void> {
+    const { repoContext } = context;
+    const model = request.modelId === undefined
+      ? await definitionOf(request.model)
+      : Definition.create({
+        id: request.modelId,
+        name: request.model,
+        globalArguments: {},
+      });
+    const hook = workflowStepLockHook(
+      context.repoDir,
+      repoContext,
+      datastoreConfig,
+      undefined,
+    );
+    const step = async (action: "save" | "delete") => {
+      const lock = await hook(type.normalized, model.id, {
+        methodName: OUTPUT_METHOD,
+        behaviorName: model.name,
+      });
+      let count = 0;
+      let version = 0;
+      try {
+        await processLockHolderMarker.runHolding(
+          lock.lentLocks ?? [],
+          async () => {
+            if (action === "delete") {
+              version = (await repoContext.unifiedDataRepo.findByName(
+                type,
+                model.id,
+                request.data,
+              ))!.version;
+              await repoContext.unifiedDataRepo.delete(
+                type,
+                model.id,
+                request.data,
+                version,
+              );
+              return;
+            }
+            ({ count, version } = await saveCount(
+              model,
+              request.data,
+              request.id,
+            ));
+          },
+        );
+      } finally {
+        await lock.flush();
+      }
+      post({ stepped: request.id, count, version });
+    };
+    await runInRootUnitOfWork(
+      repoContext,
+      { flush: undefined },
+      async () => {
+        for (const action of request.actions) {
+          if (action === "both") {
+            await Promise.all([step("save"), step("save")]);
+          } else {
+            await step(action);
+          }
+        }
+        if (request.pause === true) await paused(request.id);
+        if (request.discard === true) throw new Error("the run was discarded");
+      },
+    );
+  }
+
+  /** saves one more than the count the latest version holds */
+  async function saveCount(
+    model: Definition,
+    name: string,
+    by: string,
+    pad?: string,
+  ): Promise<{ count: number; version: number }> {
+    const { unifiedDataRepo } = context.repoContext;
+    const latest = await unifiedDataRepo.getContent(type, model.id, name);
+    const count = latest === null
+      ? 1
+      : (JSON.parse(new TextDecoder().decode(latest)).count as number) + 1;
+    const data = Data.create({
+      name,
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 1000,
+      tags: { type: "resource", modelName: model.name },
+      ownerDefinition: {
+        ownerType: "model-method",
+        ownerRef: `${type.normalized}:${model.id}`,
+      },
+    });
+    const { version } = await unifiedDataRepo.save(
+      type,
+      model.id,
+      data,
+      new TextEncoder().encode(
+        JSON.stringify({ by, count, ...(pad === undefined ? {} : { pad }) }),
+      ),
+    );
+    return { count, version };
   }
 
   async function saveOutput(
@@ -573,6 +683,12 @@ export const localWriterHost: ProcessHost<
           (error) => post({ failed: String(error), id: request.id }),
         );
         return;
+      case "steps":
+        within(() => withRunProgress(progress, () => steps(request))).then(
+          () => post({ ended: request.id }),
+          (error) => post({ ended: request.id, error: String(error) }),
+        );
+        return;
       case "output":
         within(() => saveOutput(request)).then(
           () => post({ saved: request.id }),
@@ -661,6 +777,16 @@ export const localWriterHost: ProcessHost<
       case "die":
         endWriterInstanceForTesting();
         resumes.clear();
+        return;
+      case "forceExit":
+        releaseRegisteredLocks().then(
+          () => {
+            endWriterInstanceForTesting();
+            resumes.clear();
+            post({ exited: true });
+          },
+          (error) => post({ failed: String(error) }),
+        );
         return;
       case "close":
         within(close).then(

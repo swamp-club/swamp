@@ -29,6 +29,7 @@ import type { UnitOfWork } from "../../domain/datastore/unit_of_work.ts";
 import type { PutExpect } from "../../domain/datastore_v3/op.ts";
 import type {
   DirectAppendOptions,
+  PartitionSettlement,
   TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { ConfigEditConflictError } from "../../domain/datastore_v3/config_edit_conflict.ts";
@@ -68,6 +69,16 @@ export interface CommitLogEngine {
    * saved again without it, so the root's end neither holds nor throws it
    */
   acknowledgeOpenUnitRefusals?(partitions: readonly PartitionKey[]): void;
+  /** a local writer that takes the datastore's lease only around each commit */
+  commitsInSections?(): boolean;
+  /** CommitLogUnitOfWork.settlementOf, asked of the open unit's root */
+  openUnitSettlement?(
+    partitions: readonly PartitionKey[],
+    whenSettled: () => Promise<void>,
+    since?: number,
+  ): PartitionSettlement | "no-unit";
+  openUnitRefusalCount?(): number;
+  openUnitKeptFor?(partition: PartitionKey): boolean;
   /**
    * commits the changes at once as their own commit, leaving what the open
    * unit has staged; throws when the commit fails or is refused
@@ -491,6 +502,39 @@ export function acknowledgeOpenUnitRefusals(
   partitions: readonly PartitionKey[],
 ): void {
   commitLogOf(repoContext)?.acknowledgeOpenUnitRefusals?.(partitions);
+}
+
+export function commitsInSections(
+  repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
+): boolean {
+  return commitLogOf(repoContext)?.commitsInSections?.() === true;
+}
+
+export function openUnitSettlement(
+  repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
+  partitions: readonly PartitionKey[],
+  whenSettled: () => Promise<void>,
+  since: number,
+): PartitionSettlement | "no-unit" {
+  return commitLogOf(repoContext)?.openUnitSettlement?.(
+    partitions,
+    whenSettled,
+    since,
+  ) ?? "no-unit";
+}
+
+export function openUnitRefusalCount(
+  repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
+): number {
+  return commitLogOf(repoContext)?.openUnitRefusalCount?.() ?? 0;
+}
+
+/** whether the caller's own run still holds this partition's lock for a commit */
+export function openUnitKeptFor(
+  repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
+  partition: PartitionKey,
+): boolean {
+  return commitLogOf(repoContext)?.openUnitKeptFor?.(partition) === true;
 }
 
 export async function checkpointOpenUnitOfWork(

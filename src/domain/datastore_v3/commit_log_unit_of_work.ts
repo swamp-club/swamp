@@ -105,7 +105,23 @@ export interface CommitLogUnitOfWork extends UnitOfWork {
     options?: DirectAppendOptions,
   ): Promise<DirectAppendOutcome>;
   stagedOps(): readonly TypedChange[];
+  /**
+   * unsettled: the root still holds changes here, and `whenSettled` runs once
+   * they commit or drop, at the latest when it ends. A refusal counts only when
+   * recorded after `since`, an earlier `refusalCount`
+   */
+  settlementOf(
+    partitions: readonly PartitionKey[],
+    whenSettled: () => Promise<void>,
+    since?: number,
+  ): PartitionSettlement;
+  /** every refusal the root has recorded, acknowledged or not */
+  refusalCount(): number;
+  /** whether a `whenSettled` of this partition has yet to run */
+  keptFor(partition: PartitionKey): boolean;
 }
+
+export type PartitionSettlement = "settled" | "refused" | "unsettled";
 
 /** queued: held in the outbox while serve is unreachable, to land later */
 export type DirectAppendOutcome = "committed" | "queued" | "excluded";
