@@ -3216,3 +3216,26 @@ Deno.test("ServeDatastoreClient.basePartitions: a read, so a stale follower's re
     base: { seq: 3, horizon: 0, entries: [], removed: [] },
   }]);
 });
+
+Deno.test("ServeDatastoreClient.partitionCommits: asks for a bounded page only when told to, and refuses a through outside the page", async () => {
+  const partition = modelPartition();
+  let through: unknown = 3;
+  const { client, requests } = clientWith(() =>
+    Response.json({ head: 5, commits: [], through })
+  );
+  assertEquals(
+    await client.partitionCommits(partition, 2, signal(), 10, 0, true),
+    { head: 5, commits: [], through: 3 },
+  );
+  await client.partitionCommits(partition, 2, signal(), 10);
+  assertEquals(
+    requests.map((req) => new URL(req.url).searchParams.get("bounded")),
+    ["1", null],
+  );
+  for (through of [2, 6, "3", null]) {
+    await assertRejects(
+      () => client.partitionCommits(partition, 2, signal(), 10, 0, true),
+      ServeUpstreamError,
+    );
+  }
+});

@@ -474,6 +474,7 @@ export class ServeCatchUp {
           last === undefined ? undefined : anchorOf(last),
           basePoint,
           repairs,
+          !page.more,
         )
       ) {
         continue;
@@ -1327,7 +1328,14 @@ export class ServeCatchUp {
           at,
           limit,
           (size) =>
-            this.#client.partitionCommits(partition, at, signal, size, held),
+            this.#client.partitionCommits(
+              partition,
+              at,
+              signal,
+              size,
+              held,
+              true,
+            ),
         );
       } catch (error) {
         if (
@@ -1354,7 +1362,8 @@ export class ServeCatchUp {
         txnIds.add(commit.txnId);
         last = Math.max(last, commit.seq);
       }
-      const next = Math.max(last, Math.min(after + limit, head));
+      const next = read.page.through ??
+        Math.max(last, Math.min(after + limit, head));
       if (next >= head || next <= after) return { head, from, bySeq, txnIds };
       after = next;
     }
@@ -1482,7 +1491,14 @@ export class ServeCatchUp {
         at,
         limit,
         (size) =>
-          this.#client.partitionCommits(partition, at, signal, size, held),
+          this.#client.partitionCommits(
+            partition,
+            at,
+            signal,
+            size,
+            held,
+            true,
+          ),
       );
       limit = read.limit;
       const page = read.page;
@@ -1506,8 +1522,9 @@ export class ServeCatchUp {
       }
       const end = through === undefined ? head : Math.min(head, through);
       // A filtered page moves the read on by the limit it was read at,
-      // which a retry may have halved.
-      const next = Math.max(last, Math.min(cursor + limit, end));
+      // which a retry may have halved, or to where serve ended it early.
+      const next = page.through ??
+        Math.max(last, Math.min(cursor + limit, end));
       if (next >= end || next <= cursor) return head;
       cursor = next;
     }

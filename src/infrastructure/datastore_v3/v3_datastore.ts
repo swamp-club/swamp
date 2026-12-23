@@ -795,8 +795,8 @@ export interface V3Datastore {
    * is its lock; true when the checkout went offline
    */
   goOfflineOnUnreachable?(error: unknown): boolean;
-  /** whether the copy has read serve's feed, so it may go offline */
-  serveHasReadFeed?(): boolean;
+  /** whether the copy finished its first read of serve, so it may go offline */
+  serveFirstReadDone?(): boolean;
   /** the read model alone, for a copy just caught up with catchUpForWrite */
   catchUpReadModel?(
     signal?: AbortSignal,
@@ -1748,13 +1748,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   let contactRecorded = false;
   let reachedServe = false;
   /**
-   * a copy that has read serve's feed goes offline for the rest of the command
+   * a copy that has finished its first read goes offline for the rest of the command
    * when serve cannot be reached before a write; false when it may not
    */
   const goOfflineOn = (error: unknown): boolean => {
     if (
       !(error instanceof ServeUnreachableError) || serveState === undefined ||
-      !serveState.hasReadFeed()
+      !serveState.firstReadDone()
     ) {
       return false;
     }
@@ -1813,9 +1813,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     } catch (error) {
       if (mode === "write" && mayGoOffline && goOfflineOn(error)) return;
       if (mode === "read" && error instanceof ServeUnreachableError) {
-        // A copy that never read serve's feed holds nothing: an empty answer
-        // would pass for an empty datastore.
-        if (serveState !== undefined && !serveState.hasReadFeed()) {
+        // a part of the datastore would pass for all of it
+        if (serveState !== undefined && !serveState.firstReadDone()) {
           throw new ServeNeverReadError(error.serveUrl, error.cause);
         }
         // Said once per command: a command catches up many times.
@@ -2188,7 +2187,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               ensureV3BaseFilesOwnerIndex(commitStore, commitsDbPath),
           }).follow(budgetMs, () => readModel.cursor()),
         goOfflineOnUnreachable: (error: unknown) => goOfflineOn(error),
-        serveHasReadFeed: () => serveState?.hasReadFeed() === true,
+        serveFirstReadDone: () => serveState?.firstReadDone() === true,
         async catchUpReadModel(
           signal?: AbortSignal,
           catchUpOptions?: CatchUpOptions,

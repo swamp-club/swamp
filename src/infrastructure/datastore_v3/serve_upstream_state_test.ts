@@ -49,7 +49,8 @@ async function withTempDir(
 /** takes a file back to the schema before acknowledgements were kept */
 const UNDO_ACKNOWLEDGEMENTS = `DROP TABLE acknowledged; DROP TABLE repair;
   ALTER TABLE copy DROP COLUMN repairs;
-  ALTER TABLE copy DROP COLUMN acks_from;`;
+  ALTER TABLE copy DROP COLUMN acks_from;
+  ALTER TABLE copy DROP COLUMN first_read_done;`;
 
 Deno.test("ServeUpstreamState: starts at cursor 0 with no serve heads", async () => {
   await withTempDir((dir) => {
@@ -153,16 +154,68 @@ Deno.test("ServeUpstreamState: the first caller stamp wins, and a reset forgets 
   });
 });
 
-Deno.test("ServeUpstreamState.hasReadFeed: false until a page is applied, even an empty one at cursor 0", async () => {
+Deno.test("ServeUpstreamState.firstReadDone: false until the feed's last page is applied, true from then on, and false again after a caller reset", async () => {
   await withTempDir((dir) => {
     const state = ServeUpstreamState.open(join(dir, "serve_upstream.db"));
     try {
-      assertEquals(state.hasReadFeed(), false);
-      state.advanceFeedCursor(0);
-      assertEquals(state.hasReadFeed(), true);
-      assertEquals(state.feedCursor(), 0);
+      assertEquals(state.firstReadDone(), false);
+      state.recordBaseLoaded(2, []);
+      state.advanceFeedCursor(3);
+      assertEquals(state.firstReadDone(), false);
+      state.advanceFeedCursor(4, undefined, undefined, undefined, true);
+      assertEquals(state.firstReadDone(), true);
+      state.advanceFeedCursor(5);
+      assertEquals(state.firstReadDone(), true);
+      state.beginCallerReset();
+      assertEquals(state.firstReadDone(), false);
     } finally {
       state.close();
+    }
+  });
+});
+
+Deno.test("ServeUpstreamState.firstReadDone: an empty datastore's one page finishes the first read, and a page a base load overtook does not", async () => {
+  await withTempDir((dir) => {
+    const empty = ServeUpstreamState.open(join(dir, "empty.db"));
+    try {
+      empty.advanceFeedCursor(0, undefined, undefined, undefined, true);
+      assertEquals(empty.firstReadDone(), true);
+    } finally {
+      empty.close();
+    }
+    const overtaken = ServeUpstreamState.open(join(dir, "overtaken.db"));
+    try {
+      overtaken.recordBaseLoaded(7, []);
+      assertEquals(
+        overtaken.advanceFeedCursor(3, undefined, 0, undefined, true),
+        false,
+      );
+      assertEquals(overtaken.firstReadDone(), false);
+    } finally {
+      overtaken.close();
+    }
+  });
+});
+
+Deno.test("ServeUpstreamState: a file at schema version 8 counts its first read as done only when it has read the feed", async () => {
+  await withTempDir((dir) => {
+    for (const read of [true, false]) {
+      const path = join(dir, `read-${read}.db`);
+      const made = ServeUpstreamState.open(path);
+      if (read) made.advanceFeedCursor(3);
+      made.close();
+      const db = new DatabaseSync(path);
+      db.exec(
+        `ALTER TABLE copy DROP COLUMN first_read_done;
+         PRAGMA user_version = 8;`,
+      );
+      db.close();
+      const migrated = ServeUpstreamState.open(path);
+      try {
+        assertEquals(migrated.firstReadDone(), read);
+      } finally {
+        migrated.close();
+      }
     }
   });
 });
@@ -732,6 +785,7 @@ Deno.test("ServeUpstreamState: a repair note keeps what the dropped commits touc
     db.exec(
       `ALTER TABLE repair DROP COLUMN min_cursor;
        ALTER TABLE repair DROP COLUMN scope;
+       ALTER TABLE copy DROP COLUMN first_read_done;
        PRAGMA user_version = 7;`,
     );
     db.close();

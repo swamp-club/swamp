@@ -2437,3 +2437,49 @@ async function filesUnder(root: string): Promise<Record<string, string>> {
     Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1)),
   );
 }
+
+Deno.test("ServeCatchUp.catchUpPartition: a page serve ended early is read on from where it ended, though every commit in it was hidden", async () => {
+  await withCheckout(async ({ store, serve, catchUp }) => {
+    serve.landUnreadable(MODEL, 5);
+    for (let seq = 6; seq <= 9; seq++) serve.land(await other(seq));
+    serve.boundedPageCommits = () => 2;
+
+    assertEquals(await catchUp.catchUpPartition("", MODEL, signal()), 9);
+
+    assertEquals(await copySeqs(store), [6, 7, 8, 9]);
+    assertEquals(
+      serve.partitionReads.map((read) => read.after),
+      [0, 2, 4, 6, 8],
+    );
+  });
+});
+
+Deno.test("ServeCatchUp.catchUp: the first read is done only once the feed's last page is applied, and a read cut off goes on from the page it reached", async () => {
+  await withCheckout(async ({ store, state, serve, catchUp }) => {
+    for (let seq = 1; seq <= 5; seq++) serve.land(await other(seq));
+    serve.feedPageSize = 2;
+    const read = serve.changes.bind(serve);
+    serve.changes = (cursor, ...rest) => {
+      if (cursor >= 2) {
+        return Promise.reject(
+          new ServeUnreachableError(SERVE_URL, "maybe", new Error("cut off")),
+        );
+      }
+      return read(cursor, ...rest);
+    };
+    await assertRejects(
+      () => catchUp.catchUp(signal()),
+      ServeUnreachableError,
+    );
+    assertEquals(state.feedCursor(), 2);
+    assertEquals(state.firstReadDone(), false);
+
+    serve.changes = read;
+    serve.changesReads.length = 0;
+    await catchUp.catchUp(signal());
+
+    assertEquals(serve.changesReads.map((page) => page.cursor), [2, 4]);
+    assertEquals(state.firstReadDone(), true);
+    assertEquals(await copySeqs(store), [1, 2, 3, 4, 5]);
+  });
+});

@@ -8549,7 +8549,7 @@ are stamped `@anonymous`.
 | `GET chunks/{sha256}` | A chunk's bytes, with one `Range`; 404 to a caller who may not read it; 503 `chunk_access_undecided` when that could not be decided within the request's limits |
 | `POST partitions/{p}/commits` | One commit and the chunks it carries: `{seq, commit?, parentTxnId?}` (the commit as serve stamped it, and the txnId before it, when the caller may read them), or a conflict |
 | `POST commits` | Several partitions' commits in one request (feature `commit-batch`): a header `{items: [{partition}], release?}`, then each commit framed as above. Applied in order through the single route's checks, stopping at the first that does not land; serve's read model is caught up once for the batch, a commit skipping its own catch-ups while the read model is current for what it is judged against (a commit to an integration, delegation or policy behavior still catches up and reloads at once); confirmed as replicated once; `{results: [{status, body}], released?}` with each result what the single route would have answered. `release` ends the caller's own command lease once every commit landed and is confirmed, never an explicit lease |
-| `GET partitions/{p}/commits?after=&limit=` | A partition's commits after a seq, and its head: catch-up |
+| `GET partitions/{p}/commits?after=&limit=&bounded=` | A partition's commits after a seq, and its head: catch-up. With `bounded=1` serve may end the page early (**Bounded commit pages** below) and then answers `through`, the last seq it read |
 | `GET changes?cursor=&limit=&anchor*=` | Commits after a feed cursor in this namespace, filtered to what the caller may read; with `anchorNamespace`, `anchorPartition`, `anchorSeq` and `anchorTxnId`, also `anchor: {verdict}` (`held`, `unchecked`, `behind` with `serveHead`, `other-commit` with `serveTxnId`), checked as the caller would check it |
 | `GET base?after=&limit=` | The compacted base of this namespace, a page at a time, filtered to what the caller may read: `{point, entries, next?}` |
 | `POST locks` | `{lockKey, ttlMs?, waitMs?, catchUp?}`: serve's own lock on a behavior or a workflow run's claim, held for the caller: `201 {leaseId, lockKey, ttlMs, expiresAt, catchUp?}`, or `409 lock_held`. With `catchUp: {cursor, anchor?}`, the grant carries the first changes page after `cursor` (up to 4 MiB, `more` when it stops early) and the anchor verdict, built as `GET changes` builds them for the caller; a compacted feed is answered as `refused`, and a page that cannot be read is left out, never failing the grant |
@@ -9976,11 +9976,29 @@ watch's catch-up is aborted when the watch stops, and the stop waits at most
 writing is left to finish, the stores close once it settles, and the next
 command catches up what it did not. The cursor moves only once
 a page is in the copy, so a crash between the two re-reads a page, whose
-commits are then duplicates. When a commit arrives past the copy's head + 1,
+commits are then duplicates. Until a catch-up has applied the feed's last page
+once, the copy holds only part of the datastore: `first_read_done` in the state
+file says whether it has, and a copy without it is neither read while serve does
+not answer nor taken offline. When a commit arrives past the copy's head + 1,
 the partition is read from serve first (`partitions/{p}/commits?after=`). That
 brings back commits hidden from the caller before a grant changed, and records
 serve's head. A page that is filtered to nothing still moves on by the limit
 it was read at, because serve's own log has no holes.
+
+**Bounded commit pages** (swamp-club#6310). Serve reads, checks and serializes a
+whole page of commits before its reply starts, and a member waits a fixed 10 s
+for that start (**A node that stops answering** below), so a page is bounded by
+the work it takes and not only by its commit count. `GET changes` ends a page,
+with `more: true`, before the commit that takes its JSON past
+`MAX_COMMIT_PAGE_BYTES` (8 MiB) or once it has worked for
+`COMMIT_PAGE_BUDGET_MS` (2 s), which also bounds a page for a caller who may
+read little of it. It always reads at least one commit, so the cursor moves. It
+reads the store a few commits at a time and ends the page if the store's file is
+replaced between two reads. `GET partitions/{p}/commits` is bounded the same way
+only for a caller that sends `bounded=1`: an older member moves on by the limit
+it asked for and would skip what a shorter page left out. The read that decides
+whether a write landed (`serveCommitOf`) never sends it, because moving past
+commits hidden from the caller would take them for absent.
 
 **Catching up past compaction** (swamp-club#4006). A feed read that serve
 answers `410` (a fresh copy of a compacted datastore, or one left behind the
@@ -10260,10 +10278,10 @@ never relies on:
 
 | Serve's reply | The CLI's error | Exit |
 |---|---|---|
-| Unreachable when the command starts, copy has read the feed | offline mode ("Working offline" below): allowed work is queued and the command succeeds | 0 |
+| Unreachable when the command starts, copy has finished its first read | offline mode ("Working offline" below): allowed work is queued and the command succeeds | 0 |
 | Unreachable when the command starts, the work needs a lease the checkout does not hold | `datastore_v3_offline_lease_required`, nothing ran | 75 |
 | Unreachable when the command starts, a definition edit | `datastore_v3_offline_config_edit`, naming the definition by kind and name, nothing changed | 75 |
-| Unreachable when the command starts, a copy that never read serve's feed | `datastore_v3_serve_unreachable` (`ServeNeverReadError`): an empty copy would pass for an empty datastore, so nothing is read or changed | 75 |
+| Unreachable when the command starts, or slow to answer, and a copy that never finished its first read | `datastore_v3_serve_unreachable` (`ServeNeverReadError`): a part of the datastore would pass for all of it, so nothing is read or changed. The message says whether serve did not answer in time or could not be reached; the next command reads on from the last page applied | 75 |
 | Unreachable mid-command, request never sent | `datastore_v3_serve_unreachable`, outbox entry discarded, nothing changed (the offline rules never judged this command's work) | 75, or 1 when an earlier commit of the command landed |
 | Unreachable after the request may have reached serve | outbox entry kept; the next recovery settles or re-sends it | 1 (may land) |
 | `401` | the `swamp auth server-login --server …` hint | 1 |
@@ -10359,7 +10377,10 @@ allowance, never past the whole timeout. The base depends on what serve does
 before it answers:
 
 - a read, a chunk check, a lock acquire, renewal or release:
-  `SERVE_RESPONSE_BASE_MS` (10 s, never more than `SWAMP_SERVE_TIMEOUT_MS`);
+  `SERVE_RESPONSE_BASE_MS` (10 s, never more than `SWAMP_SERVE_TIMEOUT_MS`). The
+  setting cannot raise it, so a stopped node is always found in seconds; the
+  feed, the base and a bounded partition page limit the work serve does before
+  its reply starts instead;
 - anything else, a commit or batch above all, which waits for serve to confirm
   the write replicated: `SERVE_COMMIT_RESPONSE_BASE_MS`, serve's own request
   confirm deadline (`SERVE_REQUEST_SYNC_DEADLINE_MS`, 10 s) plus 5 s.

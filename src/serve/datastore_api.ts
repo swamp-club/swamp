@@ -31,7 +31,7 @@
  * | `GET chunks/{sha256}` | a chunk's bytes, with `Range` |
  * | `POST chunks/batch` | `{hashes}`: many chunks' bytes in one framed reply, the rest missing, undecided or deferred |
  * | `POST partitions/{p}/commits` | one commit and its missing chunks, framed: `{seq}` or a conflict |
- * | `GET partitions/{p}/commits?after=&held=` | a partition's commits after a seq; a follower behind `held`, the seq the caller's copy holds, refuses as behind |
+ * | `GET partitions/{p}/commits?after=&held=&bounded=` | a partition's commits after a seq; a follower behind `held`, the seq the caller's copy holds, refuses as behind |
  * | `GET changes?cursor=` | every commit since a cursor the caller may read |
  * | `GET base?after=` | the compacted base, a page at a time, filtered to what the caller may read |
  * | `POST locks` | take serve's model or workflow-run lock for the caller: a lease |
@@ -89,6 +89,7 @@ import {
 import { storageNamespaceOf } from "../domain/datastore_v3/chunk_store.ts";
 import {
   type BaseIndexEntry,
+  type CommitChange,
   CommitsCompactedError,
   type CompactedBaseEntry,
   InvalidBasePageTokenError,
@@ -291,6 +292,12 @@ export const MAX_BASE_PAGE_BYTES = 8 * 1024 * 1024;
 const BASE_STORE_PAGE = 500;
 /** The most feed rows one changes request scans, kept or filtered. */
 export const MAX_CHANGES_SCAN = 10_000;
+/** a page of commits ends before the commit that takes its JSON past this, unless it is the first */
+export const MAX_COMMIT_PAGE_BYTES = 8 * 1024 * 1024;
+/** a page of commits ends here, well inside the time a member waits for a reply to start */
+export const COMMIT_PAGE_BUDGET_MS = 2_000;
+/** small, as a page's time is checked only between store reads */
+const COMMIT_STORE_PAGE = 10;
 /** The most compacted base entries one base request scans, kept or filtered. */
 export const MAX_BASE_SCAN = 10_000;
 /** The referencing partitions a chunk read fetches at a time. */
@@ -2060,12 +2067,17 @@ class DatastoreApi {
     if (held !== undefined && await this.#behindCaller(partition, held)) {
       return followerBehindResponse();
     }
-    const page = await this.#v3.commitStore.readPartition(
-      this.#namespace,
-      partition,
-      after + 1,
-      limit,
-    );
+    // a caller that did not ask would skip what a shortened page left out
+    const bounded = params.get("bounded") === "1";
+    const page = bounded
+      ? await this.#boundedPartitionPage(partition, after, limit)
+      : await this.#v3.commitStore.readPartition(
+        this.#namespace,
+        partition,
+        after + 1,
+        limit,
+      );
+    const through = bounded ? page.at(-1)?.commit.seq : undefined;
     const head = await this.#partitionHeadShown(
       partition,
       (await this.#v3.commitStore.head(this.#namespace, partition)).seq,
@@ -2085,7 +2097,50 @@ class DatastoreApi {
         if (json !== undefined) commits.push(json);
       }
     }
-    return Response.json({ head, commits });
+    return Response.json({
+      head,
+      commits,
+      ...(through !== undefined && page.length < limit && through < head
+        ? { through }
+        : {}),
+    });
+  }
+
+  async #boundedPartitionPage(
+    partition: PartitionKey,
+    after: number,
+    limit: number,
+  ): Promise<readonly CommitChange[]> {
+    const store = this.#v3.commitStore;
+    const until = this.#now() + COMMIT_PAGE_BUDGET_MS;
+    const page: CommitChange[] = [];
+    let generation = store.fileGeneration();
+    let next = after;
+    let bytes = 0;
+    while (page.length < limit) {
+      if (page.length > 0 && this.#now() >= until) break;
+      const want = Math.min(COMMIT_STORE_PAGE, limit - page.length);
+      const read = await store.readPartition(
+        this.#namespace,
+        partition,
+        next + 1,
+        want,
+      );
+      // a replaced file is another history: one page never joins the two
+      if (store.fileGeneration() !== generation) {
+        if (page.length > 0) break;
+        generation = store.fileGeneration();
+        continue;
+      }
+      for (const change of read) {
+        bytes += jsonBytesOf(change.commit);
+        if (page.length > 0 && bytes > MAX_COMMIT_PAGE_BYTES) return page;
+        page.push(change);
+        next = change.commit.seq;
+      }
+      if (read.length < want) break;
+    }
+    return page;
   }
 
   /**
@@ -2183,7 +2238,12 @@ class DatastoreApi {
       ? undefined
       : await this.#anchorVerdict(anchor);
     if (verdict instanceof Response) return verdict;
-    const page = await this.#changesPage(req, cursor, limit);
+    const page = await this.#changesPage(
+      req,
+      cursor,
+      limit,
+      MAX_COMMIT_PAGE_BYTES,
+    );
     return Response.json({
       ...page,
       ...(verdict === undefined ? {} : { anchor: verdict }),
@@ -2191,14 +2251,14 @@ class DatastoreApi {
   }
 
   /**
-   * the changes feed after `cursor`, as the caller may read it; `maxBytes`
-   * ends a page early, with more to read
+   * the changes feed after `cursor`, as the caller may read it; `maxBytes` or
+   * COMMIT_PAGE_BUDGET_MS ends a page early, with more to read
    */
   async #changesPage(
     req: Request,
     cursor: number,
     limit: number,
-    maxBytes?: number,
+    maxBytes: number,
   ): Promise<{ changes: ChangeEntryJson[]; cursor: number; more: boolean }> {
     // a follower stops at the last commit whose effects it applied, as a later
     // one would be filtered under an older policy; a leader stops at what it
@@ -2209,11 +2269,25 @@ class DatastoreApi {
     let scanned = 0;
     let bytes = 0;
     let more = true;
+    const store = this.#v3.commitStore;
+    const until = this.#now() + COMMIT_PAGE_BUDGET_MS;
+    let generation = store.fileGeneration();
     scan: while (kept.length < limit && scanned < MAX_CHANGES_SCAN) {
-      const page = await this.#v3.commitStore.changesSince(
+      if (scanned > 0 && this.#now() >= until) break;
+      const page = await store.changesSince(
         next,
-        Math.min(MAX_PAGE, MAX_CHANGES_SCAN - scanned),
+        Math.min(
+          COMMIT_STORE_PAGE,
+          limit - kept.length,
+          MAX_CHANGES_SCAN - scanned,
+        ),
       );
+      // a replaced file is another history: one page never joins the two
+      if (store.fileGeneration() !== generation) {
+        if (scanned > 0) break;
+        generation = store.fileGeneration();
+        continue;
+      }
       if (page.length === 0) {
         more = false;
         break;
@@ -2232,14 +2306,9 @@ class DatastoreApi {
         ) {
           const commit = commitJSONFor(change.commit, readerFeatures(req));
           if (commit !== undefined) {
-            if (maxBytes !== undefined) {
-              const size =
-                new TextEncoder().encode(JSON.stringify(commit)).byteLength;
-              // the cursor stays before this commit, which the next read
-              // brings
-              if (kept.length > 0 && bytes + size > maxBytes) break scan;
-              bytes += size;
-            }
+            bytes += jsonBytesOf(commit);
+            // the cursor stays before this commit, which the next read brings
+            if (kept.length > 0 && bytes > maxBytes) break scan;
             scanned++;
             next = change.cursor;
             kept.push({ cursor: change.cursor, commit });
@@ -5304,6 +5373,10 @@ async function readJson(req: Request, maxBytes: number): Promise<unknown> {
   } catch {
     return undefined;
   }
+}
+
+function jsonBytesOf(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {

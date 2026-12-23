@@ -137,6 +137,10 @@ const MIGRATIONS: readonly string[] = [
   // that; NULL, as an older swamp's note leaves it, rebuilds it whole
   `ALTER TABLE repair ADD COLUMN min_cursor INTEGER;
    ALTER TABLE repair ADD COLUMN scope TEXT;`,
+  // whether the copy ever read serve's feed to its end: until then it holds
+  // only part of the datastore
+  `ALTER TABLE copy ADD COLUMN first_read_done INTEGER NOT NULL DEFAULT 0;
+   UPDATE copy SET first_read_done = 1 WHERE EXISTS (SELECT 1 FROM feed);`,
 ];
 
 /**
@@ -259,22 +263,25 @@ export class ServeUpstreamState {
     return row?.cursor ?? 0;
   }
 
-  hasReadFeed(): boolean {
+  firstReadDone(): boolean {
     this.#assertOpen();
-    return this.#db.prepare("SELECT 1 FROM feed WHERE id = 1").get() !==
-      undefined;
+    return this.#db.prepare(
+      "SELECT 1 FROM copy WHERE id = 1 AND first_read_done = 1",
+    ).get() !== undefined;
   }
 
   /**
    * never moves the cursor or anchor back, so two processes catching up one
    * checkout both land; with `basePoint`, a base loaded by another process
-   * since moves nothing and answers false
+   * since moves nothing and answers false; `feedEnd` when the page was the
+   * feed's last
    */
   advanceFeedCursor(
     cursor: number,
     anchor?: ServeFeedAnchor,
     basePoint?: number,
     repairs?: number,
+    feedEnd = false,
   ): boolean {
     this.#assertOpen();
     assertSeqLike(cursor, "feed cursor");
@@ -292,6 +299,11 @@ export class ServeUpstreamState {
         return;
       }
       this.#advance(cursor, anchor);
+      if (feedEnd) {
+        this.#db.exec(
+          "UPDATE copy SET first_read_done = 1 WHERE first_read_done = 0",
+        );
+      }
     });
     return advanced;
   }
@@ -737,7 +749,7 @@ export class ServeUpstreamState {
     this.#transaction(() => {
       this.#db.exec(
         "DELETE FROM feed; DELETE FROM serve_heads; DELETE FROM repair; " +
-          "UPDATE copy SET log_id = NULL, base_point = 0, " +
+          "UPDATE copy SET log_id = NULL, base_point = 0, first_read_done = 0, " +
           "copy_id = lower(hex(randomblob(16))), " +
           "access_built = NULL, access_seen = NULL;",
       );
