@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { writeBundleFile } from "../domain/extensions/bundle_file.ts";
 import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import type { SettingsReloadReport } from "./serve_settings_reload.ts";
 import { dirname, isAbsolute, join, resolve } from "@std/path";
@@ -607,7 +608,7 @@ export async function reloadPulledExtensions(
             noConfig: true,
           });
           await Deno.mkdir(dirname(row.bundle_path), { recursive: true });
-          await Deno.writeTextFile(row.bundle_path, js);
+          await writeBundleFile(row.bundle_path, js);
           catalog.updateSourceFingerprint(row.source_path, currentFp);
           rebundled.add(row.source_path);
         } catch (err) {

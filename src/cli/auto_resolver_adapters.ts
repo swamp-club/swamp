@@ -69,6 +69,7 @@ import {
 import { InstallExtensionService } from "../libswamp/extensions/install_extension_service.ts";
 import { LockfileRepository } from "../infrastructure/persistence/lockfile_repository.ts";
 import { ExtensionLoader } from "../domain/extensions/extension_loader.ts";
+import type { KindAdapter } from "../domain/extensions/kind_adapter.ts";
 import { modelKindAdapter } from "../domain/extensions/model_kind_adapter.ts";
 import { vaultKindAdapter } from "../domain/extensions/vault_kind_adapter.ts";
 import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapter.ts";
@@ -605,13 +606,25 @@ export function createAutoResolveInstallerAdapter(
       return types.size;
     },
 
-    findFailedLocalSource(typeNormalized: string): FailedLocalSource | null {
+    findFailedLocalSource(
+      typeNormalized: string,
+      options?: { definesType?: boolean },
+    ): FailedLocalSource | null {
       if (!repository) return null;
+      const pulledRoot = resolvePulledExtensionsRoot(repoDir);
+      const pulledPrefixes = [
+        canonicalizePath(pulledRoot),
+        realCanonicalPath(pulledRoot),
+      ].map((root) => `${root}/`);
       const failed = repository.getCatalogStore().getFailedLocalSources();
       for (const row of failed) {
+        if (pulledPrefixes.some((p) => row.source_path.startsWith(p))) continue;
         try {
           const source = Deno.readTextFileSync(row.source_path);
-          if (!source.includes(typeNormalized)) continue;
+          const matches = options?.definesType
+            ? definesType(source, row.kind, typeNormalized)
+            : source.includes(typeNormalized);
+          if (!matches) continue;
         } catch {
           // Source unreadable — skip this file
           continue;
@@ -619,11 +632,30 @@ export function createAutoResolveInstallerAdapter(
         return {
           file: repoRelativeOrAbsolute(repoDir, row.source_path),
           error: row.last_error,
+          sourcePath: row.source_path,
         };
       }
       return null;
     },
   };
+}
+
+const TYPE_READERS: Readonly<
+  Record<string, Pick<KindAdapter, "extractTypeFromSource">>
+> = {
+  model: modelKindAdapter,
+  extension: modelKindAdapter,
+  vault: vaultKindAdapter,
+  datastore: datastoreKindAdapter,
+  webhook: webhookKindAdapter,
+  auditSink: auditSinkKindAdapter,
+};
+
+/** an add-on names the type it extends, so it does not define it */
+function definesType(source: string, kind: string, type: string): boolean {
+  const read = TYPE_READERS[kind]?.extractTypeFromSource(source);
+  return read !== null && read !== undefined && read.extendsType === "" &&
+    read.typeNormalized === type.toLowerCase();
 }
 
 /**

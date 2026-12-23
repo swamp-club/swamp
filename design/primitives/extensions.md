@@ -1149,6 +1149,12 @@ instance, which schema `instanceof` checks require. Dynamic `import()` is not
 supported; all imports must be static and top-level. Bundles are JavaScript
 files stored next to their sources under `bundles/`.
 
+Several processes can bundle one source at once, so the bundle cache is only
+written by replacing the whole file: a reader sees the old bundle or the new
+one, never part of one. A cached bundle that does not parse, or has no exports,
+is rebuilt from its source once. If that fails, the error names the source and
+the cause (`src/domain/extensions/bundle_file.ts`).
+
 **Specifier kinds:** `deno bundle` handles `npm:`, `jsr:` and
 `https:` natively and alike. All are inlined, cached by Deno's module cache, and
 follow the same zod externalization rules, with no per-kind configuration.
@@ -2410,12 +2416,18 @@ writes the entry, which then pins later resolves.
 ### Resolution Algorithm
 
 1. **Local registry**: is the type already registered locally?
-2. **Direct lookup**: try the full type as an extension name, then strip
+2. **Failed local source**: does a local source that defines the type exist but
+   fail to build or validate? A local source outranks a published extension even
+   while it is broken, so the resolver reports `localSourceFailed` with the file
+   and the error, and installs nothing. `behavior create` repeats both in its
+   own error, since a failed command on a v3 datastore drops its stdout. An add-on that extends the type, or a
+   source that only mentions it, does not count.
+3. **Direct lookup**: try the full type as an extension name, then strip
    trailing segments for shorter candidates (e.g., `@swamp/aws/ec2/instance` →
    `@swamp/aws/ec2/instance` → `@swamp/aws/ec2` → `@swamp/aws`). For
    two-segment types like `@keeb/mongodb-datastore`, the full type is the only
    candidate; stripping more would leave a bare collective.
-3. **Search fallback**: otherwise, search the type's collective and take the
+4. **Search fallback**: otherwise, search the type's collective and take the
    highest-ranked of the top 5 results whose latest version's published metadata
    lists the type among its behaviors, vaults, datastores, webhooks or audit sinks. Search
    ranks by words, so an unchecked hit can be unrelated (a made-up type once
@@ -2505,6 +2517,9 @@ Hot-loading also re-attaches user extensions under `extensions/models/` that
 extension rows and calls the extension-attach primitive for each base that is
 now fully registered. A user extension targeting `@swamp/aws/ec2/instance`
 works as soon as auto-resolve pulls `@swamp/aws`, with no separate command.
+
+A type that fails to load after the hot-load fails the command with its own
+error. It is not reported as missing from the registry.
 
 ### Re-Entrancy Guard
 

@@ -32,6 +32,8 @@ import {
   type ModelCreateEvent,
 } from "./create.ts";
 import type { ModelDefinition } from "../../domain/models/model.ts";
+import { errorPaths } from "../../domain/errors.ts";
+import { modelWording } from "../../domain/behavior_wording.ts";
 
 function makeDeps(overrides: Partial<ModelCreateDeps> = {}): ModelCreateDeps {
   return {
@@ -79,6 +81,38 @@ Deno.test("modelCreate: yields completed on successful creation", async () => {
   assertEquals(completed.data.name, "my-model");
   assertEquals(completed.data.type, "aws/s3-bucket");
   assertEquals(completed.data.path, "/repo/models/my-model/definition.yaml");
+});
+
+Deno.test("modelCreate: a type whose local source failed to load is reported with that source and its error (swamp-club#6316)", async () => {
+  const deps = makeDeps({
+    resolveModelType: () => Promise.resolve(undefined),
+    failedLocalSource: () => ({
+      file: "extensions/models/item.ts",
+      error: "SyntaxError: Unexpected token",
+      sourcePath: "/repo/extensions/models/item.ts",
+    }),
+  });
+
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), deps, {
+      typeArg: "@acme/item",
+      name: "my-model",
+    }),
+  );
+
+  const last = events.at(-1);
+  assertEquals(last?.kind, "error");
+  if (last?.kind !== "error") return;
+  assertEquals(
+    last.error.message,
+    "Behavior type @acme/item is defined by the local source " +
+      "extensions/models/item.ts, which could not be loaded: " +
+      "SyntaxError: Unexpected token",
+  );
+  assertEquals(modelWording(last.error)?.startsWith("Model type"), true);
+  assertEquals(errorPaths(last.error.cause), [
+    "/repo/extensions/models/item.ts",
+  ]);
 });
 
 Deno.test("modelCreate: yields error for unknown model type", async () => {

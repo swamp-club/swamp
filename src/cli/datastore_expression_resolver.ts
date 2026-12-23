@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { writeBundleFile } from "../domain/extensions/bundle_file.ts";
 import { join, toFileUrl } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { UserError } from "../domain/errors.ts";
@@ -82,7 +83,7 @@ async function loadCachedVaultBundles(repoDir: string): Promise<void> {
           const fixed = fixCjsEsmInterop(rewriteZodImports(js, bundlePath));
           if (fixed !== js) {
             js = fixed;
-            await Deno.writeTextFile(bundlePath, js);
+            await writeBundleFile(bundlePath, js);
           }
           const importUrl = toFileUrl(bundlePath).href;
           const mod = await import(importUrl);
