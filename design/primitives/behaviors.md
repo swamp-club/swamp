@@ -533,7 +533,9 @@ Methods are called on instantiated behaviors. Each method declares a required
 arguments plus per-method arguments) first and a `MethodContext` second.
 `MethodContext` includes `globalArgs`, `definition` metadata (id, name, version,
 tags), `methodName`, and an optional `redactor` (`SecretRedactor`) that strips
-vault secrets from output.
+vault secrets from output. Its `definitionRepository` lets a method or check see
+a behavior that has a definition but no data; its lookups take a type string or
+a `ModelType`, as `dataRepository` does.
 
 If the `arguments` schema is a `z.record()` rather than `z.object()`, global
 arguments are not merged in; the method gets only per-method arguments. This

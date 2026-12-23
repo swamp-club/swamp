@@ -110,6 +110,33 @@ Deno.test("YamlDefinitionRepository.save and findById roundtrip", async () => {
   });
 });
 
+Deno.test("YamlDefinitionRepository: findById, findByName and findAll take the type as a string in any spelling", async () => {
+  await withTempDir(async (dir) => {
+    const writer = new YamlDefinitionRepository(dir);
+    const definition = createTestDefinition("test-def");
+    await writer.save(testType, definition);
+
+    for (const type of ["test/example", "Test::Example"]) {
+      const repo = new YamlDefinitionRepository(dir);
+      assertEquals(
+        (await repo.findById(type, definition.id))?.name,
+        "test-def",
+      );
+      assertEquals(
+        (await repo.findByName(type, "test-def"))?.id,
+        definition.id,
+      );
+      assertEquals((await repo.findAll(type)).map((d) => d.id), [
+        definition.id,
+      ]);
+    }
+    const repo = new YamlDefinitionRepository(dir);
+    assertEquals(await repo.findById("test/other", definition.id), null);
+    assertEquals(await repo.findByName("test/other", "test-def"), null);
+    assertEquals(await repo.findAll("test/other"), []);
+  });
+});
+
 Deno.test("YamlDefinitionRepository.findById does not answer for another type from its id cache", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlDefinitionRepository(dir);

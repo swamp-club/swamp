@@ -101,7 +101,7 @@ The three context variants share base fields and differ by scope
 | `repoDir`              | `string`                | Repository root path                               |
 | `logger`               | `Logger`                | LogTape logger for report output                   |
 | `dataRepository`       | `UnifiedDataRepository` | Read/query persisted data                          |
-| `definitionRepository` | `DefinitionRepository`  | Read behavior definitions                          |
+| `definitionRepository` | `DefinitionRepository`  | Read behavior definitions; takes a type string too |
 | `swampSha?`            | `string`                | Git commit sha of the swamp repo at execution time |
 
 ### MethodReportContext / ModelReportContext
