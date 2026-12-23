@@ -99,12 +99,12 @@ Deno.test("createMessageExpiry: a held message stays, through any number of read
   const lab = done("lab");
   expiry.show([lab]);
   time.pass(9_000);
-  expiry.hold(lab);
+  expiry.hold(lab, "pointer");
   expiry.show([lab]);
   time.pass(DONE_SHOWN_MS * 3);
   assertEquals(gone, []);
-  expiry.release(lab);
-  expiry.release(lab);
+  expiry.release(lab, "pointer");
+  expiry.release(lab, "pointer");
   time.pass(DONE_SHOWN_MS - 1);
   assertEquals(gone, []);
   time.pass(1);
@@ -117,13 +117,27 @@ Deno.test("createMessageExpiry: a message taken away, and stop, leave no timer b
   expiry.show([lab, done("other")]);
   expiry.show([lab]);
   assertEquals(time.waiting(), 1);
-  expiry.hold(lab);
+  expiry.hold(lab, "pointer");
   expiry.show([]);
-  expiry.release(lab);
+  expiry.release(lab, "pointer");
   assertEquals(time.waiting(), 0);
   expiry.show([lab]);
   expiry.stop();
   assertEquals(time.waiting(), 0);
   time.pass(DONE_SHOWN_MS);
   assertEquals(gone, []);
+});
+
+Deno.test("createMessageExpiry: a message pointed at and focused stays until both have gone", () => {
+  const { time, gone, expiry } = start();
+  const lab = done("lab");
+  expiry.show([lab]);
+  expiry.hold(lab, "focus");
+  expiry.hold(lab, "pointer");
+  expiry.release(lab, "pointer");
+  time.pass(DONE_SHOWN_MS * 2);
+  assertEquals(gone, []);
+  expiry.release(lab, "focus");
+  time.pass(DONE_SHOWN_MS);
+  assertEquals(gone, ["lab"]);
 });

@@ -42,10 +42,10 @@ function Message(
   return (
     <div
       className={`host-console-message is-${tone}`}
-      onPointerEnter={() => expiry.hold(message)}
-      onPointerLeave={() => expiry.release(message)}
-      onFocus={() => expiry.hold(message)}
-      onBlur={() => expiry.release(message)}
+      onPointerEnter={() => expiry.hold(message, "pointer")}
+      onPointerLeave={() => expiry.release(message, "pointer")}
+      onFocus={() => expiry.hold(message, "focus")}
+      onBlur={() => expiry.release(message, "focus")}
     >
       <p>
         <strong className="mono">{name}</strong> {text}.

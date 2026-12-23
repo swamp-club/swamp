@@ -252,8 +252,9 @@ Needs attention group still go by the host's state, so no row moves.
 
 Beside the word is how long it has been pending, counted each second from
 `changedAt` by the browser's clock. After 120 s it reads "still not stopped
-after 2m 10s". While the serve may still be up, Held by reads Stopping, and the
-restart count, the next try, Should be and a suspend's old reason are left out.
+after 2m 10s". While a change is pending the restart count beside the state, the
+next try, Should be and a suspend's old reason are left out, and Held by reads
+Stopping for as long as the serve may still be up.
 A suspend that is resumed before the serve exits reads Ready while it drains,
 since the list does not say that a stop is under way.
 

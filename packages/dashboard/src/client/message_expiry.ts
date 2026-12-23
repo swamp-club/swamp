@@ -22,13 +22,15 @@ import type { ActionMessage } from "./workspace_progress.ts";
 
 export const DONE_SHOWN_MS = 10_000;
 
+export type HeldBy = "pointer" | "focus";
+
 export interface MessageExpiry {
   /** starts the time of each new message that went well, and leaves those already counting alone */
   show(messages: readonly ActionMessage[]): void;
   /** stops its time while it is pointed at or focused */
-  hold(message: ActionMessage): void;
-  /** starts its time again from the beginning */
-  release(message: ActionMessage): void;
+  hold(message: ActionMessage, by: HeldBy): void;
+  /** starts its time again from the beginning once nothing holds it */
+  release(message: ActionMessage, by: HeldBy): void;
   stop(): void;
 }
 
@@ -37,43 +39,48 @@ export function createMessageExpiry(
   timers: Timers,
   onExpired: (message: ActionMessage) => void,
 ): MessageExpiry {
-  // null while held
-  const counting = new Map<ActionMessage, number | null>();
+  const shown = new Map<
+    ActionMessage,
+    { timer: number | null; readonly holds: Set<HeldBy> }
+  >();
   const pause = (message: ActionMessage) => {
-    const timer = counting.get(message);
-    if (timer !== undefined && timer !== null) timers.clearTimer(timer);
+    const entry = shown.get(message);
+    if (entry === undefined || entry.timer === null) return;
+    timers.clearTimer(entry.timer);
+    entry.timer = null;
   };
   const start = (message: ActionMessage) => {
-    counting.set(
-      message,
-      timers.setTimer(() => {
-        counting.delete(message);
-        onExpired(message);
-      }, DONE_SHOWN_MS),
-    );
+    const entry = shown.get(message);
+    if (entry === undefined) return;
+    entry.timer = timers.setTimer(() => {
+      shown.delete(message);
+      onExpired(message);
+    }, DONE_SHOWN_MS);
   };
   return {
     show(messages) {
-      for (const message of [...counting.keys()]) {
+      for (const message of [...shown.keys()]) {
         if (messages.includes(message)) continue;
         pause(message);
-        counting.delete(message);
+        shown.delete(message);
       }
       for (const message of messages) {
-        if (message.tone === "done" && !counting.has(message)) start(message);
+        if (message.tone !== "done" || shown.has(message)) continue;
+        shown.set(message, { timer: null, holds: new Set() });
+        start(message);
       }
     },
-    hold(message) {
-      if (!counting.has(message)) return;
+    hold(message, by) {
+      shown.get(message)?.holds.add(by);
       pause(message);
-      counting.set(message, null);
     },
-    release(message) {
-      if (counting.get(message) === null) start(message);
+    release(message, by) {
+      const holds = shown.get(message)?.holds;
+      if (holds?.delete(by) && holds.size === 0) start(message);
     },
     stop() {
-      for (const message of counting.keys()) pause(message);
-      counting.clear();
+      for (const message of shown.keys()) pause(message);
+      shown.clear();
     },
   };
 }

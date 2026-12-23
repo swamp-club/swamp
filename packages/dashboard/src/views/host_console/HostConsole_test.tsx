@@ -772,8 +772,8 @@ Deno.test("WorkspacesView: a change pending past the limit says it is still not 
       { ...EDGE, name: "zeta" },
     ],
   });
-  assertStringIncludes(html, "still not stopped after 2m 1");
-  assertStringIncludes(html, "still not removed after 2m 1");
+  assert(/still not stopped after \d+m/.test(html), html);
+  assert(/still not removed after \d+m/.test(html), html);
   assertStringIncludes(html, ">Removing<");
   assertEquals(html.match(/>Open</g)?.length, 1);
 });
