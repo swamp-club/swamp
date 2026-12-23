@@ -42,6 +42,7 @@ import {
   withCapturedSpans,
 } from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { readNewestSnapshotTxid } from "../src/infrastructure/datastore_v3/litestream/replica_snapshot.ts";
+import { replicaRootOf } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
 import { lineageRegistryFor } from "../src/infrastructure/datastore_v3/litestream/v3_copy.ts";
 import {
   closeV3Datastores,
@@ -234,6 +235,12 @@ Deno.test({
       const txid = await breakLineage(env, first);
       const copy = (await readCopyState(paths))!;
       await writeCopyState(paths, { ...copy, txid });
+      // a head above the broken replica's own TXIDs makes the next write restore it
+      const registry = lineageRegistryFor(env.datastorePath);
+      const { head } = (await registry.read(
+        replicaRootOf({ type: "file", path: env.replicaRoot }),
+      )).find((lineage) => lineage.fence === first)!;
+      await registry.publishHead({ ...head!, txid });
       const snapshot = await readNewestSnapshotTxid({
         binary: LITESTREAM_BINARY!,
         config: await sidecarConfig(env, paths, first),
@@ -264,9 +271,7 @@ Deno.test({
         Deno.errors.NotFound,
       );
       assert(
-        typeof await lineageRegistryFor(env.datastorePath).started(
-          next.lineageFence,
-        ) === "object",
+        typeof await registry.started(next.lineageFence) === "object",
       );
       assertEquals(
         await restoredCommitCount(
