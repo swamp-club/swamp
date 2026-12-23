@@ -2373,7 +2373,7 @@ Manage trusted collectives with the `swamp extension trust` commands:
 ```bash
 swamp extension trust list                # Show explicit, membership, and resolved collectives
 swamp extension trust add <collective>    # Add a collective to the trusted list
-swamp extension trust rm <collective>     # Remove a collective from the trusted list
+swamp extension trust rm <collective>     # Remove a collective from the trusted list (alias: remove)
 swamp extension trust auto-trust <on|off> # Opt in/out of trusting all membership collectives
 ```
 
