@@ -35,7 +35,7 @@ export const SENDER_LINGER_MS = 30_000;
 export const SENDER_POLL_MS = 1_000;
 /** steady activity keeps resetting the linger, so a sender's life is capped */
 export const SENDER_MAX_LIFETIME_MS = 300_000;
-// the repo id may come from an evaluated expression, so it stays off argv
+// the repo id is the marker's text, so it stays off argv, which ps shows
 export const SENDER_REPO_ID_ENV = "SWAMP_TELEMETRY_SENDER_REPO_ID";
 
 export function isTelemetrySenderInvocation(args: readonly string[]): boolean {

@@ -317,7 +317,8 @@ export async function resolveRepoId(
   const resolvedRepoId = String(resolved.v);
   if (resolvedRepoId !== repoId && !UUID_PATTERN.test(resolvedRepoId)) {
     throw new UserError(
-      `repoId must be a valid UUID, got "${resolvedRepoId}"`,
+      "repoId must be a valid UUID, but the expression in .swamp.yaml " +
+        "resolved to something else",
     );
   }
   return resolvedRepoId;

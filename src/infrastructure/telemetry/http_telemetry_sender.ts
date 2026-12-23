@@ -39,8 +39,8 @@ export class HttpTelemetrySender implements TelemetrySender {
     // insert_id is the ingest idempotency key, so a re-POST is deduplicated
     // rather than counted twice; endpoint is local spool routing, not event
     // data
-    // the entry's own repo and distinct id win: the sender may be draining
-    // entries other commands recorded
+    // the entry's own ids win: the sender may be draining entries other
+    // commands recorded, and one stamped without a repo id is sent without one
     const events = entries.map((entry) => {
       const {
         endpoint: _endpoint,
@@ -48,7 +48,9 @@ export class HttpTelemetrySender implements TelemetrySender {
         distinctId: entryDistinctId,
         ...data
       } = entry.toData();
-      const sentRepoId = entryRepoId ?? repoId;
+      const sentRepoId = entryDistinctId === undefined
+        ? entryRepoId ?? repoId
+        : entryRepoId;
       return {
         event: "cli_invocation",
         distinct_id: entryDistinctId ?? distinctId,

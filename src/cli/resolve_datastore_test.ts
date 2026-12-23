@@ -855,8 +855,22 @@ Deno.test("resolveRepoId: resolves an expression, keeps a literal as written and
     );
     assertEquals(await of("edge"), "edge");
     assertEquals(await of(undefined), undefined);
-    for (const name of ["SWAMP_TEST_REPO_ID_BAD", "SWAMP_TEST_REPO_ID_NONE"]) {
-      await assertRejects(() => of(`\${{ env.${name} }}`), UserError);
+    await assertRejects(
+      () => of("${{ env.SWAMP_TEST_REPO_ID_NONE }}"),
+      UserError,
+    );
+    for (
+      const expression of [
+        "${{ env.SWAMP_TEST_REPO_ID_BAD }}",
+        "x-${{ env.SWAMP_TEST_REPO_ID_BAD }}",
+      ]
+    ) {
+      const error = await assertRejects(
+        () => of(expression),
+        UserError,
+        "repoId must be a valid UUID",
+      );
+      assertEquals(error.message.includes("not-a-uuid"), false);
     }
   });
 });
