@@ -4948,6 +4948,25 @@ export class WorkflowExecutionService {
     return result;
   }
 
+  private async settleOrphaned(
+    run: WorkflowRun,
+    workflow: Workflow,
+  ): ReturnType<typeof settleOrphanedNestedRun> {
+    return await settleOrphanedNestedRun(
+      {
+        runRepo: this.runRepo,
+        workflowRepo: this.workflowRepo,
+        signalWaits: this.signalWaits,
+        runTracker: this.runTracker,
+        runRecordCurrency: this.runRecordCurrency,
+        findEvaluatedWorkflow: (id) =>
+          this.evaluatedWorkflowRepo.findByRunId(id),
+      },
+      run,
+      workflow,
+    );
+  }
+
   private async takeOverRun(
     workflow: Workflow,
     workflowIdOrName: string,
@@ -4992,19 +5011,7 @@ export class WorkflowExecutionService {
         this.ownerLiveness,
       );
     if (!ownerStillSaves) {
-      const orphaned = await settleOrphanedNestedRun(
-        {
-          runRepo: this.runRepo,
-          workflowRepo: this.workflowRepo,
-          signalWaits: this.signalWaits,
-          runTracker: this.runTracker,
-          runRecordCurrency: this.runRecordCurrency,
-          findEvaluatedWorkflow: (id) =>
-            this.evaluatedWorkflowRepo.findByRunId(id),
-        },
-        loadedRun,
-        workflow,
-      );
+      const orphaned = await this.settleOrphaned(loadedRun, workflow);
       if (orphaned) throw new OrphanedNestedRunError(orphaned);
     }
     // Derived from the record as stored, before a signal is applied to it:
@@ -9091,7 +9098,11 @@ export class WorkflowExecutionService {
       };
       // After an abort the job may already have settled this step, and the
       // run is being cancelled: a suspension must not turn that around.
-      if (stepRun.status !== "running" || options.signal?.aborted) {
+      // An interruption is continued, so there the step waits on the child.
+      if (
+        stepRun.status !== "running" ||
+        (options.signal?.aborted && !isInterruption(options.signal))
+      ) {
         if (stepRun.status === "running") {
           stepRun.waitForNestedRun(ref);
           stepRun.detachNestedRun(
@@ -9673,6 +9684,15 @@ export class WorkflowExecutionService {
     } catch (error) {
       await this.releaseSuspension(claim);
       throw error;
+    }
+    // its waits are still to be decided, so there is nothing to resume yet
+    if (automatic !== undefined && run.holdsOwnWait) {
+      const orphaned = await this.settleOrphaned(run, workflow);
+      if (orphaned) throw new OrphanedNestedRunError(orphaned);
+      this.runTracker?.closeWithRecord(run.id, "suspended");
+      const suspendedEvent = suspendedEventFor(run, workflow);
+      if (suspendedEvent) yield suspendedEvent;
+      return;
     }
     // marked once the resume has handed the tracker row over, since a dead
     // peer's run has no row here until then

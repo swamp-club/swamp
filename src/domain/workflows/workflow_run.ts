@@ -2011,6 +2011,12 @@ export class WorkflowRun implements TriggerEvaluationContext {
     return true;
   }
 
+  awaitsNestedRun(child: WorkflowRun): boolean {
+    return this.findNestedWaits().some(({ link }) =>
+      link.kind === "valid" && sameRunId(link.ref.runId, child.id)
+    );
+  }
+
   get jobs(): ReadonlyArray<JobRun> {
     return this._jobs;
   }
@@ -2172,6 +2178,22 @@ export class WorkflowRun implements TriggerEvaluationContext {
     this._completedAt = new Date();
     this._tags["interrupt_reason"] = reason;
     this.releaseOwnership();
+  }
+
+  /** a step the abort stopped, or one that had not answered it yet */
+  get holdsCutOffStep(): boolean {
+    return this._jobs.some((job) =>
+      job.steps.some((step) =>
+        step.status === "running" ||
+        (step.status === "failed" && step.stoppedByAbort)
+      )
+    );
+  }
+
+  /** a gate or a signal wait of its own; a nested run's wait is the child's */
+  get holdsOwnWait(): boolean {
+    return this.findWaitingApprovalStep() !== undefined ||
+      this.findSignalWaits().length > 0;
   }
 
   /**
@@ -2399,7 +2421,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
     }
     this._status = "suspended";
     this._completedAt = undefined;
-    this._recovered = true;
+    // a run still holding a wait is suspended as before it was cut off: its
+    // decision or signal wakes it, under the workflow's autoResume
+    this._recovered = !this.holdsOwnWait;
   }
 
   /**

@@ -2459,6 +2459,7 @@ export const WorkflowRecoverReplySchema = dataOf(
       workflowName: text,
       runId: text,
       resumesOnServe: flag,
+      waits: flag,
       tookOverFrom: optText,
     }),
   ])),

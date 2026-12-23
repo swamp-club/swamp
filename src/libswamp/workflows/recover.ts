@@ -64,6 +64,8 @@ export interface WorkflowRecoveredData {
   runId: string;
   /** a fan-out job plans and dispatches only through serve */
   resumesOnServe: boolean;
+  /** an approval or signal wait has to be settled before a resume */
+  waits?: boolean;
   tookOverFrom?: string;
 }
 
@@ -229,6 +231,7 @@ async function recoverOrAssess(
     workflowName: workflow.name,
     runId: run.id,
     resumesOnServe: workflow.jobs.some((job) => job.fanOut !== undefined),
+    ...(run.holdsOwnWait ? { waits: true } : {}),
     ...(hold.claim?.replaced !== undefined
       ? { tookOverFrom: hold.claim.replaced }
       : {}),

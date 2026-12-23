@@ -188,7 +188,11 @@ function renderRecoverResult(
     );
   }
   writeOutput(`Recovered run ${runId} — unknown steps reset to pending.`);
-  writeOutput(`Resume with: ${resumeCommand}`);
+  writeOutput(
+    data.waits
+      ? `The run waits for its approval or signal again. Once that is settled, a serve with auto-resume on continues it; otherwise resume with: ${resumeCommand}`
+      : `Resume with: ${resumeCommand}`,
+  );
 }
 
 export const workflowRecoverCommand = withRemoteOptions(

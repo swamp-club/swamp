@@ -3747,3 +3747,42 @@ Deno.test("sweepStaleRecords: counts the records whose settling write failed", a
   assertEquals(result.failed, 3);
   assertEquals(result.leases + result.pendingDispatches + result.workers, 0);
 });
+
+Deno.test("reconcileRemoteInterruptedRuns: a suspended run with cut-off work is interrupted when the gone instance listed it, not when its record only names that instance", async () => {
+  for (const listed of [true, false]) {
+    const runId = crypto.randomUUID();
+    const workflowId = crypto.randomUUID();
+    const h = createReconcileHarness(
+      { "dead-inst": makeHeartbeat("dead-inst", { stale: true }) },
+      [],
+    );
+    if (listed) {
+      await h.controlPlaneStore.put(
+        `active-runs/dead-inst/${runId}`,
+        activeRunRecord("dead-inst", { resourceId: workflowId }),
+      );
+    }
+    const interrupted: string[] = [];
+    const run = {
+      id: runId,
+      instanceId: "dead-inst",
+      status: "suspended",
+      holdsCutOffStep: true,
+      interruptOrphaned: () => interrupted.push(runId),
+      markContinuable: () => {},
+    };
+    h.deps.workflowRunRepo = {
+      findStepStarts: () => Promise.resolve([]),
+      findGlobalByStatus: (status: string | string[]) =>
+        Promise.resolve(
+          [status].flat().includes("suspended") ? [{ run, workflowId }] : [],
+        ),
+      findById: () => Promise.resolve(run),
+      save: () => Promise.resolve(),
+    } as unknown as typeof h.deps.workflowRunRepo;
+
+    await reconcileRemoteInterruptedRuns(h.deps);
+
+    assertEquals(interrupted, listed ? [runId] : []);
+  }
+});
