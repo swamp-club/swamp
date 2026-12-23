@@ -558,6 +558,7 @@ the facts. Until then the group does not follow the repo: a vault created since,
 or an extension updated with no reload, shows after the next reload or start.
 The extensions are those in the lockfile, so a local one in the repo's own
 folder is not listed. There is no group until the serve has reported.
+
 ### Needs approval
 
 A workspace in `oauth` mode with no collective key, and with a client to register

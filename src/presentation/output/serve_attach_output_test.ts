@@ -204,4 +204,5 @@ Deno.test("renderAttachedStartEvent: an approval names the workspace, the page a
   assertStringIncludes(out, "edge-dns needs an OAuth approval");
   assertStringIncludes(out, "https://club.example/device");
   assertStringIncludes(out, "ABCD-EFGH");
+  assertStringIncludes(out, "expires at 2026-11-17T10:15:00.000Z");
 });

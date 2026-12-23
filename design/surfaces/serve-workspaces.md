@@ -975,8 +975,9 @@ the code, as they reach everything else on that host.
 
 An app or a delegation is never given the code, whatever its ceiling allows.
 A page is offered as a link only on the root's own provider. That proves the
-site and not which workspace asked, since workspace code can print a line of its
-own; the page it leads to shows the code, which the approver compares.
+site and not who asked: workspace code can print a line of its own with a code
+of its own, and comparing the two codes does not show it. It gains little, since
+that code already gets the approver's token once a real approval is given.
 
 **Trust.** A workspace a team member created registers its client on the
 operator's account and looks names up as the operator, and its admins can add

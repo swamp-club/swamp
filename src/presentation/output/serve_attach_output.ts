@@ -140,7 +140,9 @@ function logLine(event: AttachedStartEvent): string | null {
           one(event.name)
         } needs an OAuth approval before it can start. Visit ${
           one(event.url)
-        } and check that the code is ${bold(one(event.userCode))}.`,
+        } and check that the code is ${
+          bold(one(event.userCode))
+        }. It expires at ${one(event.expiresAt)}.`,
       );
     case "backoff":
       return yellow(

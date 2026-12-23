@@ -127,7 +127,6 @@ const REPO_FACTS = HostedRepoFacts.parse({
 /** a spawned child reports its repo, is ready at once, or once approved when it asks, and exits when asked */
 class CountingPort implements ServeProcessPort {
   spawned: string[] = [];
-  /** what each spawned child waits on */
   asks: PendingGrant | null = null;
   approve: () => void = () => {};
   spawn(...[spec, events]: Parameters<ServeProcessPort["spawn"]>): ServeChild {

@@ -28,7 +28,7 @@ import { formatGrantLine } from "./grant_line.ts";
 
 const logger = getSwampLogger(["serve", "oauth-registration"]);
 
-/** asks through the serve host: neither the URL nor the code reaches a log record */
+/** asks through the serve host: neither the URL nor the code reaches this serve's own log, which others may read */
 export function hostedGrantPrompt(
   writeLine: (line: string) => void,
 ): Pick<DeviceGrantOptions, "onPending" | "onEnded" | "expiredCode"> {
@@ -46,7 +46,7 @@ export function hostedGrantPrompt(
       }
       writeLine(formatGrantLine(grant));
       logger.info(
-        "Waiting for an OAuth approval: a root admin finishes it in the host console, or the host's operator with the code in the host's own log",
+        "Waiting for an OAuth approval: its URL and code are in the serve host's own log, and for a root admin in the host console if it has one",
       );
     },
     onEnded: () => writeLine(formatGrantLine(null)),

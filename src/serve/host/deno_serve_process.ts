@@ -126,7 +126,7 @@ export function relayChildLog(
   output?.({ source: "record", level: record.level, message: record.message });
 }
 
-/** the host's own log is its operator's alone; the workspace's log has other readers and is told nothing */
+/** the host's own log is its operator's alone; the workspace's log has other readers, so the code never goes there */
 export function relayGrant(
   serve: string,
   line: GrantLine,
