@@ -289,12 +289,22 @@ Deno.test("federation share: a collected share goes up once, again when it chang
       assertEquals(stored.share, SHARE);
       assertEquals(stored.instanceId, instanceId);
       assertEquals(stored.withdrawn, false);
-      const content = await hubRepo.context.unifiedDataRepo.getContent(
-        SERVE_SHARE_MODEL_TYPE,
-        stored.modelId,
-        stored.dataName,
+      const latestRecord = async () => {
+        const content = await hubRepo.context.unifiedDataRepo.getContent(
+          SERVE_SHARE_MODEL_TYPE,
+          stored.modelId,
+          stored.dataName,
+        );
+        return content === null
+          ? null
+          : JSON.parse(new TextDecoder().decode(content));
+      };
+      // a version's metadata, which lists it, is written before its content
+      await waitFor(
+        async () => (await latestRecord()) !== null,
+        "the stored share's content",
       );
-      const record = JSON.parse(new TextDecoder().decode(content!));
+      const record = await latestRecord();
       assertEquals(record.document, {
         instanceId,
         components: ["zod@4.1.0"],
@@ -315,16 +325,8 @@ Deno.test("federation share: a collected share goes up once, again when it chang
 
       components = ["zod@4.1.0", "yaml@2.6.0"];
       // the version list and the latest content are separate reads, so wait for the content itself
-      const latestComponents = async () => {
-        const changed = await hubRepo.context.unifiedDataRepo.getContent(
-          SERVE_SHARE_MODEL_TYPE,
-          stored.modelId,
-          stored.dataName,
-        );
-        return changed === null
-          ? null
-          : JSON.parse(new TextDecoder().decode(changed)).document.components;
-      };
+      const latestComponents = async () =>
+        (await latestRecord())?.document.components;
       await waitFor(
         async () => (await latestComponents())?.length === 2,
         "the changed document stored",

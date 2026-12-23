@@ -168,6 +168,7 @@ interface Scenario {
   readonly head: readonly (readonly Change[])[];
   readonly tail: readonly (readonly Change[])[];
   readonly stale: readonly string[];
+  /** operations each command gets beyond its plan's reads */
   readonly kills: readonly number[];
 }
 
@@ -274,10 +275,14 @@ async function rebuildBoth(scenario: Scenario): Promise<{
     }
 
     const resumed = await checkout("resumed");
+    // each command first plans by reading the tail left, one commit a page here,
+    // after one read that may find the feed compacted and before one that ends it
+    const planReads = scenario.tail.length + 2;
     let attempts = 0;
     let done = false;
     while (!done && attempts < MAX_ATTEMPTS) {
-      const killAt = scenario.kills[attempts % scenario.kills.length];
+      const killAt = planReads +
+        scenario.kills[attempts % scenario.kills.length];
       attempts++;
       const stop = new AbortController();
       let ops = 0;
@@ -380,6 +385,14 @@ const DENSE_TAIL_AT_SMALLEST_KILL: Scenario = {
   kills: [12],
 };
 
+// a tail whose plan alone uses up the smallest kill if its reads are not allowed for
+const LONG_TAIL_AT_SMALLEST_KILL: Scenario = {
+  head: Array.from({ length: 12 }, () => [put("a", 1)]),
+  tail: [[put("a", 3)], [put("a", 2)], [put("a", 3)], [del("a", 2)]],
+  stale: [],
+  kills: [12],
+};
+
 Deno.test("SqliteReadModel.recover: a full rebuild killed again and again at a short cap, with no cleanup run, finishes across the commands and leaves what one uninterrupted rebuild leaves (swamp-club#5234)", async () => {
   await fc.assert(
     fc.asyncProperty(
@@ -404,6 +417,9 @@ Deno.test("SqliteReadModel.recover: a full rebuild killed again and again at a s
         assertEquals(result.resumed, result.whole);
       },
     ),
-    { numRuns: 25, examples: [[DENSE_TAIL_AT_SMALLEST_KILL]] },
+    {
+      numRuns: 25,
+      examples: [[DENSE_TAIL_AT_SMALLEST_KILL], [LONG_TAIL_AT_SMALLEST_KILL]],
+    },
   );
 });
