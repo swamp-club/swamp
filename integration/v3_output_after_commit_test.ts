@@ -44,6 +44,8 @@ import {
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { Step } from "../src/domain/workflows/step.ts";
+import { swampPath } from "../src/infrastructure/persistence/paths.ts";
+import { RunTrackerStore } from "../src/infrastructure/persistence/run_tracker_store.ts";
 import type { Workflow } from "../src/domain/workflows/workflow.ts";
 import { createWorkflowRunId } from "../src/domain/workflows/workflow_id.ts";
 import {
@@ -538,6 +540,91 @@ Deno.test({
       });
       assert(result.error !== undefined, "the approval succeeded");
       assertEquals(result.stdout, [], "the approval's result was printed");
+    });
+  },
+});
+
+async function suspendAtGate(
+  repos: RowRepos,
+): Promise<{ workflow: Workflow; runId: string }> {
+  const workflow = await seedWorkflow(repos, "unused", [
+    Step.create({ name: "gate", task: StepTask.manualApproval("Proceed?") }),
+  ]);
+  await runCli({
+    args: [
+      "workflow",
+      "run",
+      workflow.name,
+      "--repo-dir",
+      repos.repoA,
+      "--json",
+    ],
+  });
+  const [suspended] = await repos.a.repoContext.workflowRunRepo
+    .findSummariesByStatus(workflow.id, "suspended");
+  assert(suspended !== undefined, "the run waits for its approval");
+  return { workflow, runId: suspended.id };
+}
+
+function rowStatusOf(repos: RowRepos, runId: string): string | undefined {
+  const tracker = RunTrackerStore.fromSwampDir(swampPath(repos.repoA));
+  try {
+    return tracker.findById(runId)?.status;
+  } finally {
+    tracker.close();
+  }
+}
+
+for (const target of ["--run", "--all"] as const) {
+  for (const commits of [false, true]) {
+    Deno.test({
+      name: `v3 output after commit: a workflow cancel ${target} whose commit ${
+        commits ? "lands updates" : "fails does not touch"
+      } run history (swamp-club#6330)`,
+      ignore: Deno.build.os === "windows",
+      async fn() {
+        await withFaults(async (repos) => {
+          const { runId } = await suspendAtGate(repos);
+          faults.appendFails = !commits;
+          const result = await runCliCapturing({
+            args: [
+              "workflow",
+              "cancel",
+              ...(target === "--all" ? [target] : [target, runId]),
+              "--repo-dir",
+              repos.repoA,
+              "--json",
+            ],
+          });
+          assertEquals(result.error === undefined, commits);
+          assertEquals(
+            rowStatusOf(repos, runId),
+            commits ? "cancelled" : "suspended",
+          );
+        });
+      },
+    });
+  }
+}
+
+Deno.test({
+  name:
+    "v3 output after commit: a workflow run that supersedes a suspended run updates its run history (swamp-club#6330)",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withFaults(async (repos) => {
+      const { workflow, runId } = await suspendAtGate(repos);
+      await runCli({
+        args: [
+          "workflow",
+          "run",
+          workflow.name,
+          "--repo-dir",
+          repos.repoA,
+          "--json",
+        ],
+      });
+      assertEquals(rowStatusOf(repos, runId), "cancelled");
     });
   },
 });

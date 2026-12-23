@@ -371,6 +371,7 @@ async function rejectClaimedRun(
   await deps.runRepo.save(createWorkflowId(workflowId), run);
   if (deps.runTracker) {
     deps.runTracker.complete(run.id, "failed");
+    deps.runTracker.closeWithRecord(run.id, "failed");
   }
   return {
     run,

@@ -49,5 +49,6 @@ export async function cancelStrandedRun(
   );
   await runRepo.save(workflow.id, run);
   runTracker.complete(run.id, "cancelled");
+  runTracker.closeWithRecord(run.id, "cancelled");
   return true;
 }

@@ -86,6 +86,7 @@ import {
   type OwnerLiveness,
   suspendedRunOwnerStillRuns,
 } from "./orphaned_run_reaper.ts";
+import { trackerStatusForRun } from "./tracker_status.ts";
 import {
   cancelledOutcome,
   isWaitExpired,
@@ -1391,30 +1392,6 @@ export function stepNameFromCompositeKey(key: string): string {
 export function jobNameFromCompositeKey(key: string): string {
   const idx = key.indexOf(":");
   return idx >= 0 ? key.slice(0, idx) : key;
-}
-
-/**
- * the row must report the outcome the aggregate derived; pending and running
- * map to completed only to keep the switch exhaustive; no default on purpose,
- * so a new status fails the type check
- */
-export function trackerStatusForRun(
-  status: WorkflowRun["status"],
-): ActiveRunStatus {
-  switch (status) {
-    case "failed":
-      return "failed";
-    case "cancelled":
-      return "cancelled";
-    case "interrupted":
-      return "interrupted";
-    case "suspended":
-      return "suspended";
-    case "pending":
-    case "running":
-    case "succeeded":
-      return "completed";
-  }
 }
 
 /**

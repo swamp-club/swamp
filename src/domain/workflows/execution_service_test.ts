@@ -86,7 +86,6 @@ import {
   type StepLockHook,
   stepNameFromCompositeKey,
   templateScanGlobalArguments,
-  trackerStatusForRun,
   WorkflowExecutionService,
   WorkflowSuspendedError,
 } from "./execution_service.ts";
@@ -10621,6 +10620,8 @@ class RecordingRunTracker implements RunTrackerRepository {
 
   interruptCancelled(_runId: string, _reason: string): void {}
 
+  closeWithRecord(_runId: string, _status: ActiveRunStatus): void {}
+
   readonly reactivations: {
     runId: string;
     pid: number;
@@ -10808,22 +10809,6 @@ Deno.test("resume: run tracker records failed when a step fails after approval",
       { runId: suspended.id, status: "failed" },
     ]);
   });
-});
-
-Deno.test("trackerStatusForRun: maps every aggregate status to the tracker vocabulary", () => {
-  const cases: [WorkflowRun["status"], ActiveRunStatus][] = [
-    ["pending", "completed"],
-    ["running", "completed"],
-    ["succeeded", "completed"],
-    ["failed", "failed"],
-    ["cancelled", "cancelled"],
-    ["interrupted", "interrupted"],
-    ["suspended", "suspended"],
-  ];
-
-  for (const [aggregate, expected] of cases) {
-    assertEquals(trackerStatusForRun(aggregate), expected);
-  }
 });
 
 function targetWorkflow(opts: {

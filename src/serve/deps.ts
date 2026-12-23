@@ -349,6 +349,7 @@ export async function createWorkflowRunDeps(
       // Superseded runs are locally owned, so a local approve, reject or
       // cancel can be deciding one at the same moment.
       runClaims: createWorkflowRunClaims(datastoreConfig),
+      runTracker,
     },
   };
 }

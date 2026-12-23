@@ -129,6 +129,7 @@ function harness(
       complete: (runId: string, status: ActiveRunStatus, reason?: string) => {
         tracked.push({ runId, status, reason });
       },
+      closeWithRecord: () => {},
     } as unknown as WorkflowCancelSuspendedDeps["runTracker"],
     authorize: (wf) => {
       authorized.push(wf);

@@ -10098,7 +10098,7 @@ export const serveCommand = new Command()
     );
     if (settledRows > 0) {
       logger.info(
-        "Boot: settled {count} interrupted workflow run row(s) whose run is no longer running",
+        "Boot: updated {count} run history row(s) to match their workflow run's record",
         { count: settledRows },
       );
     }

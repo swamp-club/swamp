@@ -76,6 +76,7 @@ function stubs(runs: WorkflowRun[]): {
       complete: (runId: string, status: ActiveRunStatus) => {
         recorded.completed.push({ runId, status });
       },
+      closeWithRecord: () => {},
     } as unknown as RunTrackerRepository,
     recorded,
   };

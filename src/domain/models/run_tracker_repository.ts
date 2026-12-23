@@ -29,6 +29,17 @@ export interface RunTrackerRepository {
   complete(runId: string, status: ActiveRunStatus, reason?: string): void;
 
   /**
+   * gives a suspended or interrupted row the status its run record ended with,
+   * for a run ended by something other than its owner. complete ignores an
+   * interrupted row, so a run serve's shutdown aborted stays interrupted.
+   */
+  closeWithRecord(
+    runId: string,
+    status: ActiveRunStatus,
+    reason?: string,
+  ): void;
+
+  /**
    * marks an interrupted row's run record settled so retention may purge it;
    * until then the row is the only evidence the owner died, which recover and
    * doctor need. No-op unless interrupted and unsettled.

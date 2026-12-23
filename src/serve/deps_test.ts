@@ -22,6 +22,7 @@ import {
   assertInstanceOf,
   assertMatch,
   assertRejects,
+  assertStrictEquals,
 } from "@std/assert";
 import { getRegisteredLockKeys } from "../infrastructure/persistence/datastore_sync_coordinator.ts";
 import { WorkflowExecutionService } from "../domain/workflows/execution_service.ts";
@@ -39,6 +40,7 @@ import { isCustomDatastoreConfig } from "../domain/datastore/datastore_config.ts
 import { RepoPath } from "../domain/repo/repo_path.ts";
 import { RepoService } from "../domain/repo/repo_service.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
+import type { RunTrackerRepository } from "../domain/models/run_tracker_repository.ts";
 import type { DefinitionNameIndex } from "../infrastructure/persistence/definition_id_index.ts";
 import type { DatastoreConfig } from "../domain/datastore/datastore_config.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
@@ -89,6 +91,19 @@ Deno.test("createWorkflowRunDeps: sets telemetrySink when one is supplied", asyn
   );
 
   assertEquals(deps.telemetrySink, sink);
+});
+
+Deno.test("createWorkflowRunDeps: a superseded run's row is closed in serve's run tracker", async () => {
+  const runTracker = {} as RunTrackerRepository;
+  const deps = await createWorkflowRunDeps(
+    "/tmp/repo",
+    stubRepoContext(),
+    datastoreConfig,
+    undefined,
+    runTracker,
+  );
+
+  assertStrictEquals(deps.supersede?.runTracker, runTracker);
 });
 
 Deno.test("createWorkflowRunDeps: leaves telemetrySink undefined by default", async () => {
