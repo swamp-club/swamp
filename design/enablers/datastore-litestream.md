@@ -978,8 +978,8 @@ finish. The default deadline is 60 s.
 > command renders inside its root unit of work, and a v3 root commits when it
 > ends, so a check before the output would run before the command's own
 > commits landed. Since swamp-club#3759 the output waits for the root's commit
-> (the CLI root helpers hold stdout until it lands), so a command never prints
-> success for a commit that failed; the replication check stays at teardown,
+> (the CLI root helpers hold stdout until it lands, except the auto-resolver's
+> messages), so a command never prints success for a commit that failed; the replication check stays at teardown,
 > and success followed by exit 75 is the one remaining case.
 > The rethrow already finishes the teardown: the CLI's error path runs the
 > auth-gate refresh and records the failure in telemetry before it exits. The
