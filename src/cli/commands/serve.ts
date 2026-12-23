@@ -159,6 +159,7 @@ import {
   runsLiveInDatastore,
   tryAcquireModelLock,
 } from "../repo_context.ts";
+import { closeServeCatalog } from "../v3_teardown.ts";
 import {
   createPinnedExtensionInstaller,
   POLLER_RESTORE_REMEDY,
@@ -11277,7 +11278,7 @@ export const serveCommand = new Command()
     // a failed shutdown exits the process, so it never returns here
     await shutdownRun.started;
 
-    repoContext.catalogStore.close();
+    closeServeCatalog(repoContext.catalogStore, v3Location !== undefined);
   })
   .command("reload", reloadCommand)
   .command("check-config", checkConfigCommand)

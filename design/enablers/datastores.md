@@ -6571,7 +6571,9 @@ or a module graph must load afresh (the command routes test).
 repository context: `v3_repo_context.ts`. It opens one handle per checkout and
 datastore per process (`openV3Datastore`: commit store, chunk store, read
 model, catalog), catches the read model up whenever a context opens, and
-`closeV3Datastores` closes it at CLI teardown and after serve stops.
+`closeV3Datastores` closes it at CLI teardown and after serve stops. The
+handle owns the catalog: serve leaves it open on v3 (`closeServeCatalog`), since
+the teardown still writes to it before closing it.
 
 - `createRepositoryContext` takes a `commitLog` factory on v3. It gives the
   context a hook of its own, marks it `requireUnit` before any repository can
