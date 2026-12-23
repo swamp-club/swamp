@@ -741,3 +741,39 @@ Deno.test("WorkspacesView: the stale notice is marked, so a narrow window keeps 
     'class="host-console-banner host-console-stale"',
   );
 });
+
+Deno.test("WorkspacesView: a workspace being suspended says so in its row and its details, with no word against it", () => {
+  const changedAt = new Date(Date.now() - 30_000).toISOString();
+  const suspending: ConsoleWorkspace = {
+    ...EDGE,
+    wanted: "suspended",
+    heldBy: "stopped_by_terminal",
+    changedAt,
+  };
+  const row = render({ list: [suspending] });
+  assertStringIncludes(row, ">Suspending<");
+  assertStringIncludes(row, "<span>Stopping</span>");
+  assert(!row.includes(">Open<"), row);
+  assert(!row.includes(">Ready</span>"), row);
+  assert(!row.includes("host-console-stopped"), row);
+  assertEquals(chips(row), ["All 1 pressed", "Ready 1"]);
+
+  const details = render({ list: [suspending], selected: "edge-dns" });
+  assertStringIncludes(details, "Stopping its serve.");
+  assert(!details.includes("Should be"), details);
+});
+
+Deno.test("WorkspacesView: a change pending past the limit says it is still not done, and several can be pending", () => {
+  const changedAt = new Date(Date.now() - 130_000).toISOString();
+  const html = render({
+    list: [
+      { ...EDGE, wanted: "suspended", changedAt },
+      { ...EDGE, name: "old", wanted: "deleted", changedAt },
+      { ...EDGE, name: "zeta" },
+    ],
+  });
+  assert(/still not stopped after \d+m/.test(html), html);
+  assert(/still not removed after \d+m/.test(html), html);
+  assertStringIncludes(html, ">Removing<");
+  assertEquals(html.match(/>Open</g)?.length, 1);
+});

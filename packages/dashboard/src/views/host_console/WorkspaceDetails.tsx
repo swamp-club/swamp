@@ -22,8 +22,10 @@
 import type { ReactNode, RefObject } from "react";
 import {
   type ConsoleWorkspace,
-  heldByLabel,
+  heldByShown,
+  pendingChange,
   retryText,
+  shownReason,
   wantedDiffers,
   wantedLabel,
   whoseLabel,
@@ -55,7 +57,7 @@ function Facts(
 ) {
   return (
     <dl className="host-console-facts">
-      {wantedDiffers(workspace) && (
+      {pendingChange(workspace) === null && wantedDiffers(workspace) && (
         <Fact term="Should be">{wantedLabel(workspace.wanted)}</Fact>
       )}
       <Fact term="Restarts">
@@ -71,7 +73,7 @@ function Facts(
           </time>
         )}
       </Fact>
-      <Fact term="Held by">{heldByLabel(workspace.heldBy)}</Fact>
+      <Fact term="Held by">{heldByShown(workspace)}</Fact>
       <Fact term="Whose">{whoseLabel(workspace.whose)}</Fact>
       {workspace.whose === "host" && creator !== null && (
         <Fact term="Created by">
@@ -116,11 +118,12 @@ export function WorkspaceDetails(
     onLogRetry: () => void;
     /** the root's auth mode; null until known */
     authMode: string | null;
-    /** epoch ms the next try is counted from */
+    /** epoch ms the next try and a pending change are counted from */
     now: number;
   },
 ) {
-  const retry = workspace === null
+  const reason = workspace === null ? null : shownReason(workspace);
+  const retry = workspace === null || pendingChange(workspace) !== null
     ? null
     : retryText(workspace.state, workspace.retryAt, now);
   return (
@@ -131,7 +134,9 @@ export function WorkspaceDetails(
       <header className="host-console-inspector-head">
         <div className="host-console-inspector-title">
           <h2 ref={heading} tabIndex={-1} className="mono">{name}</h2>
-          {workspace !== null && <WorkspaceStatus workspace={workspace} />}
+          {workspace !== null && (
+            <WorkspaceStatus workspace={workspace} now={now} />
+          )}
           <button
             type="button"
             className="panel-action host-console-inspector-close"
@@ -143,9 +148,9 @@ export function WorkspaceDetails(
         </div>
         {workspace !== null && (
           <>
-            {(workspace.reason !== null || retry !== null) && (
+            {(reason !== null || retry !== null) && (
               <p className="host-console-inspector-reason">
-                {workspace.reason} {retry}
+                {reason} {retry}
               </p>
             )}
             <WorkspaceActions
@@ -155,6 +160,7 @@ export function WorkspaceDetails(
               onEvent={onAction}
               copy={copy}
               heading={heading}
+              now={now}
             />
           </>
         )}

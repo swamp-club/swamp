@@ -48,3 +48,16 @@ export function holdArrangement(
     rest: hold(previous.rest, next.rest),
   };
 }
+
+/** The other rows, nearest first: those after `name` in order, then those before it. */
+export function rowsNear(
+  arrangement: WorkspaceArrangement,
+  name: string,
+): string[] {
+  const names = [...arrangement.attention, ...arrangement.rest].map((w) =>
+    w.name
+  );
+  const at = names.indexOf(name);
+  if (at === -1) return [];
+  return [...names.slice(at + 1), ...names.slice(0, at).reverse()];
+}

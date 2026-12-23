@@ -266,6 +266,15 @@ function LogTools(
   );
 }
 
+const LOG_ID = "host-console-log";
+
+/** one log is on the page at a time, the open inspector's */
+export function showWorkspaceLog(): void {
+  const log = document.getElementById(LOG_ID);
+  log?.focus({ preventScroll: true });
+  log?.scrollIntoView({ block: "nearest" });
+}
+
 const NO_LINES: readonly LogLine[] = [];
 
 function Empty({ children }: { children: ReactNode }) {
@@ -299,7 +308,12 @@ export const WorkspaceLog = memo(function WorkspaceLog(
     ? "Following"
     : "Stopped";
   return (
-    <section className="host-console-log" aria-label={`Log of ${name}`}>
+    <section
+      id={LOG_ID}
+      tabIndex={-1}
+      className="host-console-log"
+      aria-label={`Log of ${name}`}
+    >
       <div className="host-console-log-header">
         <h3 className="host-console-log-title">Log</h3>
         <span className="host-console-log-status">{status}</span>

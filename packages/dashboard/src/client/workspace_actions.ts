@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { isWorkspaceName } from "./console_route.ts";
-import type { ConsoleWorkspace } from "./host_console_workspaces.ts";
+import {
+  type ConsoleWorkspace,
+  pendingChange,
+} from "./host_console_workspaces.ts";
 
 export type WorkspaceAction = "keep-running" | "suspend" | "resume" | "delete";
 
@@ -86,24 +89,25 @@ export function workspaceActions(
   workspace: ConsoleWorkspace,
 ): WorkspaceActionSet {
   const { state, heldBy, wanted, whose } = workspace;
-  const removing = wanted === "deleted";
+  // nothing more is offered until the host has done what it was last asked
+  const held = wanted === "deleted" || pendingChange(workspace) !== null;
   const shown: WorkspaceAction[] = [];
-  if (!removing && heldBy === "terminal") shown.push("keep-running");
+  if (!held && heldBy === "terminal") shown.push("keep-running");
   if (
-    !removing &&
+    !held &&
     (state === "ready" || state === "starting" || state === "backoff")
   ) shown.push("suspend");
   // a resume takes a workspace from its terminal, so while one holds it only Keep running, which warns, offers that
   if (
-    !removing && heldBy !== "terminal" &&
+    !held && heldBy !== "terminal" &&
     (state === "stopped" || state === "failed" ||
       heldBy === "terminal_closed" ||
       // a workspace created without starting it has no status yet
       (state === null && wanted === "suspended"))
   ) shown.push("resume");
-  if (!removing && whose === "host") shown.push("delete");
+  if (!held && whose === "host") shown.push("delete");
   return {
-    open: state === "ready",
+    open: !held && state === "ready",
     buttons: shown.map((action) => button(workspace, action)),
     removeCommand: whose === "operator"
       ? `swamp workspace remove ${workspace.name}`
@@ -273,7 +277,8 @@ export type SettleTarget =
     readonly start: boolean;
   };
 
-function reached(
+/** whether the list shows an action's end state */
+export function reached(
   target: SettleTarget,
   workspace: ConsoleWorkspace | undefined,
 ): boolean {
@@ -286,7 +291,9 @@ function reached(
       return workspace.state === "ready" || workspace.state === "failed";
     case "suspend":
       return workspace === undefined || workspace.state === "stopped" ||
-        workspace.state === null;
+        workspace.state === null ||
+        // the host leaves a serve that failed first as it is
+        (workspace.state === "failed" && workspace.wanted === "suspended");
     case "resume":
       return workspace !== undefined &&
         (workspace.state === "ready" || workspace.state === "failed");

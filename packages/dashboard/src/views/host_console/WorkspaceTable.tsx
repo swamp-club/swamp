@@ -23,9 +23,14 @@ import { type ReactNode, type RefObject, useId, useState } from "react";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import {
   type ConsoleWorkspace,
-  heldByLabel,
+  heldByShown,
+  isOverdue,
   nextTryText,
+  pendingChange,
+  pendingFor,
+  pendingLabel,
   restartsTone,
+  shownReason,
   shownState,
   stateLabel,
   stateSince,
@@ -52,6 +57,7 @@ import { HeldByLegend } from "./ConsoleNotices.tsx";
 
 /** The pill's colour for a workspace; the text is always its state. */
 export function statePill(workspace: ConsoleWorkspace): string {
+  if (pendingChange(workspace) !== null) return "pending";
   switch (shownState(workspace)) {
     case "ready":
       return "healthy";
@@ -70,10 +76,31 @@ export function statePill(workspace: ConsoleWorkspace): string {
   }
 }
 
-/** the state's pill, and how long ago it failed, was refused or was suspended */
+/** the state's pill, and how long ago it failed, was refused or was suspended, or how long a change has been pending */
 export function WorkspaceStatus(
-  { workspace }: { workspace: ConsoleWorkspace },
+  { workspace, now }: { workspace: ConsoleWorkspace; now: number },
 ) {
+  const pending = pendingChange(workspace);
+  if (pending !== null) {
+    const elapsed = pendingFor(workspace, now);
+    return (
+      <>
+        <StatusPill
+          status={statePill(workspace)}
+          label={pendingLabel(pending)}
+        />
+        {elapsed !== null && (
+          <span className="host-console-since">
+            {isOverdue(workspace, now)
+              ? `still not ${
+                pending === "suspending" ? "stopped" : "removed"
+              } after ${elapsed}`
+              : elapsed}
+          </span>
+        )}
+      </>
+    );
+  }
   const since = stateSince(workspace);
   return (
     <>
@@ -94,17 +121,19 @@ export function WorkspaceStatus(
 }
 
 function WorkspaceState(
-  { workspace, children }: {
+  { workspace, now, children }: {
     workspace: ConsoleWorkspace;
+    now: number;
     children?: ReactNode;
   },
 ) {
+  const reason = shownReason(workspace);
   return (
     <span className="host-console-state">
-      <WorkspaceStatus workspace={workspace} />
-      {workspace.reason !== null && (
-        <span className="host-console-reason" title={workspace.reason}>
-          {workspace.reason}
+      <WorkspaceStatus workspace={workspace} now={now} />
+      {reason !== null && (
+        <span className="host-console-reason" title={reason}>
+          {reason}
         </span>
       )}
       {children}
@@ -116,7 +145,7 @@ function HeldBy({ workspace }: { workspace: ConsoleWorkspace }) {
   const at = stoppedAt(workspace);
   return (
     <div className="host-console-cell">
-      <span>{heldByLabel(workspace.heldBy)}</span>
+      <span>{heldByShown(workspace)}</span>
       {at !== null && (
         <span className="host-console-stopped">
           stopped{" "}
@@ -249,7 +278,7 @@ export function WorkspaceTable(
     links: RefObject<Map<string, HTMLAnchorElement>>;
     actionSteps: ActionSteps;
     onAction: (name: string, event: ActionEvent) => void;
-    /** epoch ms the next try is counted from */
+    /** epoch ms the next try and a pending change are counted from */
     now: number;
   },
 ) {
@@ -295,7 +324,7 @@ export function WorkspaceTable(
           </a>
         </td>
         <td role="cell" className="host-console-state-cell">
-          <WorkspaceState workspace={workspace}>
+          <WorkspaceState workspace={workspace} now={now}>
             {nextTry !== null && (
               <span className="host-console-since">{nextTry}</span>
             )}
