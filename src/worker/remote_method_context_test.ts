@@ -18,12 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  assert,
   assertEquals,
   assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
 import { join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
 import {
   createRemoteMethodContext,
   UnsupportedOnRemoteWorkerError,
@@ -1499,5 +1501,122 @@ Deno.test("remote context: restored lists and extracted tokens stay out of outpu
     h.context.logger.warn`list ${credentials}`;
     assertEquals(events.map((e) => e.line), ["token ***", "list ***"]);
     assertEquals(h.redact("token private-token"), "token ***");
+  });
+});
+
+function runModelHarness(
+  dir: string,
+  answer: (params: unknown, signal: AbortSignal) => Promise<unknown>,
+  capabilities: readonly string[] = [DataPlaneCapability.runModel],
+) {
+  const worker: RpcChannel = new RpcChannel({
+    send: (data) =>
+      void Promise.resolve().then(() => orchestrator.handleRaw(data)),
+  });
+  const orchestrator: RpcChannel = new RpcChannel({
+    send: (data) => void Promise.resolve().then(() => worker.handleRaw(data)),
+  });
+  const timeouts: unknown[] = [];
+  const call = worker.call.bind(worker);
+  worker.call = (method, params, options) => {
+    timeouts.push(options?.timeoutMs);
+    return call(method, params, options);
+  };
+  const requests: unknown[] = [];
+  orchestrator.register(RemoteMethod.runModel, (params, ctx) => {
+    requests.push(params);
+    return answer(params, ctx.signal);
+  });
+  const stop = new AbortController();
+  const remote = createRemoteMethodContext({
+    channel: worker,
+    client: {} as DataPlaneClient,
+    dispatch: dispatch(),
+    scratchDir: dir,
+    signal: stop.signal,
+    dataPlaneCapabilities: capabilities,
+  });
+  return {
+    ...remote,
+    requests,
+    timeouts,
+    stop,
+    runModel: remote.context.runModel!,
+  };
+}
+
+const RUN = { definition: "ledger", method: "record" };
+
+Deno.test("remote context: runModel sends the request without a deadline and returns serve's answer", async () => {
+  await withScratch(async (dir) => {
+    const h = runModelHarness(
+      dir,
+      () => Promise.resolve({ ok: true, resources: [] }),
+    );
+    assertEquals(
+      await h.runModel({ ...RUN, arguments: { text: "x" } }),
+      { ok: true, resources: [] },
+    );
+    assertEquals(h.timeouts, [null]);
+    assertEquals(h.requests, [{ ...RUN, arguments: { text: "x" } }]);
+  });
+});
+
+Deno.test("remote context: runModel reports every failure as a value", async () => {
+  await withScratch(async (dir) => {
+    const failed = runModelHarness(
+      dir,
+      () => Promise.reject(new Error("no active dispatch")),
+    );
+    assertEquals(await failed.runModel(RUN), {
+      ok: false,
+      error: { message: "no active dispatch" },
+    });
+
+    // a frame that cannot be encoded is never answered
+    const unencodable = await failed.runModel({
+      ...RUN,
+      arguments: { big: 1n },
+    });
+    assertEquals(unencodable.ok, false);
+    assertEquals(failed.requests.length, 1);
+
+    const hung = runModelHarness(
+      dir,
+      (_params, signal) =>
+        new Promise((_, reject) =>
+          signal.addEventListener("abort", () => reject(new Error("aborted")))
+        ),
+    );
+    const cancelled = hung.runModel(RUN);
+    hung.stop.abort();
+    assertEquals((await cancelled).ok, false);
+  });
+});
+
+Deno.test("remote context: runModel on an older serve names the upgrade and sends nothing", async () => {
+  await withScratch(async (dir) => {
+    const h = runModelHarness(dir, () => Promise.resolve({}), []);
+    const result = await h.runModel(RUN);
+    assert(!result.ok);
+    assertStringIncludes(result.error.message, "upgrade the swamp serve");
+    assertEquals(h.requests, []);
+  });
+});
+
+Deno.test("remote context: endNestedRuns waits for an unawaited runModel, then refuses more", async () => {
+  await withScratch(async (dir) => {
+    const release = Promise.withResolvers<unknown>();
+    const h = runModelHarness(dir, () => release.promise);
+    let ended = false;
+    void h.runModel(RUN);
+    const end = h.endNestedRuns().then(() => ended = true);
+    await waitFor(() => h.requests.length === 1, "the call to be sent");
+    assertEquals(ended, false);
+    release.resolve({ ok: true, resources: [] });
+    await end;
+    const late = await h.runModel(RUN);
+    assert(!late.ok);
+    assertStringIncludes(late.error.message, "runModel was called after");
   });
 });

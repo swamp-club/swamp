@@ -586,6 +586,15 @@ for (const r of [result, created]) {
   the lock already held. A lock not taken within the lock timeout returns
   `{ ok: false }`, so two behaviors calling each other fail rather than hang —
   see [concurrency](../../../behavior/references/concurrency.md).
+- **On a remote worker:** the target runs on the `swamp serve` host, not the
+  worker, and its data and lock behave as above. `command/shell` and swamp's own
+  behaviors return `{ ok: false }`, for the call and for any `runModel` call its
+  target makes, and so does every call when serve runs with `--remote-only`. The
+  target's extension must already be installed on serve. `arguments` travel as
+  JSON, returned handles have no `attributes` (read values with
+  `context.readModelData`), and errors have no `stack`. Serve and the worker
+  must both be new enough; an older serve returns `{ ok: false }` saying to
+  upgrade it.
 
 ### calledBy — see which behavior called this method
 
@@ -683,11 +692,11 @@ if (holder && holder.type.normalized !== "@myorg/helper") {
 | `queryData`            | Yes          | Yes — no `select`; errors if it matches access or worker records | No           |
 | `findResource`         | Yes          | Yes                                                              | No           |
 | `definitionRepository` | Yes          | Lookups only, no `findAll`                                       | Yes          |
-| `runModel`             | Yes          | No — returns `{ ok: false }`                                     | No           |
+| `runModel`             | Yes          | Yes — runs on serve; some targets refused (above)                | No           |
 | `calledBy`             | Yes          | No — always `undefined`                                          | During a run |
 
-To orchestrate behaviors on workers, chain `model_method` steps in a workflow
-instead of calling `runModel` (see
+To run the target itself on a worker, make it a placed `model_method` step in a
+workflow instead of calling `runModel` (see
 [remote execution](../../../workflow/references/remote-execution.md#placing-steps-on-workers)).
 
 ---

@@ -9786,3 +9786,39 @@ Deno.test(
     assertEquals(lastSave.output.status, "cancelled");
   },
 );
+
+Deno.test("executeWorkflow: in remote-only mode a nested run is refused with its own message", async () => {
+  const service = new DefaultMethodExecutionService();
+  setRemoteOnlyMode(true);
+  try {
+    const model: ModelDefinition = {
+      type: ModelType.create("test/user-model"),
+      version: "1",
+      methods: {
+        run: {
+          description: "User method",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+    };
+    const { context } = createTestContext({
+      modelType: model.type,
+      _invocationProvenance: { triggeredBy: "model" },
+    });
+    const error = await assertRejects(
+      () =>
+        service.executeWorkflow(
+          Definition.create({ name: "test-user-model", globalArguments: {} }),
+          model,
+          "run",
+          context,
+        ),
+      UserError,
+    );
+    assertStringIncludes(error.message, "runModel");
+    assertStringIncludes(error.message, "remote-only mode");
+  } finally {
+    setRemoteOnlyMode(false);
+  }
+});

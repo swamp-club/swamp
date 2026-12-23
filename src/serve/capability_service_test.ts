@@ -1861,3 +1861,83 @@ Deno.test("CapabilityService: a read page size below one pages one record at a t
   );
   assertEquals(pages.map((page) => page.length), [1, 1, 1]);
 });
+
+function runModelService(run?: ActiveDispatch["runModel"]) {
+  const dispatches = new DispatchRegistry();
+  withDispatchAndSecrets(dispatches);
+  const dispatch = dispatches.forDispatch("worker-1", "d-1")!;
+  dispatch.runModel = run;
+  return { dispatch, service: createService(dispatches) };
+}
+
+const RUN_REQUEST = { definition: "ledger", method: "record" };
+const RUN_PARAMS = { ...RUN_REQUEST, dispatchId: "d-1" };
+
+Deno.test("CapabilityService: runModel is refused without a dispatch that can start runs", async () => {
+  const { service } = runModelService();
+  const signal = new AbortController().signal;
+  await assertRejects(() =>
+    service.runModel("worker-1", { ...RUN_PARAMS, dispatchId: "other" }, signal)
+  );
+  await assertRejects(() => service.runModel("worker-1", RUN_PARAMS, signal));
+});
+
+Deno.test("CapabilityService: runModel passes the request on and returns handles without attributes", async () => {
+  const seen: unknown[] = [];
+  const { service } = runModelService((options) => {
+    seen.push(options);
+    return Promise.resolve({
+      ok: true,
+      resources: [{ name: "entry", attributes: { raw: "x" } }] as never,
+    });
+  });
+  const result = await service.runModel(
+    "worker-1",
+    RUN_PARAMS,
+    new AbortController().signal,
+  );
+  assertEquals(result as unknown, { ok: true, resources: [{ name: "entry" }] });
+  assertEquals(seen, [RUN_REQUEST]);
+});
+
+Deno.test("CapabilityService: a failed nested run reaches the worker whole, masked, with no stack or repo path", async () => {
+  const long = "x".repeat(500);
+  const { service, dispatch } = runModelService(() =>
+    Promise.resolve({
+      ok: false,
+      error: {
+        message: `/tmp/test/models/a.yaml run-canary step-canary ${long}`,
+        stack: "at /tmp/test/a.ts",
+      },
+    })
+  );
+  dispatch.runRedactor = new SecretRedactor();
+  dispatch.runRedactor.addSecret("run-canary");
+  dispatch.redactor = new SecretRedactor();
+  dispatch.redactor.addSecret("step-canary");
+  assertEquals(
+    await service.runModel(
+      "worker-1",
+      RUN_PARAMS,
+      new AbortController().signal,
+    ),
+    {
+      ok: false,
+      error: { message: `<repo>/models/a.yaml *** *** ${long}` },
+    },
+  );
+});
+
+Deno.test("CapabilityService: a secret read by the worker is masked by the run's redactor too", async () => {
+  const dispatches = new DispatchRegistry();
+  withDispatchAndSecrets(dispatches, { staticRefs: [], hasDynamicRefs: true });
+  const dispatch = dispatches.forDispatch("worker-1", "d-1")!;
+  dispatch.runRedactor = new SecretRedactor();
+  const service = createServiceWithVault(dispatches, { key: "loaded-canary" });
+  await service.resolveSecret("worker-1", {
+    vaultName: "v",
+    secretKey: "key",
+    dispatchId: "d-1",
+  });
+  assertEquals(dispatch.runRedactor.redact("a loaded-canary"), "a ***");
+});

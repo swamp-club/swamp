@@ -183,6 +183,7 @@ export const RemoteMethod = {
   readDefinition: "capability.readDefinition",
   readOutput: "capability.readOutput",
   resolveModel: "capability.resolveModel",
+  runModel: "capability.runModel",
 } as const;
 
 export const WorkerMethod = {
@@ -211,6 +212,8 @@ export const EnrollBusyDetailsSchema = z.object({
 export const DataPlaneCapability = {
   /** openWriter stamps a log's content reference and acknowledges it */
   contentRef: "data.contentRef",
+  /** serve answers capability.runModel for a dispatched step */
+  runModel: "run.model",
 } as const;
 
 /** openWriter's acknowledgement that it stamped the requested reference */
@@ -683,6 +686,27 @@ export const PutSecretParamsSchema = z.object({
 });
 
 export type PutSecretParams = z.infer<typeof PutSecretParamsSchema>;
+
+const RunModelArgumentsSchema = boundedRecord(z.string(), z.unknown())
+  .optional();
+
+// by type first: a request naming both forms runs by type, as a local call does
+export const RunModelParamsSchema = z.union([
+  z.object({
+    modelType: z.string().min(1),
+    name: z.string().min(1),
+    method: z.string().min(1),
+    arguments: RunModelArgumentsSchema,
+    definitionTags: boundedRecord(z.string(), z.string()).optional(),
+  }),
+  z.object({
+    definition: z.string().min(1),
+    method: z.string().min(1),
+    arguments: RunModelArgumentsSchema,
+  }),
+]);
+
+export type RunModelParams = z.infer<typeof RunModelParamsSchema>;
 
 export const ReadDefinitionParamsSchema = z.object({
   definitionType: z.string(),

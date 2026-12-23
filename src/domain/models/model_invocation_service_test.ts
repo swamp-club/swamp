@@ -47,6 +47,8 @@ import {
 import { LockHolderMarker } from "../datastore/lock_holder_marker.ts";
 import type { WrittenVersion } from "../datastore/datastore_sync_service.ts";
 import { ModelType } from "./model_type.ts";
+import { setAutoResolver } from "../extensions/auto_resolver_context.ts";
+import { WORKER_RUN_TARGETS } from "./worker_run_targets.ts";
 import { Definition } from "../definitions/definition.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
@@ -2557,4 +2559,96 @@ Deno.test("ModelInvocationService: a behavior deleted after the access check is 
     }, makeStubContext()));
   assertEquals(result.ok, false);
   assertEquals(saved, []);
+});
+
+function workerContext(): MethodContext {
+  return makeStubContext({
+    _invocationTracking: {
+      depth: 0,
+      ancestors: new Set(),
+      breadthCounter: { count: 0 },
+      targets: WORKER_RUN_TARGETS,
+    },
+  });
+}
+
+Deno.test("ModelInvocationService: a worker's call never installs a missing type, which a local call may", async () => {
+  const asked: string[] = [];
+  setAutoResolver(
+    {
+      resolve: (type: string) => {
+        asked.push(type);
+        return Promise.resolve(false);
+      },
+    } as unknown as Parameters<typeof setAutoResolver>[0],
+  );
+  try {
+    const modelType = `@acme/missing-${crypto.randomUUID()}`;
+    const options = { modelType, name: "x", method: "run" };
+    const result = await makeSvc().invoke(options, workerContext());
+    assertEquals(result.ok, false);
+    assertEquals(asked, []);
+    await makeSvc().invoke(options, makeStubContext());
+    assertEquals(asked, [modelType]);
+  } finally {
+    setAutoResolver(null);
+  }
+});
+
+Deno.test("ModelInvocationService: a target out of the caller's reach is refused before anything is looked up or created", async () => {
+  let saved = 0;
+  let lookups = 0;
+  const svc = makeSvc({
+    definitionRepo: {
+      findByNameGlobal: () => {
+        lookups++;
+        return Promise.resolve(null);
+      },
+      save: () => {
+        saved++;
+        return Promise.resolve();
+      },
+    },
+  });
+  for (
+    const modelType of [
+      "swamp/grant",
+      "@Swamp::Grant",
+      "command.shell",
+      "@swamp/serve-member",
+    ]
+  ) {
+    const result = await svc.invoke(
+      { modelType, name: "x", method: "create" },
+      workerContext(),
+    );
+    assertEquals(result.ok, false);
+    assertStringIncludes(
+      (result as RunModelResult & { ok: false }).error.message,
+      "remote worker cannot run",
+    );
+  }
+  assertEquals([lookups, saved], [0, 0]);
+});
+
+Deno.test("ModelInvocationService: a hidden target named by its definition reads as missing, and a shell one is refused", async () => {
+  const refusalOf = async (type: string) => {
+    const definition = Definition.create({ name: "target", type });
+    const svc = makeSvc({
+      definitionRepo: {
+        findByNameGlobal: () =>
+          Promise.resolve({ definition, type: ModelType.create(type) }),
+      },
+    });
+    const result = await svc.invoke(
+      { definition: "target", method: "x" },
+      workerContext(),
+    );
+    return (result as RunModelResult & { ok: false }).error.message;
+  };
+  assertEquals(
+    await refusalOf("swamp/grant"),
+    'Definition "target" not found.',
+  );
+  assertStringIncludes(await refusalOf("command/shell"), "cannot run");
 });

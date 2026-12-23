@@ -19,6 +19,7 @@
 
 import "../../src/domain/models/models.ts";
 import "../remote_execution_test_model.ts";
+import "../remote_run_model_test_models.ts";
 import { initializeLogging } from "../../src/infrastructure/logging/logger.ts";
 import { runDispatchRunner } from "../../src/worker/exec_dispatch.ts";
 

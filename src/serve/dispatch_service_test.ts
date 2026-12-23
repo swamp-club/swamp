@@ -4103,3 +4103,39 @@ Deno.test("DispatchService: forwards a lifecycle state, and sends no such key fo
   assertEquals(h.dispatchCalls[0].params.execution.lifecycleState, "draft");
   assertEquals("lifecycleState" in h.dispatchCalls[1].params.execution, false);
 });
+
+Deno.test("DispatchService: a worker lost during a nested run cancels it, waits for it and is not retried", async () => {
+  const h = createHarness({
+    workers: [snapshot({ name: "w1" }), snapshot({ name: "w2" })],
+  });
+  const order: string[] = [];
+  h.setBehavior(async (name, params) => {
+    const dispatch = h.dispatches.forDispatch(name, params.dispatchId)!;
+    dispatch.runModel!(
+      { definition: "ledger", method: "record" },
+      new AbortController().signal,
+    ).catch(() => {});
+    await waitFor(() => order.includes("started"), "the nested run to start");
+    h.pool.delete(name);
+    throw new ChannelClosedError("gone");
+  });
+  await assertRejects(() =>
+    h.service.executeRemote(stepRequest({
+      runModel: (_options, signal) => {
+        order.push("started");
+        return new Promise((_, reject) =>
+          signal.addEventListener("abort", () => {
+            order.push("cancelled");
+            reject(signal.reason);
+          })
+        );
+      },
+    }))
+  );
+  assertEquals(order, ["started", "cancelled"]);
+  assertEquals(h.dispatchCalls.length, 1);
+  assertEquals(
+    h.transitions.map((t) => t.methodName),
+    ["acquire", "mark_writes", "fail"],
+  );
+});

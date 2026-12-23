@@ -38,6 +38,7 @@ import {
   REMOTE_PROTOCOL_VERSION,
   ResolveSecretParamsSchema,
   RotateTokenParamsSchema,
+  RunModelParamsSchema,
   WorkerCapability,
 } from "./protocol.ts";
 import { SENTINEL_SOURCE } from "../vaults/secret_bag_registry.ts";
@@ -583,4 +584,25 @@ Deno.test("DispatchSecretLoadRequestSchema: refuses unknown keys, empty requests
       false,
     );
   }
+});
+
+Deno.test("RunModelParamsSchema: keeps both call forms and refuses a request with neither", () => {
+  const byDefinition = {
+    definition: "ledger",
+    method: "record",
+    arguments: { text: "x" },
+  };
+  const byType = {
+    modelType: "@acme/ledger",
+    name: "ledger",
+    method: "record",
+    definitionTags: { team: "a" },
+  };
+  assertEquals(RunModelParamsSchema.parse(byDefinition), byDefinition);
+  assertEquals(RunModelParamsSchema.parse(byType), byType);
+  assertEquals(RunModelParamsSchema.safeParse({ method: "x" }).success, false);
+  assertEquals(
+    RunModelParamsSchema.parse({ ...byDefinition, calledBy: "forged" }),
+    byDefinition,
+  );
 });

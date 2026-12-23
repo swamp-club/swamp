@@ -28,6 +28,7 @@ import { installZodGlobal } from "../domain/models/bundle.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { runFileSink } from "../infrastructure/logging/run_file_sink.ts";
 import {
+  DataPlaneCapability,
   DISPATCH_SECRETS_PATH,
   type DispatchExecution,
   type DispatchResult,
@@ -383,6 +384,7 @@ Deno.test("definitionFromExecution: still rejects a path-traversal name", () => 
 
 async function runRunnerAnswering(
   bootstrap: Record<string, unknown>,
+  answer: () => Promise<unknown> = () => Promise.resolve({}),
 ): Promise<{ result: DispatchResult | undefined; calls: string[] }> {
   const stdin = new TransformStream<Uint8Array, Uint8Array>();
   const stdinWriter = new StdioTransport(stdin.writable);
@@ -391,7 +393,7 @@ async function runRunnerAnswering(
   let result: DispatchResult | undefined;
   let pending = new Uint8Array(0);
   const stdout = new WritableStream<Uint8Array>({
-    write(chunk) {
+    async write(chunk) {
       const joined = new Uint8Array(pending.length + chunk.length);
       joined.set(pending);
       joined.set(chunk, pending.length);
@@ -409,7 +411,11 @@ async function runRunnerAnswering(
         } else if (frame.type === "rpc.request") {
           calls.push(frame.method);
           stdinWriter.send(
-            JSON.stringify({ type: "rpc.response", id: frame.id, result: {} }),
+            JSON.stringify({
+              type: "rpc.response",
+              id: frame.id,
+              result: await answer(),
+            }),
           );
         }
       }
@@ -563,6 +569,46 @@ export const extension = {
     assertEquals(result?.status, "error");
     assertEquals(result?.error, "the add-on method ran");
     assertEquals(Object.keys(modelRegistry.get(type)!.methods), ["run"]);
+  } finally {
+    modelRegistry.invalidateType(type);
+    await Deno.remove(cacheDirPath, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("runDispatchRunner: the result waits for a runModel call the method left unawaited", async () => {
+  const type = ModelType.create(`swamp/runner-nested-${crypto.randomUUID()}`);
+  defineModel({
+    type,
+    version: "2026.12.23.1",
+    methods: {
+      run: {
+        description: "calls another behavior and does not wait",
+        kind: "action",
+        arguments: z.object({ secret: z.string() }),
+        execute: (_args, context) => {
+          context.runModel!({ definition: "ledger", method: "record" })
+            .then(() => console.log("nested run ended"));
+          return Promise.resolve({});
+        },
+      },
+    },
+  });
+  const cacheDirPath = await Deno.makeTempDir({ prefix: "swamp-runner-test-" });
+  try {
+    const { result, calls } = await runRunnerAnswering(
+      {
+        ...bootstrapFor(cacheDirPath, type.normalized, "unused"),
+        dataPlaneCapabilities: [DataPlaneCapability.runModel],
+      },
+      // late enough that a runner that does not wait has built its result
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ ok: true, resources: [] }), 50)
+        ),
+    );
+    assertEquals(result?.status, "success", result?.error);
+    assert(calls.includes("capability.runModel"));
+    assert(result?.logs.includes("nested run ended"));
   } finally {
     modelRegistry.invalidateType(type);
     await Deno.remove(cacheDirPath, { recursive: true }).catch(() => {});

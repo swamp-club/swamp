@@ -89,6 +89,7 @@ import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import type { WrittenVersion } from "../domain/datastore/datastore_sync_service.ts";
 import { writtenVersionsOf } from "../domain/models/method_execution_service.ts";
 import { TransitionTail } from "./transition_tail.ts";
+import { DispatchNestedRuns } from "./dispatch_nested_runs.ts";
 import {
   LEASE_END_METHODS,
   methodRunnerLeaseStore,
@@ -379,14 +380,16 @@ export class DispatchService {
    * writes while one exists; the converse is safe, only more conservative
    */
   async recordFirstWrite(dispatch: ActiveDispatch): Promise<void> {
-    if (this.#writesByDispatch.has(dispatch.dispatchId)) {
-      return;
-    }
-    this.#writesByDispatch.add(dispatch.dispatchId);
+    await this.#recordWrite(dispatch.dispatchId, dispatch.leaseId);
+  }
+
+  async #recordWrite(dispatchId: string, leaseId: string): Promise<void> {
+    if (this.#writesByDispatch.has(dispatchId)) return;
+    this.#writesByDispatch.add(dispatchId);
     await this.#leaseTransition(
       "mark_writes",
-      dispatch.leaseId,
-      (leases) => leases.markWrites(dispatch.leaseId),
+      leaseId,
+      (leases) => leases.markWrites(leaseId),
     );
   }
 
@@ -983,7 +986,12 @@ export class DispatchService {
       );
     }
 
-    this.#options.dispatches.register({
+    // marked as a write first: a retry after a lost worker would run it twice
+    const nestedRuns = request.runModel && new DispatchNestedRuns(
+      request.runModel,
+      () => this.#recordWrite(dispatchId, leaseId),
+    );
+    const registered: ActiveDispatch = {
       progress: currentRunProgress(),
       workerName,
       dispatchId,
@@ -1010,7 +1018,14 @@ export class DispatchService {
       // the dispatching run's vault scope, so the worker's secret reads and
       // sensitive writes are held to it
       vaultAccess: currentVaultAccess(),
-    });
+      runRedactor: request.runRedactor,
+      ...(nestedRuns
+        ? {
+          runModel: (options, signal) => nestedRuns.start(options, signal),
+        }
+        : {}),
+    };
+    this.#options.dispatches.register(registered);
 
     const params: DispatchParams = {
       dispatchId,
@@ -1109,6 +1124,7 @@ export class DispatchService {
       });
       resultArrived = true;
       await validation;
+      await nestedRuns?.end(false);
       // console output travels in the result, not the stream: forward it as
       // output on success or failure, all as stdout since the capture does not
       // record the method. A throwing listener must not fail the dispatch.
@@ -1182,6 +1198,7 @@ export class DispatchService {
     } catch (dispatchError) {
       resultArrived = true;
       await validation;
+      await nestedRuns?.end(true);
       // every way out throws; the versions the dispatch wrote go with the
       // error, read before the finally releases the dispatch
       let failure: unknown;

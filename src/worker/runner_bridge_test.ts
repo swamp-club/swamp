@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
-import { RpcChannel, RpcError } from "../domain/remote/rpc_channel.ts";
+import {
+  type RpcCallOptions,
+  RpcChannel,
+  RpcError,
+} from "../domain/remote/rpc_channel.ts";
 import { RemoteMethod } from "../domain/remote/protocol.ts";
 import { bridgeCapabilityVerbs, BRIDGED_VERBS } from "./runner_bridge.ts";
 
@@ -62,7 +66,7 @@ Deno.test("bridgeCapabilityVerbs: forwards getData from runner to orchestrator",
   });
 });
 
-Deno.test("bridgeCapabilityVerbs: forwards all 9 capability verbs", async () => {
+Deno.test("bridgeCapabilityVerbs: forwards every capability verb", async () => {
   const runnerPair = channelPair();
   const orchPair = channelPair();
   const called: string[] = [];
@@ -204,8 +208,8 @@ Deno.test("bridgeCapabilityVerbs: params without dispatchId get supervisor value
   assertEquals(result.data.modelType, "test");
 });
 
-Deno.test("bridgeCapabilityVerbs: exactly 9 verbs are bridged", () => {
-  assertEquals(BRIDGED_VERBS.length, 9);
+Deno.test("bridgeCapabilityVerbs: exactly 10 verbs are bridged", () => {
+  assertEquals(BRIDGED_VERBS.length, 10);
 });
 
 Deno.test("bridgeCapabilityVerbs: bridge timeout rejects when orchestrator never responds", async () => {
@@ -263,4 +267,23 @@ Deno.test("bridgeCapabilityVerbs: bridge passes requestId through to orchestrato
 
   assertEquals(typeof receivedRequestId, "string");
   assertEquals(receivedRequestId!.length > 0, true);
+});
+
+Deno.test("bridgeCapabilityVerbs: only runModel is bridged without a deadline", async () => {
+  const runnerPair = channelPair();
+  const unbounded: string[] = [];
+  const orchestratorChannel = {
+    call: (method: string, _params: unknown, options?: RpcCallOptions) => {
+      if (options?.timeoutMs === null) unbounded.push(method);
+      return Promise.resolve({});
+    },
+  } as unknown as RpcChannel;
+  bridgeCapabilityVerbs({
+    childChannel: runnerPair.b,
+    orchestratorChannel,
+    dispatchId: "test-dispatch",
+    signal: new AbortController().signal,
+  });
+  for (const verb of BRIDGED_VERBS) await runnerPair.a.call(verb, {});
+  assertEquals(unbounded, [RemoteMethod.runModel]);
 });

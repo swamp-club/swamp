@@ -41,6 +41,7 @@ const BRIDGED_VERBS: readonly string[] = [
   RemoteMethod.readDefinition,
   RemoteMethod.readOutput,
   RemoteMethod.resolveModel,
+  RemoteMethod.runModel,
 ] as const;
 
 export interface RunnerBridgeOptions {
@@ -83,7 +84,11 @@ export function bridgeCapabilityVerbs(
             ctx.responseTrace = observation.carrier;
             return orchestratorChannel.call(verb, wrapped, {
               signal: combinedSignal,
-              timeoutMs: BRIDGE_CAPABILITY_TIMEOUT_MS,
+              // a nested run lasts as long as its method; a dead child still
+              // cancels it, since closing its channel aborts ctx.signal
+              timeoutMs: verb === RemoteMethod.runModel
+                ? null
+                : BRIDGE_CAPABILITY_TIMEOUT_MS,
               onStream: options.onChildStream
                 ? (event) => options.onChildStream!(event)
                 : undefined,

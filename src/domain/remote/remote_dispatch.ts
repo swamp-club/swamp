@@ -29,7 +29,12 @@ import type {
   RemoteLockHolder,
 } from "../datastore/lock_holder_marker.ts";
 import type { DataOutputOverride } from "../models/data_output_override.ts";
-import type { ModelDefinition } from "../models/model.ts";
+import type {
+  ModelDefinition,
+  RunModelOptions,
+  RunModelResult,
+} from "../models/model.ts";
+import type { SecretRedactor } from "../secrets/secret_redactor.ts";
 import type { ModelType } from "../models/model_type.ts";
 import type { StepPlacement } from "./scheduler.ts";
 import type { DispatchOutput, RpcStreamEvent } from "./protocol.ts";
@@ -37,6 +42,11 @@ import type {
   SecretReference,
   ShippedReferenceEntry,
 } from "../vaults/secret_bag_registry.ts";
+
+export type RemoteRunModel = (
+  options: RunModelOptions,
+  signal: AbortSignal,
+) => Promise<RunModelResult>;
 
 export interface RemoteStepRequest {
   placement: StepPlacement;
@@ -82,6 +92,13 @@ export interface RemoteStepRequest {
    * dispatch redactor; not secrets the typed-secrets contract covers
    */
   redactorSeeds?: string[];
+  /** the run's own redactor, which masks what a nested run logs and stores */
+  runRedactor?: SecretRedactor;
+  /**
+   * runs another behavior for the dispatched method, as the caller in-process
+   * would; absent for a dispatch no behavior run started
+   */
+  runModel?: RemoteRunModel;
   /**
    * places data text in arguments for the chosen worker's shell, per attempt
    * since a re-dispatch may change platform; throws to refuse; required so data

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { RunTargetPolicy } from "./worker_run_targets.ts";
 import { z } from "zod";
 import { isZodSchemaLike } from "../zod_compat.ts";
 import { boundedRecord } from "../untrusted_parse.ts";
@@ -348,7 +349,11 @@ export interface MethodContext {
    */
   createCelEnvironment: () => Environment;
 
-  /** calls any installed model's method inline. Not available remotely. */
+  /**
+   * calls any installed model's method inline; from a remote worker the nested
+   * run happens on the orchestrator, which refuses control-plane and shell
+   * targets
+   */
   runModel?: (options: RunModelOptions) => Promise<RunModelResult>;
 
   /**
@@ -473,6 +478,8 @@ export interface InvocationTracking {
   depth: number;
   ancestors: ReadonlySet<string>;
   breadthCounter: { count: number };
+  /** set by a worker's call, and holds for every run below it */
+  targets?: RunTargetPolicy;
 }
 
 export interface DataHandle {

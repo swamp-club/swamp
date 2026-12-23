@@ -24,10 +24,11 @@ import type { ModelType } from "../domain/models/model_type.ts";
 import type {
   VaultExtractionResult,
 } from "../domain/expressions/vault_reference_extractor.ts";
-import type { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
+import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import type { RunVaultAccess } from "../domain/vaults/run_vault_access.ts";
 import type { SecretReference } from "../domain/vaults/secret_bag_registry.ts";
 import type { RunProgress } from "../domain/remote/run_progress.ts";
+import type { RemoteRunModel } from "../domain/remote/remote_dispatch.ts";
 
 export interface ActiveDispatch {
   /** Captured by serve; never supplied by the worker. */
@@ -55,6 +56,10 @@ export interface ActiveDispatch {
   bagReferences?: ReadonlySet<string>;
   // Authored sensitive literals seed the redactor before the first secret load.
   redactor?: SecretRedactor;
+  /** the run's redactor, which must also learn each value the worker loads */
+  runRedactor?: SecretRedactor;
+  /** absent when the dispatch cannot start nested runs */
+  runModel?: RemoteRunModel;
   /**
    * recorded by serve so a worker's request can never choose the trace its work
    * joins
@@ -77,6 +82,15 @@ export function bagReferenceSet(
   return new Set(
     (references ?? []).map((ref) => bagReferenceId(ref.vaultName, ref.key)),
   );
+}
+
+/** both redactors must know a value before the reply that carries it leaves */
+export function registerDeliveredSecret(
+  dispatch: ActiveDispatch,
+  value: string,
+): void {
+  (dispatch.redactor ??= new SecretRedactor()).addSecret(value);
+  dispatch.runRedactor?.addSecret(value);
 }
 
 export class DispatchRegistry {
