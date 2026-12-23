@@ -57,7 +57,9 @@ interface AuditSinkWriter {
 - Events are already filtered and are copies; changing them affects nothing.
 - `principalUsername`, `principalEmail` and `sourceIp` are plain text. Drop them
   in `write` if the destination must not hold them.
-- serve removes resolved config secrets from error messages. Do not log config.
+- Mark secret config fields `.meta({ sensitive: true })`: serve removes their
+  values, and every resolved `@vault=`, `@env=` and `@file=` value, from error
+  messages. Do not log config.
 
 ## Example: HTTP collector
 

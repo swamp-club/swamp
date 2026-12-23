@@ -30,7 +30,12 @@ import {
   type SinkFilterConfig,
 } from "../../domain/serve_audit/sink_filter.ts";
 import { evaluateExtensionTypeTrust } from "../../domain/extensions/extension_type_trust.ts";
-import { maskRefusedIssues } from "../../domain/models/sensitive_field_extractor.ts";
+import {
+  extractDeliveredSensitiveValues,
+  extractSensitiveFieldValues,
+  maskRefusedIssues,
+  schemaThrowMessage,
+} from "../../domain/models/sensitive_field_extractor.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import { UserError } from "../../domain/errors.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
@@ -183,7 +188,7 @@ export async function buildExtensionAuditSink(
         return secret;
       },
     ) as Record<string, unknown>,
-    redact,
+    redactor,
   );
 
   const controller = new AbortController();
@@ -219,23 +224,39 @@ export async function buildExtensionAuditSink(
 function parseSinkConfig(
   info: AuditSinkTypeInfo,
   config: Record<string, unknown>,
-  redact: (text: string) => string,
+  redactor: SecretRedactor,
 ): Record<string, unknown> {
-  if (!info.configSchema) return config;
+  const schema = info.configSchema;
+  if (!schema) return config;
+  // a secret may be typed into serve.yaml rather than referenced
+  for (const secret of extractSensitiveFieldValues(schema, config)) {
+    redactor.addSecret(secret);
+  }
   let reason: string;
   try {
-    const parsed = info.configSchema.safeParse(config);
-    if (parsed.success) return parsed.data as Record<string, unknown>;
-    reason = maskRefusedIssues(info.configSchema, config, parsed.error.issues)
+    const parsed = schema.safeParse(config);
+    if (parsed.success) {
+      for (
+        const secret of extractDeliveredSensitiveValues(
+          schema,
+          config,
+          parsed.data,
+        )
+      ) {
+        redactor.addSecret(secret);
+      }
+      return parsed.data as Record<string, unknown>;
+    }
+    reason = maskRefusedIssues(schema, config, parsed.error.issues)
       .map(({ path, message }) =>
         path.length > 0 ? `${path.join(".")}: ${message}` : message
       )
       .join("; ");
   } catch (error: unknown) {
-    reason = messageOf(error);
+    reason = schemaThrowMessage(error, schema, "config value");
   }
   throw new UserError(
-    `Invalid config for audit sink '${info.type}': ${redact(reason)}`,
+    `Invalid config for audit sink '${info.type}': ${redactor.redact(reason)}`,
   );
 }
 
