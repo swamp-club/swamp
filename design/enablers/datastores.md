@@ -4454,7 +4454,11 @@ the cursor and holds only `config/` keys. A key left in place is not listed as
 unsynced: the state then names an older version than the file, and the reboot
 check would put that version back. A file already at its latest version records
 no edit base, since the replay did not replace what the user saw.
-`auto-definitions/` and the data files still step through their history.
+In such a replay `auto-definitions/` and the data files still step through
+their history, a data name's `latest` marker among them, so a read of latest
+meanwhile can return an older version. A catch-up that does not start over
+leaves the files this process wrote in place ("Files this process wrote stay
+put" below).
 
 A catch-up from a later cursor nets its tail too (`#planTailNet`, for a tail
 of `TAIL_NET_MIN_COMMITS` to `TAIL_NET_MAX_COMMITS` commits, so a write's own
@@ -5234,6 +5238,42 @@ first commits. Chunk GC must never take such a partial set for the chunks to
 keep. Once complete, the index stays complete up to the cursor. The
 completeness check and the index read share one SQLite snapshot, so a reset
 another process commits in between cannot hand back a partial index.
+
+**Files this process wrote stay put (swamp-club#6365).** On a commit log this
+process writes itself, its repositories wrote a commit's files before the commit
+was sent, and may have written newer ones since. Serve catches up rarely: after
+a retention batch, a member's commit or before a compaction. Replaying its own
+commits then would step each file, `latest` markers first among them, back
+through every version. So a unit's tracker notes each txnId as it is sent
+(`sending`), and a catch-up, of the feed or of one partition, applies such a
+commit to the state and the catalog and leaves its files alone (`ownFiles`).
+The keys are still listed as unsynced, so the reboot check covers them.
+
+It writes them as before wherever a file may not hold what this process wrote:
+
+- a put whose path holds nothing, so a missing file is put back;
+- a path a catch-up wrote or removed, for another writer's commit or a missing
+  file;
+- every path, after a reset, while the index is incomplete, once a compacted
+  base was loaded, after a recovery began, or past 50,000 such paths;
+- a commit whose unit then dropped work, which may lie over it;
+- a commit no unit of this process made: a member's forwarded one, which carries
+  serve's own writer, one landed for a dead writer or from the outbox;
+- past the newest 10,000 unapplied commits, which bounds the set.
+
+A unit writes its files before its commit is in the feed, so the feed's end
+alone does not end the first two: they last until a catch-up ends with no unit
+open and every commit this process sent applied (`settled`).
+
+Another writer's commit between two of this process's own on one key still puts
+that key back until the next own commit is applied, and the end state is the
+last commit's. Two units of this process that write one key in one order and
+commit in the other leave the file as last written; behavior locks and the
+version a config edit expects rule that out.
+
+A serve's compaction (`V3MaintenanceTimer`) catches the read model up first when
+a fold would pass its cursor, and never folds past it, so a running serve loads
+no base over newer files. A command's compaction does neither.
 
 **Rebuilds.** The state records the catalog's generation, and the read model
 marks the catalog populated (`CatalogStore.markPopulated`) when it takes it
@@ -8039,7 +8079,9 @@ inside the sync gate and through the same coalescer a reply uses, so the next
 reply pays for at most what landed since (swamp-club#5374). Before, a pass of
 about 100 versionLimits batches left the read model dozens of commits behind,
 and the first member commit after it replayed them all past the client's
-15 s.
+15 s. The first batch's catch-up also applies every commit serve made since it
+started, leaving their files alone ("Files this process wrote stay put" under
+"v3 read model").
 
 **Retention and sweeps.** The end-of-command retention pass confirms the
 command's own commits first (`confirmV3CommandReplicated`), after the

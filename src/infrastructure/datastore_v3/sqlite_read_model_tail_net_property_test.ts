@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { join, relative } from "@std/path";
+import { dirname, join, relative } from "@std/path";
 import { walk } from "@std/fs";
 import fc from "fast-check";
 import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
@@ -457,4 +457,149 @@ Deno.test("endsWithKey: a Windows path ends with the forward-slash key (swamp-cl
   assertEquals(endsWithKey("C:\\repo\\.swamp\\a\\a", "a/a"), true);
   assertEquals(endsWithKey("/repo/.swamp/a/a", "a/a"), true);
   assertEquals(endsWithKey("C:\\repo\\.swamp\\b\\a", "a/a"), false);
+});
+
+/** one marker-like key set again and again; a tombstone removes it */
+interface OwnedChange {
+  readonly own: boolean;
+  readonly name: string;
+  readonly text: string | undefined;
+  /** an own change is committed only before the name's next one */
+  readonly deferred: boolean;
+  readonly thenCatchUp: boolean;
+}
+
+const ownedChanges = fc.array(
+  fc.record({
+    own: fc.boolean(),
+    name: fc.constantFrom("a", "b", "c"),
+    text: fc.option(fc.constantFrom("x", "y", "z"), { nil: undefined }),
+    deferred: fc.boolean(),
+    thenCatchUp: fc.boolean(),
+  }),
+  { minLength: 1, maxLength: 24 },
+);
+
+/**
+ * writes own changes to the checkout before they are committed, as this
+ * process's repositories do, and stops one catch-up at a page
+ */
+async function projectOwned(
+  changes: readonly OwnedChange[],
+  options: { readonly trust: boolean; readonly stopAt: number },
+): Promise<{ files: Record<string, string>; kept: number }> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-own-files-" });
+  const repoDir = join(dir, "repo");
+  const root = v3CacheRoot(repoDir, "");
+  const store = SqliteCommitStore.open(join(dir, "commits.db"));
+  const wrote = new Set<string>();
+  const uncommitted = new Map<string, readonly Op[]>();
+  let barriers = 0;
+  class StoppingBatch extends DurableWriteBatch {
+    override async barrier(): Promise<void> {
+      if (++barriers === options.stopAt + 1) throw new Error("stopped");
+      await super.barrier();
+    }
+  }
+  const readModel = SqliteReadModel.open({
+    commitStore: store,
+    chunkStore: new ChunkStore(new MemoryStorage()),
+    cacheRoot: (ns) => v3CacheRoot(repoDir, ns),
+    stateDir: readModelStateDir(repoDir),
+    pageSize: 3,
+    writeBatch: () => new StoppingBatch({ sync: false }),
+    ...(options.trust
+      ? {
+        ownFiles: {
+          wrote: (commit) => wrote.has(commit.txnId),
+          settled: () => uncommitted.size === 0 && wrote.size === 0,
+        },
+        ownWorkApplied: (commit) => {
+          wrote.delete(commit.txnId);
+        },
+      }
+      : {}),
+  });
+  let kept = 0;
+  const catchUp = async () => {
+    await withCapturedSpans(async (spans) => {
+      try {
+        await readModel.catchUp(new AbortController().signal);
+      } catch {
+        await readModel.catchUp(new AbortController().signal);
+      }
+      for (const span of spans) {
+        kept += Number(
+          span.attributes["swamp.datastore.v3.own_work_kept"] ?? 0,
+        );
+      }
+    });
+  };
+  try {
+    let seq = 0;
+    const append = async (ops: readonly Op[], own: boolean) => {
+      const commit = modelCommit(++seq, ops);
+      if (own) wrote.add(commit.txnId);
+      await store.append(commit);
+    };
+    const flush = async (name: string) => {
+      const ops = uncommitted.get(name);
+      if (ops === undefined) return;
+      await append(ops, true);
+      uncommitted.delete(name);
+    };
+    await append([await savePut("boot", 1)], false);
+    await catchUp();
+    for (const [i, change] of changes.entries()) {
+      const path = `${change.name}/latest`;
+      const text = change.text === undefined ? undefined : `${i}${change.text}`;
+      const ops = await keyOps([{ path, text }]);
+      if (change.own) {
+        await flush(change.name);
+        const file = join(root, ...`${KEY_PREFIX}/${path}`.split("/"));
+        if (text === undefined) {
+          await Deno.remove(file).catch(() => {});
+        } else {
+          await Deno.mkdir(dirname(file), { recursive: true });
+          await Deno.writeTextFile(file, `${path}:${text}`);
+        }
+        uncommitted.set(change.name, ops);
+        if (!change.deferred) await flush(change.name);
+      } else {
+        await append(ops, false);
+      }
+      if (change.thenCatchUp) await catchUp();
+    }
+    for (const name of [...uncommitted.keys()]) await flush(name);
+    await catchUp();
+    return { files: await filesUnder(root, readModelStateDir(repoDir)), kept };
+  } finally {
+    await readModel.close();
+    await store.close();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("SqliteReadModel.catchUp: leaving this process's own files alone ends with the files a replay of every commit writes, with another writer's commits, commits in flight and a stop part way between (swamp-club#6365)", async () => {
+  let kept = 0;
+  await fc.assert(
+    fc.asyncProperty(
+      ownedChanges,
+      fc.integer({ min: 1, max: 8 }),
+      async (changes, stopAt) => {
+        const full = await projectOwned(changes, { trust: false, stopAt: 999 });
+        const own = await projectOwned(changes, { trust: true, stopAt });
+        assertEquals(own.files, full.files);
+        assertEquals(full.kept, 0);
+        kept += own.kept;
+      },
+    ),
+    { numRuns: 60 },
+  );
+  // vacuous unless own files were left alone
+  assertEquals(kept > 0, true);
 });

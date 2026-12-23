@@ -369,6 +369,8 @@ export const TAIL_NET_MIN_COMMITS = 16;
  * a shorter tail past the base replaces too few writes to repay it
  */
 export const BASE_NET_MIN_COMMITS = 500;
+/** past it no own file is trusted until all are settled, so the set is bounded */
+const MAX_REWRITTEN_PATHS = 50_000;
 
 export const AT_RISK_DIR = "at-risk";
 
@@ -443,6 +445,14 @@ export type ReadModelSettlingCause =
 export interface QueuedOverlay {
   readonly commit: Commit;
   readonly foreignKeys: { has(key: string): boolean } | "all";
+}
+
+/** the files this process writes itself, before it commits them */
+export interface OwnFiles {
+  /** asked only where nothing can have put an older file back since */
+  wrote(commit: Commit): boolean;
+  /** no file is written whose commit is still to be sent or applied */
+  settled(): boolean;
 }
 
 export interface SqliteReadModelOptions {
@@ -525,6 +535,7 @@ export interface SqliteReadModelOptions {
    * write; state and catalog still apply; never asked in recover
    */
   readonly holdsOwnWork?: (commit: Commit) => boolean;
+  readonly ownFiles?: OwnFiles;
   /**
    * this checkout's writes still queued for serve, oldest first, with the keys
    * another writer changed since each one's base; shown after every recovery
@@ -881,6 +892,15 @@ export class SqliteReadModel implements ReadModel {
   readonly #follower: boolean;
   readonly #writerInstance: string | undefined;
   readonly #holdsOwnWork: ((commit: Commit) => boolean) | undefined;
+  readonly #ownFiles: OwnFiles | undefined;
+  #trustsOwnFiles = false;
+  /**
+   * folded paths a catch-up changed: they may no longer hold what this process
+   * wrote, so its later commits do, until its files are settled at a feed's end
+   */
+  readonly #rewrittenPaths = new Set<string>();
+  /** as if every path were rewritten: a replay, a base or a recovery */
+  #rewroteAnyPath = false;
   readonly #queuedOverlay:
     | ((namespace: string) => Promise<QueuedOverlay[]>)
     | undefined;
@@ -1030,6 +1050,7 @@ export class SqliteReadModel implements ReadModel {
     this.#recordsChanged = options.recordsChanged;
     this.#writerInstance = options.writerInstance;
     this.#holdsOwnWork = options.holdsOwnWork;
+    this.#ownFiles = options.ownFiles;
     this.#queuedOverlay = options.queuedOverlay;
     this.#ownWorkApplied = options.ownWorkApplied;
     this.#liveWriters = options.liveWriters;
@@ -1291,6 +1312,7 @@ export class SqliteReadModel implements ReadModel {
         this.#counted("swamp.datastore.v3.readmodel.recover", async (span) => {
           // before anything is cleared, so a stopped recovery leaves the state
           options.signal.throwIfAborted();
+          this.#rewroteAnyPath = true;
           const rebuild = this.#state.rebuildInProgress();
           const resuming = rebuild?.resumable === true &&
             options.entry === "interrupted_writer";
@@ -2091,6 +2113,7 @@ export class SqliteReadModel implements ReadModel {
           "swamp.datastore.v3.readmodel.repair_dropped",
           async (span) => {
             options.signal.throwIfAborted();
+            this.#rewroteAnyPath = true;
             span.setAttribute(
               "swamp.datastore.v3.readmodel.repair_dropped.partitions",
               repair.partitions.length,
@@ -3717,6 +3740,7 @@ export class SqliteReadModel implements ReadModel {
     options: { readonly net?: boolean } = {},
   ): Promise<CatchUpResult> {
     try {
+      this.#beginTrustingOwnFiles();
       this.#keepsConfig = this.#netReplay &&
         (this.#replaying || !this.#state.isComplete());
       if (options.net === true && this.#netReplay) {
@@ -3739,7 +3763,26 @@ export class SqliteReadModel implements ReadModel {
       this.#net = undefined;
       this.#netBase = false;
       this.#keepsConfig = false;
+      this.#trustsOwnFiles = false;
       this.#readAhead = [];
+    }
+  }
+
+  #beginTrustingOwnFiles(): void {
+    if (this.#ownFiles === undefined) return;
+    if (this.#replaying || !this.#state.isComplete()) {
+      this.#rewroteAnyPath = true;
+    }
+    this.#trustsOwnFiles = !this.#rewroteAnyPath;
+  }
+
+  #noteRewritten(path: string): void {
+    if (!this.#trustsOwnFiles) return;
+    this.#rewrittenPaths.add(foldPath(path));
+    if (this.#rewrittenPaths.size > MAX_REWRITTEN_PATHS) {
+      this.#rewroteAnyPath = true;
+      this.#trustsOwnFiles = false;
+      this.#rewrittenPaths.clear();
     }
   }
 
@@ -4113,6 +4156,10 @@ export class SqliteReadModel implements ReadModel {
       if (page.length < this.#pageSize) break;
     }
     await this.#time("unreadable", () => this.#retryUnreadable(signal));
+    if (this.#ownFiles?.settled() === true) {
+      this.#rewrittenPaths.clear();
+      this.#rewroteAnyPath = false;
+    }
     // The whole feed is applied: the index holds every live record. This is
     // its own transaction; a crash before it leaves the index marked
     // incomplete until the next catch-up, which only delays reads.
@@ -4502,10 +4549,12 @@ export class SqliteReadModel implements ReadModel {
           "swamp.datastore.v3.readmodel.catchup_partition",
           async () => {
             this.#catchUpTouched = new Set();
+            this.#beginTrustingOwnFiles();
             try {
               return await this.#catchUpPartition(namespace, partition, signal);
             } finally {
               this.#catchUpTouched = undefined;
+              this.#trustsOwnFiles = false;
             }
           },
         ),
@@ -5883,6 +5932,8 @@ export class SqliteReadModel implements ReadModel {
         commit.writer.instance !== this.#writerInstance;
       const ownWork = !this.#recovering &&
         this.#holdsOwnWork?.(commit) === true;
+      const wroteFiles = this.#trustsOwnFiles &&
+        this.#ownFiles?.wrote(commit) === true;
       const slice = new TimeSlice(signal, this.#recoverySliceMs);
       for (const keyChange of finalKeyStates(commit)) {
         signal.throwIfAborted();
@@ -5910,6 +5961,7 @@ export class SqliteReadModel implements ReadModel {
             touchedFolded,
             unreadable,
             ownWork || this.#othersWrite(namespace, key, commit),
+            wroteFiles,
             owed,
           );
         } finally {
@@ -6026,6 +6078,7 @@ export class SqliteReadModel implements ReadModel {
     touchedFolded: FoldedKeys,
     unreadable: Map<string, StoredUnreadableRecord>,
     ownWork: boolean,
+    wroteFiles: boolean,
     owed: OwedFile[],
   ): Promise<FileOwnership | undefined> {
     const key = change.key.toString();
@@ -6085,7 +6138,13 @@ export class SqliteReadModel implements ReadModel {
     }
     // the file holds this commit's change or a newer one this process's open
     // unit made, which its own commit reads
-    if (ownWork) {
+    if (
+      ownWork ||
+      (wroteFiles && this.#trustsOwnFiles &&
+        (change.put === null || existing !== undefined) &&
+        !(this.#rewrittenPaths.size > 0 &&
+          this.#rewrittenPaths.has(foldPath(path))))
+    ) {
       this.#paths.takeAbsent(path);
       this.#paths.takeExisting(path);
       this.#stats?.bump("own_work_kept");
@@ -6096,6 +6155,7 @@ export class SqliteReadModel implements ReadModel {
         this.#stats?.bump("removals_skipped");
         return decision.kind === "remove" ? decision.next : undefined;
       }
+      this.#noteRewritten(path);
       await this.#removeRecord(
         commit.namespace,
         key,
@@ -6145,6 +6205,7 @@ export class SqliteReadModel implements ReadModel {
       });
       return decision.next;
     }
+    this.#noteRewritten(path);
     try {
       await this.#writeContent(
         commit.namespace,
@@ -6593,6 +6654,8 @@ export class SqliteReadModel implements ReadModel {
    * reconcile what an earlier attempt wrote
    */
   #loadBase(signal: AbortSignal, net = false): Promise<void> {
+    this.#trustsOwnFiles = false;
+    this.#rewroteAnyPath = true;
     return withSpan(
       "swamp.datastore.v3.readmodel.load_base",
       {},
