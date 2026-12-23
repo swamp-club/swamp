@@ -60,7 +60,6 @@ const PINNED_STDOUT_WRITERS: readonly string[] = [
   "src/cli/commands/issue_submit.ts",
   "src/cli/commands/vault_create.ts",
   "src/cli/commands/vault_migrate.ts",
-  "src/infrastructure/io/stdin_reader.ts",
   "src/libswamp/auth/login.ts",
 ];
 
