@@ -49,6 +49,9 @@ interface AuditSinkWriter {
 - If `write` only buffers, send the buffer in `flush` and reject when that
   fails. serve does not send buffered events again, so prefer sending in
   `write`.
+- Set the `content-type` the destination documents. `fetch` labels a string body
+  `text/plain`, which some collectors refuse; to send no content type, pass
+  bytes (`new TextEncoder().encode(body)`).
 - Pass `signal` to `fetch`: it aborts when serve is done with the sink. Release
   sockets and timers in `close`.
 - Events are already filtered and are copies; changing them affects nothing.
@@ -81,7 +84,10 @@ export const auditSink = {
       write: async (events: readonly unknown[]) => {
         const res = await fetch(url, {
           method: "POST",
-          headers: token ? { authorization: `Bearer ${token}` } : {},
+          headers: {
+            "content-type": "application/x-ndjson",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
           body: events.map((e) => JSON.stringify(e)).join("\n"),
           signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
         });
