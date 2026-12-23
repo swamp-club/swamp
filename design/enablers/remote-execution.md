@@ -1206,15 +1206,24 @@ verbs (`RemoteMethod.capability.*` in `src/domain/remote/protocol.ts`, served by
 | `deleteData`     | `repo.delete`, `repo.removeLatestMarker`                                              | ws        | Used by lifecycle/GC-aware methods                                                                                |
 | `resolveSecret`  | `vaultService.get` / `getAnnotation`                                                  | ws        | Direct reads use the denylist and allowlist. Resource claims use the protected load route.                                   |
 | `putSecret`      | `vaultService.put` / `putAnnotation` / `deleteAnnotation`                             | ws        | Denylist only (below)                                                                                             |
-| `readDefinition` | `definitionRepository.findByName`                                                     | ws        | Lazy-load; no cache. A control-plane type reads as not found                                                      |
+| `readDefinition` | `definitionRepository.findByName` / `findById` | ws | Lazy-load; no cache. By name, then by id for a UUID (below). A control-plane type reads as not found |
 | `readOutput`     | `outputRepository` execution-history reads                                            | ws + h2   | Single reads on ws; `findAll`/`findByDefinition` via `POST /data/outputs` on v7. A control-plane type reads empty |
-| `resolveModel`   | `findDefinitionByIdOrName` over the definition repository                             | ws        | Workflow step behavior resolution. Skips control-plane definitions, so one cannot shadow a behavior               |
+| `resolveModel`   | `findDefinitionByIdOrName` over the definition repository; `definitionRepository.findByNameGlobal` | ws        | Workflow step behavior resolution. Skips control-plane definitions, so one cannot shadow a behavior               |
 | resource write   | `POST /data/resource` → `writeResource`                                               | h2        | Durable immediately. Carries the method's `overrides` (tags, lifetime, garbageCollection), validated at serve     |
 | resource delete  | `DELETE /data/resource`                                                               | h2        |                                                                                                                   |
 | file write       | `POST /data/writers` (open) → `/content` (stream + finalize) or `/line` + `/finalize` | h2        | `writeLine` lands per request (live logs). The open carries the writer's `overrides`, validated at serve          |
 | extension assets | `GET /bundle/{fingerprint}`, `GET /bundle/{fingerprint}/file/{relPath}`               | h2        | Cacheable by fingerprint                                                                                          |
 | secret load      | `POST /data/secrets` → `vaultService.get` (`DispatchSecretLoads`)                     | h2        | Dispatch credential only; the dispatch's bag or a verified claim, while the lease holds; `no-store` (below)       |
 | `log` / `event`  | run-event stream                                                                      | ws        | `rpc.stream` frames; flows to client and the run log (below)                                                      |
+
+`readDefinition` and `resolveModel` answer for an id or a name, and the worker
+keeps a hit only when the field it looked up matches, so its
+`definitionRepository` finds what a local one would. Serve passes only a whole
+UUID to `findById`, which builds a file path from the id. Definitions cross as
+`Definition.toData()` and the worker rebuilds them with `Definition.fromData`.
+An older serve sends the private fields instead; the worker passes those
+through unchanged, since rebuilding would read them as empty. `findAll`, `save`
+and `delete` are not proxied and throw.
 
 A resource write or file writer open the writer refuses (an undeclared spec, a
 reserved name or a reserved `_swamp.*` tag) is a 400 carrying the writer's

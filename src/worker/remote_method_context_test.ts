@@ -747,6 +747,51 @@ Deno.test("remote context: getFilePath spools locally and uploads on finalize", 
   });
 });
 
+Deno.test("remote context: a definition an older serve sends as private fields is passed through, not rebuilt as empty", async () => {
+  await withScratch(async (dir) => {
+    const definition = {
+      id: crypto.randomUUID(),
+      name: "old",
+      version: 1,
+      _tags: { owner: "team-a" },
+      _globalArguments: { region: "eu" },
+      _methods: {},
+    };
+    const worker: RpcChannel = new RpcChannel({
+      send: (data) =>
+        void Promise.resolve().then(() => orchestrator.handleRaw(data)),
+    });
+    const orchestrator: RpcChannel = new RpcChannel({
+      send: (data) => void Promise.resolve().then(() => worker.handleRaw(data)),
+    });
+    orchestrator.register(
+      RemoteMethod.readDefinition,
+      () => Promise.resolve({ found: true, definition }),
+    );
+    orchestrator.register(
+      RemoteMethod.resolveModel,
+      () => Promise.resolve({ found: true, modelType: "acme/old", definition }),
+    );
+    const { context } = createRemoteMethodContext({
+      channel: worker,
+      client: {} as DataPlaneClient,
+      dispatch: dispatch(),
+      scratchDir: dir,
+      signal: new AbortController().signal,
+      dataPlaneCapabilities: [],
+    });
+    const repo = context.definitionRepository;
+    assertEquals(
+      await repo.findByName("acme/old", "old") as unknown,
+      definition,
+    );
+    assertEquals(
+      (await repo.findByNameGlobal("old"))?.definition as unknown,
+      definition,
+    );
+  });
+});
+
 Deno.test("remote context: unsupported members fail loudly with guidance", async () => {
   await withScratch(async (dir) => {
     const h = harness(dir);

@@ -25,7 +25,11 @@ import type {
   MethodContext,
   ResourceOutputSpec,
 } from "../domain/models/model.ts";
-import { ModelType } from "../domain/models/model_type.ts";
+import {
+  coerceModelType,
+  ModelType,
+  type ModelTypeInput,
+} from "../domain/models/model_type.ts";
 import {
   markModelWording,
   wordedError,
@@ -47,6 +51,10 @@ import {
   type FindResourceQuery,
   findResources,
 } from "../domain/data/resource_lookup.ts";
+import {
+  Definition,
+  type DefinitionData,
+} from "../domain/definitions/definition.ts";
 import type { DefinitionRepository } from "../domain/definitions/repositories.ts";
 import type { OutputRepository } from "../domain/models/repositories.ts";
 import type { DataQueryService } from "../domain/data/data_query_service.ts";
@@ -378,29 +386,39 @@ function createRemoteVaultService(
   return proxy as unknown as VaultService;
 }
 
+function reviveDefinition(payload: unknown): Definition {
+  // an older serve sends the private fields, which fromData would read as empty
+  return "tags" in (payload as object)
+    ? Definition.fromData(payload as DefinitionData)
+    : payload as Definition;
+}
+
+// readDefinition and resolveModel answer for an id or a name, so each lookup
+// keeps only a hit on the one it was given
 function createRemoteDefinitionRepository(
   options: RemoteContextOptions,
 ): DefinitionRepository {
   const { channel, signal } = options;
   const readDefinition = async (
-    definitionType: string,
+    type: ModelTypeInput,
     idOrName: string,
-  ): Promise<unknown> => {
+  ): Promise<Definition | null> => {
+    const definitionType = coerceModelType(type).normalized;
     const result = await channel.call<
       { found: boolean; definition: unknown }
     >(RemoteMethod.readDefinition, { definitionType, idOrName }, { signal });
-    return result.found ? result.definition : null;
+    return result.found ? reviveDefinition(result.definition) : null;
   };
 
   return {
-    findByName: (type, name) =>
-      readDefinition(type.normalized, name) as ReturnType<
-        DefinitionRepository["findByName"]
-      >,
-    findById: (type, id) =>
-      readDefinition(type.normalized, id) as ReturnType<
-        DefinitionRepository["findById"]
-      >,
+    findByName: async (type, name) => {
+      const definition = await readDefinition(type, name);
+      return definition?.name === name ? definition : null;
+    },
+    findById: async (type, id) => {
+      const definition = await readDefinition(type, id);
+      return definition?.id === id ? definition : null;
+    },
     findByNameGlobal: async (name) => {
       const result = await channel.call<
         { found: boolean; modelType?: string; definition?: unknown }
@@ -408,10 +426,9 @@ function createRemoteDefinitionRepository(
       if (!result.found) {
         return null;
       }
-      return {
-        definition: result.definition,
-        type: ModelType.create(result.modelType!),
-      } as Awaited<ReturnType<DefinitionRepository["findByNameGlobal"]>>;
+      const definition = reviveDefinition(result.definition);
+      if (definition.name !== name) return null;
+      return { definition, type: ModelType.create(result.modelType!) };
     },
     findAll: () => unsupported("definitionRepository.findAll"),
     findAllGlobal: () => unsupported("definitionRepository.findAllGlobal"),

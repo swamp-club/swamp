@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { ModelType } from "../domain/models/model_type.ts";
+import { isUuid } from "../domain/models/uuid.ts";
 import {
   dispatchTraceCarrier,
   dispatchTraceCoverage,
@@ -699,11 +700,19 @@ export class CapabilityService {
       return { found: false, definition: null };
     }
     const type = ModelType.create(params.definitionType);
-    const definition = await this.#repoContext.definitionRepo.findByName(
-      type,
-      params.idOrName,
-    );
-    return jsonSafeClone({ found: definition !== null, definition });
+    const definitionRepo = this.#repoContext.definitionRepo;
+    let definition = await definitionRepo.findByName(type, params.idOrName);
+    // findById builds a file path from the id, which a worker chose
+    if (definition === null && isUuid(params.idOrName)) {
+      definition = await definitionRepo.findById(
+        type,
+        createDefinitionId(params.idOrName),
+      );
+    }
+    return jsonSafeClone({
+      found: definition !== null,
+      definition: definition?.toData() ?? null,
+    });
   }
 
   async readOutput(
@@ -792,7 +801,7 @@ export class CapabilityService {
     return jsonSafeClone({
       found: true,
       modelType: resolved.type.normalized,
-      definition: resolved.definition,
+      definition: resolved.definition.toData(),
     });
   }
 

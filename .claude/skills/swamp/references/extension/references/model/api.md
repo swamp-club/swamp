@@ -630,15 +630,61 @@ const note = {
 
 In a unit test, pass `calledBy` to `createModelTestContext`.
 
+### definitionRepository — check whether a behavior exists
+
+The data reads above see only what a behavior has written, so they cannot find
+one that has never run. `context.definitionRepository` reads the definition
+itself:
+
+```typescript
+// Known type: is there a @myorg/helper named "nightly"?
+const helper = await context.definitionRepository.findByName(
+  "@myorg/helper",
+  "nightly",
+);
+
+// Any type: does any behavior hold this name?
+const holder = await context.definitionRepository.findByNameGlobal("nightly");
+if (holder && holder.type.normalized !== "@myorg/helper") {
+  throw new Error(`"nightly" is a ${holder.type.normalized}`);
+}
+```
+
+| Method                   | Returns                        | Local | Remote worker |
+| ------------------------ | ------------------------------ | ----- | ------------- |
+| `findByName(type, name)` | `Definition \| null`           | Yes   | Yes           |
+| `findById(type, id)`     | `Definition \| null`           | Yes   | Yes           |
+| `findByNameGlobal(name)` | `{ definition, type } \| null` | Yes   | Yes           |
+| `findAll(type)`          | `Definition[]`                 | Yes   | No — throws   |
+
+- When you know the type, use `findByName`. `findByNameGlobal` returns the first
+  match of any type, so check `type.normalized`.
+- `type` is a string or `context.modelType`.
+- A `Definition` has `id`, `name`, `type`, `version`, `tags` and
+  `globalArguments`. Expressions in `globalArguments` are as written, not
+  evaluated.
+- Read only. Create a behavior with `runModel` or the `swamp behavior` commands,
+  never through `save` or `delete`, which also throw on a remote worker.
+- On a remote worker, access-control and infrastructure behaviors read as not
+  found.
+- A run serve starts on each of its own nodes (`context.serve` is set) refuses
+  every call.
+- `findAll` leaves out behaviors swamp auto-created (direct type execution,
+  `runModel`); the other three find them.
+- Before the release that added this section, a type string throws, so pass
+  `context.modelType`. A serve older than it answers a worker's `findById` with
+  `null` and sends definitions without `tags` or `globalArguments`.
+
 ### Where each API is available
 
-| API             | Local method | Remote worker                                                    | Checks       |
-| --------------- | ------------ | ---------------------------------------------------------------- | ------------ |
-| `readModelData` | Yes          | Yes                                                              | No           |
-| `queryData`     | Yes          | Yes — no `select`; errors if it matches access or worker records | No           |
-| `findResource`  | Yes          | Yes                                                              | No           |
-| `runModel`      | Yes          | No — returns `{ ok: false }`                                     | No           |
-| `calledBy`      | Yes          | No — always `undefined`                                          | During a run |
+| API                    | Local method | Remote worker                                                    | Checks       |
+| ---------------------- | ------------ | ---------------------------------------------------------------- | ------------ |
+| `readModelData`        | Yes          | Yes                                                              | No           |
+| `queryData`            | Yes          | Yes — no `select`; errors if it matches access or worker records | No           |
+| `findResource`         | Yes          | Yes                                                              | No           |
+| `definitionRepository` | Yes          | Lookups only, no `findAll`                                       | Yes          |
+| `runModel`             | Yes          | No — returns `{ ok: false }`                                     | No           |
+| `calledBy`             | Yes          | No — always `undefined`                                          | During a run |
 
 To orchestrate behaviors on workers, chain `model_method` steps in a workflow
 instead of calling `runModel` (see
@@ -815,27 +861,28 @@ A method with only side effects may return nothing; it succeeds with no data.
 
 ### Context Fields Available in Methods
 
-| Field                          | Type                                                                                           | Description                                          |
-| ------------------------------ | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `context.signal`               | `AbortSignal`                                                                                  | Cancellation signal for async operations             |
-| `context.repoDir`              | `string`                                                                                       | Repository root path                                 |
-| `context.globalArgs`           | `z.infer<typeof GlobalArgsSchema>`                                                             | Validated global arguments from the definition       |
-| `context.definition`           | `{ id: string; name: string; version: string; tags: Record<string, string> }`                  | Behavior instance metadata                           |
-| `context.methodName`           | `string`                                                                                       | Name of the method being invoked                     |
-| `context.logger`               | LogTape Logger (trace/debug/info/warning/error/fatal)                                          | Structured logging                                   |
-| `context.writeResource`        | `(specName: string, name: string, data: Record<string, unknown>) => Promise<{ name: string }>` | Write structured JSON data                           |
-| `context.readResource`         | `(instanceName: string, version?: number) => Promise<Record<string, unknown> \| null>`         | Read previously stored data                          |
-| `context.createFileWriter`     | `(specName: string, name: string) => DataWriter`                                               | Create binary/streaming file writer                  |
-| `context.createCelEnvironment` | `() => Environment`                                                                            | Fresh CEL environment for expression evaluation      |
-| `context.readModelData`        | `(modelName: string, specName?: string) => Promise<DataRecord[]>`                              | Read another behavior's data by name                 |
-| `context.queryData`            | `(predicate: string, select?: string) => Promise<DataRecord[] \| unknown[]>`                   | CEL query across all behaviors' data                 |
-| `context.findResource`         | `(query: FindResourceQuery) => Promise<FindResourceResult>`                                    | One spec's record across instances of a type         |
-| `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                       |
-| `context.calledBy`             | `CalledBy \| undefined`                                                                        | The behavior whose `runModel` started this run       |
-| `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                         |
-| `context.modelType`            | `string`                                                                                       | The behavior type string (e.g. `@myorg/my-behavior`) |
-| `context.modelId`              | `string`                                                                                       | The behavior instance ID                             |
-| `context.traceHeaders`         | `Readonly<Record<string, string>> \| undefined`                                                | This execution's W3C trace headers                   |
+| Field                          | Type                                                                                           | Description                                                                               |
+| ------------------------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `context.signal`               | `AbortSignal`                                                                                  | Cancellation signal for async operations                                                  |
+| `context.repoDir`              | `string`                                                                                       | Repository root path                                                                      |
+| `context.globalArgs`           | `z.infer<typeof GlobalArgsSchema>`                                                             | Validated global arguments from the definition                                            |
+| `context.definition`           | `{ id: string; name: string; version: string; tags: Record<string, string> }`                  | Behavior instance metadata                                                                |
+| `context.methodName`           | `string`                                                                                       | Name of the method being invoked                                                          |
+| `context.logger`               | LogTape Logger (trace/debug/info/warning/error/fatal)                                          | Structured logging                                                                        |
+| `context.writeResource`        | `(specName: string, name: string, data: Record<string, unknown>) => Promise<{ name: string }>` | Write structured JSON data                                                                |
+| `context.readResource`         | `(instanceName: string, version?: number) => Promise<Record<string, unknown> \| null>`         | Read previously stored data                                                               |
+| `context.createFileWriter`     | `(specName: string, name: string) => DataWriter`                                               | Create binary/streaming file writer                                                       |
+| `context.createCelEnvironment` | `() => Environment`                                                                            | Fresh CEL environment for expression evaluation                                           |
+| `context.readModelData`        | `(modelName: string, specName?: string) => Promise<DataRecord[]>`                              | Read another behavior's data by name                                                      |
+| `context.queryData`            | `(predicate: string, select?: string) => Promise<DataRecord[] \| unknown[]>`                   | CEL query across all behaviors' data                                                      |
+| `context.findResource`         | `(query: FindResourceQuery) => Promise<FindResourceResult>`                                    | One spec's record across instances of a type                                              |
+| `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                                                            |
+| `context.calledBy`             | `CalledBy \| undefined`                                                                        | The behavior whose `runModel` started this run                                            |
+| `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                                                              |
+| `context.definitionRepository` | Behavior definition lookups                                                                    | [Check whether a behavior exists](#definitionrepository--check-whether-a-behavior-exists) |
+| `context.modelType`            | `{ raw: string; normalized: string }`                                                          | The behavior type; `normalized` is the string (e.g. `@myorg/my-behavior`)                 |
+| `context.modelId`              | `string`                                                                                       | The behavior instance ID                                                                  |
+| `context.traceHeaders`         | `Readonly<Record<string, string>> \| undefined`                                                | This execution's W3C trace headers                                                        |
 
 A cancelled run (Ctrl+C, `--timeout`, `swamp workflow cancel`) aborts
 `context.signal`, waits about 4 s for the method to stop, then a little longer
@@ -990,16 +1037,17 @@ execute: async (context: MethodContext): Promise<CheckResult>
 
 ### MethodContext Fields Available in Checks
 
-| Field                    | Description                                    |
-| ------------------------ | ---------------------------------------------- |
-| `context.globalArgs`     | Validated global arguments from the definition |
-| `context.definition`     | `{ id, name, version, tags }`                  |
-| `context.methodName`     | Name of the method being invoked               |
-| `context.repoDir`        | Repository root path                           |
-| `context.logger`         | LogTape Logger for diagnostic output           |
-| `context.dataRepository` | For reading previously stored data             |
-| `context.modelType`      | The behavior type string                       |
-| `context.modelId`        | The behavior instance ID                       |
+| Field                          | Description                                    |
+| ------------------------------ | ---------------------------------------------- |
+| `context.globalArgs`           | Validated global arguments from the definition |
+| `context.definition`           | `{ id, name, version, tags }`                  |
+| `context.methodName`           | Name of the method being invoked               |
+| `context.repoDir`              | Repository root path                           |
+| `context.logger`               | LogTape Logger for diagnostic output           |
+| `context.dataRepository`       | For reading previously stored data             |
+| `context.definitionRepository` | For checking whether another behavior exists   |
+| `context.modelType`            | The behavior type; `normalized` is the string  |
+| `context.modelId`              | The behavior instance ID                       |
 
 **Important:** `context.writeResource` and `context.createFileWriter` are **NOT
 available** in check execute functions. Checks must not produce data output —

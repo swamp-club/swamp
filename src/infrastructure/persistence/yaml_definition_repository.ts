@@ -87,7 +87,11 @@ import type {
   MarkDirtyHook,
   UnreadableContentLookup,
 } from "../../domain/datastore/datastore_sync_service.ts";
-import { ModelType } from "../../domain/models/model_type.ts";
+import {
+  coerceModelType,
+  ModelType,
+  type ModelTypeInput,
+} from "../../domain/models/model_type.ts";
 import {
   createDefinitionId,
   Definition,
@@ -167,9 +171,10 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   async findById(
-    type: ModelType,
+    typeInput: ModelTypeInput,
     id: DefinitionId,
   ): Promise<Definition | null> {
+    const type = coerceModelType(typeInput);
     // the file must declare this id: a definition named with this UUID lives at
     // the same path
     const legacyPath = this.getLegacyPath(type, id);
@@ -296,7 +301,8 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     return null;
   }
 
-  async findAll(type: ModelType): Promise<Definition[]> {
+  async findAll(typeInput: ModelTypeInput): Promise<Definition[]> {
+    const type = coerceModelType(typeInput);
     const scan = startDiagnosticPhase("definition_scan", {
       "swamp.diagnostic.scan_root": "primary",
       "swamp.diagnostic.scan_strategy": "full_listing",
@@ -421,7 +427,11 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     return definitions;
   }
 
-  async findByName(type: ModelType, name: string): Promise<Definition | null> {
+  async findByName(
+    typeInput: ModelTypeInput,
+    name: string,
+  ): Promise<Definition | null> {
+    const type = coerceModelType(typeInput);
     const lookup = startDiagnosticPhase("definition_lookup", {
       "swamp.diagnostic.definition_type": type.normalized,
     });

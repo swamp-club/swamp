@@ -36,7 +36,7 @@ import {
 } from "./model_lookup.ts";
 import { Definition, type DefinitionId } from "../definitions/definition.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
-import { ModelType } from "./model_type.ts";
+import { coerceModelType, ModelType } from "./model_type.ts";
 import { modelRegistry } from "./model.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import { DefinitionIdIndex } from "../../infrastructure/persistence/definition_id_index.ts";
@@ -385,7 +385,7 @@ Deno.test("findDefinitionByIdGlobal answers a definition just found by name with
       const scanned: string[] = [];
       const findAll = repo.findAll.bind(repo);
       repo.findAll = (t) => {
-        scanned.push(t.normalized);
+        scanned.push(coerceModelType(t).normalized);
         return findAll(t);
       };
       const byId = await findDefinitionByIdGlobal(repo, definition.id);
@@ -576,7 +576,7 @@ function indexedRepository(dir: string) {
   const calls: string[] = [];
   const findById = repo.findById.bind(repo);
   repo.findById = (type, id) => {
-    calls.push(`findById:${type.normalized}`);
+    calls.push(`findById:${coerceModelType(type).normalized}`);
     return findById(type, id);
   };
   const findByNameGlobal = repo.findByNameGlobal.bind(repo);

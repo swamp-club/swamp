@@ -83,22 +83,23 @@ export const behavior = {
 Every `execute` callback receives these fields on `context`. Type only what you
 use:
 
-| Field                  | Type signature                                                                                 |
-| ---------------------- | ---------------------------------------------------------------------------------------------- |
-| `signal`               | `AbortSignal`                                                                                  |
-| `repoDir`              | `string`                                                                                       |
-| `globalArgs`           | `z.infer<typeof YourGlobalArgsSchema>`                                                         |
-| `definition`           | `{ id: string; name: string; version: string; tags: Record<string, string> }`                  |
-| `methodName`           | `string`                                                                                       |
-| `logger`               | `{ info(msg: string, ...args: unknown[]): void; ... }` (trace/debug/info/warning/error/fatal)  |
-| `writeResource`        | `(specName: string, name: string, data: Record<string, unknown>) => Promise<{ name: string }>` |
-| `readResource`         | `(instanceName: string, version?: number) => Promise<Record<string, unknown> \| null>`         |
-| `deleteResource`       | `(instanceName: string) => Promise<void>`                                                      |
-| `createFileWriter`     | `(specName: string, name: string) => DataWriter`                                               |
-| `createCelEnvironment` | `() => Environment`                                                                            |
-| `dataRepository`       | Low-level data API (for reading non-JSON content)                                              |
-| `modelType`            | `string`                                                                                       |
-| `modelId`              | `string`                                                                                       |
+| Field                  | Type signature                                                                                                                               |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `signal`               | `AbortSignal`                                                                                                                                |
+| `repoDir`              | `string`                                                                                                                                     |
+| `globalArgs`           | `z.infer<typeof YourGlobalArgsSchema>`                                                                                                       |
+| `definition`           | `{ id: string; name: string; version: string; tags: Record<string, string> }`                                                                |
+| `methodName`           | `string`                                                                                                                                     |
+| `logger`               | `{ info(msg: string, ...args: unknown[]): void; ... }` (trace/debug/info/warning/error/fatal)                                                |
+| `writeResource`        | `(specName: string, name: string, data: Record<string, unknown>) => Promise<{ name: string }>`                                               |
+| `readResource`         | `(instanceName: string, version?: number) => Promise<Record<string, unknown> \| null>`                                                       |
+| `deleteResource`       | `(instanceName: string) => Promise<void>`                                                                                                    |
+| `createFileWriter`     | `(specName: string, name: string) => DataWriter`                                                                                             |
+| `createCelEnvironment` | `() => Environment`                                                                                                                          |
+| `dataRepository`       | Low-level data API (for reading non-JSON content)                                                                                            |
+| `definitionRepository` | `{ findByName(type: string, name: string): Promise<{ id: string; name: string } \| null> }` (plus `findById`, `findByNameGlobal`, `findAll`) |
+| `modelType`            | `{ raw: string; normalized: string }`                                                                                                        |
+| `modelId`              | `string`                                                                                                                                     |
 
 ## Alternative: `satisfies ModelDefinition`
 

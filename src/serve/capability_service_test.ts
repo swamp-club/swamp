@@ -23,6 +23,7 @@ import { CapabilityService } from "./capability_service.ts";
 import { DispatchRegistry } from "./dispatch_registry.ts";
 import type { ActiveDispatch } from "./dispatch_registry.ts";
 import { ModelType } from "../domain/models/model_type.ts";
+import { Definition } from "../domain/definitions/definition.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import type { VaultExtractionResult } from "../domain/expressions/vault_reference_extractor.ts";
 import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
@@ -858,7 +859,7 @@ function recordingRepoContext(opts: {
     definitionRepo: {
       findByName: (type: ModelType) => {
         recorded.definitionReads.push(type.normalized);
-        return Promise.resolve({ id: "def-1" });
+        return Promise.resolve(Definition.create({ name: "my-invoice" }));
       },
       findByNameGlobal: () => Promise.resolve(opts.byNameGlobal ?? null),
       findAllGlobal: () => Promise.resolve(opts.allDefinitions ?? []),
@@ -1036,6 +1037,115 @@ Deno.test("readDefinition: a control-plane type reads as not found without touch
   assertEquals(recorded.definitionReads, ["@acme/invoices"]);
 });
 
+function definitionLookups(
+  hits: { byName?: Definition; byId?: Definition } = {},
+): { service: CapabilityService; lookups: string[] } {
+  const lookups: string[] = [];
+  const dispatches = new DispatchRegistry();
+  withDispatch(dispatches);
+  const recorded = recordingRepoContext();
+  recorded.context.definitionRepo.findByName = (_type, name) => {
+    lookups.push(`name:${name}`);
+    return Promise.resolve(hits.byName ?? null);
+  };
+  recorded.context.definitionRepo.findById = (_type, id) => {
+    lookups.push(`id:${id}`);
+    return Promise.resolve(hits.byId ?? null);
+  };
+  return { service: recordingService(recorded, dispatches), lookups };
+}
+
+Deno.test("readDefinition: a UUID no definition is named by is looked up as an id", async () => {
+  const definition = Definition.create({ name: "my-invoice" });
+  const { service, lookups } = definitionLookups({ byId: definition });
+  const result = await service.readDefinition("worker-1", {
+    definitionType: "@acme/invoices",
+    idOrName: definition.id,
+  }) as { found: boolean; definition: { name: string } };
+  assertEquals(result.found, true);
+  assertEquals(result.definition.name, "my-invoice");
+  assertEquals(lookups, [`name:${definition.id}`, `id:${definition.id}`]);
+});
+
+Deno.test("readDefinition: a definition named by a UUID wins over one holding it as id", async () => {
+  const uuid = crypto.randomUUID();
+  const { service, lookups } = definitionLookups({
+    byName: Definition.create({ name: uuid }),
+    byId: Definition.create({ id: uuid, name: "holds-the-id" }),
+  });
+  const result = await service.readDefinition("worker-1", {
+    definitionType: "@acme/invoices",
+    idOrName: uuid,
+  }) as { definition: { name: string } };
+  assertEquals(result.definition.name, uuid);
+  assertEquals(lookups, [`name:${uuid}`]);
+});
+
+Deno.test("readDefinition: only a whole UUID reaches the lookup by id, which builds a path from it", async () => {
+  const uuid = crypto.randomUUID();
+  for (
+    const idOrName of [
+      "my-invoice",
+      `../../${uuid}`,
+      `${uuid}/../secret`,
+      `${uuid}\n`,
+      "",
+    ]
+  ) {
+    const { service, lookups } = definitionLookups({
+      byId: Definition.create({ name: "never" }),
+    });
+    assertEquals(
+      await service.readDefinition("worker-1", {
+        definitionType: "@acme/invoices",
+        idOrName,
+      }),
+      { found: false, definition: null },
+    );
+    assertEquals(lookups, [`name:${idOrName}`]);
+  }
+});
+
+Deno.test("readDefinition: a control-plane id is refused before either lookup", async () => {
+  const grant = Definition.create({ name: "grant" });
+  const { service, lookups } = definitionLookups({ byId: grant });
+  assertEquals(
+    await service.readDefinition("worker-1", {
+      definitionType: "@swamp/grant",
+      idOrName: grant.id,
+    }),
+    { found: false, definition: null },
+  );
+  assertEquals(lookups, []);
+});
+
+Deno.test("readDefinition and resolveModel: send the definition's data form, not its private fields", async () => {
+  const definition = Definition.create({
+    type: "@acme/invoices",
+    name: "my-invoice",
+    tags: { owner: "team-a" },
+    globalArguments: { region: "eu" },
+    methods: { run: { arguments: { dryRun: true } } },
+  });
+  const { service } = definitionLookups({ byName: definition });
+  const read = await service.readDefinition("worker-1", {
+    definitionType: "@acme/invoices",
+    idOrName: "my-invoice",
+  }) as { definition: unknown };
+  assertEquals(read.definition, definition.toData());
+
+  const dispatches = new DispatchRegistry();
+  withDispatch(dispatches);
+  const recorded = recordingRepoContext({
+    byNameGlobal: { definition, type: ModelType.create("@acme/invoices") },
+  });
+  const resolved = await recordingService(recorded, dispatches).resolveModel(
+    "worker-1",
+    { modelIdOrName: "my-invoice" },
+  ) as { definition: unknown };
+  assertEquals(resolved.definition, definition.toData());
+});
+
 Deno.test("readOutput: a control-plane type reads as empty in each branch's shape", async () => {
   const dispatches = new DispatchRegistry();
   withDispatch(dispatches);
@@ -1098,11 +1208,11 @@ Deno.test("resolveModel: a control-plane record named like a user model does not
   const dispatches = new DispatchRegistry();
   withDispatch(dispatches);
   const grant = {
-    definition: { id: "g-1", name: "shared" },
+    definition: Definition.create({ name: "shared" }),
     type: ModelType.create("@swamp/grant"),
   };
   const userModel = {
-    definition: { id: "u-1", name: "shared" },
+    definition: Definition.create({ name: "shared" }),
     type: ModelType.create("@acme/invoices"),
   };
   const recorded = recordingRepoContext({
@@ -1121,7 +1231,7 @@ Deno.test("resolveModel: a control-plane record alone resolves as not found", as
   const dispatches = new DispatchRegistry();
   withDispatch(dispatches);
   const grant = {
-    definition: { id: "g-1", name: "admins" },
+    definition: Definition.create({ name: "admins" }),
     type: ModelType.create("@swamp/grant"),
   };
   const recorded = recordingRepoContext({
@@ -1228,7 +1338,7 @@ const IDLE_READS: Array<
 
 function userModelRepo(): RecordingContext {
   const userModel = {
-    definition: { id: "u-1", name: "my-invoice" },
+    definition: Definition.create({ name: "my-invoice" }),
     type: ModelType.create("@acme/invoices"),
   };
   return recordingRepoContext({

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { ModelType } from "../models/model_type.ts";
+import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
 import type { Definition, DefinitionId } from "./definition.ts";
 
 /**
@@ -51,11 +51,11 @@ export interface DefinitionOwnerMatch extends DefinitionOwner {
 }
 
 export interface DefinitionRepository {
-  findById(type: ModelType, id: DefinitionId): Promise<Definition | null>;
+  findById(type: ModelTypeInput, id: DefinitionId): Promise<Definition | null>;
 
-  findAll(type: ModelType): Promise<Definition[]>;
+  findAll(type: ModelTypeInput): Promise<Definition[]>;
 
-  findByName(type: ModelType, name: string): Promise<Definition | null>;
+  findByName(type: ModelTypeInput, name: string): Promise<Definition | null>;
 
   findByNameGlobal(
     name: string,
