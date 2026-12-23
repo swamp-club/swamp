@@ -54,6 +54,7 @@ import {
   type HostedWorkspaceLogEvent,
   type HostedWorkspaceLogRead,
   LOG_ROSTER_RECHECK_MS,
+  LOG_UNAVAILABLE_CODE,
 } from "../src/libswamp/hosted_workspace/log.ts";
 
 /** a child that never listens and exits when asked; as a real one, listening and ready reject on exit */
@@ -379,16 +380,22 @@ Deno.test("workspace log: a follow ends when its workspace leaves the registry, 
       const follow = await (await readLog(services)).follow();
       await edge.registry.update((r) => r.remove("edge"));
       await waitFor(async () => !(await exists(log)), "the log to be removed");
-      assertEquals(await follow.check(), "deleted");
-      const event = await lastEvent(
-        hostedWorkspaceLog(createLibSwampContext(), services, {
-          name: "edge",
-        }),
+      // the host removes the log, then its owner, then the wanted file
+      await waitFor(
+        async () => (await follow.check()) === "deleted",
+        "the follow to see the workspace is gone",
       );
-      assertEquals(
-        event.kind === "error" ? event.error.code : event.kind,
-        "not_found",
-      );
+      let outcome = "";
+      await waitFor(async () => {
+        const event = await lastEvent(
+          hostedWorkspaceLog(createLibSwampContext(), services, {
+            name: "edge",
+          }),
+        );
+        outcome = event.kind === "error" ? event.error.code : event.kind;
+        return outcome !== LOG_UNAVAILABLE_CODE;
+      }, "the root to stop finding the workspace by its wanted file");
+      assertEquals(outcome, "not_found");
     } finally {
       await edge.host.shutdown();
     }
