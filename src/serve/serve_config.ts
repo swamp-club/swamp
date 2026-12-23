@@ -2502,6 +2502,9 @@ function rejectUnknownKeys(
   );
 }
 
+// RFC 5424 HOSTNAME; anything else would shift or split the message header
+const SYSLOG_HOSTNAME = /^[\x21-\x7e]{1,255}$/;
+
 function validateAuditConfig(
   audit: unknown,
   path: string,
@@ -2953,6 +2956,24 @@ function validateAuditConfig(
             path,
             `Invalid audit.sinks[${i}].port in ${path}: syslog sink requires an integer port`,
           );
+        }
+        if (s.hostname !== undefined) {
+          if (typeof s.hostname !== "string") {
+            throw configError(
+              path,
+              stringTypeMessage(
+                `audit.sinks[${i}].hostname`,
+                path,
+                s.hostname,
+              ),
+            );
+          }
+          if (!SYSLOG_HOSTNAME.test(s.hostname)) {
+            throw configError(
+              path,
+              `Invalid audit.sinks[${i}].hostname in ${path}: expected 1 to 255 printable ASCII characters without spaces`,
+            );
+          }
         }
       }
     }

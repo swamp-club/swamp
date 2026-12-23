@@ -135,6 +135,7 @@ async function buildSyslogSink(
     host: cfg.host as string,
     port: cfg.port as number,
     transport,
+    hostname: cfg.hostname as string | undefined,
     filter: parseSinkFilter(cfg),
     caCert,
     signal: context.signal,

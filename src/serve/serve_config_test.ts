@@ -4230,6 +4230,49 @@ Deno.test("loadServeConfig: refuses an audit sink type that is neither built in 
   }
 });
 
+Deno.test("loadServeConfig: a syslog audit sink takes a hostname of 1 to 255 printable ASCII characters", () => {
+  for (const version of [1, 2]) {
+    for (const hostname of ["a", "node-7.example.com", "x".repeat(255)]) {
+      const sink = { type: "syslog", host: "h", port: 514, hostname };
+      assertEquals(loadAuditSink(sink, version), [
+        { type: "syslog", config: sink },
+      ]);
+    }
+  }
+});
+
+Deno.test("loadServeConfig: refuses a syslog audit sink hostname the message header cannot carry", () => {
+  const cases: [unknown, string][] = [
+    [7, 'expected string, got number; quote the value, e.g. "7"'],
+    [null, "expected string"],
+    [["a"], "expected string"],
+    ...["", "a b", "a\n", "a\nb", "a\tb", "nöde", "x".repeat(256)].map((
+      hostname,
+    ): [unknown, string] => [
+      hostname,
+      "expected 1 to 255 printable ASCII characters without spaces",
+    ]),
+  ];
+  for (const version of [1, 2]) {
+    for (const [hostname, message] of cases) {
+      const error = assertThrows(
+        () =>
+          loadAuditSink(
+            { type: "syslog", host: "h", port: 514, hostname },
+            version,
+          ),
+        Error,
+        message,
+        JSON.stringify(hostname),
+      );
+      assertStringIncludes(
+        error.message,
+        "Invalid audit.sinks[0].hostname in",
+      );
+    }
+  }
+});
+
 Deno.test("loadServeConfig: refuses an extension audit sink config that is not a mapping", () => {
   for (const config of ["x", ["x"], null]) {
     assertThrows(
