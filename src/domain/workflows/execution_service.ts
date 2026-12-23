@@ -5068,7 +5068,9 @@ export class WorkflowExecutionService {
         : "is not suspended or failed";
       throw new RunNotSuspendedError(
         `Run ${runId} ${accepted} (status: ${existingRun.status}).` +
-          nextActionForStatus(existingRun.status, workflow.name, runId),
+          nextActionForStatus(existingRun.status, workflow.name, runId, {
+            serveOwned: existingRun.instanceId !== undefined,
+          }),
       );
     } else {
       checkSuspendedRunResume(workflow, existingRun);

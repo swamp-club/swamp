@@ -27,6 +27,7 @@ import type {
   RepoFileListData,
   RepoFileReadData,
 } from "../domain/apps/repo_file_reader.ts";
+import type { WorkflowRecoverData } from "../libswamp/workflows/recover.ts";
 import type { DatastoreLogData } from "../libswamp/datastores/log.ts";
 import type { ShareSummary } from "../libswamp/serve/share_list.ts";
 import type { ShareGetData } from "../libswamp/serve/share_get.ts";
@@ -919,6 +920,13 @@ export interface WorkflowRejectPayload extends GateTargetPayload {
   decidedBy?: string;
 }
 
+export interface WorkflowRecoverPayload {
+  workflowIdOrName: string;
+  runId?: string;
+  acknowledgeUnknown?: boolean;
+  assessOnly?: boolean;
+}
+
 export interface WorkflowCancelPayload {
   runId: string;
   workflowIdOrName?: string;
@@ -1481,6 +1489,7 @@ export type ServerRequest =
   | { type: "workflow.signal"; id: string; payload: WorkflowSignalPayload }
   | { type: "workflow.waits"; id: string; payload?: WorkflowWaitsPayload }
   | { type: "workflow.resume"; id: string; payload: WorkflowResumePayload }
+  | { type: "workflow.recover"; id: string; payload: WorkflowRecoverPayload }
   | { type: "workflow.cancel"; id: string; payload: WorkflowCancelPayload }
   | { type: "vault.get"; id: string; payload: VaultGetPayload }
   | { type: "vault.put"; id: string; payload: VaultPutPayload }
@@ -2225,6 +2234,10 @@ export interface WorkflowApprovalsResponse {
 
 export interface WorkflowApproveResponse {
   data: Record<string, unknown>;
+}
+
+export interface WorkflowRecoverResponse {
+  data: WorkflowRecoverData;
 }
 
 export interface WorkflowRejectResponse {
@@ -3163,6 +3176,7 @@ export type ServerMessage =
   | { type: "workflow.reject"; id: string; payload: WorkflowRejectResponse }
   | { type: "workflow.signal"; id: string; payload: WorkflowSignalResponse }
   | { type: "workflow.waits"; id: string; payload: WorkflowWaitsResponse }
+  | { type: "workflow.recover"; id: string; payload: WorkflowRecoverResponse }
   | { type: "workflow.cancel"; id: string; payload: WorkflowCancelResponse }
   | { type: "vault.get"; id: string; payload: VaultGetResponse }
   | { type: "vault.put"; id: string; payload: VaultPutResponse }

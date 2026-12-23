@@ -44,6 +44,7 @@ import { hostname } from "node:os";
 import { ActiveRun } from "../../domain/models/active_run.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { createLegacyUnitOfWork } from "../../infrastructure/persistence/legacy_unit_of_work.ts";
 import { useUnitOfWorkFactoryForTesting } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 
@@ -953,3 +954,23 @@ for (
     },
   );
 }
+
+Deno.test("workflowRecoverCommand: a serve named only by the environment leaves the recovery local", async () => {
+  await withTempDir(async (dir) => {
+    const repoContext = await initRepo(dir);
+    const workflow = deployWorkflow("guarded", "${{ false }}");
+    await repoContext.workflowRepo.save(workflow);
+    const run = interruptedRun(workflow, "2026-09-20T10:00:00.000Z");
+    await repoContext.workflowRunRepo.save(workflow.id, run);
+    const result = await withMockedEnv(
+      { SWAMP_SERVE_URL: "ws://127.0.0.1:1" },
+      async () =>
+        lastJson(await recover(["guarded", "--json", "--repo-dir", dir])),
+    );
+    assertEquals(result.recovered, true);
+    assertEquals(
+      result.resumeCommand,
+      `swamp workflow resume guarded --run ${run.id}`,
+    );
+  });
+});

@@ -821,7 +821,7 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   "src/cli/commands/model_cancel.ts: createModelCancelCommand (x2)",
   "src/cli/commands/run.ts: runDoctorCommand",
   "src/cli/commands/workflow_cancel.ts: workflowCancelCommand (x2)",
-  "src/cli/commands/workflow_recover.ts: workflowRecoverCommand",
+  "src/cli/commands/workflow_recover.ts: recoverLocally",
   // their result waits for the root's commit
   "src/cli/commands/workflow_approve.ts: workflowApproveCommand",
   "src/cli/commands/workflow_reject.ts: workflowRejectCommand",

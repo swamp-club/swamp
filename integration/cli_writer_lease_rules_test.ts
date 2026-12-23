@@ -94,7 +94,7 @@ const PINNED = [
   "src/cli/commands/workflow_edit.ts :: workflowEditCommand",
   // Saves the evaluated workflow.
   "src/cli/commands/workflow_evaluate.ts :: workflowEvaluateCommand",
-  "src/cli/commands/workflow_recover.ts :: workflowRecoverCommand",
+  "src/cli/commands/workflow_recover.ts :: recoverLocally",
   "src/cli/commands/workflow_reject.ts :: workflowRejectCommand",
   "src/cli/commands/workflow_resume.ts :: workflowResumeCommand",
   "src/cli/commands/workflow_run.ts :: workflowRunCommand",

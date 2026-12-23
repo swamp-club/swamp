@@ -280,13 +280,13 @@ function warnHeldClaim(run: WorkflowRun, claim: ContinuationClaim): void {
   warnedClaims.add(key);
   if (serveInstanceOf(claim.holder) === undefined) {
     logger.warn(
-      "Run {runId} of workflow {workflow} stays interrupted while a local command (a recover or resume) has held its continuation for over five minutes: it has not finished, or what it saved has not reached this serve. If it is no longer running, recover the run with 'swamp workflow recover {workflow} --run {runId}'",
+      "Run {runId} of workflow {workflow} stays interrupted while a local command (a recover or resume) has held its continuation for over five minutes: it has not finished, or what it saved has not reached this serve. If it is no longer running, recover the run with 'swamp workflow recover {workflow} --run {runId} --server <url>'",
       { runId: run.id, workflow: run.workflowName },
     );
     return;
   }
   logger.warn(
-    "Run {runId} of workflow {workflow} stays interrupted while {holder} holds its continuation; if that serve is no longer running, recover it with 'swamp workflow recover {workflow} --run {runId}'",
+    "Run {runId} of workflow {workflow} stays interrupted while {holder} holds its continuation; if that serve is no longer running, recover it with 'swamp workflow recover {workflow} --run {runId} --server <url>'",
     { runId: run.id, workflow: run.workflowName, holder: claim.holder },
   );
 }
@@ -379,11 +379,16 @@ async function recordRefusal(
   if (run.carriesAutoContinuationRefusal(verdict.refusal.reason)) {
     return "skipped";
   }
-  const attempt = await holdInterruptedRecord(ctx, run, workflowId);
-  if (attempt.kind === "busy") return "busy";
-  if (attempt.kind === "orphaned") return "skipped";
-  const hold = attempt.hold;
+  // an operator's recover through this serve claims as the same holder, so only
+  // the reservation keeps its saved reset from being written over
+  const release = ctx.activeRunRegistry!.reserve(run.id);
+  if (release === null) return "busy";
+  let hold: InterruptedRecordHold | undefined;
   try {
+    const attempt = await holdInterruptedRecord(ctx, run, workflowId);
+    if (attempt.kind === "busy") return "busy";
+    if (attempt.kind === "orphaned") return "skipped";
+    hold = attempt.hold;
     // read again under the claim: a recover that already finished leaves this
     // copy out of date, and writing it would put the interruption back
     const fresh = await ctx.repoContext.workflowRunRepo.findById(
@@ -429,7 +434,11 @@ async function recordRefusal(
   } finally {
     // the refusal changes no step, so the key stays and a kept claim would
     // hold off a peer judging the same interruption later
-    await hold.release();
+    try {
+      await hold?.release();
+    } finally {
+      release();
+    }
   }
 }
 
@@ -441,8 +450,17 @@ async function launch(
   options: InterruptedRunContinuationOptions,
 ): Promise<LaunchOutcome> {
   const registry = ctx.activeRunRegistry!;
-  // kept for the recover, which takes it again as its own holder and keeps it
-  const attempt = await holdInterruptedRecord(ctx, run, workflowId);
+  // reserved only until the claim is held: an operator's recover through this
+  // serve refuses a claim this fresh, and the resume registers the run itself
+  const release = registry.reserve(run.id);
+  if (release === null) return { kind: "deferred" };
+  let attempt: HoldAttempt;
+  try {
+    // kept for the recover, which takes it again as its own holder and keeps it
+    attempt = await holdInterruptedRecord(ctx, run, workflowId);
+  } finally {
+    release();
+  }
   if (attempt.kind === "busy") return { kind: "deferred" };
   if (attempt.kind === "orphaned") return { kind: "settled" };
   const hold = attempt.hold;
@@ -491,7 +509,7 @@ async function launch(
       // a definite answer stands for this interruption, like a verdict's
       await hold.release();
       const message =
-        `${launched.message}. Decide with 'swamp workflow recover ${run.workflowName} --run ${run.id}'.`;
+        `${launched.message}. Decide with 'swamp workflow recover ${run.workflowName} --run ${run.id} --server <url>'.`;
       const recorded = await recordRefusal(ctx, run, workflowId, {
         kind: "refuse",
         refusal: { reason: "launch_refused", steps: [], message },

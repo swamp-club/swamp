@@ -387,7 +387,7 @@ Deno.test("nestedWaitHint: names the --server form for a serve-owned run", () =>
   assert(hint.includes("swamp workflow resume child --run r-1 --server <url>"));
 });
 
-Deno.test("nestedWaitHint: recover has no --server form, so a serve-owned run is recovered in the server's repository", () => {
+Deno.test("nestedWaitHint: a serve-owned run is recovered through serve, and a local one in its own checkout", () => {
   const target = {
     workflowId: "11111111-1111-4111-8111-111111111111",
     workflowName: "child",
@@ -395,9 +395,15 @@ Deno.test("nestedWaitHint: recover has no --server form, so a serve-owned run is
     serveOwned: true,
   };
   const hint = nestedWaitHint({ kind: "recover", target });
-  assert(hint.includes("'swamp workflow recover child --run r-1'"), hint);
-  assert(!hint.includes("--server"), hint);
-  assert(hint.includes("server's repository"), hint);
+  assert(
+    hint.includes("'swamp workflow recover child --run r-1 --server <url>'"),
+    hint,
+  );
+  const local = nestedWaitHint({
+    kind: "recover",
+    target: { ...target, serveOwned: false },
+  });
+  assert(local.includes("'swamp workflow recover child --run r-1'"), local);
 });
 
 Deno.test("assertNestedWaitsSettled: refuses with every child named, and a generic message for callers that may not reveal them", async () => {

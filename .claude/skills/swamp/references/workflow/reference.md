@@ -576,7 +576,8 @@ A run whose process was killed (for example by a second Ctrl-C) stays `running`
 with a dead pid. `swamp run doctor --fix` or
 `swamp workflow recover <workflow> --run <id>` marks it `interrupted`, with the
 in-flight step `unknown`, and marks the step's method run `cancelled` in
-`swamp behavior history`. Then resume it with `swamp workflow resume`. A run
+`swamp behavior history`. Then resume it with `swamp workflow resume`. If a
+running serve holds the repository, add `--server <url>` to both commands. A run
 `swamp serve` drove is continued by serve itself when that is safe (see
 Auto-continue); `swamp run history` shows `[CONTINUED]` beside it, and an
 interrupted run's reason beside its status.
@@ -1444,6 +1445,17 @@ whether each cut-off step runs again. A run is left `interrupted` for
 changed, it was continued 3 times in a row with no step finishing, it was not
 started through serve, or the workflow sets `autoContinue: false` (default on;
 separate from `autoResume`). `swamp workflow history get` names the reason.
+Decide it through the running serve, assessing first:
+
+```bash
+swamp workflow recover <workflow> --run <id> --server <url> --assess-only
+swamp workflow recover <workflow> --run <id> --server <url>
+swamp workflow resume <workflow> --run <id> --server <url>
+```
+
+A cut-off step with no guard needs `--acknowledge-unknown`: check what the step
+did first, because it runs again. Only an explicit `--server` sends `recover` to
+serve; `SWAMP_SERVE_URL` and `serverAddress` do not.
 
 On a filesystem or v3 datastore where serve continues runs automatically, a
 planned restart (SIGTERM, a rolling one included) parks runs instead: serve

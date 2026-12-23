@@ -454,6 +454,26 @@ Deno.test("claimForOperatorRecover: takes a free claim, refuses a fresh one held
   assertEquals(replaced?.replaced, serve);
 });
 
+Deno.test("claimForOperatorRecover: with a shared holder, its own claim is judged by age though the holder is alive", async () => {
+  const run = interruptedRunForClaims();
+  const now = new Date("2026-11-14T10:00:00.000Z");
+  const serve = serveHolder("a");
+  const claims = claimsFor(new InMemoryContinuationClaimStore(), serve, {
+    [serve]: "alive",
+  });
+  const shared = { sharedHolder: true };
+  await claimForOperatorRecover(claims, run, now, shared);
+  await assertRejects(
+    () => claimForOperatorRecover(claims, run, now, shared),
+    UserError,
+    "retry in 300s",
+  );
+  const later = new Date(now.getTime() + OPERATOR_CLAIM_STALE_MS + 1);
+  const taken = await claimForOperatorRecover(claims, run, later, shared);
+  assertEquals(taken?.claim.generation, 2);
+  assertEquals(taken?.replaced, undefined);
+});
+
 Deno.test("claimForOperatorRecover: never takes over a holder known alive, however old its claim, and takes over a dead or unknown one once stale", async () => {
   const run = interruptedRunForClaims();
   const key = await suspensionKeyOf(run);

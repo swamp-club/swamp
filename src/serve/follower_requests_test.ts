@@ -146,6 +146,10 @@ Deno.test("followerHttpForward: without a route to the leader, or for a stale re
   assertEquals(calls, []);
 });
 
+Deno.test("follower requests: a recover goes to the leader, which alone writes run records", () => {
+  assertEquals(FOLLOWER_FORWARDED_REQUESTS.has("workflow.recover"), true);
+});
+
 Deno.test("follower requests: attaching to a run goes to the leader, the commit feed is answered here", () => {
   assertEquals(FOLLOWER_FORWARDED_REQUESTS.has("run.attach"), true);
   assertEquals(FOLLOWER_READ_REQUESTS.has("run.attach"), false);

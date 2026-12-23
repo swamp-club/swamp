@@ -142,7 +142,10 @@ export async function resolveSuspendedRun(
             run.status,
             workflow.name,
             run.id,
-            rejectedGateOf(workflow, run),
+            {
+              ...rejectedGateOf(workflow, run),
+              serveOwned: run.instanceId !== undefined,
+            },
           ),
       );
     }
@@ -301,7 +304,9 @@ export async function resolveResumableRun(
     } else {
       throw new UserError(
         `Run ${runId} is not suspended or failed (status: ${run.status}).` +
-          nextActionForStatus(run.status, workflow.name, run.id),
+          nextActionForStatus(run.status, workflow.name, run.id, {
+            serveOwned: run.instanceId !== undefined,
+          }),
       );
     }
     return {
@@ -370,6 +375,7 @@ function noRunsInStateMessage(
     {
       nestedWait: latest.findNestedWaits().length > 0,
       ...rejectedGateOf(workflow, latest),
+      serveOwned: latest.instanceId !== undefined,
     },
   );
   // a failed run's hint already names the run id; leaving it out keeps the
@@ -409,6 +415,7 @@ export function nextActionForStatus(
     nestedWait?: boolean;
     rejectedStep?: string;
     rejectedJob?: string;
+    serveOwned?: boolean;
   } = {},
 ): string {
   if (status === "suspended" && options.nestedWait) {
@@ -434,7 +441,9 @@ export function nextActionForStatus(
     case "suspended":
       return ` Approve or resume the suspended run with 'swamp workflow approve ${workflowName}'.`;
     case "interrupted":
-      return ` Recover the interrupted run with 'swamp workflow recover ${workflowName}'.`;
+      return ` Recover the interrupted run with 'swamp workflow recover ${workflowName}${
+        options.serveOwned ? " --server <url>" : ""
+      }'.`;
     default:
       return ` Check the run status with 'swamp workflow history ${workflowName}'.`;
   }

@@ -95,6 +95,7 @@ const CATEGORIES: Record<string, Category> = {
   "workflow.schedule.resume": "resource",
   "workflow.approve": "resource",
   "workflow.reject": "resource",
+  "workflow.recover": "resource",
   "workflow.resume": "resource",
   "workflow.cancel": "resource",
   // by ID it names a wait, not a workflow, so serve_id_deny_conformance has no

@@ -998,15 +998,17 @@ runs signalled by a local command. Things to know:
   when every cut-off step has a guard and the workflow does not set
   `autoContinue: false` (audit `workflow.auto_continue`). Otherwise it stays
   `interrupted`: the boot log and `workflow.auto_continue_refused` name the
-  reason and step, and `swamp workflow recover` decides it. A continued webhook
-  run does not count against its route's `maxConcurrentRuns`; a continued cron
-  run makes the next fire of its workflow skip as an overlap, also after a
-  `serve reload`. A run waiting on an open nested run, or whose record was still
-  syncing, is judged again on each `--continuation-sweep-interval`. A run
-  someone cancelled is never continued, even if serve crashed before the cancel
-  took effect (`cancel_requested`). `swamp workflow recover` refuses while a
-  serve with a current heartbeat is continuing the same run, and takes over any
-  other holder's claim once it is older than five minutes.
+  reason and step, and `swamp workflow recover --server <url>` decides it (needs
+  `run` on the workflow; without `--server` it cannot reach a v3 datastore while
+  serve runs). A continued webhook run does not count against its route's
+  `maxConcurrentRuns`; a continued cron run makes the next fire of its workflow
+  skip as an overlap, also after a `serve reload`. A run waiting on an open
+  nested run, or whose record was still syncing, is judged again on each
+  `--continuation-sweep-interval`. A run someone cancelled is never continued,
+  even if serve crashed before the cancel took effect (`cancel_requested`).
+  `swamp workflow recover` refuses while a serve with a current heartbeat is
+  continuing the same run, and takes over any other holder's claim once it is
+  older than five minutes.
 - A run that cannot be resumed stays suspended; the audit log has one
   `workflow.auto_resume_skipped` or `workflow.auto_resume_failed` event with the
   reason (`global_cap`, ...). A run whose auto-resume policy is off is left
