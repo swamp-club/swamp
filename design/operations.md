@@ -29,11 +29,12 @@ something a primitive depends on, move it to `enablers/` and give it an
   entry records the repo id and distinct id of the command that spooled it,
   and the sender sends those, so a sender draining other commands' entries
   never reports them as its own; entries from before that stamp fall back to
-  the sender's. It reads the auth token again before each send, so a login or
-  logout during the linger applies. The sender's own repo id reaches it
-  through its environment, never argv, since it may be an evaluated value. On
-  Windows a command still sends the
-  spool itself at its end, awaited as before: detached processes there are
+  the sender's. A `repoId` written as an expression is never resolved for
+  telemetry, since it can name a secret: its entries carry no repo id. It
+  reads the auth token again before each send, so a login or logout during the
+  linger applies. The sender's own repo id reaches it through its environment,
+  never argv, where other users could read it. On Windows a command still sends
+  the spool itself at its end, awaited as before: detached processes there are
   untested, and switching Windows over needs the live check run on a Windows
   host (`sendTelemetryAtCommandEnd` in `src/cli/telemetry_end_of_command.ts`).
   `swamp serve` runs its own flush loop

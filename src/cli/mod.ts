@@ -195,6 +195,7 @@ import {
   setActiveTelemetryContext,
   setActiveTelemetryService,
   type TelemetryContext,
+  telemetryRepoId,
 } from "./telemetry_integration.ts";
 import type { CommandInvocationData } from "../domain/telemetry/command_invocation.ts";
 import { UserIdentityRepository } from "../infrastructure/persistence/user_identity_repository.ts";
@@ -212,7 +213,6 @@ import {
 import type { DatastorePathResolver } from "../domain/datastore/datastore_path_resolver.ts";
 import { DefaultDatastorePathResolver } from "../infrastructure/persistence/default_datastore_path_resolver.ts";
 import { resolveDatastoreConfig } from "./resolve_datastore.ts";
-import { resolveDatastoreExpressions } from "./datastore_expression_resolver.ts";
 import { isDevBuild } from "../domain/update/update_service.ts";
 import { withNoticeFields } from "../domain/update/update_preferences.ts";
 import {
@@ -2254,21 +2254,7 @@ async function initTelemetryService(
         await markerRepo.write(repoPath, marker);
       }
 
-      // local variable only: the marker is not mutated so the expression text
-      // survives future writes
-      if (repoId) {
-        try {
-          const resolved = await resolveDatastoreExpressions(
-            { v: repoId },
-            { repoDir },
-          );
-          repoId = String(resolved.v);
-        } catch {
-          // Expression resolution failure in telemetry init is non-fatal —
-          // fall back to the raw string so the CLI still starts.
-          logger.warn`Failed to resolve repoId expression, using raw value`;
-        }
-      }
+      repoId = telemetryRepoId(repoId);
 
       configuredAiTools = marker.tools;
       externalDatastore = isExternalDatastoreConfigured(marker.datastore);

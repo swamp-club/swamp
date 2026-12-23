@@ -689,6 +689,10 @@ are sent as typed. Filesystem paths, option and input values, secrets, access
 groups and principals, and `data query` predicates are redacted before
 transmission, and paths in error messages are replaced with `<PATH>`.
 
+Events recorded in a repository carry the `repoId` from its `.swamp.yaml`. If
+`repoId` is written as an expression, it is never resolved for telemetry, and
+the events carry no repository id.
+
 Telemetry is **user-global** — events are spooled to a single directory
 regardless of which repository (if any) you are working in:
 

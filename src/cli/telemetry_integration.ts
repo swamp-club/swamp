@@ -29,6 +29,7 @@ import type { TelemetryService } from "../domain/telemetry/telemetry_service.ts"
 
 import type { DatastoreConfigData } from "../domain/datastore/datastore_config.ts";
 import type { VaultConfigData } from "../domain/vaults/vault_config.ts";
+import { containsExpressions } from "../domain/expressions/contains_expressions.ts";
 import { consumesNextArg } from "./boolean_flags.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 
@@ -46,6 +47,14 @@ export function isExternalVaultConfigured(
   return vaults.some((v) => !BUILTIN_VAULT_TYPES.has(v.type));
 }
 
+// an expression can name a secret, and a secret can be UUID-shaped, so it is
+// withheld rather than resolved and validated
+export function telemetryRepoId(
+  repoId: string | undefined,
+): string | undefined {
+  return containsExpressions(repoId) ? undefined : repoId;
+}
+
 /**
  * set once at the top of runCli and cleared in its finally; commands that emit
  * child telemetry read it via `getActiveTelemetryService()`
@@ -59,7 +68,7 @@ let activeTelemetryService: TelemetryService | null = null;
 export interface TelemetryContext {
   service: TelemetryService;
   userId: string | null;
-  /** undefined outside a swamp repo; the event is then keyed solely by userId */
+  /** undefined outside a swamp repo or when the marker's is an expression */
   repoId: string | undefined;
   telemetryEndpoint: string;
   keepFlushed: boolean;

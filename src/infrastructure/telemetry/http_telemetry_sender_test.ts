@@ -479,7 +479,7 @@ Deno.test("HttpTelemetrySender.sendBatch does not send the spool endpoint stamp"
   await server.shutdown();
 });
 
-Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinct id, and the sender's for older entries", async () => {
+Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinct id, no repo id for one stamped without, and the sender's for older entries", async () => {
   let capturedBody: string | undefined;
   const server = Deno.serve(
     { port: 0, onListen: () => {} },
@@ -499,9 +499,14 @@ Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinc
       repoId: "repo-b",
       distinctId: "user-b",
     });
+    const withoutRepo = TelemetryEntry.fromData({
+      ...createTestEntry("without-repo", new Date("2024-03-10T10:00:00Z"))
+        .toData(),
+      distinctId: "user-c",
+    });
 
     const result = await sender.sendBatch(
-      [legacy, stamped],
+      [legacy, stamped, withoutRepo],
       "sender-user",
       "repo-a",
     );
@@ -516,6 +521,8 @@ Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinc
     assertEquals(events[1].distinct_id, "user-b");
     assertEquals(events[1].properties.$repo_id, "repo-b");
     assertEquals("repoId" in events[1].properties, false);
+    assertEquals(events[2].distinct_id, "user-c");
+    assertEquals("$repo_id" in events[2].properties, false);
     assertEquals("distinctId" in events[1].properties, false);
   } finally {
     await server.shutdown();
