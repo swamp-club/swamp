@@ -976,7 +976,7 @@ grants:
     effect: allow
     actions: [run, read, write]
     resource: "model:*"
-    condition: 'resource.tags.env == "staging"'
+    condition: 'tags.env == "staging"'
   - subject: "user:monitor"
     effect: allow
     actions: [run]
