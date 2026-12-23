@@ -656,7 +656,8 @@ a.start-dashboard-link {
 .data-table tr:last-child td {
   border-bottom: none;
 }
-.data-table tr:hover td {
+/* `:where` keeps this below a row's own background, such as a selection. */
+.data-table tr:where(:hover) td {
   background: var(--surface-hover);
 }
 
