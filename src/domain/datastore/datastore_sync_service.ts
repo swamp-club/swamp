@@ -729,6 +729,33 @@ export class StepWritesRefusedError extends UserError {
   }
 }
 
+/** dropped writes stay while another run has uncommitted work on the data */
+export class OpenWorkElsewhereError extends Error {
+  constructor() {
+    super("another run is still writing the same data");
+    this.name = "OpenWorkElsewhereError";
+  }
+}
+
+export class DroppedWritesNotRestoredError extends UserError {
+  constructor(cause: unknown) {
+    super(
+      "An earlier run on this behavior left uncommitted files in this " +
+        "checkout, and they could not be removed, so this run did not start " +
+        `and nothing was changed: ${
+          cause instanceof Error ? cause.message : String(cause)
+        }. ${
+          cause instanceof OpenWorkElsewhereError
+            ? "Run it again once that run has finished"
+            : "Run it again; if it keeps failing, run 'swamp doctor datastores'"
+        }`,
+      "datastore_dropped_writes_not_restored",
+    );
+    this.name = "DroppedWritesNotRestoredError";
+    this.cause = cause;
+  }
+}
+
 export function isUnpublishedDataError(
   error: unknown,
 ): error is

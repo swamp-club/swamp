@@ -406,7 +406,10 @@ export const localWriterHost: ProcessHost<
       async () => {
         for (const action of request.actions) {
           if (action === "both") {
-            await Promise.all([step("save"), step("save")]);
+            // a failed step does not end its run while a sibling works
+            const both = [step("save"), step("save")];
+            await Promise.allSettled(both);
+            await Promise.all(both);
           } else {
             await step(action);
           }

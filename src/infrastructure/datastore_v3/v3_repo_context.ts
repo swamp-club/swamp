@@ -132,10 +132,12 @@ import { BrokenLineageMoveGuard } from "../../domain/datastore_v3/broken_lineage
 import { isLineageBroken } from "../../domain/datastore_v3/replica_verification.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_replay.ts";
+import { OpenWorkElsewhereError } from "../../domain/datastore/datastore_sync_service.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import type { DirtyNamePin } from "./v3_catalog.ts";
 import {
+  checkoutPeers,
   holdsOwnWriterMarker,
   markerPathOfRecoveryError,
   otherLiveWriters,
@@ -856,6 +858,7 @@ export function v3DatastoreFor(
       ...(lazyModelFilesOf(config) ? { lazyModelFiles: true } : {}),
       writerFence: () => v3WriterFence(config.path),
       liveWriters: () => otherLiveWriters(repoDir),
+      peers: () => checkoutPeers(repoDir),
       commitSection: () => {
         const writer = repoState().sectionedWriters.get(key);
         return writer === undefined
@@ -1593,6 +1596,38 @@ export async function catchUpV3AfterBehaviorLock(
   const partition = PartitionKey.forModel(modelType, modelId);
   await catchUpSectionedPartitions(datastorePath, () => [partition]);
   await hydrateV3BehaviorPartition(datastorePath, modelType, modelId);
+}
+
+/**
+ * run by a holder of the behavior's lock, once taken and before it goes, so
+ * nobody builds on what a refused, failed or discarded run left. A process
+ * that may no longer write the checkout leaves it to the next holder
+ */
+export async function restoreV3DroppedWrites(
+  datastorePath: string,
+  modelType: string,
+  modelId: string,
+): Promise<void> {
+  if (!isUuid(modelId)) return;
+  const partition = PartitionKey.forModel(modelType, modelId);
+  for (const [key, handle] of repoState().opened) {
+    if (resolve(handle.datastorePath) !== resolve(datastorePath)) continue;
+    if (
+      !repoState().sectionedWriters.has(key) && !writesCurrentCopy(key, handle)
+    ) {
+      continue;
+    }
+    const outcome = await handle.restoreDroppedWrites?.(partition);
+    if (outcome === "in-use") {
+      throw new OpenWorkElsewhereError();
+    }
+    if (outcome === "may-land") {
+      logger
+        .warn`${modelType}/${modelId} still shows a write whose commit is not confirmed; a run may build on it before it lands`;
+    }
+    if (outcome !== "restored") continue;
+    await removeStaleOutputSummaries(key.split("\0")[0]);
+  }
 }
 
 /**

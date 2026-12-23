@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isUuid } from "../../domain/models/uuid.ts";
 import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import type { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
@@ -196,6 +197,7 @@ import {
   createCommitLogUnitOfWork,
   type DataNameOfKey,
   type ForwardedCommit,
+  type LostWrites,
   type UnitTracker,
 } from "./commit_log_unit_of_work.ts";
 import {
@@ -220,7 +222,9 @@ import { localProcess } from "./process_identity.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import {
   DEEP_SCOPE_SUFFIX,
+  type DroppedWrites,
   scopeCovers,
+  scopeKey,
   TouchedScopeJournal,
   touchedScopeOf,
   WHOLE_CHECKOUT_SCOPE,
@@ -511,6 +515,11 @@ export interface OpenV3DatastoreOptions {
    * instance its commits carry
    */
   readonly liveWriters?: () => Promise<ReadonlyMap<string, string>>;
+  /** the journal tokens of the checkout's writers, as their markers judge them */
+  readonly peers?: () => Promise<{
+    readonly live: readonly string[];
+    readonly dead: readonly string[];
+  }>;
   /**
    * throws when the writer lease was taken over or released; checked before
    * each commit is appended
@@ -876,6 +885,14 @@ export interface V3Datastore {
     signal?: AbortSignal,
   ): Promise<"clean" | "busy" | "recovered">;
   forgetDroppedWork(): void;
+  /**
+   * run only by a holder of the behavior's lock. "may-land" while a commit that
+   * wrote some may still land; "in-use" while another run has uncommitted work
+   * on the same data. Either way the next holder tries again
+   */
+  restoreDroppedWrites(
+    partition: PartitionKey,
+  ): Promise<"none" | "restored" | "may-land" | "in-use">;
   engineFor(
     markDirty: MarkDirtyHook,
     runRepo: () => WorkflowRunRepository,
@@ -959,6 +976,8 @@ export function processCommitWriter(): CommitWriter {
  */
 interface CheckoutUnits {
   open: number;
+  /** the journal ids of the open units, each once per unit */
+  readonly openJournals: string[];
   droppedSince?: number;
   /**
    * moves with every drop recorded, so a recovery clears only what was dropped
@@ -1042,6 +1061,7 @@ function checkoutUnitsFor(stateDir: string): CheckoutUnits {
   if (units === undefined) {
     units = {
       open: 0,
+      openJournals: [],
       droppedGeneration: 0,
       droppedDirs: new Map(),
       sent: new Set(),
@@ -1893,12 +1913,79 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     awaitingReplica = awaitingReplica.filter((unit) => !due.includes(unit));
     for (const unit of due) release(unit.journalId, unit.names);
   };
+  // an entry the unit could not discard may yet land over what it wrote
+  const mayStillLand = async (partition: PartitionKey): Promise<boolean> => {
+    const { entries, unreadable } = await outbox.entries();
+    return unreadable.some(({ key }) =>
+      key.partition === partition.toString()
+    ) ||
+      entries.some((entry) =>
+        entry.abandonedAt === undefined &&
+        entry.commit.namespace === namespace &&
+        entry.commit.partition.equals(partition)
+      );
+  };
+  // what could not be written to the journal, so this process still restores it
+  let unrecorded: (Omit<DroppedWrites, "id"> & { partition: string })[] = [];
+  const droppedOf = (partition: string) => [
+    ...journal.droppedOf(namespace, partition),
+    ...unrecorded.filter((row) => row.partition === partition),
+  ];
+  const recordLost = (lost: LostWrites): void => {
+    const paths = new Map<string, Set<string>>();
+    const add = (partition: string, path: string) => {
+      const held = paths.get(partition);
+      if (held === undefined) paths.set(partition, new Set([path]));
+      else held.add(path);
+    };
+    for (const [partition, keys] of lost.keys) {
+      for (const key of keys) {
+        // only a behavior named by its id has a lock that restores
+        const name = dataNameOfKey(key);
+        if (name === undefined || isUuid(name.modelId)) add(partition, key);
+      }
+    }
+    const addData = (path: string, deep = false) => {
+      const name = dataNameOfKey(path);
+      if (name === undefined || !isUuid(name.modelId)) return;
+      const prefix = `data/${name.type}/${name.modelId}/${name.name}`;
+      // a whole name is listed only for its marker: its versions are named by
+      // their own directories
+      add(
+        PartitionKey.forModel(name.type, name.modelId).toString(),
+        path === prefix && !deep ? `${prefix}/latest` : path,
+      );
+    };
+    for (const dir of lost.versionDirs) addData(dir);
+    if (lost.rootEnded) {
+      for (const scope of journal.recordedFor(lost.journalId, namespace)) {
+        // a whole name's removal cut short may have reached any version
+        addData(scopeKey(scope), scope.endsWith(DEEP_SCOPE_SUFFIX));
+      }
+    }
+    for (const [partition, held] of paths) {
+      try {
+        journal.recordDropped(lost.journalId, namespace, partition, [...held]);
+      } catch (error) {
+        unrecorded.push({
+          unitId: lost.journalId,
+          partition,
+          paths: [...held],
+        });
+        logger
+          .warn`Recording what a run dropped of ${partition} failed; only this process can remove it before it ends: ${error}`;
+      }
+    }
+  };
   const tracker: UnitTracker = {
-    opened: () => {
+    opened: (journalId) => {
       units.open++;
+      units.openJournals.push(journalId);
     },
-    ended: () => {
+    ended: (journalId) => {
       units.open--;
+      const at = units.openJournals.indexOf(journalId);
+      if (at >= 0) units.openJournals.splice(at, 1);
     },
     writing: (journalId, change) => {
       if (change.kind === "bulk") {
@@ -1953,7 +2040,10 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       });
       releaseReplicated();
     },
-    dropped: (openedAt, versionDirs, sentTxnIds) => {
+    holdsDropped: (journalId, partition) =>
+      droppedOf(partition.toString()).some((row) => row.unitId === journalId),
+    dropped: (openedAt, versionDirs, sentTxnIds, lost) => {
+      if (lost !== undefined) recordLost(lost);
       // its files may hold later writes that never committed over the commits
       // it sent: a catch-up puts those commits back
       for (const txnId of sentTxnIds) units.sent.delete(txnId);
@@ -2521,6 +2611,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       const generation = units.droppedGeneration;
       if (since === undefined) return "clean";
       if (units.open > 0) return "busy";
+      const peers = await options.peers?.();
       const recovery = readModel.recover(namespace, {
         since: recoverySince(since),
         admits,
@@ -2531,6 +2622,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         droppedDirs: [...units.droppedDirs.get(namespace) ?? []],
         // this process's own units, which all record their writes
         journaled: true,
+        ...(peers === undefined ? {} : {
+          instance: writerInstance(),
+          liveInstances: peers.live,
+          deadInstances: [...peers.dead, writerInstance()],
+        }),
         targeted: true,
       });
       units.recovering = recovery;
@@ -2545,6 +2641,38 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         units.droppedDirs.clear();
       }
       return "recovered";
+    },
+    async restoreDroppedWrites(partition) {
+      const dropped = droppedOf(partition.toString());
+      if (dropped.length === 0) return "none";
+      const restore = async () => {
+        if (await mayStillLand(partition)) return "may-land";
+        const live = new Set((await options.peers?.())?.live ?? []);
+        const own = writerInstance();
+        const whole = await readModel.restoreDropped(
+          namespace,
+          partition,
+          [...new Set(dropped.flatMap((row) => row.paths))],
+          {
+            admits,
+            keeps: (scope) =>
+              scope.instance === own
+                ? units.openJournals.includes(scope.unitId)
+                : live.has(scope.instance),
+            signal: lifetime.signal,
+          },
+        );
+        return whole ? "restored" : "in-use";
+      };
+      const section = options.commitSection?.();
+      const outcome = section === undefined
+        ? await restore()
+        : await section(restore);
+      if (outcome === "restored") {
+        journal.forgetDropped(dropped.filter((row) => "id" in row));
+        unrecorded = unrecorded.filter((row) => !dropped.includes(row));
+      }
+      return outcome;
     },
     forgetDroppedWork() {
       units.droppedSince = undefined;

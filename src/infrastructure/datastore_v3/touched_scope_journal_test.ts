@@ -106,3 +106,40 @@ Deno.test("TouchedScopeJournal: records each scope once per unit with its data n
     Deno.removeSync(dir, { recursive: true });
   }
 });
+
+Deno.test("TouchedScopeJournal: what one connection drops of a partition is there for another until it is forgotten", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-touched-journal-" });
+  try {
+    const path = join(dir, "_catalog_v3.db");
+    const early = new TouchedScopeJournal(path);
+    assertEquals(early.droppedOf("", "p"), []);
+    early.close();
+    const catalog = new CatalogStore(path);
+    catalog.ensureTouchedTracking(1_000);
+    const dropper = new TouchedScopeJournal(path, "one");
+    const next = new TouchedScopeJournal(path, "two");
+    try {
+      dropper.recordDropped("u1", "", "p", ["a/1/raw", "a/latest"]);
+      dropper.recordDropped("u2", "", "p", ["b/1/raw"]);
+      dropper.recordDropped("u1", "", "q", ["c/1/raw"]);
+      dropper.recordDropped("u1", "other", "p", ["d/1/raw"]);
+      const seen = next.droppedOf("", "p");
+      assertEquals(seen.map(({ unitId, paths }) => [unitId, paths]), [
+        ["u1", ["a/1/raw", "a/latest"]],
+        ["u2", ["b/1/raw"]],
+      ]);
+      // a unit's end releases what it touched, never what it dropped
+      dropper.forget("u1");
+      next.forgetDropped([seen[0]]);
+      assertEquals(dropper.droppedOf("", "p"), [seen[1]]);
+      assertEquals(dropper.droppedOf("", "q").length, 1);
+      assertEquals(dropper.droppedOf("other", "p").length, 1);
+    } finally {
+      dropper.close();
+      next.close();
+      catalog.close();
+    }
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+});

@@ -360,6 +360,22 @@ export const TOUCHED_TRACKING_SQL = `
     ON catalog_touched(namespace, type_normalized, model_id, data_name);
 `;
 
+/**
+ * what a unit dropped of a behavior, as a JSON list of record keys and
+ * directories, until a holder of the behavior's lock has put it back
+ */
+export const DROPPED_WRITES_SQL = `
+  CREATE TABLE IF NOT EXISTS catalog_dropped_writes (
+    id        INTEGER PRIMARY KEY,
+    unit_id   TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    partition TEXT NOT NULL,
+    paths     TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_catalog_dropped_writes_partition
+    ON catalog_dropped_writes(namespace, partition);
+`;
+
 /** a table an older swamp created gains the writer's token, empty in its rows */
 export function ensureTouchedInstanceColumn(db: DatabaseSync): void {
   const columns = db.prepare("PRAGMA table_info(catalog_touched)").all() as {

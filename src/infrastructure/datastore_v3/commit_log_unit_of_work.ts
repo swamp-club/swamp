@@ -377,8 +377,8 @@ export interface CommitLogUnitOptions {
 export type DataNameOfKey = NonNullable<ReturnType<typeof dataNameOfKey>>;
 
 export interface UnitTracker {
-  opened(): void;
-  ended(): void;
+  opened(journalId: string): void;
+  ended(journalId: string): void;
   /** before a write into the checkout, under the root's journal id */
   writing?(journalId: string, change: StagedChange): void;
   /** the record keys of changes staged, which every write before covers */
@@ -397,7 +397,31 @@ export interface UnitTracker {
     openedAt: number,
     versionDirs: readonly string[],
     sentTxnIds: readonly string[],
+    lost?: LostWrites,
   ): void;
+  holdsDropped?(journalId: string, partition: PartitionKey): boolean;
+}
+
+/** what a drop leaves in the checkout that no commit names */
+export interface LostWrites {
+  readonly journalId: string;
+  /** by partition, as the unit staged them */
+  readonly keys: ReadonlyMap<string, readonly string[]>;
+  /** version directories the ended unit created, landed ones included */
+  readonly versionDirs: readonly string[];
+  /** its root ended, so nothing it journaled is still being written */
+  readonly rootEnded: boolean;
+}
+
+export class WriteAfterRefusalError extends UserError {
+  constructor() {
+    super(
+      "The datastore refused an earlier write of this data by the same run, " +
+        "so this write, which may build on it, was refused too. Run it again",
+      "datastore_write_after_refusal",
+    );
+    this.name = "WriteAfterRefusalError";
+  }
 }
 
 export class PathOnlyChangeRefusedError extends Error {
@@ -447,6 +471,7 @@ interface CommitLogState {
   readonly journalId: string;
   /** a root never settles once it or a child dropped work */
   noteDropped(): void;
+  buildsOnRefused(changes: readonly TypedChange[]): boolean;
   isOpen(): boolean;
   readonly parent: UnitOfWork | undefined;
   readonly openedAt: number;
@@ -581,7 +606,10 @@ export function createCommitLogUnitOfWork(
    * a refusal that drops only some partitions names them: the commits the unit
    * sent to the others still hold work it goes on to commit
    */
-  const dropWork = (partitions?: readonly PartitionKey[]): void => {
+  const dropWork = (
+    lost: readonly TypedChange[],
+    partitions?: readonly PartitionKey[],
+  ): void => {
     if (!touched) return;
     state.noteDropped();
     const named = partitions?.map((partition) => partition.toString());
@@ -589,7 +617,13 @@ export function createCommitLogUnitOfWork(
       .filter(([, partition]) => named?.includes(partition) ?? true)
       .map(([txnId]) => txnId);
     try {
-      options.tracker?.dropped(openedAt, versionDirs, sentTxnIds);
+      options.tracker?.dropped(openedAt, versionDirs, sentTxnIds, {
+        journalId,
+        keys: keysByPartition(lost),
+        // while the unit is open, some may be another step's to commit
+        versionDirs: ended === undefined ? [] : versionDirs,
+        rootEnded: parent === undefined && ended !== undefined,
+      });
     } catch (error) {
       logger
         .warn`Recording the work a v3 unit of work dropped failed: ${error}`;
@@ -627,6 +661,11 @@ export function createCommitLogUnitOfWork(
   let refusals: PartitionRefusal[] = [];
   let refusalCount = 0;
   const lastRefusedAt = new Map<string, number>();
+  /**
+   * data names refused by partition: the checkout still shows the refused write
+   * as latest, so another is refused too until a restore puts it back
+   */
+  const refusedNames = new Map<string, Set<string>>();
   let flushing: Promise<void> = Promise.resolve();
   /**
    * a refusal whose entries could be neither discarded nor marked abandoned:
@@ -760,6 +799,38 @@ export function createCommitLogUnitOfWork(
     }
   };
 
+  const noteRefusedNames = (groups: readonly Group[]): void => {
+    for (const { partition, changes } of groups) {
+      for (const { name } of namesOf(changes)) {
+        const key = partition.toString();
+        const names = refusedNames.get(key);
+        if (names === undefined) refusedNames.set(key, new Set([name]));
+        else names.add(name);
+      }
+    }
+  };
+
+  const writesRefusedName = (changes: readonly TypedChange[]): boolean =>
+    changes.some((change) => {
+      const names = refusedNames.get(change.partition.toString());
+      return names !== undefined &&
+        namesOf([change]).some(({ name }) => names.has(name));
+    });
+
+  const buildsOnRefused = (changes: readonly TypedChange[]): boolean => {
+    if (refusedNames.size === 0) return false;
+    for (const { partition } of changes) {
+      const key = partition.toString();
+      if (
+        refusedNames.has(key) &&
+        options.tracker?.holdsDropped?.(journalId, partition) !== true
+      ) {
+        refusedNames.delete(key);
+      }
+    }
+    return writesRefusedName(changes);
+  };
+
   const flush = (flushOptions: FlushOptions = {}): Promise<void> => {
     const run = flushing.then(async () => {
       pending = [
@@ -863,12 +934,40 @@ export function createCommitLogUnitOfWork(
           // A refused commit can never land as it is: drop it, with the
           // splits of its partition formed with it (they were staged after
           // it), and go on, so the partitions staged after it still commit.
-          const dropped = pending.filter((other) =>
+          const refusedGroups = pending.filter((other) =>
             other === group ||
             (other.formation === group.formation &&
               other.partition.equals(group.partition))
           );
+          noteRefusedNames(refusedGroups);
+          // also what the unit wrote over the refused names, before it was told
+          const inRefused = (change: TypedChange) =>
+            change.partition.equals(group.partition);
+          const dropped = pending.filter((other) =>
+            refusedGroups.includes(other) ||
+            (other.partition.equals(group.partition) &&
+              writesRefusedName(other.changes))
+          );
           pending = pending.filter((other) => !dropped.includes(other));
+          const built: TypedChange[] = [];
+          staged = staged.flatMap((batch) => {
+            const lost = batch.filter(inRefused);
+            if (!writesRefusedName(lost)) return [batch];
+            for (const change of lost) built.push(change);
+            // a batch may span behaviors: the others' changes still commit
+            const kept = batch.filter((change) => !inRefused(change));
+            for (const [slot, put] of streamPuts) {
+              if (put.batch !== batch) continue;
+              if (inRefused(put.change)) streamPuts.delete(slot);
+              else streamPuts.set(slot, { ...put, batch: kept });
+            }
+            return kept.length === 0 ? [] : [kept];
+          });
+          // before anything is awaited, so a write staged meanwhile is refused
+          dropWork(
+            [...dropped.flatMap((other) => other.changes), ...built],
+            [group.partition],
+          );
           // with the refused entries go the unit's run entries, so a recovery
           // never lands a run record that names what was refused
           const lost = await discardEntries(
@@ -895,7 +994,6 @@ export function createCommitLogUnitOfWork(
             refusals = [...refusals, refusal];
             lastRefusedAt.set(group.partition.toString(), ++refusalCount);
           }
-          dropWork([group.partition]);
         }
         if (stop !== undefined) {
           // an earlier refusal is never lost behind it: thrown with this as
@@ -940,6 +1038,10 @@ export function createCommitLogUnitOfWork(
       droppedAny = true;
       if (parent !== undefined) states.get(parent)?.noteDropped();
     },
+    buildsOnRefused: (changes) =>
+      buildsOnRefused(changes) ||
+      (parent !== undefined &&
+        states.get(parent)?.buildsOnRefused(changes) === true),
     isOpen: () => ended === undefined,
     parent,
     openedAt,
@@ -975,7 +1077,7 @@ export function createCommitLogUnitOfWork(
     } finally {
       // a root's end settles every version its tree allocated, landed or not
       if (parent === undefined) allocationsOf(options.sink).delete(journalId);
-      options.tracker?.ended();
+      options.tracker?.ended(journalId);
       finished = true;
       await runSettlers();
     }
@@ -991,12 +1093,16 @@ export function createCommitLogUnitOfWork(
   const finish = async (as: "committed" | "abandoned"): Promise<void> => {
     if (as === "abandoned") {
       await flushing;
+      const discarded = staged.flat();
       staged = [];
       streamPuts.clear();
       const abandoned = pending;
       pending = [];
       refusals = [];
-      dropWork();
+      dropWork([
+        ...discarded,
+        ...abandoned.flatMap((group) => group.changes),
+      ]);
       const lost = await discardEntries(options, outbox, abandoned);
       if (lost !== undefined) {
         noteMayHaveLanded(lost.groups);
@@ -1010,11 +1116,15 @@ export function createCommitLogUnitOfWork(
         ? parent
         : nearestOpenAncestor(parent);
       if (target === undefined) {
-        dropWork();
+        dropWork(staged.flat());
         throw new Error(
           "a child unit of work committed after its root ended; its changes " +
             "were not committed",
         );
+      }
+      if (state.buildsOnRefused(staged.flat())) {
+        dropWork(staged.flat());
+        throw new WriteAfterRefusalError();
       }
       states.get(target)!.adopt(staged, versionDirs);
       staged = [];
@@ -1037,7 +1147,10 @@ export function createCommitLogUnitOfWork(
       // the unit ends with these commits failed and the caller is told so, so a
       // later recovery must not land them; when that cannot be recorded the
       // caller is told they may land
-      dropWork();
+      dropWork([
+        ...pending.flatMap((group) => group.changes),
+        ...staged.flat(),
+      ]);
       // a commit that may have reached serve keeps its entry so the next
       // recovery settles or sends it; the caller is told it may land
       const lost = error instanceof MayLandLaterError
@@ -1092,9 +1205,10 @@ export function createCommitLogUnitOfWork(
       // Each refusal below comes after the repository wrote the files.
       const refuse = (error: Error): never => {
         touched = true;
-        dropWork();
+        dropWork(checked);
         throw error;
       };
+      if (state.buildsOnRefused(checked)) refuse(new WriteAfterRefusalError());
       try {
         requireBatchWithinLimit(checked);
       } catch (error) {
@@ -1148,6 +1262,10 @@ export function createCommitLogUnitOfWork(
       }
       if (checked.length === 0) return "excluded";
       requireBatchWithinLimit(checked);
+      if (state.buildsOnRefused(checked)) {
+        dropWork(checked);
+        throw new WriteAfterRefusalError();
+      }
       // behind a refusal still unacknowledged, run commits are held, so the
       // change goes alone, as without the option
       if (appendOptions?.withStaged === true && refusals.length === 0) {
@@ -1262,7 +1380,7 @@ export function createCommitLogUnitOfWork(
     touched = true;
     if (change !== undefined) options.tracker?.writing?.(journalId, change);
   });
-  options.tracker?.opened();
+  options.tracker?.opened(journalId);
   if (options.admits !== undefined) {
     unitAdmissions.register(uow, options.admits);
   }
@@ -1308,6 +1426,21 @@ function namesOf(changes: readonly TypedChange[]): DataNameOfKey[] {
     }
   }
   return [...names.values()];
+}
+
+function keysByPartition(
+  changes: readonly TypedChange[],
+): Map<string, string[]> {
+  const keys = new Map<string, string[]>();
+  for (const change of changes) {
+    const key = keyOfChange(change);
+    if (key === undefined || change.partition.kind !== "model") continue;
+    const partition = change.partition.toString();
+    const held = keys.get(partition);
+    if (held === undefined) keys.set(partition, [key]);
+    else held.push(key);
+  }
+  return keys;
 }
 
 function keyOfChange(change: TypedChange): string | undefined {

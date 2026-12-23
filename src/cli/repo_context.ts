@@ -181,9 +181,11 @@ import {
 import type { DatastoreProvider } from "../domain/datastore/datastore_provider.ts";
 import {
   DataVersionConflictError,
+  DroppedWritesNotRestoredError,
   HydrateContractViolationError,
   type LostModelLock,
   ModelLockLostError,
+  OpenWorkElsewhereError,
   StepWritesRefusedError,
   SyncTimeoutError,
   UnpublishedDataVersionError,
@@ -351,6 +353,7 @@ import {
   holdV3Writer,
   hydrateV3BehaviorPartition,
   hydrateV3RunPartitions,
+  restoreV3DroppedWrites,
   serveCatchUpRequestAt,
   setV3WriterBusyServeAddress,
   v3BucketNamespacedStoreAt,
@@ -2200,6 +2203,12 @@ export function tryBehaviorLockOf(
   };
 }
 
+function isOpenWorkElsewhere(error: unknown): boolean {
+  return error instanceof OpenWorkElsewhereError ||
+    (error instanceof DroppedWritesNotRestoredError &&
+      error.cause instanceof OpenWorkElsewhereError);
+}
+
 export async function tryAcquireWithin(
   lock: DistributedLock,
   waitMs: number,
@@ -2210,9 +2219,11 @@ export async function tryAcquireWithin(
   try {
     await lock.acquire(signal);
   } catch (error) {
-    // only a wait that ran out is a held lock; a failed catch-up is an error
+    // only a wait that ran out, or another run's open work, is a held lock; a
+    // failed catch-up is an error
     if (
-      error instanceof LockTimeoutError || error === signal.reason ||
+      isOpenWorkElsewhere(error) || error instanceof LockTimeoutError ||
+      error === signal.reason ||
       (signal.aborted && error instanceof DOMException &&
         (error.name === "AbortError" || error.name === "TimeoutError"))
     ) {
@@ -2240,7 +2251,12 @@ export async function createModelLock(
     options,
     (root) => hydrateV3BehaviorPartition(root, modelType, modelId),
   );
-  if (atServe !== undefined) return atServe;
+  if (atServe !== undefined && !isCustomDatastoreConfig(config)) {
+    return restoringDropped(
+      atServe,
+      () => restoreV3DroppedWrites(config.path, modelType, modelId),
+    );
+  }
   if (isCustomDatastoreConfig(config)) {
     const provider = await resolveCustomProvider(config);
     return provider.createLock(config.datastorePath, { lockKey, maxWaitMs });
@@ -2257,9 +2273,12 @@ export async function createModelLock(
       : {}),
   });
   if (config.format !== 3) return lock;
-  return catchingUpOnAcquire(
-    lock,
-    () => catchUpV3AfterBehaviorLock(config.path, modelType, modelId),
+  return restoringDropped(
+    catchingUpOnAcquire(
+      lock,
+      () => catchUpV3AfterBehaviorLock(config.path, modelType, modelId),
+    ),
+    () => restoreV3DroppedWrites(config.path, modelType, modelId),
   );
 }
 
@@ -2280,6 +2299,55 @@ function catchingUpOnAcquire(
       await lock.release().catch(() => {});
       throw error;
     }
+  };
+  return lock;
+}
+
+async function restoreBeforeRelease(
+  restore: () => Promise<void>,
+): Promise<void> {
+  try {
+    await restore();
+  } catch (error) {
+    getSwampLogger(["cli", "lock"])
+      .warn`Could not remove what a run left uncommitted from this checkout; the next run on the behavior tries again: ${error}`;
+  }
+}
+
+/**
+ * what a run dropped of a behavior goes back before its lock does; what could
+ * not is put back by the next holder, whose work waits for it
+ */
+function restoringDropped<T extends DistributedLock>(
+  lock: T,
+  restore: () => Promise<void>,
+): T {
+  const acquire = lock.acquire.bind(lock);
+  const release = lock.release.bind(lock);
+  let ready = false;
+  // a lapsed lock may be another process's by now, and it restores
+  const held = () =>
+    ready &&
+    (lock instanceof FileLock
+      ? lock.heldNonce !== undefined
+      : lock instanceof ServeLock && lock.held);
+  lock.acquire = async (signal?: AbortSignal) => {
+    await acquire(signal);
+    try {
+      await restore();
+    } catch (error) {
+      await release().catch((failure) => {
+        getSwampLogger(["cli", "lock"])
+          .debug`Releasing a lock whose holder could not start failed: ${failure}`;
+      });
+      throw new DroppedWritesNotRestoredError(error);
+    }
+    ready = true;
+  };
+  lock.release = async () => {
+    if (held()) await restoreBeforeRelease(restore);
+    ready = false;
+    await release();
   };
   return lock;
 }
@@ -4638,17 +4706,30 @@ export async function tryAcquireModelLock(
   }
   const lockConfig = lockingConfigOf(config);
   if (!isCustomDatastoreConfig(lockConfig) && lockConfig.format === 3) {
-    // acquire catches a v3 checkout up once held; a single attempt must too
+    const restore = () =>
+      restoreV3DroppedWrites(
+        lockConfig.path,
+        model.modelType,
+        model.modelId,
+      );
+    // acquire catches a v3 checkout up once held, and puts back what a run
+    // dropped of the behavior; a single attempt must too
     try {
       await catchUpV3AfterBehaviorLock(
         lockConfig.path,
         model.modelType,
         model.modelId,
       );
+      await restore();
     } catch (error) {
       await lock.release().catch(() => {});
+      if (isOpenWorkElsewhere(error)) return undefined;
       throw error;
     }
+    return async () => {
+      if (lock.heldNonce !== undefined) await restoreBeforeRelease(restore);
+      await lock.release();
+    };
   }
   return () => lock.release();
 }

@@ -654,6 +654,15 @@ function listedPerSubdir(listed: ReadonlySet<string>): Record<string, number> {
   return counts;
 }
 
+/** false for a file on disk whose path is no record key */
+function bindsTo(partition: PartitionKey, key: string): boolean {
+  try {
+    return keyBindsToPartition(partition, RecordKey.create(key));
+  } catch {
+    return false;
+  }
+}
+
 function newReprojectCounts(): ReprojectCounts {
   return {
     commits: 0,
@@ -715,6 +724,13 @@ export interface RecoverOptions {
   readonly markedNow?: () => Promise<readonly string[]>;
   /** what the outbox has yet to land: its keys keep the bytes it will land */
   readonly pending?: PendingWrites;
+}
+
+export interface RestoreDroppedOptions {
+  readonly admits: (key: string) => boolean;
+  /** true for a scope recorded by a unit still open, here or in another process */
+  readonly keeps: (scope: TouchedScope) => boolean;
+  readonly signal: AbortSignal;
 }
 
 export interface PartitionRepairScope {
@@ -1554,6 +1570,210 @@ export class SqliteReadModel implements ReadModel {
     } finally {
       undo.discard();
     }
+  }
+
+  /**
+   * run only under the behavior's lock and the writer lease; never rebuilds.
+   * False, with nothing put back, while another run, which may hold no lock,
+   * has uncommitted work on the data
+   */
+  restoreDropped(
+    namespace: string,
+    partition: PartitionKey,
+    paths: readonly string[],
+    options: RestoreDroppedOptions,
+  ): Promise<boolean> {
+    return this.#exclusive(
+      () =>
+        this.#counted(
+          "swamp.datastore.v3.readmodel.restore_dropped",
+          async (span) => {
+            if (this.#state.rebuildInProgress() !== undefined) {
+              throw new RecoveryDeferredError("a full rebuild is unfinished");
+            }
+            const tracking = this.#catalog.dirtyTracking?.();
+            if (tracking === undefined) {
+              throw new Error("the catalog keeps no dirty names");
+            }
+            const signal = options.signal;
+            await this.#catchUpFeed(signal);
+            const scope = new RecoveryScope();
+            for (const path of paths) {
+              if (path.split("/").includes("..")) continue;
+              for (const key of await this.#keysAtOrUnder(namespace, path)) {
+                if (
+                  options.admits(key) && !this.#unprojected(namespace, key) &&
+                  bindsTo(partition, key)
+                ) {
+                  scope.addKeyToCheck(namespace, key);
+                }
+              }
+            }
+            const names = scope.names();
+            const markers = names.map((name) =>
+              `${dataNamePrefix(name)}/latest`
+            );
+            for (const marker of markers) {
+              scope.addKeyToCheck(namespace, marker);
+            }
+            const inUse = () =>
+              this.#hasOpenWork(namespace, names, paths, tracking, options);
+            if (await inUse()) return false;
+            const held = { commits: 0 };
+            const histories = [];
+            for (const scoped of scope.partitions()) {
+              histories.push({
+                scoped,
+                history: await this.#readHistory(scoped, signal, held),
+              });
+            }
+            const keys = scope.keysToCheck().flatMap((entry) => entry.keys);
+            // reading the history took time, and a read run takes no lock
+            if (await inUse()) return false;
+            const counts = { restored: 0 };
+            const restore = async (part: readonly string[]) => {
+              const expected = this.#state.expectedFiles(namespace, part);
+              if (
+                !await this.#restoreFiles(
+                  expected,
+                  {
+                    syncMatching: false,
+                    rethrowRefusals: true,
+                    undoing: true,
+                    counts,
+                  },
+                  signal,
+                )
+              ) {
+                throw new Error(
+                  "a file could not be put back to what its commits say",
+                );
+              }
+            };
+            // readers, some in other processes, resolve a version from the
+            // marker and the catalog: both name a committed one before the
+            // dropped one's files go
+            const first = new Set(markers);
+            await restore(keys.filter((key) => first.has(key)));
+            await this.#reprojectWhole(histories, tracking, options, signal);
+            await restore(keys.filter((key) => !first.has(key)));
+            await this.#tellRecordsChanged(
+              new Map([[namespace, new Set(keys)]]),
+            );
+            span.setAttributes({
+              "swamp.datastore.v3.partition": partition.toString(),
+              "swamp.datastore.v3.readmodel.restore_dropped.keys": keys.length,
+              "swamp.datastore.v3.readmodel.restore_dropped.files_restored":
+                counts.restored,
+            });
+            return true;
+          },
+        ),
+      options.signal,
+    );
+  }
+
+  async #reprojectWhole(
+    histories: readonly {
+      readonly scoped: ScopedPartition;
+      readonly history: NameHistory;
+    }[],
+    tracking: CatalogDirtyTracking,
+    options: RestoreDroppedOptions,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // readers wait on #pageInFlight until the reproject ends
+    const reprojecting = Promise.withResolvers<void>();
+    this.#pageInFlight = reprojecting.promise;
+    try {
+      for (const { scoped, history } of histories) {
+        await this.#reprojectNames(
+          scoped,
+          history,
+          tracking,
+          options.admits,
+          newReprojectCounts(),
+          signal,
+        );
+      }
+    } finally {
+      this.#pageInFlight = undefined;
+      reprojecting.resolve();
+    }
+  }
+
+  /**
+   * whether a name another open unit wrote holds anything, but for the dropped
+   * paths, that differs from what the commits say. A unit's rows alone cannot
+   * tell: they stay until it ends, long after it committed
+   */
+  async #hasOpenWork(
+    namespace: string,
+    names: readonly CatalogNameKey[],
+    dropped: readonly string[],
+    tracking: CatalogDirtyTracking,
+    options: RestoreDroppedOptions,
+  ): Promise<boolean> {
+    const rows = tracking.touchedScopes().filter((row) =>
+      row.namespace === namespace && row.scope !== WHOLE_CHECKOUT_SCOPE &&
+      options.keeps(row)
+    );
+    for (const name of names) {
+      const prefix = dataNamePrefix(name);
+      const touched = rows.some((row) =>
+        scopeCovers(row.scope, prefix) ||
+        scopeKey(row.scope).startsWith(`${prefix}/`)
+      );
+      if (!touched) continue;
+      // the marker may name the dropped version, and the restore decides it
+      const keys = [...await this.#keysAtOrUnder(namespace, prefix)].filter(
+        (key) =>
+          key !== `${prefix}/latest` &&
+          !dropped.some((path) => key === path || key.startsWith(`${path}/`)),
+      );
+      for (const file of this.#state.expectedFiles(namespace, keys)) {
+        // expected but never fetched here
+        if (
+          file.expect === "present" &&
+          this.#owedFile(namespace, file.record_key) !== undefined
+        ) {
+          continue;
+        }
+        const path = join(
+          this.#cacheRoot(namespace),
+          ...file.record_key.split("/"),
+        );
+        if (!await holdsExpected(path, file)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** every key a commit decided or a file on disk has at `path` or under it */
+  async #keysAtOrUnder(namespace: string, path: string): Promise<Set<string>> {
+    const keys = new Set(this.#state.decidedKeysAtOrUnder(namespace, path));
+    const root = this.#cacheRoot(namespace);
+    const walk = async (key: string): Promise<void> => {
+      for await (const entry of this.#readDir(join(root, ...key.split("/")))) {
+        const under = `${key}/${entry.name.normalize("NFC")}`;
+        if (entry.isDirectory) await walk(under);
+        else keys.add(under);
+      }
+    };
+    try {
+      if ((await Deno.lstat(join(root, ...path.split("/")))).isDirectory) {
+        await walk(path);
+        return keys;
+      }
+    } catch (error) {
+      if (
+        !(error instanceof Deno.errors.NotFound) &&
+        !(error instanceof Deno.errors.NotADirectory)
+      ) {
+        throw error;
+      }
+    }
+    return keys.add(path);
   }
 
   // a full rebuild whenever the rollback cannot be shown equal to a replay;
@@ -4986,6 +5206,8 @@ export class SqliteReadModel implements ReadModel {
       readonly syncMatching: boolean;
       /** a serve refusal or lost connection fails the restore, never a reset */
       readonly rethrowRefusals?: boolean;
+      /** the files are known to differ, so putting one back is no news */
+      readonly undoing?: boolean;
       readonly counts?: { restored: number };
     },
     signal: AbortSignal,
@@ -5061,8 +5283,12 @@ export class SqliteReadModel implements ReadModel {
           }
           continue;
         }
-        logger
-          .info`${file.record_key} does not hold what the read model applied; rewriting it`;
+        if (options.undoing) {
+          logger.debug`Putting ${file.record_key} back to its commits`;
+        } else {
+          logger
+            .info`${file.record_key} does not hold what the read model applied; rewriting it`;
+        }
         if (options.counts !== undefined) options.counts.restored++;
         if (file.expect !== "present") {
           await this.#removeRecord(

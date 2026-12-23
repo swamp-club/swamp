@@ -464,10 +464,14 @@ export async function otherLiveWriters(
   return live;
 }
 
-interface Peers {
+export interface Peers {
   readonly live: readonly string[];
   readonly dead: readonly string[];
   readonly marked: readonly string[];
+}
+
+export async function checkoutPeers(repoDir: string): Promise<Peers> {
+  return peersOf(await judgeMarkers(repoDir, await localProcess()));
 }
 
 function peersOf(judged: readonly JudgedMarker[]): Peers {
