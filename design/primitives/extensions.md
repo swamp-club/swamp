@@ -1011,9 +1011,10 @@ matching kind directory.
 A relative `path` in `.swamp-sources.yaml` is relative to the swamp repository
 directory (the one holding `.swamp.yaml`), not the git root. The duplicate check
 against default extension directories in `extension source add` assumes the same
-base. For a repository at the git root the two are the same directory. A shared
-folder at the git root of a monorepo is reached from a nested repository with a
-`../` path.
+base, and compares the real directories, so a trailing slash, an absolute path or
+a symlink to a default directory is refused too. For a repository at the git
+root the two are the same directory. A shared folder at the git root of a
+monorepo is reached from a nested repository with a `../` path.
 
 Resolution happens in two steps (`resolveSourceBaseDirs`, `expandSourcePaths`):
 

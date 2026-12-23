@@ -17,12 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assertEquals,
+  assertMatch,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoService } from "../../domain/repo/repo_service.ts";
+import {
+  EXTENSION_KINDS,
+  type ExtensionKind,
+} from "../../domain/repo/swamp_sources.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 
@@ -116,6 +125,120 @@ Deno.test("extension source add --only: behaviours is not a synonym and fails na
       () => addWithOnly(dir, "behaviours"),
       Error,
       "Unknown extension kind 'behaviours'",
+    );
+  });
+});
+
+const KIND_DIR_ENV = {
+  SWAMP_MODELS_DIR: undefined,
+  SWAMP_BEHAVIORS_DIR: undefined,
+  SWAMP_VAULTS_DIR: undefined,
+  SWAMP_DATASTORES_DIR: undefined,
+  SWAMP_REPORTS_DIR: undefined,
+  SWAMP_WEBHOOKS_DIR: undefined,
+  SWAMP_AUDIT_SINKS_DIR: undefined,
+  SWAMP_WORKFLOWS_DIR: undefined,
+};
+
+const KIND_FILES: Record<ExtensionKind, readonly [string, string]> = {
+  models: ["x.ts", "export const model = {};"],
+  vaults: ["x.ts", "export const vault = {};"],
+  datastores: ["x.ts", "export const datastore = {};"],
+  reports: ["x.ts", "export const report = {};"],
+  webhooks: ["x.ts", "export const webhook = {};"],
+  auditSinks: ["x.ts", "export const auditSink = {};"],
+  workflows: ["x.yaml", "name: x\njobs: []\n"],
+};
+
+Deno.test("extension source add --only: the help names every kind", async () => {
+  const { extensionSourceAddCommand } = await import(
+    "./extension_source_add.ts"
+  );
+  const description = extensionSourceAddCommand.getOption("only")?.description;
+  for (const kind of ["behaviors", ...EXTENSION_KINDS]) {
+    assertMatch(description ?? "", new RegExp(`\\b${kind}\\b`));
+  }
+});
+
+Deno.test("extension source add: every default kind directory is refused", async () => {
+  const { extensionSourceAddCommand } = await import(
+    "./extension_source_add.ts"
+  );
+  await withRepo(async (dir) => {
+    await Deno.mkdir(join(dir, "extensions"), { recursive: true });
+    await Deno.symlink(join(dir, "extensions"), join(dir, "linked"), {
+      type: "dir",
+    });
+    for (
+      const [folder, [name, content]] of [
+        ...Object.entries(KIND_FILES),
+        ["behaviors", ["x.ts", "export const behavior = {};"]] as const,
+      ]
+    ) {
+      const kindDir = join(dir, "extensions", folder);
+      await Deno.mkdir(kindDir, { recursive: true });
+      await Deno.writeTextFile(join(kindDir, name), content);
+      for (
+        const path of [
+          `extensions/${folder}`,
+          `extensions/${folder}/`,
+          kindDir,
+          `~/extensions/${folder}`,
+          `linked/${folder}`,
+        ]
+      ) {
+        await withMockedEnv(
+          { ...KIND_DIR_ENV, HOME: dir, USERPROFILE: dir },
+          () =>
+            assertRejects(
+              () =>
+                new Command()
+                  .globalOption("--json", "JSON output")
+                  .command("add", extensionSourceAddCommand)
+                  .parse(["add", path, "--repo-dir", dir, "--json"]),
+              Error,
+              "already scanned as a default extension directory",
+              path,
+            ),
+        );
+      }
+    }
+    await assertRejects(
+      () => Deno.stat(join(dir, ".swamp-sources.yaml")),
+      Deno.errors.NotFound,
+    );
+  });
+});
+
+Deno.test("extension source add: a dollar sign in a configured kind directory is not expanded", async () => {
+  const { extensionSourceAddCommand } = await import(
+    "./extension_source_add.ts"
+  );
+  await withRepo(async (dir) => {
+    const vaults = join(dir, "other", "extensions", "vaults");
+    await Deno.mkdir(vaults, { recursive: true });
+    await Deno.writeTextFile(join(vaults, "x.ts"), "export const vault = {};");
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await withMockedEnv(
+        {
+          ...KIND_DIR_ENV,
+          SWAMP_VAULTS_DIR: "ext/$SWAMP_TEST_UNSET",
+          SWAMP_TEST_UNSET: undefined,
+        },
+        () =>
+          new Command()
+            .globalOption("--json", "JSON output")
+            .command("add", extensionSourceAddCommand)
+            .parse(["add", "other", "--repo-dir", dir, "--json"]),
+      );
+    } finally {
+      console.log = originalLog;
+    }
+    assertStringIncludes(
+      await Deno.readTextFile(join(dir, ".swamp-sources.yaml")),
+      "- path: other",
     );
   });
 });
