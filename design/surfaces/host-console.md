@@ -667,6 +667,7 @@ All are small and additive. None of them touch an ungated host.
    reports a status on a change of state, a refusal, a restart, a new try or an
    approval that starts or ends, and every ready and exit is one of these, so
    the facts need no write of their own.
+
 8. **How the repo is set up**: `repo` on `workspace.get` from a console root,
    null until the workspace's serve has reported. `workspace.list` never sends
    it, since any authenticated principal may list.
@@ -686,6 +687,7 @@ All are small and additive. None of them touch an ungated host.
      file, so the host, the root and the page each check it: at most 128
      characters a value with no control or format character, 24 vault kinds, 200
      extensions and a 32 KiB regular file. Anything else reads as no report.
+
 9. **A pending approval**, from a console root only. `approvalExpiresAt` is on
    `workspace.list` and `workspace.get` for every caller who may read them.
    `allowed.approve` on the list is true for a caller with both `admin` and

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { UserError } from "../domain/errors.ts";
 import { MAX_GRANT_LIFETIME_MS } from "../domain/serve/pending_grant.ts";
 import { type DeviceGrantOptions, runDeviceGrant } from "./device_grant.ts";
@@ -174,4 +175,19 @@ Deno.test("runDeviceGrant: a prompt that cannot be shown ends it before any poll
   );
   assertEquals(w.polls(), 0);
   assertEquals(w.seen, []);
+});
+
+Deno.test("runDeviceGrant: a poll the provider leaves hanging ends when the code does", async () => {
+  const w = world([], { expiresIn: 0.05 });
+  let failure: unknown;
+  runDeviceGrant({
+    ...w.options,
+    now: Date.now,
+    poll: (_url, _id, _secret, _code, signal) =>
+      new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason))
+      ),
+  }).catch((error) => failure = error);
+  await waitFor(() => failure !== undefined, "the expiry to end the wait");
+  assertEquals((failure as UserError).code, "expired");
 });

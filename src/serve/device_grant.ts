@@ -106,7 +106,8 @@ async function waitForToken(
         options.clientId,
         "",
         grant.deviceCode,
-        AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        // a poll that outlived the code would have the host stop this serve as a failed start
+        AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, deadline - now())),
       );
     } catch (error) {
       if (error instanceof DeviceGrantPollError && !isPassing(error)) {
