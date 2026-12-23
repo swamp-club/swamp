@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { join } from "@std/path";
+import { join, resolve } from "@std/path";
 import { sourceAdd, type SourceAddDeps } from "./add.ts";
 import { createLibSwampContext } from "../context.ts";
 import type {
@@ -56,7 +56,10 @@ function createTestDeps(
     resolveSkills: () => Promise.resolve([]),
     copySkills: () => Promise.resolve([]),
     cleanupSkills: () => Promise.resolve(),
-    defaultKindDirs: options.defaultKindDirs ?? [],
+    resolveDir: (path) => resolve("/repo", path),
+    defaultKindDirs: (options.defaultKindDirs ?? []).map((dir) =>
+      resolve("/repo", dir)
+    ),
     get written() {
       return state.written;
     },
@@ -178,6 +181,24 @@ Deno.test("sourceAdd: rejects path with leading ./ that normalizes to default di
   const error = findError(events);
   assertEquals(error?.kind, "error");
   assertEquals(deps.written, null);
+});
+
+Deno.test("sourceAdd: allows another repo's dir and a folder inside a default dir", async () => {
+  for (
+    const path of [
+      resolve("/other/extensions/models"),
+      "../other/extensions/models",
+      "extensions/models/nested",
+    ]
+  ) {
+    const deps = createTestDeps({
+      defaultKindDirs: ["extensions/models"],
+      resolveKinds: () => ["models"],
+    });
+    const events = await collectEvents(sourceAdd(ctx, deps, path));
+
+    assertEquals(findCompleted(events)?.kind, "completed", path);
+  }
 });
 
 Deno.test("sourceAdd: allows path that does not overlap default dirs", async () => {
