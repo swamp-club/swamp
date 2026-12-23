@@ -18,11 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl, join, toFileUrl } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import {
+  acquireModelLocks,
   createModelLock,
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
@@ -36,6 +37,8 @@ import {
 } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { Definition } from "../src/domain/definitions/definition.ts";
+import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
 import type { RepositoryContext } from "../src/infrastructure/persistence/repository_factory.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
@@ -604,8 +607,259 @@ Deno.test("finished writes: a command that ends commits once and leaves no recor
     assertEquals(finishedRows(repo), 0);
   }));
 
+const FIRST_RUN_NAME = "first-run";
+
+// what a first run by type does before its method body: the type resolver a
+// workflow step uses creates the definition, then the run writes under its id
+function firstRunChild(repo: Repo, body: string): string {
+  return child(
+    repo,
+    `const { z } = await import("zod");
+     const { modelRegistry } = await import(${
+      src("src/domain/models/model.ts")
+    });
+     const { createDirectTypeResolver } = await import(${
+      src("src/cli/direct_type_resolver.ts")
+    });
+     modelRegistry.register({
+       type,
+       version: "2026.01.01.1",
+       globalArguments: z.object({ region: z.string() }),
+       methods: { open: { description: "d", arguments: z.object({}), execute: () => Promise.resolve({}) } },
+     });
+     const resolve = createDirectTypeResolver(${
+      JSON.stringify(repo.repoDir)
+    }, repoContext);
+     const run = async (region) =>
+       (await resolve(type.normalized, ${
+      JSON.stringify(FIRST_RUN_NAME)
+    }, "open", { region })).definition.id;
+     const id = await run("one");
+     const write = (name) => repo.save(type, id, dataOf(name), json({ n: 1 }));
+     ${body}`,
+  );
+}
+
+async function firstRunDefinition(
+  repo: Repo,
+): Promise<{ id: string; region: unknown } | null> {
+  return await reading(repo, async (repos) => {
+    const found = await repos.definitionRepo.findByNameGlobal(FIRST_RUN_NAME);
+    return found === null ? null : {
+      id: found.definition.id,
+      region: found.definition.globalArguments.region,
+    };
+  });
+}
+
+// another behavior's command, so recovery runs before the name is looked up
+async function recoverWithAnotherWrite(repo: Repo): Promise<void> {
+  await save({ ...repo, modelId: crypto.randomUUID() }, "other", { n: 0 });
+}
+
+posix(
+  "first run: a SIGKILL after its data is written leaves the definition with the id that data is under, for every checkout",
+  () =>
+    withRepo(async (repo) => {
+      const other = await secondCheckout(repo);
+      await runChildAndKill(firstRunChild(repo, `await write("out");`));
+      await recoverWithAnotherWrite(repo);
+      for (const checkout of [repo, other]) {
+        const found = await firstRunDefinition(checkout);
+        assertEquals(found?.region, "one");
+        assertEquals(
+          await latest({ ...checkout, modelId: found!.id }, "out"),
+          { version: 1, content: '{"n":1}' },
+        );
+      }
+    }),
+);
+
+posix(
+  "first run: a SIGKILL after only the durable lifecycle intent leaves the definition the intent is under",
+  () =>
+    withRepo(async (repo) => {
+      await runChildAndKill(firstRunChild(
+        repo,
+        `await repo.saveNow(type, id, dataOf("_lifecycle_intent"), json({ settled: false }));`,
+      ));
+      await recoverWithAnotherWrite(repo);
+      const found = await firstRunDefinition(repo);
+      assertEquals(found?.region, "one");
+      assertEquals(
+        (await latest({ ...repo, modelId: found!.id }, "_lifecycle_intent"))
+          ?.version,
+        1,
+      );
+    }),
+);
+
+posix(
+  "first run: a SIGKILL before any data leaves a definition the next run can use",
+  () =>
+    withRepo(async (repo) => {
+      await runChildAndKill(firstRunChild(repo, ""));
+      await recoverWithAnotherWrite(repo);
+      assertEquals((await firstRunDefinition(repo))?.region, "one");
+    }),
+);
+
+posix(
+  "first run: an edit the killed command had not committed is undone, and the definition and its data stay",
+  () =>
+    withRepo(async (repo) => {
+      await runChildAndKill(
+        firstRunChild(repo, `await write("out"); await run("two");`),
+      );
+      await recoverWithAnotherWrite(repo);
+      const found = await firstRunDefinition(repo);
+      assertEquals(found?.region, "one");
+      assertEquals(
+        (await latest({ ...repo, modelId: found!.id }, "out"))?.version,
+        1,
+      );
+    }),
+);
+
+function newDefinition(id: string, region: string): Definition {
+  return Definition.create({
+    id,
+    name: FIRST_RUN_NAME,
+    type: TYPE.normalized,
+    globalArguments: { region },
+  });
+}
+
+function autoDefinitions(
+  repo: Pick<Repo, "repoDir">,
+  repos: RepositoryContext,
+): YamlDefinitionRepository {
+  return new YamlDefinitionRepository(
+    repo.repoDir,
+    undefined,
+    repos.autoDefinitionsDir,
+    false,
+    repos.markDirty,
+  );
+}
+
+Deno.test("first run: the definition commits ahead of its data and adds no commit", () =>
+  withRepo(async (repo) => {
+    const before = commitCount(repo);
+    await writing(repo, async (repos) => {
+      await autoDefinitions(repo, repos).save(
+        TYPE,
+        newDefinition(repo.modelId, "one"),
+      );
+      assertEquals(commitCount(repo) - before, 1);
+      await repos.unifiedDataRepo.save(
+        TYPE,
+        repo.modelId,
+        dataOf("out"),
+        json({ n: 1 }),
+      );
+      assertEquals(commitCount(repo) - before, 1);
+    });
+    assertEquals(commitCount(repo) - before, 2);
+  }));
+
+Deno.test("first run: a definition edited later in the same command commits its last edit, through a catch-up", () =>
+  withRepo(async (repo) => {
+    const other = await secondCheckout(repo);
+    await save({ ...other, modelId: crypto.randomUUID() }, "peer", { n: 0 });
+    try {
+      const ctx = await requireInitializedRepoUnlocked({
+        repoDir: repo.repoDir,
+        outputMode: "json",
+      });
+      await runInRootUnitOfWork(
+        ctx.repoContext,
+        { flush: undefined },
+        async () => {
+          const definitions = autoDefinitions(repo, ctx.repoContext);
+          await definitions.save(TYPE, newDefinition(repo.modelId, "one"));
+          await definitions.save(TYPE, newDefinition(repo.modelId, "two"));
+          // taking a behavior's lock catches the checkout up
+          const locks = await acquireModelLocks(
+            ctx.datastoreConfig,
+            [{ modelType: TYPE.normalized, modelId: crypto.randomUUID() }],
+            repo.repoDir,
+            ctx.syncService,
+            ctx.repoContext.catalogStore,
+            () => {},
+            { repoContext: ctx.repoContext },
+          );
+          await locks.release();
+          const found = await definitions.findByName(TYPE, FIRST_RUN_NAME);
+          assertEquals(found?.globalArguments.region, "two");
+        },
+      );
+    } finally {
+      await closeV3Datastores();
+    }
+    for (const checkout of [repo, other]) {
+      assertEquals(await firstRunDefinition(checkout), {
+        id: repo.modelId,
+        region: "two",
+      });
+    }
+  }));
+
+Deno.test("first run: a unit that discards its failed work keeps the new definition and drops the data", () =>
+  withRepo(async (repo) => {
+    const other = await secondCheckout(repo);
+    await assertRejects(
+      async () => {
+        try {
+          const { repoContext } = await requireInitializedRepoUnlocked({
+            repoDir: repo.repoDir,
+            outputMode: "json",
+          });
+          await runInRootUnitOfWork(repoContext, {
+            flush: () => Promise.resolve(),
+            pushWhen: "completed",
+          }, async () => {
+            await autoDefinitions(repo, repoContext).save(
+              TYPE,
+              newDefinition(repo.modelId, "one"),
+            );
+            await repoContext.unifiedDataRepo.save(
+              TYPE,
+              repo.modelId,
+              dataOf("out"),
+              json({ n: 1 }),
+            );
+            throw new Error("the run failed");
+          });
+        } finally {
+          await closeV3Datastores();
+        }
+      },
+      Error,
+      "the run failed",
+    );
+    for (const checkout of [repo, other]) {
+      assertEquals(await firstRunDefinition(checkout), {
+        id: repo.modelId,
+        region: "one",
+      });
+      assertEquals(await latest(checkout, "out"), null);
+    }
+    await save(repo, "out", { n: 2 });
+    assertEquals(await latest(other, "out"), {
+      version: 1,
+      content: '{"n":2}',
+    });
+  }));
+
 // a member's command that holds the behavior's lease at serve when it is killed
-function memberChild(scratch: Scratch, serve: Serve, member: Client): string {
+function memberChild(
+  scratch: Scratch,
+  serve: Serve,
+  member: Client,
+  modelId: string = serve.models.web,
+  create = "",
+): string {
   return `
 import ${src("src/domain/models/models.ts")};
 import { initializeLogging } from ${
@@ -624,7 +878,7 @@ import { dataOf, json, withClientEnv } from ${
 setInterval(() => {}, 1000);
 await initializeLogging({});
 const type = ModelType.create(${JSON.stringify(serve.modelType.normalized)});
-const modelId = ${JSON.stringify(serve.models.web)};
+const modelId = ${JSON.stringify(modelId)};
 const repoDir = ${JSON.stringify(member.repoDir)};
 await withClientEnv(
   ${JSON.stringify({ configDir: scratch.configDir })},
@@ -642,6 +896,7 @@ await withClientEnv(
       { repoContext: ctx.repoContext },
     );
     await runInRootUnitOfWork(ctx.repoContext, { flush: undefined }, async () => {
+      ${create}
       await ctx.repoContext.unifiedDataRepo.save(type, modelId, dataOf("out"), json({ n: 1 }));
       console.log("READY");
       await new Promise(() => {});
@@ -693,6 +948,69 @@ Deno.test({
       const first = (await serve.log()).flatMap((entry) => entry.keys)
         .filter((key) => key.endsWith("/out/1/raw"));
       assertEquals(first.length, 1);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "first run: a killed team member's new definition is at serve with its data after the member's next writing command",
+  ignore: Deno.build.os === "windows",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({});
+      const member = await scratch.client("a");
+      const other = await scratch.client("b");
+      const env = serveEnv(serve, "alice-token");
+      const id = crypto.randomUUID();
+      await runChildAndKill(memberChild(
+        scratch,
+        serve,
+        member,
+        id,
+        `const { YamlDefinitionRepository } = await import(${
+          src("src/infrastructure/persistence/yaml_definition_repository.ts")
+        });
+      const { Definition } = await import(${
+          src("src/domain/definitions/definition.ts")
+        });
+      await new YamlDefinitionRepository(repoDir, undefined, ctx.repoContext.autoDefinitionsDir, false, ctx.repoContext.markDirty)
+        .save(type, Definition.create({ id: modelId, name: ${
+          JSON.stringify(FIRST_RUN_NAME)
+        }, type: type.normalized }));`,
+      ));
+      await writeCommand(
+        scratch,
+        member,
+        env,
+        (repos) =>
+          repos.unifiedDataRepo.save(
+            serve.modelType,
+            serve.models.web,
+            dataOf("next"),
+            json({ n: 2 }),
+          ),
+      );
+      for (const client of [member, other]) {
+        const found = await readCommand(
+          scratch,
+          client,
+          env,
+          (repos) => repos.definitionRepo.findByNameGlobal(FIRST_RUN_NAME),
+        );
+        assertEquals<string | undefined>(found?.definition.id, id);
+        assertEquals(
+          await readCommand(
+            scratch,
+            client,
+            env,
+            (repos) => latestOf(repos, serve.modelType, id, "out"),
+          ),
+          { version: 1, content: '{"n":1}' },
+        );
+      }
     });
   },
 });

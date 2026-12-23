@@ -3888,7 +3888,7 @@ lookup found outside its type directory keeps its real key.
 |---|---|
 | Definition or workflow `save`, managed config, name unchanged | `definition.create` put expecting the key absent; or `definition.edit` expecting the replaced file's digest, or absent when the file moved here from another key of the same name (a legacy uuid path), with a `definition.edit` tombstone of that key expecting it present. An unchanged save that does not write stages nothing |
 | Definition or workflow `save` that renames | Batch 1: `definition.rename-to` put in the new name's partition, always expecting the key absent. Batch 2: `definition.rename-from` tombstones, expecting present, of the keys the save removed in the old name's partition, and of the target key itself when both names are stored at the same uuid path |
-| Definition `save` into or out of auto-definitions | `auto-definition.save` put (no precondition) of the written file, `auto-definition.delete` tombstones of removed auto-definition files, and `definition.delete` tombstones (expecting present) of removed managed-config files |
+| Definition `save` into or out of auto-definitions | `auto-definition.save` put (no precondition) of the written file, `auto-definition.delete` tombstones of removed auto-definition files, and `definition.delete` tombstones (expecting present) of removed managed-config files. The put of a new auto-definition commits at once, before the unit (below) |
 | Definition or workflow `delete` | Per partition, `definition.delete` or `auto-definition.delete` tombstones of the files it removed, without a precondition. A removed file whose name is unknown stages nothing |
 | Evaluated definition `save`, `delete` | `evaluated-definition.save` put and `.delete` tombstones in the behavior's partition, without a precondition |
 | Evaluated definition `clearAll` | Per file, read before the removal, an `evaluated-definition.delete` tombstone in the behavior its raw `type` and `id` name |
@@ -3908,6 +3908,20 @@ one unit would otherwise read the second save's bytes for the first put.
 `cleanupOldPaths` returns the paths it removed, and staging runs outside its
 catch blocks, so a refusal surfaces and a failed removal is never
 tombstoned.
+
+**A new auto-definition commits first (swamp-club#6370).** A run by type
+creates its definition and then writes data under the new id, and two paths
+commit that data before the run's unit commits: the lifecycle intent
+(`saveNow`), and the recovery that commits a killed command's finished
+versions. Either one used to leave data under an id no definition held, so the
+name was refused as `behavior_orphaned` from then on. So the save of an
+auto-definition that did not exist goes through `commitNowOrStage`: its own
+commit at once, through the direct append `saveNow` uses. A first run makes as
+many commits as before, one of them earlier. If the append fails, the change is
+staged and commits with the unit, as every other definition write does. The
+early commit outlives its unit: a run that is killed before it writes, or whose
+unit discards its work, leaves a definition with no data, which the next run by
+that name uses.
 
 **Preconditions.** Only authored managed-config definitions and workflows
 carry them, so a concurrent edit or create from another checkout is refused
@@ -6960,8 +6974,10 @@ leave every checkout with the same records.
   their timing. After the outbox recovery and before anything is removed, a
   recovery that holds the lease commits the dead writer's recorded versions
   (`finished_write_recovery.ts`), one commit per data name, so a refusal takes
-  no other name with it. It leaves out a version at or below the committed
-  high-water mark (it was committed at a checkpoint, and may have been deleted
+  no other name with it. Their definition needs nothing here: a new
+  auto-definition committed before them. It leaves out a version at or below
+  the committed high-water mark (it was committed at a checkpoint, and may
+  have been deleted
   since, or its number was taken) and one whose files are gone or do not match
   their metadata. It takes each behavior's own lock first, on a serve member
   the lease at serve, so it neither takes a number a live run has picked nor
