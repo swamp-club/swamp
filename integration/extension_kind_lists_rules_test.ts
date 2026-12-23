@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import { EXTENSION_CONTENT_TYPES } from "../src/domain/repo/swamp_sources.ts";
 import {
   productionSourceFiles,
   repoRelative,
@@ -79,4 +81,14 @@ Deno.test("extension kinds: a list that spreads webhook files spreads the audit 
     }
   }
   assertEquals(missing, []);
+});
+
+Deno.test("extension kinds: search can filter by every kind a manifest can ship", async () => {
+  const manifest = await Deno.readTextFile(
+    join(SRC_DIR, "domain", "extensions", "extension_manifest.ts"),
+  );
+  const shippable = [
+    ...manifest.matchAll(/\(data\.(\w+) && data\.\1\.length > 0\)/g),
+  ].map((match) => match[1]);
+  assertEquals(shippable.sort(), [...EXTENSION_CONTENT_TYPES].sort());
 });

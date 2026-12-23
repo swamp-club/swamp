@@ -152,7 +152,8 @@ export async function buildExtensionAuditSink(
   if (!info) {
     throw new UserError(
       `Audit sink '${type}' is not provided by any installed extension. ` +
-        `Pull the extension that ships it; find it with 'swamp extension search'.`,
+        `Pull the extension that ships it; find it with ` +
+        `'swamp extension search --content-type audit-sinks'.`,
     );
   }
   const untrustedCollective = (): string | undefined => {

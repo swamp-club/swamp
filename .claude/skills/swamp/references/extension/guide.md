@@ -97,10 +97,11 @@ so existing extensions need no change.
    ```
 
    Available filters: `--content-type` (models, workflows, vaults, datastores,
-   reports), `--label`, `--collective`, and `--platform` — an OS/architecture id
-   such as `linux-x86_64` or `darwin-aarch64`, not a cloud provider. Add
-   `--platform` only when the host's platform matters: it drops extensions that
-   declare no platforms. Prefer `@swamp/*` official extensions first.
+   reports, webhooks, audit-sinks, skills, apps), `--label`, `--collective`, and
+   `--platform` — an OS/architecture id such as `linux-x86_64` or
+   `darwin-aarch64`, not a cloud provider. Add `--platform` only when the host's
+   platform matters: it drops extensions that declare no platforms. Prefer
+   `@swamp/*` official extensions first.
 
 2. **Inspect before pulling.** Once you find a candidate, check its types and
    methods with `extension info` — don't pull until you confirm it has what you

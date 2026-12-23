@@ -430,7 +430,8 @@ export async function resolveExtensionWebhookEndpoints(
       throw new UserError(
         `Webhook ${endpoint.route} uses scheme '${verifier.scheme}', but no ` +
           `installed extension provides that webhook type. Pull the ` +
-          `extension that ships it — find it with 'swamp extension search'.`,
+          `extension that ships it — find it with ` +
+          `'swamp extension search --content-type webhooks'.`,
       );
     }
     const trust = evaluateExtensionTypeTrust(
