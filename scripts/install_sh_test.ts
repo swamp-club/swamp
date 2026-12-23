@@ -84,6 +84,14 @@ if [[ -n "$out" ]]; then cp "$file" "$out"; else cat "$file"; fi
 ! $effective || printf '%s' "$url"
 `;
 
+// install.sh tries these after curl, and the host's own would reach the network
+const fallbackDownloaders = ["wget", "ftp"];
+const stubFallback = (name: string) =>
+  `#!/bin/sh
+printf '${name} %s\\n' "$*" >> "$FIXTURE_ROOT/calls"
+exit 1
+`;
+
 interface Fixture {
   store: string;
   dest: string;
@@ -104,6 +112,11 @@ async function withInstaller(fn: (f: Fixture) => Promise<void>) {
   try {
     for (const dir of [bin, store, dest, build]) await Deno.mkdir(dir);
     await Deno.writeTextFile(join(bin, "curl"), stubCurl, { mode: 0o755 });
+    for (const name of fallbackDownloaders) {
+      await Deno.writeTextFile(join(bin, name), stubFallback(name), {
+        mode: 0o755,
+      });
+    }
     await Deno.writeTextFile(join(root, "calls"), "");
     await Deno.writeTextFile(
       join(build, "swamp"),
@@ -319,10 +332,11 @@ for (const version of ["20261021.120000", "2026102.120000.0", "20261021.120000.0
     fn: () =>
       withInstaller(async (f) => {
         await f.run(version);
-        assertEquals(
-          (await f.calls()).filter((call) => call.endsWith("/version")),
-          [],
-        );
+        const calls = await f.calls();
+        assertEquals(calls.filter((call) => call.endsWith("/version")), []);
+        for (const name of fallbackDownloaders) {
+          assert(calls.some((call) => call.startsWith(`${name} `)), name);
+        }
       }),
   });
 }
