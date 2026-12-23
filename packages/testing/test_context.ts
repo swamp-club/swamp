@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type {
+  CalledBy,
   DataHandle,
   DataHandleMetadata,
   DataWriter,
@@ -94,6 +95,8 @@ export interface ModelTestContextOptions<
   traceHeaders?: Record<string, string>;
   /** The serve instance to expose as context.serve, as a share collection sees it (default: unset). */
   serve?: { instanceId: string };
+  /** The caller to expose as context.calledBy, as a run started by runModel sees it (default: unset). */
+  calledBy?: CalledBy;
   /**
    * Stub for context.findResource (default: no records and nothing invalid).
    */
@@ -338,6 +341,7 @@ export function createModelTestContext<
     methodName: options?.methodName ?? "run",
     traceHeaders: options?.traceHeaders,
     ...(options?.serve ? { serve: options.serve } : {}),
+    ...(options?.calledBy ? { calledBy: options.calledBy } : {}),
     logger,
     writeResource,
     readResource,

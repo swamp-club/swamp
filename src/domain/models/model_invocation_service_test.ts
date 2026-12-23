@@ -396,6 +396,44 @@ Deno.test("ModelInvocationService: sets _invocationProvenance on child context",
   );
 });
 
+Deno.test("ModelInvocationService: calledBy names the immediate caller, frozen, not the caller's own caller", async () => {
+  let capturedContext: MethodContext | undefined;
+  const targetDef = Definition.create({
+    name: "target-def",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def",
+    targetDef,
+  });
+
+  const result = await svc.invoke(
+    { definition: "target-def", method: "greet" },
+    makeStubContext({
+      modelType: ModelType.create("@Acme/Ledger.Findings"),
+      calledBy: {
+        kind: "behavior",
+        modelType: "@acme/outer",
+        modelName: "outer",
+        method: "go",
+      },
+    }),
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.calledBy, {
+    kind: "behavior",
+    modelType: "@acme/ledger/findings",
+    modelName: "my-caller",
+    method: "invoke",
+  });
+  assertEquals(Object.isFrozen(capturedContext?.calledBy), true);
+});
+
 Deno.test("ModelInvocationService: parentOutputId is undefined when caller has no output", async () => {
   let capturedContext: MethodContext | undefined;
 

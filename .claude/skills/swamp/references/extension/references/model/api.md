@@ -587,14 +587,58 @@ for (const r of [result, created]) {
   `{ ok: false }`, so two behaviors calling each other fail rather than hang —
   see [concurrency](../../../behavior/references/concurrency.md).
 
+### calledBy — see which behavior called this method
+
+Swamp sets `context.calledBy` when another behavior's `runModel` started this
+run. Use it for a method that only certain behaviors may run:
+
+```typescript
+const LEDGERS = ["@myorg/findings", "@myorg/approval"];
+
+const note = {
+  description: "Write a gate note",
+  arguments: NoteArgsSchema,
+  execute: async (args, context) => {
+    const caller = context.calledBy;
+    if (!caller || !LEDGERS.includes(caller.modelType)) {
+      throw new Error("note is written only by the ledger behaviors");
+    }
+    // ...
+  },
+};
+```
+
+- Shape:
+  `{ kind: "behavior"; modelType: string; modelName: string; method: string }`,
+  read-only. `modelType` is normalized: lowercase, with `/` separators.
+- It is `undefined` when a person, a workflow step, a trigger or a timer started
+  the run, and on swamp versions without this field, so a check like the one
+  above refuses those runs.
+- It names the immediate caller. When A calls B and B calls C, C sees B. A
+  behavior that calls its own method sees itself.
+- Arguments, global arguments, tags and `runModel` options cannot set it.
+- **Refuse in the method body, not in a pre-flight check:** `--skip-checks`
+  skips checks, and `swamp behavior validate` runs them with no caller, so a
+  check that requires one fails there.
+- **Any instance of a type passes a `modelType` check.** When the caller's own
+  global arguments hold the rules (a threshold, a reviewer list), someone can
+  create a laxer instance, so compare `modelName` too.
+- Another extension can add methods to a type. Compare `method` as well when
+  only some of the caller's methods may call.
+- It guards against direct runs, not against installed extension code, which
+  swamp trusts.
+
+In a unit test, pass `calledBy` to `createModelTestContext`.
+
 ### Where each API is available
 
-| API             | Local method | Remote worker                                                    | Checks |
-| --------------- | ------------ | ---------------------------------------------------------------- | ------ |
-| `readModelData` | Yes          | Yes                                                              | No     |
-| `queryData`     | Yes          | Yes — no `select`; errors if it matches access or worker records | No     |
-| `findResource`  | Yes          | Yes                                                              | No     |
-| `runModel`      | Yes          | No — returns `{ ok: false }`                                     | No     |
+| API             | Local method | Remote worker                                                    | Checks       |
+| --------------- | ------------ | ---------------------------------------------------------------- | ------------ |
+| `readModelData` | Yes          | Yes                                                              | No           |
+| `queryData`     | Yes          | Yes — no `select`; errors if it matches access or worker records | No           |
+| `findResource`  | Yes          | Yes                                                              | No           |
+| `runModel`      | Yes          | No — returns `{ ok: false }`                                     | No           |
+| `calledBy`      | Yes          | No — always `undefined`                                          | During a run |
 
 To orchestrate behaviors on workers, chain `model_method` steps in a workflow
 instead of calling `runModel` (see
@@ -787,6 +831,7 @@ A method with only side effects may return nothing; it succeeds with no data.
 | `context.queryData`            | `(predicate: string, select?: string) => Promise<DataRecord[] \| unknown[]>`                   | CEL query across all behaviors' data                 |
 | `context.findResource`         | `(query: FindResourceQuery) => Promise<FindResourceResult>`                                    | One spec's record across instances of a type         |
 | `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                       |
+| `context.calledBy`             | `CalledBy \| undefined`                                                                        | The behavior whose `runModel` started this run       |
 | `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                         |
 | `context.modelType`            | `string`                                                                                       | The behavior type string (e.g. `@myorg/my-behavior`) |
 | `context.modelId`              | `string`                                                                                       | The behavior instance ID                             |

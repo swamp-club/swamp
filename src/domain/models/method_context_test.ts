@@ -207,3 +207,21 @@ Deno.test("buildMethodContext: queryData is not populated by the factory", () =>
 
   assertEquals(ctx.queryData, undefined);
 });
+
+Deno.test("buildMethodContext: calledBy is carried when supplied and leaves no key otherwise", () => {
+  const calledBy = {
+    kind: "behavior" as const,
+    modelType: "@acme/ledger",
+    modelName: "findings",
+    method: "record",
+  };
+
+  assertEquals(
+    buildMethodContext(makeCommon(), makeInvocation({ calledBy })).calledBy,
+    calledBy,
+  );
+  assertEquals(
+    "calledBy" in buildMethodContext(makeCommon(), makeInvocation()),
+    false,
+  );
+});

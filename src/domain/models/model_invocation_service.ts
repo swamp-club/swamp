@@ -594,6 +594,12 @@ export class ModelInvocationService {
             : {}),
           initiatedBy: callerContext.initiatedBy,
           tagOverrides: inheritedTagOverrides,
+          calledBy: Object.freeze({
+            kind: "behavior" as const,
+            modelType: callerContext.modelType.normalized,
+            modelName: callerContext.definition.name,
+            method: callerContext.methodName,
+          }),
         },
       );
       childContext._invocationTracking = childTracking;

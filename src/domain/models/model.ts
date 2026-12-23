@@ -210,6 +210,12 @@ export interface MethodContext {
   readonly serve?: { readonly instanceId: string };
 
   /**
+   * the immediate caller when another behavior's runModel started this run;
+   * absent otherwise. Set by swamp, never from arguments or tags
+   */
+  readonly calledBy?: CalledBy;
+
+  /**
    * W3C trace headers for this execution; pass them to spawned subprocesses or
    * outbound requests. Always this execution's own context, even with
    * concurrent methods. Empty when tracing is off.
@@ -379,6 +385,14 @@ export interface MethodContext {
     workflowRunId?: string;
     stepName?: string;
   };
+}
+
+export interface CalledBy {
+  readonly kind: "behavior";
+  /** in normalized form, such as "@acme/ledger" */
+  readonly modelType: string;
+  readonly modelName: string;
+  readonly method: string;
 }
 
 export type RunModelOptions =
