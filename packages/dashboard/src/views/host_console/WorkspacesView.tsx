@@ -136,6 +136,7 @@ function focusIsLost(): boolean {
 function useSelectionFocus(
   selected: string | null,
   arrangement: WorkspaceArrangement,
+  list: readonly ConsoleWorkspace[] | null | undefined,
 ) {
   const heading = useRef<HTMLHeadingElement>(null);
   const links = useRef(new Map<string, HTMLAnchorElement>());
@@ -153,7 +154,9 @@ function useSelectionFocus(
       heading.current?.focus({ preventScroll: true });
     } else if (was !== null) {
       const row = links.current.get(was);
-      const near = rowsNear(rows, was);
+      // a row only filtered out is still on the host
+      const listed = !!list?.some((w) => w.name === was);
+      const near = listed ? [] : rowsNear(rows, was);
       // useRowInView has placed the list
       if (row !== undefined) row.focus({ preventScroll: true });
       // the row went as the inspector closed, so its delete closed it and not the reader
@@ -164,7 +167,7 @@ function useSelectionFocus(
         (next ?? filter.current ?? create.current)?.focus();
       }
     }
-  }, [selected, arrangement]);
+  }, [selected, arrangement, list]);
   return { heading, links, filter, create };
 }
 
@@ -189,7 +192,7 @@ export function WorkspacesView(
     onHover,
   }: WorkspacesViewProps,
 ) {
-  const focus = useSelectionFocus(selected, arrangement);
+  const focus = useSelectionFocus(selected, arrangement, list);
   const selectedWorkspace = selected === null || !list
     ? null
     : list.find((w) => w.name === selected) ?? null;

@@ -19,36 +19,33 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { consolePath } from "../../client/console_route.ts";
+import {
+  createMessageExpiry,
+  type MessageExpiry,
+} from "../../client/message_expiry.ts";
+import { browserTimers } from "../../client/serve_socket.ts";
 import type { ActionMessage } from "../../client/workspace_progress.ts";
 import { isPlainLeftClick } from "../../routes.ts";
 
-const DONE_SHOWN_MS = 10_000;
-
 function Message(
-  { message, linked, onDismiss, onSelect }: {
+  { message, linked, expiry, onDismiss, onSelect }: {
     message: ActionMessage;
     linked: boolean;
+    expiry: MessageExpiry;
     onDismiss: (message: ActionMessage) => void;
     onSelect: (name: string) => void;
   },
 ) {
   const { name, tone, text } = message;
-  const [held, setHeld] = useState(false);
-  const leaves = tone === "done" && !held;
-  useEffect(() => {
-    if (!leaves) return;
-    const timer = setTimeout(() => onDismiss(message), DONE_SHOWN_MS);
-    return () => clearTimeout(timer);
-  }, [leaves, message, onDismiss]);
   return (
     <div
       className={`host-console-message is-${tone}`}
-      onPointerEnter={() => setHeld(true)}
-      onPointerLeave={() => setHeld(false)}
-      onFocus={() => setHeld(true)}
-      onBlur={() => setHeld(false)}
+      onPointerEnter={() => expiry.hold(message)}
+      onPointerLeave={() => expiry.release(message)}
+      onFocus={() => expiry.hold(message)}
+      onBlur={() => expiry.release(message)}
     >
       <p>
         <strong className="mono">{name}</strong> {text}.
@@ -86,11 +83,18 @@ export function ActionMessages(
     messages: readonly ActionMessage[];
     /** the open inspector's workspace, whose message needs no link to it */
     selected: string | null;
+    /** the same function at every render, since a new one starts every message's time again */
     onDismiss: (message: ActionMessage) => void;
     onSelect: (name: string) => void;
   },
 ) {
   const region = useRef<HTMLDivElement>(null);
+  const expiry = useMemo(
+    () => createMessageExpiry(browserTimers, onDismiss),
+    [onDismiss],
+  );
+  useEffect(() => () => expiry.stop(), [expiry]);
+  useEffect(() => expiry.show(messages), [expiry, messages]);
   return (
     <div
       ref={region}
@@ -105,6 +109,7 @@ export function ActionMessages(
           key={`${message.name} ${message.text}`}
           message={message}
           linked={message.tone === "problem" && message.name !== selected}
+          expiry={expiry}
           onDismiss={(gone) => {
             if (region.current?.contains(document.activeElement)) {
               region.current.focus();

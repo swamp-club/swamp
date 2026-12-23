@@ -36,7 +36,7 @@ export interface FollowedAction {
   readonly hadFailed: boolean;
   /** it was not in the end state when the action was sent, or a list has shown it leave it */
   readonly left: boolean;
-  /** the host's last status write when the action was sent; a later one means it has moved since */
+  /** the host's last status write when the action was sent */
   readonly observedBefore: string | null;
   /** a list has shown what the action asked for */
   readonly shown: boolean;
@@ -148,6 +148,14 @@ function overdueMessage(
   return { name, tone: "problem", text };
 }
 
+/** the host has written a status since the action changed what it should keep, both by the host's clock */
+function wroteSince(was: FollowedAction, workspace: ConsoleWorkspace): boolean {
+  const { observedAt, changedAt } = workspace;
+  return observedAt !== null && changedAt !== null &&
+    observedAt !== was.observedBefore &&
+    Date.parse(observedAt) > Date.parse(changedAt);
+}
+
 type Observed =
   | { readonly kind: "following"; readonly action: FollowedAction }
   | { readonly kind: "ended"; readonly message: ActionMessage | null };
@@ -173,8 +181,7 @@ function observeOne(
     return { kind: "following", action: { ...was, answered: true } };
   }
   const now = reached(was, workspace);
-  const left = was.left || !now ||
-    workspace.observedAt !== was.observedBefore;
+  const left = was.left || !now || wroteSince(was, workspace);
   if (now && left && shown) {
     return { kind: "ended", message: endMessage(was, workspace) };
   }

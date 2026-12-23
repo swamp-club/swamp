@@ -129,6 +129,14 @@ Deno.test("observeList: a resume that failed again between two reads is told by 
     told("resume", before, [before, failed("2026-11-17T10:00:20.000Z")]),
     ["problem: failed again"],
   );
+  // written again by a host that has not acted on the resume yet
+  assertEquals(
+    told("resume", before, [{
+      ...failed("2026-11-17T10:00:05.000Z"),
+      changedAt: "2026-11-17T10:00:10.000Z",
+    }]),
+    [],
+  );
 });
 
 Deno.test("observeList: a suspend that lands on a workspace that has just failed ends at once, not as overdue", () => {
