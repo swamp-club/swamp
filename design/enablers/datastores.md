@@ -6510,6 +6510,30 @@ datastore's global lock catch the checkout up, so a read-modify-write under
 any of them (a run's resume and cancel, a structural command) sees every
 commit made before the lock was granted.
 
+**Commit before release** (swamp-club#6300)**.** That catch-up is only as good
+as what the last holder committed, and a workflow run's checkpoints are paced
+(**Unit of work**, decision 6). So a step's writes are committed before its
+behavior's lock goes, on the CLI (`commitsInSections`) as on serve
+(`commitBeforeRelease`) and under a lease. Without it the next holder could
+read an older latest, two checkouts could allocate one version, and commits
+could land out of version order.
+
+- *The lock outlives a commit that fails.* The step's checkpoint is judged on
+  its own behavior's partition only (`settlementOf`). While the root still
+  holds changes of it, the lock is kept, renewed, and released by the root
+  once they are committed or dropped, at the latest when it ends. The run's
+  later checkpoints retry them, and so does a step of the same run waiting for
+  that lock. Other runs of the behavior wait, up to their lock timeout.
+- *A refusal fails the step*, since its writes are dropped, and frees the lock.
+- *A nested run's commit carries its caller's writes.* A checkpoint commits
+  everything the root has staged, so it includes what the calling method and
+  sibling steps have written so far.
+- *A late save never lowers latest.* A write that takes no behavior lock (a
+  read method's) can still commit after a newer version. Its `data.save` or
+  `data.append` then lands without its latest marker when the partition holds
+  a greater live version. Removals and renames lower the marker on purpose and
+  pass, and a migration carries v2's markers unchanged.
+
 **Checkout protection.** A writer's files in its checkout are newer than its
 last commit, so a catch-up in that checkout must not replay older commits over
 them. A whole-command hold records which checkout it writes
@@ -7218,8 +7242,9 @@ ever replaced it.
 - *Serve does not recover while it runs.* Its read handlers open no unit, so
   a recovery's catalog rebuild would show them an empty or partial catalog.
   A refused request's files therefore stay in serve's checkout until serve
-  stops, and each dropped version there can skip one data version number
-  (never reuse one); shutdown takes the teardown path above, or keeps the
+  stops. Each dropped version there can skip one data version number (never
+  reuse one), and a later write of the name reads the dropped version as its
+  latest and builds on it (swamp-club#6304); shutdown takes the teardown path above, or keeps the
   marker for serve's next start.
 - *Allocation keeps reading version directories.* Version allocation still
   takes the greatest version directory into account on v3: the `mkdir` claim

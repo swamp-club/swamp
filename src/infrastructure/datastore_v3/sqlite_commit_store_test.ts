@@ -904,6 +904,34 @@ Deno.test("SqliteCommitStore.dataHighWater: reads a partition another connection
   });
 });
 
+Deno.test("SqliteCommitStore.liveDataVersions: reads a partition another connection wrote", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const reader = SqliteCommitStore.open(path);
+    const writer = SqliteCommitStore.open(path);
+    try {
+      await reader.append(await save(1));
+      assertEquals(await reader.liveDataVersions("", modelPartition(), "a"), [
+        1,
+      ]);
+      await writer.append(await save(2));
+      await writer.append(await save(3));
+      assertEquals(await reader.liveDataVersions("", modelPartition(), "a"), [
+        1,
+        2,
+        3,
+      ]);
+      assertEquals(
+        await reader.liveDataVersions("", modelPartition(), "b"),
+        [],
+      );
+    } finally {
+      await writer.close();
+      await reader.close();
+    }
+  });
+});
+
 Deno.test("SqliteCommitStore.recordSha256: reads a record's digest as the file holds it, after another connection wrote (swamp-club#4097)", async () => {
   await withTempDir(async (dir) => {
     const path = join(dir, "commits.db");

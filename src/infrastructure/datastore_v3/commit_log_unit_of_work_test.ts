@@ -2623,3 +2623,220 @@ Deno.test("createCommitLogUnitOfWork: every version another writer removed is le
   }
   assertEquals(landedPutKeys(sink), [dataKey("d", 1).toString()]);
 });
+
+async function latestOp(
+  kind: "data.save" | "data.append" | "data.delete" | "data.gc" | "data.rename",
+  name: string,
+  version: number,
+): Promise<PutOp> {
+  return await putOp({
+    intent: modelIntent(
+      kind === "data.save" || kind === "data.append"
+        ? { kind, name, version }
+        : kind === "data.rename"
+        ? { kind, name: "old", to: name }
+        : { kind, name },
+    ),
+    key: RecordKey.create(
+      dataKey(name, version).toString().replace(/\d+\/raw$/, "latest"),
+    ),
+    inline: btoa(String(version)),
+  });
+}
+
+/** a sink that answers live versions, holding the given ones of `a` */
+async function sinkHolding(...versions: number[]) {
+  const sink = Object.assign(new MemorySink(), {
+    liveVersions: (_ns: string, partition: PartitionKey, name: string) =>
+      Promise.resolve(
+        sink.partitions.get(partition.toString())?.versions(name) ?? [],
+      ),
+  });
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory()),
+  );
+  for (const version of versions) {
+    await uow.stageOp({ partition: MODEL, op: versionOp("a", version) });
+  }
+  await uow.commit();
+  return sink;
+}
+
+function latestPuts(sink: MemorySink): string[] {
+  return sink.commitsOf(MODEL).flatMap((commit) =>
+    commit.ops.flatMap((op) =>
+      op.kind === "put" && op.key.toString().endsWith("/latest") &&
+        "inline" in op.content
+        ? [atob(op.content.inline)]
+        : []
+    )
+  );
+}
+
+for (const kind of ["data.save", "data.append"] as const) {
+  Deno.test(`createCommitLogUnitOfWork: a late ${kind} lands its version but not a latest below a greater live one (swamp-club#6300)`, async () => {
+    const sink = await sinkHolding(2);
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, memory()),
+    );
+    await uow.stageOps([
+      {
+        partition: MODEL,
+        op: await savePut("a", 1, "late", undefined, kind),
+      },
+      { partition: MODEL, op: await latestOp(kind, "a", 1) },
+    ]);
+    await uow.commit();
+    assertEquals(landedPutKeys(sink), [dataKey("a", 1).toString()]);
+    assertEquals(latestPuts(sink), []);
+  });
+}
+
+Deno.test("createCommitLogUnitOfWork: a commit holding only a late latest is dropped (swamp-club#6300)", async () => {
+  const sink = await sinkHolding(2);
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory()),
+  );
+  await uow.stageOp({
+    partition: MODEL,
+    op: await latestOp("data.save", "a", 1),
+  });
+  await uow.commit();
+  assertEquals(sink.landed.length, 1);
+});
+
+for (const kind of ["data.delete", "data.gc", "data.rename"] as const) {
+  Deno.test(`createCommitLogUnitOfWork: a latest a ${kind} lowers lands below a greater live version (swamp-club#6300)`, async () => {
+    const sink = await sinkHolding(1, 2);
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, memory()),
+    );
+    await uow.stageOp({ partition: MODEL, op: await latestOp(kind, "a", 1) });
+    await uow.commit();
+    assertEquals(latestPuts(sink), ["1"]);
+  });
+}
+
+Deno.test("createCommitLogUnitOfWork: a save's latest lands once the greater version is removed, in its own commit or before (swamp-club#6300)", async () => {
+  for (const together of [true, false]) {
+    const sink = await sinkHolding(1, 2);
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, memory()),
+    );
+    for (const op of removalOps("a", 2)) {
+      await uow.stageOp({ partition: MODEL, op });
+    }
+    if (!together) await uow.checkpoint();
+    await uow.stageOp({
+      partition: MODEL,
+      op: await latestOp("data.save", "a", 1),
+    });
+    await uow.commit();
+    assertEquals(latestPuts(sink), ["1"]);
+  }
+});
+
+Deno.test("createCommitLogUnitOfWork: a greater version landing between the head read and the append drops the late latest on the rebuild (swamp-club#6300)", async () => {
+  const sink = await sinkHolding();
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory()),
+  );
+  await uow.stageOps([
+    { partition: MODEL, op: await savePut("a", 1) },
+    { partition: MODEL, op: await latestOp("data.save", "a", 1) },
+  ]);
+  let raced = false;
+  sink.beforeAppend = () => {
+    if (raced) return;
+    raced = true;
+    let partition = sink.partitions.get(MODEL.toString());
+    if (partition === undefined) {
+      partition = Partition.empty(MODEL);
+      sink.partitions.set(MODEL.toString(), partition);
+    }
+    partition.append(modelCommit(1, [versionOp("a", 2)]));
+  };
+  await uow.commit();
+  assertEquals(landedPutKeys(sink), [dataKey("a", 1).toString()]);
+});
+
+Deno.test("settlementOf: runs once, when a later checkpoint commits the partition (swamp-club#6300)", async () => {
+  const sink = new MemorySink();
+  failingOnce(sink);
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory()),
+  );
+  let released = 0;
+  const release = () => {
+    released++;
+    return Promise.resolve();
+  };
+  await uow.stageOp({ partition: MODEL, op: await savePut("a", 1) });
+  await assertRejects(() => uow.checkpoint(), Error, "append failed");
+  assertEquals(uow.settlementOf([MODEL], release), "unsettled");
+  assertEquals(uow.keptFor(MODEL), true);
+  assertEquals(released, 0);
+  await uow.checkpoint();
+  assertEquals(released, 1);
+  assertEquals(uow.keptFor(MODEL), false);
+  assertEquals(uow.settlementOf([MODEL], release), "settled");
+  await uow.commit();
+  assertEquals(released, 1);
+});
+
+Deno.test("settlementOf: another partition's failure or refusal does not count (swamp-club#6300)", async () => {
+  const { uow } = await refusingModel();
+  await uow.stageOp({ partition: AUTO, op: await autoPut() });
+  await assertRejects(() => uow.checkpoint(), PartitionsRefusedError);
+  const never = () => Promise.reject(new Error("ran"));
+  assertEquals(uow.settlementOf([AUTO], never), "settled");
+  assertEquals(uow.settlementOf([MODEL], never), "refused");
+  await uow.abandon();
+});
+
+Deno.test("settlementOf: a refusal recorded before the given count does not count (swamp-club#6300)", async () => {
+  const { uow } = await refusingModel();
+  assertEquals(uow.refusalCount(), 0);
+  await assertRejects(() => uow.checkpoint(), PartitionsRefusedError);
+  const never = () => Promise.reject(new Error("ran"));
+  assertEquals(uow.refusalCount(), 1);
+  assertEquals(uow.settlementOf([MODEL], never, 0), "refused");
+  assertEquals(uow.settlementOf([MODEL], never, 1), "settled");
+  await uow.abandon();
+});
+
+for (const end of ["abandon", "commit"] as const) {
+  Deno.test(`settlementOf: runs once the root has ended without the partition landing, by ${end} (swamp-club#6300)`, async () => {
+    const sink = new MemorySink();
+    sink.beforeAppend = () => {
+      throw new Error("append failed");
+    };
+    const ended: string[] = [];
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, memory(), {
+        tracker: {
+          opened: () => {},
+          ended: () => ended.push("ended"),
+          dropped: () => ended.push("dropped"),
+        },
+      }),
+    );
+    await uow.stageOp({ partition: MODEL, op: await savePut("a", 1) });
+    await assertRejects(() => uow.checkpoint(), Error, "append failed");
+    uow.settlementOf([MODEL], () => {
+      ended.push("released");
+      return Promise.resolve();
+    });
+    if (end === "abandon") await uow.abandon();
+    else await assertRejects(() => uow.commit(), Error, "append failed");
+    assertEquals(ended, ["dropped", "ended", "released"]);
+  });
+}

@@ -1394,17 +1394,31 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     name: string,
   ): Promise<number> {
     if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(async () => {
-      let partition = await this.#partition(namespace, key);
-      const head = this.#selectHead.get(namespace, key.toString()) as
-        | { seq: number }
-        | undefined;
-      if ((head?.seq ?? 0) !== partition.seq) {
-        this.#cache.delete(cacheKeyOf(namespace, key.toString()));
-        partition = await this.#partition(namespace, key);
-      }
-      return partition.highWater(name);
-    });
+    return this.#enqueue(async () =>
+      (await this.#currentPartition(namespace, key)).highWater(name)
+    );
+  }
+
+  /** read from the file, as dataHighWater is */
+  liveDataVersions(
+    namespace: string,
+    key: PartitionKey,
+    name: string,
+  ): Promise<readonly number[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(async () =>
+      (await this.#currentPartition(namespace, key)).versions(name)
+    );
+  }
+
+  async #currentPartition(namespace: string, key: PartitionKey) {
+    const partition = await this.#partition(namespace, key);
+    const head = this.#selectHead.get(namespace, key.toString()) as
+      | { seq: number }
+      | undefined;
+    if ((head?.seq ?? 0) === partition.seq) return partition;
+    this.#cache.delete(cacheKeyOf(namespace, key.toString()));
+    return await this.#partition(namespace, key);
   }
 
   /**

@@ -184,6 +184,7 @@ import {
   HydrateContractViolationError,
   type LostModelLock,
   ModelLockLostError,
+  StepWritesRefusedError,
   SyncTimeoutError,
   UnpublishedDataVersionError,
 } from "../domain/datastore/datastore_sync_service.ts";
@@ -202,6 +203,10 @@ import { ModelType } from "../domain/models/model_type.ts";
 import {
   acknowledgeOpenUnitRefusals,
   checkpointOpenUnitOfWork,
+  commitsInSections,
+  openUnitKeptFor,
+  openUnitRefusalCount,
+  openUnitSettlement,
   runInRootUnitOfWork,
 } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import {
@@ -327,7 +332,10 @@ import { passOwnLockGate } from "../infrastructure/datastore_v3/own_lock_gate.ts
 import { unguardedConsole } from "../domain/models/console_guard.ts";
 import { WRITER_LEASE_CLOCK_SKEW_MS } from "../domain/datastore_v3/writer_lease.ts";
 import { decideOfflineWork } from "../domain/datastore_v3/offline_write_policy.ts";
-import { partitionOf } from "../domain/datastore_v3/partition_key.ts";
+import {
+  type PartitionKey,
+  partitionOf,
+} from "../domain/datastore_v3/partition_key.ts";
 import { v3LazyModelFiles } from "../infrastructure/datastore_v3/lazy_hydration.ts";
 import type { MethodKind } from "../domain/models/model.ts";
 import {
@@ -3079,29 +3087,113 @@ export interface ModelLockResult {
 }
 
 /**
- * a refusal fails the step since its writes were not taken under the lease; any
- * other failure is warned about and the run's end commit tries again
+ * commits a step's writes before its locks go. True when they are still neither
+ * committed nor dropped: the locks are then kept, and `release` runs once they
+ * are, so no other holder builds on an older version or commits ahead of them
  */
-async function checkpointStepUnderLease(
+async function commitStepBeforeRelease(
   repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
-  release: string | undefined,
-): Promise<void> {
-  let outcome: Awaited<ReturnType<typeof checkpointOpenUnitOfWork>>;
+  models: ReadonlyArray<{ modelType: string; modelId: string }>,
+  lease: { readonly atServe: boolean; readonly releasable: string | undefined },
+  release: () => Promise<void>,
+  refusedBefore: number,
+): Promise<boolean> {
+  const logger = getSwampLogger(["cli", "lock"]);
+  let failure: { error: unknown } | undefined;
   try {
-    outcome = await checkpointOpenUnitOfWork(
+    await checkpointOpenUnitOfWork(
       repoContext,
-      release === undefined ? undefined : { release },
+      lease.releasable === undefined
+        ? undefined
+        : { release: lease.releasable },
     );
   } catch (error) {
-    getSwampLogger(["cli", "lock"])
-      .warn`Could not commit this step's writes before releasing its lock; the run's end commit tries again: ${error}`;
-    return;
+    failure = { error };
   }
-  if (outcome === "refused") {
-    throw new CommitLeaseLostError(
-      "Serve refused this step's writes while it held the behavior's lock: " +
-        "the lease may have lapsed. See 'swamp datastore lock status'",
+  const settlement = openUnitSettlement(
+    repoContext,
+    partitionsOf(models),
+    release,
+    refusedBefore,
+  );
+  if (settlement === "unsettled") {
+    if (failure === undefined) {
+      logger
+        .debug`This step's writes are not committed yet; its lock is kept until they are`;
+    } else {
+      logger
+        .warn`Could not commit this step's writes; its lock is kept while the run tries again: ${failure.error}`;
+    }
+    return true;
+  }
+  if (settlement === "refused") {
+    if (lease.atServe) {
+      throw new CommitLeaseLostError(
+        "Serve refused this step's writes while it held the behavior's lock: " +
+          "the lease may have lapsed. See 'swamp datastore lock status'",
+      );
+    }
+    throw new StepWritesRefusedError(
+      models.map((m) => `${m.modelType}/${m.modelId}`).join(", "),
     );
+  }
+  if (failure !== undefined) {
+    logger
+      .debug`Another step's writes could not be committed yet; the run tries again: ${failure.error}`;
+  }
+  return false;
+}
+
+/** a lock may name a behavior by something other than its id: no partition */
+function partitionsOf(
+  models: ReadonlyArray<{ modelType: string; modelId: string }>,
+): PartitionKey[] {
+  return models.flatMap(({ modelType, modelId }) => {
+    const type = ModelType.create(modelType);
+    try {
+      return [partitionOf({ kind: "model", type, id: modelId })];
+    } catch {
+      return [];
+    }
+  });
+}
+
+const KEPT_COMMIT_RETRY_MS = 250;
+
+/**
+ * a sibling step of this run may keep the lock being waited for until its
+ * writes commit, with nothing else left in the run to retry them
+ */
+async function whileRetryingKeptCommit<T>(
+  repoContext: Pick<RepositoryContext, "markDirty" | "commitLog"> | undefined,
+  model: { modelType: string; modelId: string },
+  acquire: () => Promise<T>,
+): Promise<T> {
+  const [partition] = partitionsOf([model]);
+  if (repoContext === undefined || partition === undefined) {
+    return await acquire();
+  }
+  const acquired = new AbortController();
+  const retry = async () => {
+    while (!acquired.signal.aborted) {
+      if (openUnitKeptFor(repoContext, partition)) {
+        try {
+          await checkpointOpenUnitOfWork(repoContext);
+        } catch (error) {
+          getSwampLogger(["cli", "lock"])
+            .debug`An earlier step's writes still cannot be committed, so its lock is kept: ${error}`;
+        }
+      }
+      if (acquired.signal.aborted) return;
+      await pollDelay(KEPT_COMMIT_RETRY_MS, acquired.signal);
+    }
+  };
+  const retrying = retry();
+  try {
+    return await acquire();
+  } finally {
+    acquired.abort();
+    await retrying;
   }
 }
 
@@ -3253,7 +3345,8 @@ export interface AcquireModelLocksOptions {
   signal?: AbortSignal;
   /**
    * serve's own locks are the ones it leases to members, whose floor reads
-   * only committed versions: a step staged under one commits before release
+   * only committed versions: a step staged under one commits before release. A
+   * local writer that commits in sections does so whatever this says
    */
   commitBeforeRelease?: boolean;
   lockHolderMarker?: Pick<LockHolderMarker, "awaitedLockIds" | "lockRelation">;
@@ -4768,15 +4861,20 @@ export async function acquireModelLocks(
         crypto.randomUUID().slice(0, 8)
       }`;
       try {
-        await registerDatastoreSyncNamed(coordinatorKey, {
-          lock,
-          namespace: config.namespace,
-          slowLockScope: {
-            scope: { kind: "model", modelType, modelId },
-            shareable: isCustomDatastoreConfig(config),
-          },
-          signal: options?.signal,
-        });
+        await whileRetryingKeptCommit(
+          options?.repoContext,
+          { modelType, modelId },
+          () =>
+            registerDatastoreSyncNamed(coordinatorKey, {
+              lock,
+              namespace: config.namespace,
+              slowLockScope: {
+                scope: { kind: "model", modelType, modelId },
+                shareable: isCustomDatastoreConfig(config),
+              },
+              signal: options?.signal,
+            }),
+        );
       } catch (error) {
         throw explainLockTimeout(error, config, lockHolderMarker);
       }
@@ -5399,11 +5497,13 @@ export async function acquireModelLocks(
     return outcome;
   };
 
-  // a v3 step's writes are committed by run checkpoints that can land after the
-  // locks are released; under a lease at serve they commit before release, so
-  // they reach serve naming the lease
   const atServe = heldLocks.some((lock) => lock instanceof ServeLock);
-  const commitsBeforeRelease = atServe || options?.commitBeforeRelease === true;
+  // a sectioned writer holds nothing but this lock between commits, so letting
+  // it go first would let another process commit a newer version ahead of these
+  const commitsBeforeRelease = () =>
+    atServe || options?.commitBeforeRelease === true ||
+    (options?.repoContext !== undefined &&
+      commitsInSections(options.repoContext));
   // the one lease at serve a command holds here, which its last commit ends
   const releasableLease = (): string | undefined => {
     const leases = heldLocks.flatMap((lock) =>
@@ -5413,17 +5513,25 @@ export async function acquireModelLocks(
     );
     return leases.length === 1 ? leases[0] : undefined;
   };
+  // an earlier step of the run may have been refused on this behavior
+  const refusedBefore = options?.repoContext === undefined
+    ? 0
+    : openUnitRefusalCount(options.repoContext);
   const flush = async (written?: readonly WrittenVersion[]) => {
+    let kept = false;
     try {
-      if (commitsBeforeRelease && options?.repoContext !== undefined) {
-        await checkpointStepUnderLease(
+      if (options?.repoContext !== undefined && commitsBeforeRelease()) {
+        kept = await commitStepBeforeRelease(
           options.repoContext,
-          releasableLease(),
+          unique,
+          { atServe, releasable: releasableLease() },
+          release,
+          refusedBefore,
         );
       }
       await confirmed(() => push(written));
     } finally {
-      await release();
+      if (!kept) await release();
     }
   };
 
@@ -5469,13 +5577,7 @@ export async function acquireModelLocks(
     if (options?.repoContext === undefined) return;
     acknowledgeOpenUnitRefusals(
       options.repoContext,
-      unique.map(({ modelType, modelId }) =>
-        partitionOf({
-          kind: "model",
-          type: ModelType.create(modelType),
-          id: modelId,
-        })
-      ),
+      partitionsOf(unique),
     );
   };
   return {

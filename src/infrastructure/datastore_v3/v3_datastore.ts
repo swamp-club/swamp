@@ -2690,6 +2690,26 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             | undefined;
           root?.acknowledgeRefusals(partitions);
         },
+        commitsInSections: () => options.commitSection?.() !== undefined,
+        openUnitSettlement(partitions, whenSettled, since) {
+          const root = commitLogRootFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          return root?.settlementOf(partitions, whenSettled, since) ??
+            "no-unit";
+        },
+        openUnitRefusalCount() {
+          const root = commitLogRootFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          return root?.refusalCount() ?? 0;
+        },
+        openUnitKeptFor(partition) {
+          const root = commitLogRootFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          return root?.keptFor(partition) ?? false;
+        },
         lastCheckpointAt: () => {
           const root = commitLogRootFor(markDirty, currentUnitOfWork());
           return root === undefined ? undefined : checkpointedAt.get(root);

@@ -717,6 +717,18 @@ export class DataVersionConflictError extends UserError {
   }
 }
 
+/** the datastore refused a step's writes, so none of them was recorded */
+export class StepWritesRefusedError extends UserError {
+  constructor(behaviors: string) {
+    super(
+      `The datastore refused what this step wrote to ${behaviors}, so none of ` +
+        "it was recorded. Run it again",
+      "datastore_step_writes_refused",
+    );
+    this.name = "StepWritesRefusedError";
+  }
+}
+
 export function isUnpublishedDataError(
   error: unknown,
 ): error is

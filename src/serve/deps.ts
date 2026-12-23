@@ -528,7 +528,7 @@ export function createStepLockHook(
    * locally
    */
   onLeaseLost?: (reason: unknown) => void,
-  /** false only for a checkout, whose lease at serve commits before release */
+  /** false only for a checkout, whose v3 locks decide it for themselves */
   commitBeforeRelease = true,
 ): StepLockHook {
   return async (modelType, modelId, step, signal) => {
