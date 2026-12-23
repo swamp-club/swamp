@@ -134,6 +134,14 @@ function logLine(event: AttachedStartEvent): string | null {
             event.reason === null ? "" : `: ${text(event.reason)}`
           }`,
       );
+    case "approval":
+      return yellow(
+        `${
+          one(event.name)
+        } needs an OAuth approval before it can start. Visit ${
+          one(event.url)
+        } and check that the code is ${bold(one(event.userCode))}.`,
+      );
     case "backoff":
       return yellow(
         `The workspace's serve exited, and the host starts it again shortly${

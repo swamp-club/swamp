@@ -185,7 +185,9 @@ function observeOne(
   if (now && left && shown) {
     return { kind: "ended", message: endMessage(was, workspace) };
   }
-  const due = !was.overdue &&
+  // a person approves in their own time, so the limit starts again once they have
+  const waiting = shownState(workspace) === "needs_approval";
+  const due = !was.overdue && !waiting &&
     nowMs - was.acceptedAt >= CONSOLE_SETTLE_LIMIT_MS;
   return {
     kind: "following",
@@ -194,6 +196,7 @@ function observeOne(
       left,
       shown,
       answered: true,
+      acceptedAt: waiting ? nowMs : was.acceptedAt,
       overdue: was.overdue || due,
     },
     ...(due ? { overdue: overdueMessage(was, workspace) } : {}),

@@ -27,6 +27,7 @@ import {
 import {
   type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
+  readHostedWorkspaceApproval,
   readHostedWorkspaceFacts,
   readHostedWorkspaceRepo,
   readHostedWorkspaceRetryAt,
@@ -53,6 +54,7 @@ function status(extra: Partial<ServeStatus> = {}): ServeStatus {
     lastExitAt: null,
     readyAt: null,
     retryAt: null,
+    grant: null,
     ...extra,
   };
 }
@@ -796,5 +798,89 @@ Deno.test("createStatusWriter: a repo file that cannot be written lets the statu
     writer.report(status({ observed: "stopped", repo }));
     await writer.drain();
     assert(await readHostedWorkspaceRepo(dir, "edge-dns", REPO_DIR) !== null);
+  });
+});
+
+const GRANT = {
+  url: "https://club.example/device",
+  userCode: "ABCD",
+  expiresAt: "2026-11-17T10:15:00.000Z",
+};
+
+async function approvalDir(
+  fn: (dir: string, files: () => string[]) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-approval-" });
+  try {
+    await fn(dir, () => [...Deno.readDirSync(dir)].map((e) => e.name).sort());
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("createStatusWriter: an approval pairs with the status written with it, and its file goes when the wait ends", async () => {
+  await approvalDir(async (dir, files) => {
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      now: () => NOW,
+      consoleFiles: true,
+    });
+    writer.report(status({ grant: GRANT }));
+    await writer.drain();
+    const read = await readHostedWorkspaceStatus(dir, "edge-dns");
+    assert(read.kind === "found");
+    assertEquals(
+      await readHostedWorkspaceApproval(dir, "edge-dns", read.status, NOW),
+      GRANT,
+    );
+    assertEquals(
+      (await Deno.readTextFile(join(dir, "edge-dns.status.yaml")))
+        .includes(GRANT.userCode),
+      false,
+      "the status file has other readers",
+    );
+    writer.report(status({ observed: "ready" }));
+    await writer.drain();
+    assertEquals(files().includes("edge-dns.approval.yaml"), false);
+  });
+});
+
+Deno.test("createStatusWriter: without the console's files no approval is written", async () => {
+  await approvalDir(async (dir, files) => {
+    const writer = createStatusWriter({ workspacesDir: dir, now: () => NOW });
+    writer.report(status({ grant: GRANT }));
+    await writer.drain();
+    assertEquals(files(), ["edge-dns.status.yaml"]);
+  });
+});
+
+Deno.test("createStatusWriter: an approval that cannot be written keeps the status and is tried again", async () => {
+  await approvalDir(async (dir, files) => {
+    const blocked = join(dir, "edge-dns.approval.yaml");
+    await Deno.mkdir(blocked);
+    await Deno.writeTextFile(join(blocked, "inside"), "x");
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      now: () => NOW,
+      consoleFiles: true,
+      retryMs: 10,
+    });
+    writer.report(status({ grant: GRANT }));
+    await waitFor(
+      () => files().includes("edge-dns.status.yaml"),
+      "the status to be written",
+    );
+    await Deno.remove(blocked, { recursive: true });
+    await waitFor(async () => {
+      const read = await readHostedWorkspaceStatus(dir, "edge-dns");
+      return read.kind === "found" &&
+        await readHostedWorkspaceApproval(dir, "edge-dns", read.status, NOW) !==
+          null;
+    }, "the approval to be written");
+    await writer.drain();
   });
 });

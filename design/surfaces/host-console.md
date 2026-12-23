@@ -174,8 +174,9 @@ command (`EmptyWorkspaces` in `ConsoleNotices.tsx`).
 ## The workspace table
 
 What needs attention comes first, under its own heading: failed, then refused,
-then backing off, A to Z in each. Everything else follows, A to Z. With nothing
-in the first group the table has no headings (`arrangeWorkspaces` in
+then needing approval, then backing off, A to Z in each. Everything else
+follows, A to Z. With nothing in the first group the table has no headings
+(`arrangeWorkspaces` in
 `packages/dashboard/src/client/host_console_workspaces.ts`). The tab title leads
 with the number that need attention on every view of the console, such as "(3)
 Swamp Dashboard", and with nothing at zero.
@@ -190,13 +191,14 @@ to the top, but its pill, the chips and the tab title show it. Changing a filter
 arranges the rows afresh.
 
 Under the heading is a chip for All and for each state, in the order Failed,
-Refused, Backing off, Starting, Ready, Stopped and Not running, leaving out
-states with none. A chip shows only that state's workspaces, and choosing it
-again shows all. The chosen chip stays when its state empties. Beside New
-workspace, a Filter by name field narrows the table to names that contain the
-text, case ignored. The two combine, and the table says so when nothing matches.
-The chips count the whole host whatever the filters, and the panel count reads
-"N of M". A selected workspace the filters hide keeps its inspector open.
+Refused, Needs approval, Backing off, Starting, Ready, Stopped and Not running,
+leaving out states with none. A chip shows only that state's workspaces, and
+choosing it again shows all. The chosen chip stays when its state empties.
+Beside New workspace, a Filter by name field narrows the table to names that
+contain the text, case ignored. The two combine, and the table says so when
+nothing matches. The chips count the whole host whatever the filters, and the
+panel count reads "N of M". A selected workspace the filters hide keeps its
+inspector open.
 
 Both filters are in the URL, as `q` and `state`, so Back, a reload and a shared
 link keep them, as does selecting a workspace. They are the view's own: opening
@@ -245,8 +247,14 @@ go by the host's state. A workspace whose wanted file cannot be read, or whose
 removal keeps failing, is not wanted active, so it is not Refused; its reason
 says what is wrong.
 
-Failed and Refused are red. Backing off is amber, and so is a workspace whose
-terminal closed. Any other stop was asked for, and is grey.
+**Needs approval** is a third: the host reports the workspace as starting, and
+the list says when the code its serve waits on expires (`approvalExpiresAt`). It
+is kept apart from Starting because it ends only when someone acts ([Needs
+approval](#needs-approval)). Its restart count is left out, since each code that
+ran out is one.
+
+Failed and Refused are red. Needs approval and Backing off are amber, and so is
+a workspace whose terminal closed. Any other stop was asked for, and is grey.
 
 **Suspending** and **Removing** are the console's words too, for a change the
 host has accepted and not finished, whoever asked for it. The host reports a
@@ -411,13 +419,15 @@ stays until it is dismissed or the workspace is sent another action, and links
 to its details.
 
 An action not settled ([Refresh](#refresh)) after 120 s is said to be still
-under way, once, and still followed. That is judged only on a list read after
-the limit, so a tab that was hidden never says it of an action that has ended. A
-workspace that was failed and fails again while no list was read is told by
-`observedAt`, which the host has written since. A change someone else makes in
-the meantime ends the following without a message, and someone else's own
-actions get none. A reconnect starts the console again, so an action under way
-then gets no message, but its row still says Suspending or Removing.
+under way, once, and still followed. A Resume is not while the workspace needs
+approval, and its 120 s start again once it no longer does. That is judged only
+on a list read after the limit, so a tab that was hidden never says it of an
+action that has ended. A workspace that was failed and fails again while no list
+was read is told by `observedAt`, which the host has written since. A change
+someone else makes in the meantime ends the following without a message, and
+someone else's own actions get none. A reconnect starts the console again, so an
+action under way then gets no message, but its row still says Suspending or
+Removing.
 
 ## The inspector
 
@@ -548,6 +558,29 @@ the facts. Until then the group does not follow the repo: a vault created since,
 or an extension updated with no reload, shows after the next reload or start.
 The extensions are those in the lockfile, so a local one in the repo's own
 folder is not listed. There is no group until the serve has reported.
+### Needs approval
+
+A workspace in `oauth` mode with no collective key, and with a client to register
+or a name to look up, waits on a person the first time it starts
+([One approval for OAuth](./serve-workspaces.md#one-approval-for-oauth)). The
+inspector then has a panel above the log
+(`packages/dashboard/src/views/host_console/ApprovalPanel.tsx`) with the
+workspace's name, the code to compare and copy, a link that opens the
+provider's page in a new tab, and the time left. It says that the client is
+registered on the account signed in to that browser, which may not be the one
+used here.
+
+- The code and link go at zero, and the panel says the next code is on its way:
+  the serve exits, and the host starts it again with a new one.
+- The time left is the seconds `workspace.get` sent, counted from when the reply
+  came, so a browser whose clock is wrong still shows the right time.
+- The link is offered only for a URL on the root's own `oauth-provider`, over
+  https and with no user info (`src/libswamp/hosted_workspace/approval.ts`). Any
+  other URL is shown as text, with its host named, since the workspace chose it.
+  A root in another auth mode has no provider to compare, so it never links.
+- A caller without `allowed.approve` is told to ask one of the root's admins, and
+  is sent no code.
+- A pending suspend or delete takes the panel away.
 
 ## Server-side additions
 
@@ -630,10 +663,9 @@ All are small and additive. None of them touch an ungated host.
    file as null (`readHostedWorkspaceFacts` in
    `src/infrastructure/persistence/hosted_workspace_status_file.ts`). A facts
    file the host cannot write or remove holds nothing back. The supervisor
-   reports a status on a change of state, a refusal, a restart or a new try, and
-   every ready and exit is one of these, so the facts need no write of their
-   own.
-
+   reports a status on a change of state, a refusal, a restart, a new try or an
+   approval that starts or ends, and every ready and exit is one of these, so
+   the facts need no write of their own.
 8. **How the repo is set up**: `repo` on `workspace.get` from a console root,
    null until the workspace's serve has reported. `workspace.list` never sends
    it, since any authenticated principal may list.
@@ -653,6 +685,16 @@ All are small and additive. None of them touch an ungated host.
      file, so the host, the root and the page each check it: at most 128
      characters a value with no control or format character, 24 vault kinds, 200
      extensions and a 32 KiB regular file. Anything else reads as no report.
+9. **A pending approval**, from a console root only. `approvalExpiresAt` is on
+   `workspace.list` and `workspace.get` for every caller who may read them.
+   `allowed.approve` on the list is true for a caller with both `admin` and
+   `read` on `workspace:<name>`, since `get` gives the code and `admin` does not
+   imply `read`, and is false for an integration or a delegation whatever its
+   ceiling. For the same callers `workspace.get` has `approval`: `code`, `url`,
+   `host`, `link` and `secondsLeft`, or null when nothing waits; anyone else gets
+   no key. A gated host writes it to `<name>.approval.yaml`, paired by
+   `updatedAt` as the retry file is but user-only, and unlike the others a
+   failed write is tried again, since no later status may follow while it waits.
 
 ## Reading a workspace's log
 

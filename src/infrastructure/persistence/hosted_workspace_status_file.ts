@@ -31,6 +31,11 @@ import {
   HOSTED_WORKSPACE_REFUSALS,
   type HostedWorkspaceRefusal,
 } from "../../domain/serve/workspace_refusal.ts";
+import {
+  grantExpired,
+  parsePendingGrant,
+  type PendingGrant,
+} from "../../domain/serve/pending_grant.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import {
@@ -94,6 +99,7 @@ export async function removeHostedWorkspaceStatus(
       retryFileName(name),
       factsFileName(name),
       repoFileName(name),
+      approvalFileName(name),
     ]
   ) {
     try {
@@ -297,6 +303,65 @@ export async function readHostedWorkspaceRepo(
     return facts === null
       ? null
       : { facts, reportedAt: parsed.data.reportedAt };
+  } catch {
+    return null;
+  }
+}
+
+export const APPROVAL_FILE_SUFFIX = ".approval.yaml";
+
+export const MAX_APPROVAL_FILE_BYTES = 8 * 1024;
+
+const ApprovalFileSchema = z.object({
+  updatedAt: isoTime,
+  url: z.string(),
+  userCode: z.string(),
+  expiresAt: isoTime,
+});
+
+function approvalFileName(name: string): string {
+  return `${parseWorkspaceName(name)}${APPROVAL_FILE_SUFFIX}`;
+}
+
+/** user-only: whoever approves the code owns the OAuth client it makes */
+export async function writeHostedWorkspaceApproval(
+  workspacesDir: string,
+  name: string,
+  updatedAt: string,
+  grant: PendingGrant,
+): Promise<void> {
+  const { url, userCode, expiresAt } = grant;
+  await atomicWriteTextFile(
+    join(workspacesDir, approvalFileName(name)),
+    stringifyYaml({ updatedAt, url, userCode, expiresAt }),
+    { mode: 0o600 },
+  );
+}
+
+export async function removeHostedWorkspaceApproval(
+  workspacesDir: string,
+  name: string,
+): Promise<void> {
+  await removeIfPresent(join(workspacesDir, approvalFileName(name)));
+}
+
+/** as readHostedWorkspaceRetryAt, and null once the code has expired, so one left by a dead host is never shown */
+export async function readHostedWorkspaceApproval(
+  workspacesDir: string,
+  name: string,
+  status: Pick<HostedWorkspaceStatus, "state" | "updatedAt">,
+  now: Date,
+): Promise<PendingGrant | null> {
+  if (status.state !== "starting") return null;
+  const path = join(workspacesDir, approvalFileName(name));
+  try {
+    const parsed = ApprovalFileSchema.safeParse(
+      await readBeside(path, MAX_APPROVAL_FILE_BYTES),
+    );
+    if (!parsed.success) return null;
+    if (parsed.data.updatedAt !== status.updatedAt) return null;
+    const grant = parsePendingGrant(parsed.data);
+    return grant === null || grantExpired(grant, now.getTime()) ? null : grant;
   } catch {
     return null;
   }

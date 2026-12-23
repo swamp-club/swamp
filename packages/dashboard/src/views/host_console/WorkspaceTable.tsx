@@ -64,6 +64,7 @@ export function statePill(workspace: ConsoleWorkspace): string {
       return "healthy";
     case "starting":
       return "pending";
+    case "needs_approval":
     case "backoff":
       return "degraded";
     case "failed":

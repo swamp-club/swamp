@@ -58,6 +58,7 @@ function chipTone(state: StateFilter): string {
     case "failed":
     case "refused":
       return " is-failed";
+    case "needs_approval":
     case "backoff":
       return " is-warning";
     default:
@@ -210,9 +211,10 @@ export function WorkspacesView(
     ? shown
     : [...shown, selectedWorkspace];
   const now = useNowUntil(
-    counted.some((w) => pendingChange(w) !== null)
-      ? Infinity
-      : lastRetryMs(counted),
+    counted.some((w) => pendingChange(w) !== null) ? Infinity : Math.max(
+      lastRetryMs(counted) ?? 0,
+      selectedDetail?.approval?.expiresAtMs ?? 0,
+    ),
   );
   const inspecting = showsTable && selected !== null;
   return (

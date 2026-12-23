@@ -44,6 +44,7 @@ function ws(fields: Partial<ConsoleWorkspace> = {}): ConsoleWorkspace {
     observedAt: null,
     retryAt: null,
     authMode: null,
+    approvalExpiresAt: null,
     allowed: null,
     ...fields,
   };

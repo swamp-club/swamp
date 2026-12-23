@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DEVICE_GRANT_EXPIRED_CODE } from "../../domain/serve/pending_grant.ts";
 import { isVaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import {
   OFFLINE_CONFIG_EDIT_CODE,
@@ -349,6 +350,8 @@ export function exitCodeForError(
   // commits a sync could not confirm are saved and the next write replicates
   // them: a temporary failure
   if (code === V3_REPLICATION_UNCONFIRMED_CODE) return 75;
+  // the next start asks for a new code, and a serve host keeps trying on 75
+  if (code === DEVICE_GRANT_EXPIRED_CODE) return 75;
   // Writer lease contention: nothing changed, so a retry is safe.
   if (code === V3_WRITER_BUSY_CODE) return 75;
   // Another process's catch-up outlasted the wait: nothing was read.

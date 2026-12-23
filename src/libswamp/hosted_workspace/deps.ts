@@ -34,6 +34,7 @@ import {
 } from "../../domain/serve/workspace_held_by.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
 import type { HostedRepoFactsProps } from "../../domain/serve/hosted_repo_facts.ts";
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import type { HostedWorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
@@ -46,6 +47,7 @@ import {
   type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
   type HostedWorkspaceStatusRead,
+  readHostedWorkspaceApproval,
   readHostedWorkspaceFacts,
   readHostedWorkspaceRepo,
   readHostedWorkspaceRetryAt,
@@ -61,6 +63,7 @@ import {
   registryOfRead,
 } from "../workspace/hosted_roster.ts";
 import type { SwampError } from "../errors.ts";
+import { approvalOf, type HostedWorkspaceApproval } from "./approval.ts";
 
 /** who asks; the services do no authorization of their own */
 export interface HostedWorkspaceCaller {
@@ -330,6 +333,8 @@ export interface HostedWorkspaceSummary {
   readonly retryAt?: string | null;
   /** sent by a gated host's root only: what its serve last reported, running or not; null when the host has not seen it listen */
   readonly authMode?: AuthMode | null;
+  /** sent by a gated host's root only: when the code of the OAuth approval its serve waits on expires; null when it waits on none */
+  readonly approvalExpiresAt?: string | null;
   /** sent by a gated host's root on list only: what this caller may change */
   readonly allowed?: HostedWorkspaceAllowed;
 }
@@ -338,12 +343,22 @@ export interface HostedWorkspaceAllowed {
   readonly suspend: boolean;
   readonly resume: boolean;
   readonly delete: boolean;
+  /** get gives this caller the code of a pending OAuth approval */
+  readonly approve: boolean;
 }
 
 export interface HostedWorkspaceActionCaller {
   readonly rootAdmin: boolean;
   /** admin on workspace:<name> */
   readonly adminOn: (name: string) => boolean;
+  /** may see a pending approval's code, as the request handler decides it for get too */
+  readonly mayApprove: (name: string) => boolean;
+}
+
+/** a caller who may give a workspace's OAuth approval */
+export interface HostedWorkspaceApprover {
+  /** the provider the root signs its own callers in with; null outside oauth mode */
+  readonly rootProvider: string | null;
 }
 
 export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
@@ -363,6 +378,8 @@ export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
   readonly folder?: string | null;
   /** sent by a gated host's root only: how its repo is set up, as its serve last reported, running or not */
   readonly repo?: HostedWorkspaceRepo | null;
+  /** sent by a gated host's root only, to a caller who may give the approval; null when its serve waits on none */
+  readonly approval?: HostedWorkspaceApproval | null;
 }
 
 export interface HostedWorkspaceRepo extends HostedRepoFactsProps {
@@ -385,6 +402,7 @@ async function readHostedWorkspace(
   summary: HostedWorkspaceSummary;
   wanted: HostedWorkspaceRead;
   facts: HostedWorkspaceFacts | null;
+  grant: PendingGrant | null;
 }> {
   const [wanted, status] = await Promise.all([
     deps.repository.findByName(name),
@@ -394,6 +412,14 @@ async function readHostedWorkspace(
   // after the status file, so a list of many workspaces opens no more files at once
   const facts = deps.attachedStart && found !== null
     ? await readHostedWorkspaceFacts(deps.workspacesDir, name, found)
+    : null;
+  const grant = deps.attachedStart && found !== null
+    ? await readHostedWorkspaceApproval(
+      deps.workspacesDir,
+      name,
+      found,
+      deps.now(),
+    )
     : null;
   const reason = wanted.kind === "unreadable"
     ? "Its wanted file cannot be read, so the host leaves it as it is."
@@ -423,10 +449,11 @@ async function readHostedWorkspace(
           ? null
           : await readHostedWorkspaceRetryAt(deps.workspacesDir, name, found),
         authMode: facts?.authMode ?? null,
+        approvalExpiresAt: grant?.expiresAt ?? null,
       }
       : {}),
   };
-  return { summary, wanted, facts };
+  return { summary, wanted, facts, grant };
 }
 
 function holderOf(
@@ -523,6 +550,7 @@ export async function summarizeForCaller(
       suspend: may(suspendChange(caller.rootAdmin)),
       resume: may(resumeChange(caller.rootAdmin)),
       delete: may(deleteChange),
+      approve: caller.mayApprove(name),
     },
   };
 }
@@ -533,10 +561,11 @@ export async function describeListedName(
   names: { workspaces: ReadonlyMap<string, HostedWorkspaceFolder> },
   name: string,
   rootAdmin: boolean,
+  approver: HostedWorkspaceApprover | undefined,
 ): Promise<HostedWorkspaceDetail> {
   const listing = names.workspaces.get(name);
   const owner = listing?.owner;
-  const { summary, wanted, facts } = await readHostedWorkspace(
+  const { summary, wanted, facts, grant } = await readHostedWorkspace(
     deps,
     name,
     owner,
@@ -559,6 +588,11 @@ export async function describeListedName(
     repo: repo === null
       ? null
       : { ...repo.facts.toJSON(), reportedAt: repo.reportedAt },
+    ...(approver === undefined ? {} : {
+      approval: grant === null
+        ? null
+        : approvalOf(grant, approver.rootProvider, deps.now()),
+    }),
   };
 }
 

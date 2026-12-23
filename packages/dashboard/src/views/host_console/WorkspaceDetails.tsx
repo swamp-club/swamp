@@ -42,6 +42,7 @@ import type {
 } from "../../client/workspace_actions.ts";
 import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
+import { ApprovalPanel } from "./ApprovalPanel.tsx";
 import { WorkspaceActions } from "./WorkspaceActions.tsx";
 import { WorkspaceLog } from "./WorkspaceLog.tsx";
 import { WorkspaceStatus } from "./WorkspaceTable.tsx";
@@ -254,6 +255,12 @@ export function WorkspaceDetails(
         )
         : (
           <>
+            <ApprovalPanel
+              workspace={workspace}
+              detail={detail}
+              copy={copy}
+              now={now}
+            />
             <Facts workspace={workspace} detail={detail} />
             {detail !== null && detail.repo !== null && (
               <RepoFacts key={`${name} repo`} repo={detail.repo} />

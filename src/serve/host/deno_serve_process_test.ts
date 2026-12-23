@@ -19,6 +19,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { withMockedFetch } from "@swamp-club/swamp-testing";
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import {
   ROOT_SERVE,
   workspaceServe,
@@ -29,6 +30,7 @@ import {
   linesOf,
   pollReady,
   readListening,
+  relayGrant,
   StderrTail,
 } from "./deno_serve_process.ts";
 import { type ChildOutputLine, serveChildArgs } from "./serve_process.ts";
@@ -345,4 +347,18 @@ Deno.test("childOf: hands on each repo report before and after the listening lin
   await child.release();
   assertEquals(reports.map((seen) => seen.equals(facts)), [true, true]);
   assertEquals(output.map((line) => line.message), ["hello"]);
+});
+
+Deno.test("relayGrant: passes the grant on, then null when the wait ends", () => {
+  const grant = {
+    url: "https://club.example/device",
+    userCode: "ABCD",
+    expiresAt: "2026-11-17T10:15:00.000Z",
+  };
+  const heard: (PendingGrant | null)[] = [];
+  const events = { onGrant: (g: PendingGrant | null) => heard.push(g) };
+  relayGrant("edge-dns", { kind: "pending", grant }, events);
+  relayGrant("edge-dns", { kind: "ended" }, events);
+  relayGrant("edge-dns", { kind: "pending", grant });
+  assertEquals(heard, [grant, null]);
 });

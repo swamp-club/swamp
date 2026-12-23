@@ -50,6 +50,8 @@ export interface ConsoleAllowed {
   readonly suspend: boolean;
   readonly resume: boolean;
   readonly delete: boolean;
+  /** workspace.get gives it the code of a pending OAuth approval */
+  readonly approve: boolean;
 }
 
 /** One workspace as the host console shows it; null where the root sent nothing it could read. */
@@ -69,6 +71,8 @@ export interface ConsoleWorkspace {
   readonly retryAt: string | null;
   /** what its serve last reported, running or not; null until the host has seen it listen */
   readonly authMode: ConsoleAuthMode | null;
+  /** when the code its serve waits on expires; null when it waits on no OAuth approval */
+  readonly approvalExpiresAt: string | null;
   /** null when the root sent none, so no action is enabled */
   readonly allowed: ConsoleAllowed | null;
 }
@@ -85,6 +89,18 @@ export interface ConsoleWorkspaceDetail extends ConsoleWorkspace {
   readonly folder: string | null;
   /** null until its serve has told the host */
   readonly repo: ConsoleRepo | null;
+  /** null when nothing waits, or the caller may not give the approval */
+  readonly approval: ConsoleApproval | null;
+}
+
+export interface ConsoleApproval {
+  readonly code: string;
+  readonly url: string;
+  readonly host: string;
+  /** null when the root does not vouch for the URL: it is shown as text */
+  readonly link: string | null;
+  /** epoch ms by this browser's clock, from the seconds the root said were left */
+  readonly expiresAtMs: number;
 }
 
 /** how a workspace's repo is set up, as its serve last reported it */
@@ -227,6 +243,27 @@ function allowedOf(value: unknown): ConsoleAllowed | null {
     suspend: flags.suspend === true,
     resume: flags.resume === true,
     delete: flags.delete === true,
+    approve: flags.approve === true,
+  };
+}
+
+function approvalOf(value: unknown, nowMs: number): ConsoleApproval | null {
+  if (typeof value !== "object" || value === null) return null;
+  const fields = value as Record<string, unknown>;
+  const code = text(fields.code);
+  const url = text(fields.url);
+  const host = text(fields.host);
+  const secondsLeft = count(fields.secondsLeft);
+  if (
+    code === null || url === null || host === null || secondsLeft === null
+  ) return null;
+  const link = text(fields.link);
+  return {
+    code,
+    url,
+    host,
+    link: link !== null && link.startsWith("https://") ? link : null,
+    expiresAtMs: nowMs + secondsLeft * 1000,
   };
 }
 
@@ -247,6 +284,7 @@ function workspaceOf(entry: unknown): ConsoleWorkspace | null {
     observedAt: text(fields.observedAt),
     retryAt: time(fields.retryAt),
     authMode: oneOf<ConsoleAuthMode>(AUTH_MODES, fields.authMode),
+    approvalExpiresAt: time(fields.approvalExpiresAt),
     allowed: allowedOf(fields.allowed),
   };
 }
@@ -306,6 +344,8 @@ export function parseConsoleWorkspaceList(
 
 export function parseConsoleWorkspaceDetail(
   payload: unknown,
+  /** when the reply came */
+  nowMs: number = Date.now(),
 ): ConsoleWorkspaceDetail | null {
   const data = dataOf(payload);
   const workspace = workspaceOf(data);
@@ -321,7 +361,18 @@ export function parseConsoleWorkspaceDetail(
     registeredAt: time(fields.registeredAt),
     folder: text(fields.folder),
     repo: repoOf(fields.repo),
+    approval: approvalOf(fields.approval, nowMs),
   };
+}
+
+/** null once the code has expired */
+export function approvalTimeLeft(
+  approval: ConsoleApproval,
+  nowMs: number,
+): string | null {
+  const seconds = Math.ceil((approval.expiresAtMs - nowMs) / 1000);
+  if (seconds <= 0) return null;
+  return seconds < 60 ? `${seconds}s` : formatDuration(seconds * 1000);
 }
 
 /** the detail when it was read for the status the list shows, so the two never disagree about the serve */
@@ -482,6 +533,7 @@ export function lastRetryMs(
 export type ShownState =
   | "failed"
   | "refused"
+  | "needs_approval"
   | "backoff"
   | "starting"
   | "ready"
@@ -492,6 +544,7 @@ export type ShownState =
 const SHOWN_STATES: readonly ShownState[] = [
   "failed",
   "refused",
+  "needs_approval",
   "backoff",
   "starting",
   "ready",
@@ -503,6 +556,7 @@ const SHOWN_STATES: readonly ShownState[] = [
 const ATTENTION_STATES: readonly ShownState[] = [
   "failed",
   "refused",
+  "needs_approval",
   "backoff",
 ];
 
@@ -510,6 +564,9 @@ const ATTENTION_STATES: readonly ShownState[] = [
 export function shownState(workspace: ConsoleWorkspace): ShownState {
   const { state, wanted, reason, heldBy } = workspace;
   if (state === null) return "not_running";
+  if (state === "starting" && workspace.approvalExpiresAt !== null) {
+    return "needs_approval";
+  }
   return state === "stopped" && wanted === "active" && reason !== null &&
       heldBy !== "terminal_closed"
     ? "refused"
@@ -532,6 +589,8 @@ export function stateLabel(state: ShownState): string {
       return "Failed";
     case "refused":
       return "Refused";
+    case "needs_approval":
+      return "Needs approval";
     case "stopped":
       return "Stopped";
     case "not_running":
@@ -580,6 +639,8 @@ export type RestartsTone = "failed" | "warning";
 export function restartsTone(workspace: ConsoleWorkspace): RestartsTone | null {
   const { state, restarts } = workspace;
   if (pendingChange(workspace) !== null) return null;
+  // each code that ran out is a restart, which is nothing to warn about
+  if (shownState(workspace) === "needs_approval") return null;
   if (state === "failed") return "failed";
   // the count lasts until the host restarts, so on a settled workspace it is history
   return (state === "starting" || state === "backoff") &&
@@ -622,7 +683,9 @@ export function filterWorkspaces(
 export function noMatchText(filters: WorkspaceFilters): string {
   const q = filters.query.trim();
   if (filters.state === "all") return `No workspaces match ${q}.`;
-  const state = stateLabel(filters.state).toLowerCase();
+  const state = filters.state === "needs_approval"
+    ? "waiting for approval"
+    : stateLabel(filters.state).toLowerCase();
   return q === ""
     ? `No workspaces are ${state}.`
     : `No workspaces that are ${state} match ${q}.`;

@@ -18,10 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { hostedWantedOf } from "../../domain/serve/hosted_workspace.ts";
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import type { WorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import {
   type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
+  removeHostedWorkspaceApproval,
+  writeHostedWorkspaceApproval,
   writeHostedWorkspaceFacts,
   writeHostedWorkspaceRepo,
   writeHostedWorkspaceRetry,
@@ -42,6 +45,8 @@ export type StatusFileWrite = (
   facts: HostedWorkspaceFacts | null,
   /** null before its serve has reported from this folder; written only by a writer with consoleFiles */
   repo: ServeRepoReport | null,
+  /** the OAuth approval its serve waits on; written only by a writer with consoleFiles */
+  grant: PendingGrant | null,
 ) => Promise<void>;
 
 export const DEFAULT_STATUS_RETRY_MS = 5_000;
@@ -52,7 +57,7 @@ export interface StatusWriterOptions {
   readonly workspacesDir: string;
   readonly now?: () => Date;
   readonly write?: StatusFileWrite;
-  /** a gated host writes what only its console reads beside the status file: a backoff's retry time, and the facts */
+  /** a gated host writes what only its console reads beside the status file: a backoff's retry time, the facts and a pending approval */
   readonly consoleFiles?: boolean;
   readonly retryMs?: number;
   readonly maxConcurrentWrites?: number;
@@ -92,8 +97,8 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
   const now = options.now ?? (() => new Date());
   const reposWritten = new Map<string, ServeRepoReport>();
   const write: StatusFileWrite = options.write ??
-    (async (name, status, retryAt, facts, repo) => {
-      // all three first, so a reader that sees this status also sees them
+    (async (name, status, retryAt, facts, repo, grant) => {
+      // all first, so a reader that sees this status also sees them
       if (options.consoleFiles === true && facts !== null) {
         try {
           await writeHostedWorkspaceFacts(
@@ -145,7 +150,33 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
           );
         }
       }
+      let unwritten: unknown;
+      if (options.consoleFiles === true && grant !== null) {
+        try {
+          await writeHostedWorkspaceApproval(
+            options.workspacesDir,
+            name,
+            status.updatedAt,
+            grant,
+          );
+        } catch (error) {
+          unwritten = error;
+        }
+      }
       await writeHostedWorkspaceStatus(options.workspacesDir, name, status);
+      // no later status may follow while it waits, so the write is tried again
+      if (unwritten !== undefined) throw unwritten;
+      if (options.consoleFiles === true && grant === null) {
+        try {
+          await removeHostedWorkspaceApproval(options.workspacesDir, name);
+        } catch (error) {
+          // it pairs with no later status, so nothing shows it
+          logger.warn(
+            "Removing the ended approval of workspace {name} failed: {error}",
+            { name, error },
+          );
+        }
+      }
     });
   const slots = new Map<string, Slot>();
   const retryMs = options.retryMs ?? DEFAULT_STATUS_RETRY_MS;
@@ -255,6 +286,7 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
             retryAtOf(slot.latest),
             factsOf(slot, slot.latest),
             slot.latest.repo,
+            shuttingDown ? null : slot.latest.grant,
           );
           slot.failure = null;
         } catch (caught) {

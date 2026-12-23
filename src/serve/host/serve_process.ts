@@ -20,6 +20,7 @@
 import type { LogLevel } from "@logtape/logtape";
 import type { ServeId } from "../../domain/serve/managed_serve.ts";
 import type { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import { OAUTH_CLIENT_SECRET_FILE_FLAG } from "../oauth_client_secret_source.ts";
 import type { HostOAuthClient } from "./host_config.ts";
@@ -98,6 +99,8 @@ export interface ServeChild {
 export interface ServeChildEvents {
   /** each report of how its repo is set up, however often the child sends one */
   readonly onRepoFacts?: (facts: HostedRepoFacts) => void;
+  /** the OAuth approval the child waits on; null once it no longer does */
+  readonly onGrant?: (grant: PendingGrant | null) => void;
 }
 
 export interface ServeProcessPort {

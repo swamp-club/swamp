@@ -296,7 +296,7 @@ The host runs the workspace's serve, as for any workspace. The foreground
    becomes its owner, carrying on from step 6. [A second serve](#a-second-swamp-serve)
    gives the check.
 5. Take the owner lock ([Ownership](#ownership)).
-6. Complete a first-time OAuth approval in the terminal, if one is needed
+6. Leave a first-time OAuth approval, if one is needed, to step 9
    ([OAuth](#first-time-oauth-approval)).
 7. Write the environment file ([Environment](#environment)).
 8. Resume the workspace: write its wanted file with `wanted: active`, its
@@ -537,17 +537,15 @@ first start, and registers its OAuth client when `host.yaml` names none. Without
 a collective API key, each needs a person (see
 [A hosted workspace](./serve-workspaces.md#a-hosted-workspace)).
 
-The foreground does both in its own terminal, before it asks the host to start
-the workspace, with the code serve's startup uses, and stores the results where
-that startup reads them (`oauth-resolved-admins` in the workspace's vault for
-names). The serve then waits on nothing, and the host's 120 s ready deadline is
-unchanged. This is "the approval happens where the operator is" from
-swamp-club#5618, for this path.
+The workspace's own serve asks for both, and the host waits for as long as the
+code lives ([Needs approval](./serve-workspaces.md#one-approval-for-oauth)).
+While the owner follows the status file it reads the approval file beside it,
+and prints the URL and code once for each code (`status: "approval"` in `--json`
+mode). A root admin can approve it in the [host
+console](./host-console.md#needs-approval) instead. Asking in the foreground
+before the start was the first design; one path for every workspace, attached or
+not, replaced it.
 
-[One approval for OAuth](./serve-workspaces.md#one-approval-for-oauth) plans
-serve registering and looking up with a collective key, else the operator's
-stored login, so with a login stored this foreground grant is reached only when
-the workspace's provider is not the login's server or the login is refused.
 The attached repo keeps the client its vault already holds, and a repo with
 none registers its own, unless `host.yaml` names an `oauth-client`, which
 replaces it as [Migration](#migration) says; with that client's `provider`
@@ -699,7 +697,7 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 | Which name and whose workspace?              | `swamp workspace import`'s rule. The repo stays the operator's own. The address shown is the real `/w/<name>` one.                                                                                                                                                          |
 | What environment does the workspace get?     | The invoking shell's, from a user-only file in the state folder, through `hostChildEnv`, under `.swamp/serve.env`. The host itself runs with a minimal environment.                                                                                                       |
 | Where do logs go?                            | `logs/host.log` and `logs/workspaces/<name>.log` in the state folder, rolled at 10 MiB. The owner follows its workspace's log.                                                                                                                                              |
-| First-time OAuth approval?                   | In the foreground, before the host starts the workspace. The ready deadline is unchanged.                                                                                                                                                                                   |
+| First-time OAuth approval?                   | The workspace's serve asks, and its terminal and the console show the URL and code. The ready deadline waits for the code to expire.                                                                                                                                                                                   |
 | When does the owner give up?                 | When the workspace is `failed`. It waits through backoff, and through exit 75 before ready until Ctrl-C.                                                                                                                                                                    |
 | How does the launcher know the host started? | The host record. Without one in 30 s, it prints the end of the host's log and exits non-zero.                                                                                                                                                                               |
 | What if the host dies?                       | The owner restarts a detached host once and keeps its lock; a second death within 10 minutes exits non-zero. It waits for a daemon unit's restart, and exits for a host run in a terminal.                                                                                                                                                                             |
@@ -730,7 +728,7 @@ issues are filed once this doc merges.
    and its fitness test, [Settings](#settings), [The attached start](#the-attached-start),
    [Ownership](#ownership), the `start` field, [Names](#names-and-whose-workspace),
    [Environment](#environment), the per-workspace log, the host record and the
-   version check in [Upgrades](#upgrades), and the foreground OAuth approval.
+   version check in [Upgrades](#upgrades).
    Without a running host it refuses and names `swamp serve host`. Done when
    the in-repo acceptance tests for these pass. After 1.
 
@@ -993,9 +991,9 @@ upgrade and the update target (swamp-club#5864):
   (`src/serve/host/detached_host_restart.ts`) only when it runs; the binary
   path is captured by `daemonRestartScope` before the swap, and
   `launchDetachedHost` starts it in place of its own.
-- Not yet built: the foreground [OAuth approval](#first-time-oauth-approval).
-  Until it is, a workspace's own serve asks for it, and its prompt reaches the
-  owner's terminal through the followed log, within the host's ready deadline.
+- The foreground takes no [OAuth approval](#first-time-oauth-approval) itself.
+  The workspace's serve asks for it, and the owner's terminal prints the URL and
+  code from the approval file.
 
 Ungated, since the root and `swamp workspace` write wanted files without the
 gate: the `start` field is read by `HostedWorkspace` and its file store, and a

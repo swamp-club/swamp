@@ -51,7 +51,8 @@ const EDGE: ConsoleWorkspace = {
   observedAt: "2026-11-17T10:00:05.000Z",
   retryAt: null,
   authMode: null,
-  allowed: { suspend: true, resume: true, delete: true },
+  approvalExpiresAt: null,
+  allowed: { suspend: true, resume: true, delete: true, approve: false },
 };
 
 const EDGE_DETAIL: ConsoleWorkspaceDetail = {
@@ -64,6 +65,7 @@ const EDGE_DETAIL: ConsoleWorkspaceDetail = {
   registeredAt: null,
   folder: null,
   repo: null,
+  approval: null,
 };
 
 const COST: ConsoleWorkspace = {
@@ -79,7 +81,8 @@ const COST: ConsoleWorkspace = {
   observedAt: "2026-11-17T12:00:00.000Z",
   retryAt: null,
   authMode: null,
-  allowed: { suspend: false, resume: false, delete: false },
+  approvalExpiresAt: null,
+  allowed: { suspend: false, resume: false, delete: false, approve: false },
 };
 
 const INFRA: ConsoleWorkspace = {
@@ -906,4 +909,90 @@ Deno.test("WorkspacesView: a row is marked with its auth mode only when it is no
   assertStringIncludes(text(marked), "auth: none");
   assert(!render({ list, authMode: "none" }).includes("host-console-auth"));
   assert(!render({ list, authMode: null }).includes("host-console-auth"));
+});
+
+const WAITING: ConsoleWorkspace = {
+  ...EDGE,
+  state: "starting",
+  restarts: 0,
+  approvalExpiresAt: "2026-11-17T10:15:00.000Z",
+  allowed: { suspend: true, resume: true, delete: true, approve: true },
+};
+
+function waitingHtml(
+  link: string | null,
+  msLeft = 60_000_000,
+  workspace = WAITING,
+): string {
+  return render({
+    list: [workspace],
+    selected: "edge-dns",
+    selectedDetail: {
+      ...EDGE_DETAIL,
+      ...workspace,
+      approval: {
+        code: "ABCD-EFGH",
+        url: "https://club.example/device",
+        host: "club.example",
+        link,
+        expiresAtMs: Date.now() + msLeft,
+      },
+    },
+  });
+}
+
+Deno.test("WorkspacesView: a workspace that needs approval shows its code to copy, a link in a new tab and the time left", () => {
+  const html = waitingHtml("https://club.example/device");
+  assertStringIncludes(html, "Needs approval");
+  assertStringIncludes(html, "ABCD-EFGH");
+  assertStringIncludes(html, "Copy code");
+  assert(
+    /<a[^>]*href="https:\/\/club\.example\/device"[^>]*target="_blank"[^>]*rel="noopener noreferrer"/
+      .test(html),
+    html,
+  );
+  assertStringIncludes(text(html), "Approve on club.example");
+  assertStringIncludes(text(html), " left");
+});
+
+Deno.test("WorkspacesView: an approval page off the root's provider is text with its host, never a link", () => {
+  const html = waitingHtml(null);
+  assert(!html.includes('href="https://club.example'), html);
+  assertStringIncludes(text(html), "own sign-in provider, so it is not a link");
+  assertStringIncludes(html, "https://club.example/device");
+});
+
+Deno.test("WorkspacesView: an expired code and its link are gone", () => {
+  const html = waitingHtml("https://club.example/device", -1);
+  assert(!html.includes("ABCD-EFGH"), html);
+  assert(!html.includes("club.example/device"), html);
+  assertStringIncludes(text(html), "The code has expired");
+});
+
+Deno.test("WorkspacesView: a caller who may not approve is told whom to ask, and shown no code", () => {
+  const html = render({
+    list: [{ ...WAITING, allowed: null }],
+    selected: "edge-dns",
+    selectedDetail: null,
+  });
+  assertStringIncludes(html, "Needs approval");
+  assertStringIncludes(text(html), "admins to open this page and approve it");
+});
+
+Deno.test("WorkspacesView: a pending suspend hides the approval", () => {
+  const html = waitingHtml("https://club.example/device", 60_000, {
+    ...WAITING,
+    wanted: "suspended",
+  });
+  assert(!html.includes("ABCD-EFGH"), html);
+});
+
+Deno.test("WorkspacesView: a workspace that needs approval is under what needs attention, with its own chip", () => {
+  const html = render({ list: [EDGE, { ...WAITING, name: "new-ws" }] });
+  assert(chips(html).some((chip) => chip.includes("Needs approval")), html);
+  assertEquals(
+    arrangeWorkspaces([EDGE, { ...WAITING, name: "new-ws" }]).attention
+      .map((w) => w.name),
+    ["new-ws"],
+  );
 });

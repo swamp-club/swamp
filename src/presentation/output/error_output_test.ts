@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DEVICE_GRANT_EXPIRED_CODE } from "../../domain/serve/pending_grant.ts";
 import { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { ExtensionInstallRefusedError } from "../../domain/extensions/extension_install_policy.ts";
 import { stripAnsiCode } from "@std/fmt/colors";
@@ -733,6 +734,14 @@ Deno.test("exitCodeForError: returns 75 for a write a serve follower refused (sw
 
 Deno.test("exitCodeForError: returns 75 for a read a follower behind the caller refused (swamp-club#4254)", () => {
   assertEquals(exitCodeForError(new ServeFollowerBehindError()), 75);
+});
+
+Deno.test("exitCodeForError: returns 75 for a device code no one approved in time, which the next start asks for again", () => {
+  assertEquals(
+    exitCodeForError(new UserError("timed out", DEVICE_GRANT_EXPIRED_CODE)),
+    75,
+  );
+  assertEquals(exitCodeForError(new UserError("timed out")), 1);
 });
 
 Deno.test("exitCodeForError: returns 75 for a forced release whose kept lease record stayed (swamp-club#4195)", () => {

@@ -22,6 +22,7 @@ import type { HostWorkspaceState } from "./host_workspace_list.ts";
 import type { HostConsoleViews } from "../../../../src/serve/protocol.ts";
 import { HOSTED_WORKSPACE_REFUSALS } from "../../../../src/domain/serve/workspace_refusal.ts";
 import {
+  approvalTimeLeft,
   arrangeWorkspaces,
   authModeMark,
   consoleViewsOf,
@@ -94,6 +95,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       observedAt: null,
       retryAt: null,
       authMode: null,
+      approvalExpiresAt: null,
       allowed: null,
     },
     {
@@ -109,7 +111,8 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       observedAt: "2026-11-17T11:00:00.000Z",
       retryAt: null,
       authMode: null,
-      allowed: { suspend: true, resume: false, delete: false },
+      approvalExpiresAt: null,
+      allowed: { suspend: true, resume: false, delete: false, approve: false },
     },
   ]);
 });
@@ -146,6 +149,7 @@ Deno.test("parseConsoleWorkspaceList: drops an entry without a name and reads an
     observedAt: null,
     retryAt: null,
     authMode: null,
+    approvalExpiresAt: null,
     allowed: null,
   }]);
   assertEquals(Object.keys(listed?.[0] ?? {}).includes("secret"), false);
@@ -248,6 +252,7 @@ function workspaceIn(
     observedAt: null,
     retryAt: null,
     authMode: null,
+    approvalExpiresAt: null,
     allowed: null,
   };
 }
@@ -442,6 +447,7 @@ const STOPPED: ConsoleWorkspace = {
   observedAt: "2026-11-17T11:00:00.000Z",
   retryAt: null,
   authMode: null,
+  approvalExpiresAt: null,
   allowed: null,
 };
 
@@ -610,6 +616,7 @@ const PENDING_BASE: ConsoleWorkspace = {
   observedAt: "2026-11-17T09:00:00.000Z",
   retryAt: "2026-11-17T10:05:00.000Z",
   authMode: null,
+  approvalExpiresAt: null,
   allowed: null,
 };
 
@@ -829,4 +836,57 @@ Deno.test("exitText: the code, or that there was none", () => {
   const at = "2026-11-17T10:59:59.000Z";
   assertEquals(exitText({ code: 0, at }), "Code 0");
   assertEquals(exitText({ code: null, at }), "No exit code");
+});
+
+const APPROVAL = {
+  code: "ABCD-EFGH",
+  url: "https://club.example/device",
+  host: "club.example",
+  link: "https://club.example/device",
+  secondsLeft: 90,
+};
+
+Deno.test("parseConsoleWorkspaceDetail: an approval's deadline is counted from when the reply came", () => {
+  const read = (approval: unknown) =>
+    parseConsoleWorkspaceDetail({ data: { ...EDGE, approval } }, 1_000)
+      ?.approval;
+  const { secondsLeft: _, ...shown } = APPROVAL;
+  assertEquals(read(APPROVAL), { ...shown, expiresAtMs: 91_000 });
+  assertEquals(read({ ...APPROVAL, link: null })?.link, null);
+  assertEquals(
+    read({ ...APPROVAL, link: "javascript:alert(1)" })?.link,
+    null,
+    "only an https link is opened",
+  );
+  for (
+    const bad of [
+      null,
+      "x",
+      { ...APPROVAL, code: "" },
+      { ...APPROVAL, url: 5 },
+      { ...APPROVAL, secondsLeft: "90" },
+    ]
+  ) assertEquals(read(bad), null);
+});
+
+Deno.test("approvalTimeLeft: counts down and is null from the moment the code expires", () => {
+  const approval = { ...APPROVAL, expiresAtMs: 900_000 };
+  assertEquals(approvalTimeLeft(approval, 855_000), "45s");
+  assertEquals(approvalTimeLeft(approval, 899_999), "1s");
+  assertEquals(approvalTimeLeft(approval, 900_000), null);
+  assertEquals(approvalTimeLeft(approval, 900_001), null);
+});
+
+Deno.test("shownState: a starting workspace with an approval waiting needs it, and a pending suspend is shown over it", () => {
+  const waiting = {
+    ...workspaceIn("edge-dns", "starting"),
+    approvalExpiresAt: "2026-11-17T10:15:00.000Z",
+  };
+  assertEquals(shownState(waiting), "needs_approval");
+  assertEquals(shownState({ ...waiting, state: "ready" }), "ready");
+  assertEquals(shownState({ ...waiting, approvalExpiresAt: null }), "starting");
+  assertEquals(
+    pendingChange({ ...waiting, wanted: "suspended" }),
+    "suspending",
+  );
 });

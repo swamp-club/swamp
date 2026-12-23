@@ -76,6 +76,13 @@ const EVENTS: AttachedStartEvent[] = [
   { kind: "host-lost", why: "daemon", logPath: "/state/logs/host.log" },
   { kind: "host-lost", why: "died", logPath: "/state/logs/host.log" },
   { kind: "host-back" },
+  {
+    kind: "approval",
+    name: "edge-dns",
+    url: "https://club.example/device",
+    userCode: "ABCD-EFGH",
+    expiresAt: "2026-11-17T10:15:00.000Z",
+  },
 ];
 
 Deno.test("renderAttachedStartEvent: json mode writes one object a line, its kind as status and a log line's fields flat", () => {
@@ -188,4 +195,13 @@ Deno.test("renderAttachedStartEvent: a host restart in log mode names both versi
   );
   assertStringIncludes(died, "starting it again");
   assertStringIncludes(died, "/state/logs/host.log");
+});
+
+Deno.test("renderAttachedStartEvent: an approval names the workspace, the page and the code to check", () => {
+  const out = stripAnsiCode(
+    captured(() => renderAttachedStartEvent(EVENTS.at(-1)!, "log")),
+  );
+  assertStringIncludes(out, "edge-dns needs an OAuth approval");
+  assertStringIncludes(out, "https://club.example/device");
+  assertStringIncludes(out, "ABCD-EFGH");
 });
