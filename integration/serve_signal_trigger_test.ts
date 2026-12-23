@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { z } from "zod";
 import { waitFor } from "@swamp-club/swamp-testing";
 import "../src/domain/models/models.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -37,7 +38,15 @@ import {
 } from "../src/domain/workflows/signal_start_claim.ts";
 import { SIGNAL_TRIGGER_PRINCIPAL } from "../src/domain/access/service_principal.ts";
 import { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
-import { createSignalRunStarter } from "../src/serve/signal_start.ts";
+import {
+  createSignalRunStarter,
+  sweepSignalStarts,
+} from "../src/serve/signal_start.ts";
+import { runShutdownDrain } from "../src/serve/shutdown_drain.ts";
+import { interruptShutdownRuns } from "../src/serve/shutdown_interrupt.ts";
+import { Definition } from "../src/domain/definitions/definition.ts";
+import { ModelType } from "../src/domain/models/model_type.ts";
+import { modelRegistry } from "../src/domain/models/model.ts";
 import {
   handleSignalHttpRequest,
   matchSignalRoute,
@@ -119,24 +128,31 @@ function signalByKey(
     acceptsStarted?: boolean;
     idempotencyKey?: string;
     key?: string;
+    /** false when the run it starts only ends later in the test */
+    awaitRuns?: boolean;
   } = {},
 ): Promise<Frame[]> {
-  return sendRequest(ctx, {
-    type: "workflow.signal",
-    id: `signal-${crypto.randomUUID()}`,
-    payload: {
-      workflow,
-      key: options.key ?? KEY,
-      scope,
-      payload,
-      acceptsPending: true,
-      acceptsReceipt: true,
-      ...(options.acceptsStarted === false ? {} : { acceptsStarted: true }),
-      ...(options.idempotencyKey !== undefined
-        ? { idempotencyKey: options.idempotencyKey }
-        : {}),
+  return sendRequest(
+    ctx,
+    {
+      type: "workflow.signal",
+      id: `signal-${crypto.randomUUID()}`,
+      payload: {
+        workflow,
+        key: options.key ?? KEY,
+        scope,
+        payload,
+        acceptsPending: true,
+        acceptsReceipt: true,
+        ...(options.acceptsStarted === false ? {} : { acceptsStarted: true }),
+        ...(options.idempotencyKey !== undefined
+          ? { idempotencyKey: options.idempotencyKey }
+          : {}),
+      },
     },
-  });
+    undefined,
+    { awaitRuns: options.awaitRuns },
+  );
 }
 
 function replyOf(frames: Frame[]): Record<string, unknown> {
@@ -647,6 +663,248 @@ Deno.test({
       assertEquals((await runsOf(repo, workflow)).length, 0);
       await settled(ctx);
     });
+  },
+});
+
+interface SlowStep {
+  /** runs of the step's method so far */
+  calls: number;
+  /** the runs still going, and later ones, finish */
+  finish(): void;
+}
+
+/** a signal-triggered workflow whose one step runs until aborted or finished */
+async function withSlowTriggeredWorkflow(
+  repo: ServeRepo,
+  fn: (workflow: Workflow, step: SlowStep) => Promise<void>,
+): Promise<void> {
+  const type = ModelType.create(`test/slow-${crypto.randomUUID()}`);
+  const finished = Promise.withResolvers<void>();
+  const step: SlowStep = { calls: 0, finish: () => finished.resolve() };
+  modelRegistry.register({
+    type,
+    version: "2026.01.01.1",
+    globalArguments: z.object({}),
+    resources: {},
+    methods: {
+      wait: {
+        description: "runs until aborted or finished",
+        arguments: z.object({}),
+        execute: (_args, context) => {
+          step.calls++;
+          const aborted = new Promise<never>((_resolve, reject) => {
+            context.signal.addEventListener("abort", () => {
+              reject(
+                new DOMException("The operation was aborted.", "AbortError"),
+              );
+            }, { once: true });
+          });
+          return Promise.race([
+            aborted,
+            finished.promise.then(() => ({ dataHandles: [] })),
+          ]);
+        },
+      },
+    },
+  });
+  try {
+    await repo.repoContext.definitionRepo.save(
+      type,
+      Definition.create({ name: "slow", type: type.normalized }),
+    );
+    const workflow = Workflow.create({
+      name: `on-pr-${crypto.randomUUID().slice(0, 8)}`,
+      inputs: {
+        required: ["pr", "title"],
+        properties: { pr: { type: "string" }, title: { type: "string" } },
+      },
+      trigger: {
+        signal: {
+          key: KEY,
+          scope: "pr",
+          inputs: { title: "${{ signal.payload.title }}" },
+        },
+      },
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({
+          name: "slow",
+          task: StepTask.model("slow", "wait"),
+        })],
+      })],
+    });
+    await repo.repoContext.workflowRepo.save(workflow);
+    await fn(workflow, step);
+  } finally {
+    step.finish();
+    modelRegistry.invalidateType(type);
+  }
+}
+
+async function holderOf(
+  repo: ServeRepo,
+  workflow: Workflow,
+  scope: string,
+): Promise<string | undefined> {
+  const current = await currentSignalStart(waitStore(repo), {
+    workflowId: workflow.id,
+    key: KEY,
+    scope,
+  });
+  return current.kind === "held" ? current.start.runId : undefined;
+}
+
+/** as serve's shutdown: drain nothing, abort, then save what was cut off */
+async function stopServe(
+  repo: ServeRepo,
+  ctx: { activeRunRegistry: ActiveRunRegistry },
+  beforeInterrupt: () => Promise<void> = () => Promise.resolve(),
+): Promise<readonly string[]> {
+  const aborted = await runShutdownDrain({
+    webhookService: null,
+    scheduledExecution: null,
+    activeRunRegistry: ctx.activeRunRegistry,
+    drainTimeoutMs: 0,
+    abortGraceMs: 30_000,
+  });
+  await beforeInterrupt();
+  const result = await interruptShutdownRuns(aborted, {
+    repoContext: repo.repoContext,
+  });
+  return result.interrupted;
+}
+
+Deno.test({
+  name:
+    "serve signal trigger: a run two clean stops cut off keeps its item through each, and the signal held for it starts one run once it ends",
+  ...opts,
+  fn: async () => {
+    await withServeRepo((repo) =>
+      withSlowTriggeredWorkflow(repo, async (workflow, step) => {
+        const grants = [
+          workflowGrant(["signal", "read", "run"], workflow.name),
+          grant({ actions: ["run", "read", "write"] }),
+          SERVICE_RUN,
+        ];
+        const runRepo = repo.repoContext.workflowRunRepo;
+        const first = serveCtx(repo, grants);
+        const runId = (replyOf(
+          await signalByKey(first, workflow.name, "PR-1", { title: "One" }, {
+            awaitRuns: false,
+          }),
+        ).started as Record<string, unknown>).runId as string;
+        await waitFor(() => step.calls === 1, "the run's step to start");
+        const held = replyOf(
+          await signalByKey(first, workflow.name, "PR-1", { title: "Two" }, {
+            awaitRuns: false,
+          }),
+        );
+        assertEquals(
+          (held.pending as Record<string, unknown>).heldForRun,
+          true,
+        );
+
+        // the launch reads the record once it returns: let it read it cancelled
+        const findById = runRepo.findById.bind(runRepo);
+        let launchRead = false;
+        runRepo.findById = async (workflowId, id) => {
+          const run = await findById(workflowId, id);
+          if (id === runId && run?.status === "cancelled") launchRead = true;
+          return run;
+        };
+        try {
+          const interrupted = await stopServe(repo, first, async () => {
+            assertEquals(await holderOf(repo, workflow, "PR-1"), runId);
+            await waitFor(() => launchRead, "the launch to read the record");
+          });
+          assertEquals(interrupted, [runId]);
+        } finally {
+          runRepo.findById = findById;
+        }
+
+        const replies: Promise<Frame[]>[] = [];
+        const resume = async (ctx: ReturnType<typeof serveCtx>) => {
+          const [run] = await runsOf(repo, workflow);
+          assertEquals(run.status, "interrupted");
+          run.resetUnknownStepsForRecovery();
+          await runRepo.save(createWorkflowId(workflow.id), run);
+          const calls = step.calls;
+          // answered only once the resumed run stops
+          replies.push(sendRequest(
+            ctx,
+            {
+              type: "workflow.resume",
+              id: `resume-${crypto.randomUUID()}`,
+              payload: { workflowIdOrName: workflow.name, runId },
+            },
+            undefined,
+            { awaitRuns: false },
+          ));
+          await waitFor(() => step.calls > calls, "the resumed step to start");
+        };
+        // the resume has no launch of its own, so the save hook alone counts
+        const second = serveCtx(repo, grants);
+        await resume(second);
+        assertEquals(await sweepSignalStarts(second), 0);
+        assertEquals(await holderOf(repo, workflow, "PR-1"), runId);
+        assertEquals(await stopServe(repo, second), [runId]);
+        assertEquals(await holderOf(repo, workflow, "PR-1"), runId);
+
+        const third = serveCtx(repo, grants);
+        await resume(third);
+        assertEquals(await sweepSignalStarts(third), 0);
+        assertEquals((await runsOf(repo, workflow)).length, 1);
+
+        step.finish();
+        await settled(third);
+        assertEquals(await holderOf(repo, workflow, "PR-1"), undefined);
+        await sweepSignalStarts(third);
+        await waitFor(async () => {
+          const runs = await runsOf(repo, workflow);
+          return runs.length === 2 &&
+            runs.every((run) => run.status === "succeeded");
+        }, "the held signal's run to start and succeed");
+        await settled(third);
+        await sweepSignalStarts(third);
+        assertEquals((await runsOf(repo, workflow)).length, 2);
+        await Promise.all(replies);
+      })
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a run a user cancels frees its item at once, so the signal held for it starts the next run",
+  ...opts,
+  fn: async () => {
+    await withServeRepo((repo) =>
+      withSlowTriggeredWorkflow(repo, async (workflow, step) => {
+        const ctx = serveCtx(repo, [
+          workflowGrant(["signal", "read", "run"], workflow.name),
+          SERVICE_RUN,
+        ]);
+        const runId = (replyOf(
+          await signalByKey(ctx, workflow.name, "PR-1", { title: "One" }, {
+            awaitRuns: false,
+          }),
+        ).started as Record<string, unknown>).runId as string;
+        await waitFor(() => step.calls === 1, "the run's step to start");
+        await signalByKey(ctx, workflow.name, "PR-1", { title: "Two" }, {
+          awaitRuns: false,
+        });
+
+        assertEquals(
+          ctx.activeRunRegistry.cancel(runId, "cancelled by user:alice"),
+          true,
+        );
+
+        await waitFor(() => step.calls === 2, "the held signal's run to start");
+        assert(await holderOf(repo, workflow, "PR-1") !== runId);
+        step.finish();
+        await settled(ctx);
+      })
+    );
   },
 });
 

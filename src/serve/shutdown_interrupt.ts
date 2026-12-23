@@ -43,7 +43,10 @@ import {
   type ServeRunWriteFence,
 } from "./run_write_fence.ts";
 import { keepActiveRunRecords } from "./active_run_tracker.ts";
-import { SHUTDOWN_ABORT_MESSAGE } from "./shutdown_drain.ts";
+import {
+  cancelledByShutdown,
+  SHUTDOWN_ABORT_MESSAGE,
+} from "../domain/workflows/run_interruption.ts";
 import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import {
   createWorkflowId,
@@ -119,8 +122,7 @@ function cutOffByShutdown(
   if (reason instanceof Error && reason.message !== SHUTDOWN_ABORT_MESSAGE) {
     return false;
   }
-  return run.status === "running" ||
-    run.tags["cancel_reason"] === SHUTDOWN_ABORT_MESSAGE;
+  return run.status === "running" || cancelledByShutdown(run);
 }
 
 /**

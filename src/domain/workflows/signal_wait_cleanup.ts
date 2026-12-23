@@ -53,6 +53,7 @@ import {
   endSignalStartsOfRuns,
 } from "./signal_start_claim.ts";
 import { findTakerOf } from "./early_signal.ts";
+import { cancelledByShutdown } from "./run_interruption.ts";
 
 /**
  * age alone never proves absence from a shared datastore: an accepted outcome
@@ -360,7 +361,7 @@ export function closeWaitsOfEndedRun(
     if (!isEndedRunStatus(run.status)) return;
     await closeRunWaits(store, run, now());
     // a run a signal started holds its item until it ends, wherever it ends
-    if (run.triggerSource === "signal") {
+    if (run.triggerSource === "signal" && !cancelledByShutdown(run)) {
       await endSignalStartOfRun(store, run, now());
     }
   };

@@ -358,6 +358,12 @@ about line 270); serve's `startRun` where it builds its signal deps
   start runs in the order they came; while such a hold cannot start its run yet,
   the new signal is refused `busy`. The continuation sweep repeats both, in case
   a hook was missed (`src/serve/signal_start.ts`).
+- **A clean stop keeps the item.** A run serve's shutdown cuts off is saved
+  `cancelled`, with the shutdown's reason, before it is saved `interrupted`. That
+  first record is not an end (`cancelledByShutdown`,
+  `src/domain/workflows/run_interruption.ts`): the hook, the launch and the sweep
+  all keep the item, so the next serve continues the run still holding it. A run
+  a user cancelled frees its item at once.
 - **Whose grants.** Serve decides the run, and its vault and step access, as the
   service principal `service:signal-trigger`, the way a webhook run is decided
   as `service:webhook`, and attributes the run to the sender. A service may run
@@ -404,7 +410,12 @@ about line 270); serve's `startRun` where it builds its signal deps
   cause only an operator lifts (a cut-off step with no guard) gives up its item
   at the next sweep, audited as `workflow.signal.start_released`, and a held
   signal starts the next run; recovering and resuming the old run later runs it
-  outside the item, beside the new one. An older swamp ignores `trigger.signal`:
+  outside the item, beside the new one. A run whose `interrupted` record never
+  follows its shutdown's `cancelled` one, as when serve is killed between the
+  two, keeps its item for an hour; a signal sent meanwhile is answered as held
+  and starts its run once the sweep frees the item. On a datastore several
+  serves share, an `interrupted` record that arrives after that hour can still
+  give the item two runs. An older swamp ignores `trigger.signal`:
   it validates the workflow, shows `trigger: {}`, and `workflow edit` saves the
   file without it, and an older serve sharing the datastore reads a signal held
   for a run as an early signal held for an hour, so every host and instance is

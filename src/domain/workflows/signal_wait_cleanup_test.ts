@@ -29,6 +29,7 @@ import {
   WAIT_UNREADABLE_STEP_ERROR,
 } from "./signal_wait.ts";
 import { cancelledOutcome, registrationOf } from "./signal_wait_records.ts";
+import { SHUTDOWN_ABORT_MESSAGE } from "./run_interruption.ts";
 import {
   acceptedOutcomeFor,
   InMemorySignalWaitStore,
@@ -331,6 +332,47 @@ Deno.test("closeWaitsOfEndedRun: closes the waits of a run about to be saved as 
   await hook(run);
   assertEquals(await store.listRegistrations(), []);
   assertEquals((await store.listOutcomes()).map((o) => o.kind), ["cancelled"]);
+});
+
+Deno.test("closeWaitsOfEndedRun: a signal-started run frees its item when a user cancels it, and keeps it when shutdown does", async () => {
+  for (
+    const { reason, kind } of [
+      { reason: "cancelled by user:alice", kind: "free" },
+      { reason: undefined, kind: "free" },
+      { reason: SHUTDOWN_ABORT_MESSAGE, kind: "held" },
+    ]
+  ) {
+    const store = new InMemorySignalWaitStore();
+    const workflow = Workflow.create({
+      name: "on-pr",
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({ name: "a", task: StepTask.model("m", "run") })],
+      })],
+    });
+    const run = WorkflowRun.create(
+      workflow,
+      undefined,
+      undefined,
+      "signal",
+    );
+    const item = { workflowId: workflow.id, key: "pr-opened" };
+    const claim = await claimSignalStart(store, {
+      ...item,
+      workflowName: workflow.name,
+      runId: run.id,
+      receiptId: crypto.randomUUID(),
+      receivedAt: IN_TIME.toISOString(),
+      submittedBy: "user:alice",
+    }, IN_TIME);
+    assertEquals(claim.kind, "acquired");
+    run.start();
+    run.endAsCancelled(reason);
+
+    await closeWaitsOfEndedRun(store, () => IN_TIME)(run);
+
+    assertEquals((await currentSignalStart(store, item)).kind, kind, reason);
+  }
 });
 
 Deno.test("removeWaitRecordsOfRuns: removes every record of the named runs and none of another's", async () => {

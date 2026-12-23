@@ -1026,6 +1026,19 @@ Deno.test("WorkflowRun.endAsCancelled: stores reason in tags", () => {
   assertEquals(run.tags.cancel_reason, "user requested");
 });
 
+Deno.test("WorkflowRun.endAsCancelled: a cancel with no reason drops the reason an earlier shutdown left", () => {
+  const run = WorkflowRun.create(createTestWorkflow());
+  run.start();
+  run.endAsCancelled("server shutdown");
+  run.interrupt("server_shutdown");
+  run.resetUnknownStepsForRecovery();
+  assertEquals(run.tags.cancel_reason, "server shutdown");
+
+  run.endAsCancelled();
+  assertEquals(run.status, "cancelled");
+  assertEquals(run.tags.cancel_reason, undefined);
+});
+
 Deno.test("WorkflowRun.endAsCancelled: no-ops on succeeded run", () => {
   const workflow = createTestWorkflow();
   const run = WorkflowRun.create(workflow);
