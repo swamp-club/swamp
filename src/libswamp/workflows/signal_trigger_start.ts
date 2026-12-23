@@ -19,12 +19,16 @@
 
 import type { Workflow } from "../../domain/workflows/workflow.ts";
 import type { SignalChain } from "../../domain/workflows/signal_wait.ts";
+import type { OrchestratorOwner } from "../../domain/models/worker/orchestrator_owner.ts";
+import { MAX_CONSECUTIVE_AUTO_CONTINUATIONS } from "../../domain/workflows/auto_continuation.ts";
 import type { SignalWaitStore } from "../../domain/workflows/signal_wait_store.ts";
+import type { SignalStartPayload } from "../../domain/workflows/signal_start_payload.ts";
 import {
   claimSignalStart,
   currentSignalStart,
   endSignalStart,
   findSignalStart,
+  sentBy,
   type SignalStart,
 } from "../../domain/workflows/signal_start_claim.ts";
 import { findTakerOf } from "../../domain/workflows/early_signal.ts";
@@ -73,6 +77,13 @@ export interface SignalTriggerStartDeps {
   now?: () => Date;
   /** told of a held signal dropped without starting a run, for the audit */
   onDropped?: (hold: PendingSignal, workflowName: string, why: string) => void;
+  /** the serve claiming items; recorded so another can tell when it is gone */
+  owner?: OrchestratorOwner;
+  /** whether a lost run was recorded or cancelled since, so must not start */
+  isSettled?: (start: SignalStart) => Promise<boolean>;
+  /** told of a lost run started again, or given up on, for the audit */
+  onRestarted?: (start: SignalStart) => void;
+  onStartDropped?: (start: SignalStart, why: string) => void;
 }
 
 const logger = getSwampLogger(["workflow", "signal"]);
@@ -145,6 +156,206 @@ export async function startHeldSignalsOf(
   return { started, left };
 }
 
+type RunnableNow =
+  | {
+    readonly kind: "runnable";
+    readonly workflow: Workflow;
+    readonly inputs: Record<string, unknown>;
+  }
+  | {
+    readonly kind: "trigger_removed" | "invalid_payload";
+    readonly name: string;
+  };
+
+/**
+ * a stored signal is checked again when it starts a run: its workflow can have
+ * been renamed, edited or removed since the signal was authorized
+ */
+async function runnableNow(
+  deps: Pick<SignalTriggerStartDeps, "findWorkflowById">,
+  signal: {
+    workflowId: string;
+    workflowName: string;
+    key: string;
+    scope?: string;
+    payload: Record<string, unknown>;
+  },
+): Promise<RunnableNow> {
+  const workflow = await deps.findWorkflowById(signal.workflowId);
+  const name = signal.workflowName;
+  if (
+    !workflow || workflow.name !== name ||
+    workflow.signalTrigger?.key !== signal.key ||
+    workflow.signalTrigger.scope === undefined !== (signal.scope === undefined)
+  ) return { kind: "trigger_removed", name };
+  const mapped = await signalTriggerInputs(
+    workflow,
+    {
+      key: signal.key,
+      ...(signal.scope !== undefined ? { scope: signal.scope } : {}),
+      payload: signal.payload,
+    },
+    new CelEvaluator(),
+  );
+  return mapped.valid
+    ? { kind: "runnable", workflow, inputs: mapped.inputs }
+    : { kind: "invalid_payload", name };
+}
+
+/**
+ * kept once the item is claimed, so a payload always belongs to a claim that
+ * was won; without it a lost run only frees its item, so the run goes ahead
+ */
+export async function keepStartPayload(
+  store: Pick<SignalWaitStore, "saveSignalStartPayload">,
+  start: SignalStart,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  // without an owner no serve can tell that the run was lost
+  if (start.owner === undefined) return;
+  try {
+    await store.saveSignalStartPayload({ start, payload });
+  } catch (error) {
+    logger.warn(
+      "The payload of run {runId}, which a signal starts, could not be kept: {error}. If this server stops before the run is recorded, the run is not started again.",
+      {
+        runId: start.runId,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+  }
+}
+
+/** a payload that cannot be removed is left for the sweep */
+export async function dropStartPayload(
+  store: Pick<SignalWaitStore, "removeSignalStartPayload">,
+  start: Pick<SignalStart, "workflowId" | "runId">,
+): Promise<void> {
+  try {
+    await store.removeSignalStartPayload(start);
+  } catch (error) {
+    logger.debug(
+      "The kept payload of run {runId} could not be removed; the sweep removes it: {error}",
+      {
+        runId: start.runId,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+  }
+}
+
+/**
+ * starts a run its serve lost before recording it, under the run id its sender
+ * was given; busy while another run holds the item, left when this server
+ * cannot start it yet
+ */
+export async function restartLostStart(
+  deps: SignalTriggerStartDeps,
+  lost: SignalStartPayload,
+): Promise<"restarted" | "dropped" | "busy" | "left"> {
+  const { store, owner } = deps;
+  const { start } = lost;
+  // two serves claim under one run id, and only their owners tell them apart
+  if (owner === undefined) return "left";
+  const now = deps.now?.() ?? new Date();
+  // the holder may be this run, started again by another serve that still needs
+  // the payload
+  const current = await currentSignalStart(store, start);
+  if (current.kind === "held") return "busy";
+  if (current.kind === "unreadable") return "left";
+  const { idempotencyKey, submittedBy } = start;
+  const again = idempotencyKey !== undefined
+    ? sentBy({ idempotencyKey, submittedBy })
+    : undefined;
+  const settled = async (claimed?: SignalStart): Promise<boolean> =>
+    await findSignalStart(
+        store,
+        start,
+        (other) =>
+          other.generation !== claimed?.generation &&
+          (other.runId === start.runId ||
+            other.receiptId === start.receiptId || again?.(other) === true),
+      ) !== undefined || await deps.isSettled?.(start) === true;
+  if (await settled()) {
+    await store.removeSignalStartPayload(start);
+    return "dropped";
+  }
+  const drop = async (why: string): Promise<"dropped"> => {
+    logger.warn(
+      "Run {runId} of workflow {workflow}, which a signal started, was lost before it was recorded and is not started again: {reason}",
+      { runId: start.runId, workflow: start.workflowName, reason: why },
+    );
+    await store.removeSignalStartPayload(start);
+    deps.onStartDropped?.(start, why);
+    return "dropped";
+  };
+  const restarts = (start.restarts ?? 0) + 1;
+  if (restarts > MAX_CONSECUTIVE_AUTO_CONTINUATIONS) {
+    return await drop("restart_limit");
+  }
+  const checked = await runnableNow(deps, {
+    workflowId: start.workflowId,
+    workflowName: start.workflowName,
+    key: start.key,
+    ...(start.scope !== undefined ? { scope: start.scope } : {}),
+    payload: lost.payload,
+  });
+  if (checked.kind !== "runnable") return await drop(checked.kind);
+  const claim = await claimSignalStart(store, {
+    workflowId: start.workflowId,
+    workflowName: start.workflowName,
+    key: start.key,
+    ...(start.scope !== undefined ? { scope: start.scope } : {}),
+    runId: start.runId,
+    receiptId: start.receiptId,
+    receivedAt: start.receivedAt,
+    submittedBy,
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    ...(start.chain !== undefined ? { chain: start.chain } : {}),
+    ...(start.fromHold !== undefined ? { fromHold: start.fromHold } : {}),
+    owner,
+    restarts,
+  }, now);
+  if (claim.kind === "held") return "busy";
+  if (claim.kind !== "acquired") return "left";
+  // asked again now the item is held: another serve can have started the run
+  // and seen it end since the first look
+  let over = true;
+  try {
+    over = await settled(claim.start);
+  } finally {
+    if (over) {
+      await endSignalStart(store, claim.start, now, { notStarted: true });
+    }
+  }
+  if (over) {
+    await store.removeSignalStartPayload(start);
+    return "dropped";
+  }
+  await keepStartPayload(store, claim.start, lost.payload);
+  const result = await deps.startRun({
+    workflow: checked.workflow,
+    start: claim.start,
+    inputs: checked.inputs,
+    ...(start.chain !== undefined ? { chain: start.chain } : {}),
+  });
+  if (result.kind === "refused") {
+    try {
+      // no run was launched, so this try does not count towards the limit
+      await store.saveSignalStartPayload(lost);
+    } finally {
+      await endSignalStart(store, claim.start, now, { notStarted: true });
+    }
+    return result.denied ? await drop("start_denied") : "left";
+  }
+  logger.info(
+    "Started run {runId} of workflow {workflow} again: the server a signal started it on stopped before recording it",
+    { runId: start.runId, workflow: start.workflowName },
+  );
+  deps.onRestarted?.(claim.start);
+  return "restarted";
+}
+
 async function startFromHold(
   deps: SignalTriggerStartDeps,
   ended: Pick<SignalStart, "workflowId" | "workflowName" | "key" | "scope">,
@@ -165,39 +376,30 @@ async function startFromHold(
     await lapse(store, hold, now);
     return "dropped";
   }
-  const workflow = await deps.findWorkflowById(ended.workflowId);
-  const name = hold.authorizedFor ?? ended.workflowName;
-  if (
-    !workflow || workflow.name !== name ||
-    workflow.signalTrigger?.key !== hold.key ||
-    workflow.signalTrigger.scope === undefined !== (hold.scope === undefined)
-  ) {
-    logger.warn(
-      "A signal held for an ended run of workflow {workflow} was dropped: the workflow no longer declares a signal trigger for key {key}.",
-      { workflow: name, key: hold.key },
-    );
-    deps.onDropped?.(hold, name, "trigger_removed");
+  const checked = await runnableNow(deps, {
+    workflowId: ended.workflowId,
+    workflowName: hold.authorizedFor ?? ended.workflowName,
+    key: hold.key,
+    ...(hold.scope !== undefined ? { scope: hold.scope } : {}),
+    payload: hold.payload,
+  });
+  if (checked.kind !== "runnable") {
+    if (checked.kind === "trigger_removed") {
+      logger.warn(
+        "A signal held for an ended run of workflow {workflow} was dropped: the workflow no longer declares a signal trigger for key {key}.",
+        { workflow: checked.name, key: hold.key },
+      );
+    } else {
+      logger.warn(
+        "A signal held for an ended run of workflow {workflow} was dropped: its payload does not map onto the workflow's inputs.",
+        { workflow: checked.name },
+      );
+    }
+    deps.onDropped?.(hold, checked.name, checked.kind);
     await lapse(store, hold, now);
     return "dropped";
   }
-  const mapped = await signalTriggerInputs(
-    workflow,
-    {
-      key: hold.key,
-      ...(hold.scope !== undefined ? { scope: hold.scope } : {}),
-      payload: hold.payload,
-    },
-    new CelEvaluator(),
-  );
-  if (!mapped.valid) {
-    logger.warn(
-      "A signal held for an ended run of workflow {workflow} was dropped: its payload does not map onto the workflow's inputs.",
-      { workflow: name },
-    );
-    deps.onDropped?.(hold, name, "invalid_payload");
-    await lapse(store, hold, now);
-    return "dropped";
-  }
+  const { workflow, inputs } = checked;
   const claim = await claimSignalStart(store, {
     workflowId: workflow.id,
     workflowName: workflow.name,
@@ -212,17 +414,20 @@ async function startFromHold(
       : {}),
     ...(hold.chain !== undefined ? { chain: hold.chain } : {}),
     fromHold: hold.receiptId,
+    ...(deps.owner !== undefined ? { owner: deps.owner } : {}),
   }, now);
   // another release of this hold, or another signal's run, holds the item
   if (claim.kind !== "acquired") return "left";
+  await keepStartPayload(store, claim.start, hold.payload);
   const result = await deps.startRun({
     workflow,
     start: claim.start,
-    inputs: mapped.inputs,
+    inputs,
     ...(hold.chain !== undefined ? { chain: hold.chain } : {}),
   });
   if (result.kind === "refused") {
     await endSignalStart(store, claim.start, now, { notStarted: true });
+    await dropStartPayload(store, claim.start);
     if (result.denied) {
       logger.warn(
         "A signal held for an ended run of workflow {workflow} was dropped: {reason}",

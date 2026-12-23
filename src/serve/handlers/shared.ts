@@ -473,6 +473,9 @@ export interface ConnectionContext {
   activeRunRegistry?: import("../active_run_registry.ts").ActiveRunRegistry;
   /** runs signals may start at once; a default applies when unset */
   maxConcurrentSignalRuns?: number;
+  /** this process, recorded with each item a signal claims for a run here */
+  signalStartOwner?:
+    import("../../domain/models/worker/orchestrator_owner.ts").OrchestratorOwner;
   handover?: import("../serve_handover.ts").ServeHandover;
   /** scheduled runs serve continued, which hold off their workflows' fires */
   continuedScheduledRuns?: ContinuedScheduledRuns;

@@ -5376,6 +5376,7 @@ export const serveCommand = new Command()
     const connectionCtx: import("../../serve/connection.ts").ConnectionContext =
       {
         handover: serveHandover,
+        signalStartOwner: pendingRunOwner,
         steppingDown: leaderSteppingDown,
         tokenAdmission,
         integrationDirectory,
@@ -11116,7 +11117,10 @@ export const serveCommand = new Command()
     ): ContinuationSweepService => {
       // Built once, outside the pass: it remembers when it last swept.
       const sweepHeldSignalsWhenDue = heldSignalSweeper();
-      const sweepSignalStartsWhenDue = signalStartSweeper();
+      const sweepSignalStartsWhenDue = signalStartSweeper(undefined, {
+        ownerAlive: sweepOwnerAlive,
+        recheckMs: staleTtlMs ?? DEFAULT_STALE_TTL_MS,
+      });
       return new ContinuationSweepService({
         get intervalMs() {
           return liveIntervals.continuationSweepMs;

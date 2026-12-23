@@ -616,6 +616,7 @@ async function deliverSignal(
       sourceIp: caller.sourceIp,
     }),
     onHeldSignalDropped: heldSignalDropAudit(ctx),
+    ...(ctx.signalStartOwner ? { startOwner: ctx.signalStartOwner } : {}),
   };
   const address = "waitId" in request ? { waitId: waitId! } : {
     workflow: request.workflow,

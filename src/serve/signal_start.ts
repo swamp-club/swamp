@@ -24,6 +24,7 @@ import {
   TRIGGER_CHAIN_TAG,
   TRIGGER_DEPTH_TAG,
 } from "../domain/models/lifecycle_trigger_firing.ts";
+import type { OrchestratorOwner } from "../domain/models/worker/orchestrator_owner.ts";
 import { cancelledByShutdown } from "../domain/workflows/run_interruption.ts";
 import { isEndedRunStatus } from "../domain/workflows/signal_wait_cleanup.ts";
 import {
@@ -35,16 +36,23 @@ import { runDetached } from "../infrastructure/tracing/mod.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
+  currentSignalStart,
   endSignalStart,
   signalItemOf,
   type SignalStart,
 } from "../domain/workflows/signal_start_claim.ts";
 import {
+  markSignalStartLost,
+  type SignalStartPayload,
+} from "../domain/workflows/signal_start_payload.ts";
+import {
   createWorkflowId,
   createWorkflowRunId,
 } from "../domain/workflows/workflow_id.ts";
 import {
+  dropStartPayload,
   releaseSignalStart,
+  restartLostStart,
   type SignalRunStart,
   type SignalRunStarter,
   type SignalRunStartResult,
@@ -112,20 +120,32 @@ export function signalTriggerStartDeps(
   if (!waits?.supported) return undefined;
   return {
     store: waits.store,
-    findWorkflowById: async (workflowId) => {
-      try {
-        return await ctx.repoContext.workflowRepo.findById(
-          workflowId as Parameters<
-            typeof ctx.repoContext.workflowRepo.findById
-          >[0],
-        );
-      } catch {
-        return null;
-      }
-    },
+    // a failed read is thrown: null would drop the stored signal for good
+    findWorkflowById: (workflowId) =>
+      ctx.repoContext.workflowRepo.findById(createWorkflowId(workflowId)),
     startRun,
     onDropped: heldSignalDropAudit(ctx),
+    ...(ctx.signalStartOwner ? { owner: ctx.signalStartOwner } : {}),
+    isSettled: async (start) =>
+      await recordOf(ctx, start) !== null ||
+      await wasCancelled(ctx, start.runId),
+    onRestarted: (start) =>
+      emitSystemAuditEvent(
+        ctx,
+        "workflow.signal.start_restarted",
+        `${lostRunDetail(start)} restarts=${start.restarts ?? 1}`,
+      ),
+    onStartDropped: (start, why) =>
+      emitSystemAuditEvent(
+        ctx,
+        "workflow.signal.start_dropped",
+        `${lostRunDetail(start)} reason=${why}`,
+      ),
   };
+}
+
+function lostRunDetail(start: SignalStart): string {
+  return `workflow=${start.workflowName} key=${start.key} run=${start.runId} receipt=${start.receiptId} sender=${start.submittedBy}`;
 }
 
 export function heldSignalDropAudit(
@@ -181,12 +201,14 @@ function startSignalRun(
         `${limit} runs started by signals are already in progress on this server.`,
     };
   }
-  // a run started from a hold is its sender's, whoever's request released it
-  const fromHold = start.fromHold !== undefined;
-  const principalId = !fromHold && sender.principal
+  // a run started from a hold, or started again, is its sender's, whoever's
+  // request or sweep started it
+  const fromStored = start.fromHold !== undefined ||
+    start.restarts !== undefined;
+  const principalId = !fromStored && sender.principal
     ? principalToString(sender.principal)
     : null;
-  const initiatedBy = fromHold ? start.submittedBy : principalId ?? "ghost";
+  const initiatedBy = fromStored ? start.submittedBy : principalId ?? "ghost";
   const buffer = new RunEventBuffer(BUFFER_CAPACITY, {
     holdOutcome: ctx.holdRepliesUntilCommitted === true,
   });
@@ -226,6 +248,7 @@ function startSignalRun(
   }
   inFlight.add(runId);
 
+  let recorded: Promise<void> | undefined;
   const launch = async (): Promise<void> => {
     try {
       await executeWorkflowWithLocks(
@@ -258,6 +281,10 @@ function startSignalRun(
           if (event.kind === "parked") buffer.park();
           if (event.kind === "started" && event.parentRunId !== undefined) {
             registry?.addNestedRun(runId, event.runId);
+          }
+          if (event.kind === "started" && event.parentRunId === undefined) {
+            // from its record on, a run is continued, never started again
+            recorded ??= dropPayloadOf(ctx, start);
           }
           if (!isWireEvent(event)) return;
           buffer.push(
@@ -297,6 +324,7 @@ function startSignalRun(
         ...runFailureForClient(error, "workflow_execution_failed"),
       });
     } finally {
+      await recorded;
       registry?.deregister(runId);
       inFlight.delete(runId);
       if (ctx.controlPlaneStore && ctx.instanceId) {
@@ -307,7 +335,10 @@ function startSignalRun(
     try {
       if (await launchEnded(ctx, start)) {
         const deps = signalTriggerStartDeps(ctx, self);
-        if (deps) await releaseSignalStart(deps, start);
+        if (deps) {
+          if (recorded === undefined) await dropPayloadOf(ctx, start);
+          await releaseSignalStart(deps, start);
+        }
       }
     } catch (error) {
       logger.warn(
@@ -339,6 +370,17 @@ function startSignalRun(
   return { kind: "started" };
 }
 
+async function dropPayloadOf(
+  ctx: ConnectionContext,
+  start: SignalStart,
+): Promise<void> {
+  const waits = ctx.repoContext.signalWaits;
+  // none is kept for a start that names no owner
+  if (waits?.supported && start.owner !== undefined) {
+    await dropStartPayload(waits.store, start);
+  }
+}
+
 /**
  * a run whose record is still missing this long after its item was claimed
  * never started, or its record was lost; either way it no longer holds the
@@ -346,24 +388,67 @@ function startSignalRun(
  */
 export const SIGNAL_START_ABSENT_GRACE_MS = 60 * 60 * 1000;
 
+export interface SignalStartSweepOptions {
+  startRun?: SignalRunStarter;
+  /**
+   * whether the serve that claimed an item still runs, true when that cannot be
+   * told; without it every start with no run record keeps its item for the
+   * grace period
+   */
+  ownerAlive?: (owner: OrchestratorOwner) => Promise<boolean>;
+}
+
+export interface SignalStartSweep {
+  readonly acted: number;
+  /** an owner may turn out gone, or a lost run may start, before long */
+  readonly lookAgainSoon: boolean;
+}
+
 /**
- * releases items whose run ended where no hook saw it, and starts the next run
- * for a hold an ended run never took; never throws, a failed sweep is retried
+ * releases items whose run ended where no hook saw it, starts again the runs a
+ * gone serve lost, and starts the next run for a hold an ended run never took;
+ * never throws, a failed sweep is retried
  */
 export async function sweepSignalStarts(
   ctx: ConnectionContext,
   now: Date = new Date(),
-  startRun: SignalRunStarter = createSignalRunStarter(ctx, {
+  options: SignalStartSweepOptions = {},
+): Promise<SignalStartSweep> {
+  const idle = { acted: 0, lookAgainSoon: false };
+  const waits = ctx.repoContext.signalWaits;
+  if (!waits?.supported) return idle;
+  const startRun = options.startRun ?? createSignalRunStarter(ctx, {
     principal: undefined,
     sourceIp: "serve",
-  }),
-): Promise<number> {
-  const waits = ctx.repoContext.signalWaits;
-  if (!waits?.supported) return 0;
+  });
   const deps = signalTriggerStartDeps(ctx, startRun);
-  if (!deps) return 0;
+  if (!deps) return idle;
+  // elsewhere a missing record may be a peer's this host never received, so it
+  // does not show that the run never started
+  const ownerAlive = waits.localRunAbsenceIsAuthoritative === true
+    ? options.ownerAlive
+    : undefined;
   let acted = 0;
+  let lookAgainSoon = false;
+  const restart = async (lost: SignalStartPayload): Promise<void> => {
+    const outcome = await restartLostStart(deps, lost);
+    if (outcome === "restarted" || outcome === "dropped") acted++;
+    if (outcome === "left") lookAgainSoon = true;
+  };
   try {
+    // before the holds, which came after the signals these runs were lost for
+    for (const at of await waits.store.listSignalStartPayloads()) {
+      try {
+        const kept = await waits.store.findSignalStartPayload(at);
+        if (kept.kind !== "found") continue;
+        if (kept.record.lost) await restart(kept.record);
+        else if (await payloadIsSpent(ctx, kept.record.start)) {
+          await waits.store.removeSignalStartPayload(at);
+        }
+      } catch (error) {
+        warnUnswept(at.runId, error);
+      }
+    }
     const held = new Set<string>();
     for (const address of await waits.store.listPendingAddresses()) {
       held.add(scopedWaitKeyPath(address));
@@ -376,25 +461,40 @@ export async function sweepSignalStarts(
           if (held.has(scopedWaitKeyPath(scopedWaitKey(head)))) {
             acted += await startHeldSignals(deps, head);
           }
-        } else {
-          const holds = await runNoLongerHolds(ctx, head, now);
+          continue;
+        }
+        const holds = await runNoLongerHolds(ctx, head, now, ownerAlive);
+        if (holds === "undecided") lookAgainSoon = true;
+        if (holds === "holds" || holds === "undecided") continue;
+        if (holds === "lost") {
+          const cancelled = await wasCancelled(ctx, head.runId);
+          const kept = !cancelled &&
+            await markSignalStartLost(waits.store, head);
           if (
-            holds !== "holds" &&
-            await endSignalStart(waits.store, head, now) === "ended"
-          ) {
-            if (holds !== "ended") reportReleased(ctx, holds);
-            acted++;
-            acted += await startHeldSignals(deps, head);
+            await endSignalStart(waits.store, head, now, {
+              notStarted: true,
+            }) !== "ended"
+          ) continue;
+          reportOwnerGone(ctx, head);
+          acted++;
+          if (!kept) await dropStartPayload(waits.store, head);
+          if (kept) {
+            const lost = await waits.store.findSignalStartPayload(head);
+            if (lost.kind === "found" && lost.record.lost) {
+              await restart(lost.record);
+            }
           }
+          acted += await startHeldSignals(deps, head);
+          continue;
+        }
+        if (await endSignalStart(waits.store, head, now) === "ended") {
+          if (holds !== "ended") reportReleased(ctx, holds);
+          await dropStartPayload(waits.store, head);
+          acted++;
+          acted += await startHeldSignals(deps, head);
         }
       } catch (error) {
-        logger.warn(
-          "Could not sweep the signal start of run {runId}: {error}",
-          {
-            runId: head.runId,
-            error: error instanceof Error ? error.message : String(error),
-          },
-        );
+        warnUnswept(head.runId, error);
       }
     }
   } catch (error) {
@@ -402,23 +502,73 @@ export async function sweepSignalStarts(
       error: error instanceof Error ? error.message : String(error),
     });
   }
-  return acted;
+  return { acted, lookAgainSoon };
+}
+
+function warnUnswept(runId: string, error: unknown): void {
+  logger.warn(
+    "Could not sweep the signal start of run {runId}: {error}",
+    { runId, error: error instanceof Error ? error.message : String(error) },
+  );
+}
+
+/** the run was recorded, or an older serve released its item and lost it */
+async function payloadIsSpent(
+  ctx: ConnectionContext,
+  start: SignalStart,
+): Promise<boolean> {
+  const waits = ctx.repoContext.signalWaits;
+  if (!waits?.supported) return false;
+  const current = await currentSignalStart(waits.store, start);
+  if (current.kind === "unreadable") return false;
+  if (current.kind === "free" || current.start.runId !== start.runId) {
+    // read again: a sweep on another serve marks it lost before it releases
+    // the item
+    const kept = await waits.store.findSignalStartPayload(start);
+    return !(kept.kind === "found" && kept.record.lost);
+  }
+  return await recordOf(ctx, start) !== null;
+}
+
+/** a user's cancel is recorded apart from the run, so it can outlive serve */
+async function wasCancelled(
+  ctx: ConnectionContext,
+  runId: string,
+): Promise<boolean> {
+  const claims = ctx.repoContext.continuationClaims;
+  return await claims?.store.findCancel(runId) !== undefined;
 }
 
 /**
  * runs on the first call and then at most every intervalMs, as the held-signal
- * sweep does: the run-end hook releases items, so this is only the fallback
+ * sweep does: the run-end hook releases items, so this is only the fallback;
+ * sooner, after recheckMs, while a gone owner may only look alive
  */
 export function signalStartSweeper(
   intervalMs: number = HELD_SIGNAL_SWEEP_INTERVAL_MS,
+  options: SignalStartSweepOptions & { recheckMs?: number } = {},
 ): (ctx: ConnectionContext, now?: Date) => Promise<number> {
+  const recheckMs = Math.min(options.recheckMs ?? intervalMs, intervalMs);
   let last: number | undefined;
+  let wait = intervalMs;
   return async (ctx, now = new Date()) => {
-    const since = last === undefined ? intervalMs : now.getTime() - last;
-    if (since >= 0 && since < intervalMs) return 0;
+    const since = last === undefined ? wait : now.getTime() - last;
+    if (since >= 0 && since < wait) return 0;
     last = now.getTime();
-    return await sweepSignalStarts(ctx, now);
+    const swept = await sweepSignalStarts(ctx, now, options);
+    wait = swept.lookAgainSoon ? recheckMs : intervalMs;
+    return swept.acted;
   };
+}
+
+function recordOf(
+  ctx: ConnectionContext,
+  start: SignalStart,
+): Promise<WorkflowRun | null> {
+  return ctx.repoContext.workflowRunRepo.findById(
+    createWorkflowId(start.workflowId),
+    createWorkflowRunId(start.runId),
+  );
 }
 
 /**
@@ -431,10 +581,7 @@ async function launchEnded(
   start: SignalStart,
 ): Promise<boolean> {
   try {
-    const run = await ctx.repoContext.workflowRunRepo.findById(
-      createWorkflowId(start.workflowId),
-      createWorkflowRunId(start.runId),
-    );
+    const run = await recordOf(ctx, start);
     return run === null ||
       (isEndedRunStatus(run.status) && !cancelledByShutdown(run));
   } catch {
@@ -442,27 +589,53 @@ async function launchEnded(
   }
 }
 
-/** a stopped run is returned so its release is reported once it is made */
+/**
+ * a stopped run is returned so its release is reported once it is made; lost
+ * when its serve is gone and never recorded it, undecided while that serve may
+ * only look alive
+ */
 async function runNoLongerHolds(
   ctx: ConnectionContext,
   start: SignalStart,
   now: Date,
-): Promise<"holds" | "ended" | WorkflowRun> {
+  ownerAlive: SignalStartSweepOptions["ownerAlive"],
+): Promise<"holds" | "undecided" | "ended" | "lost" | WorkflowRun> {
   if (signalRunsInFlight().has(start.runId)) return "holds";
   if (ctx.activeRunRegistry?.get(start.runId) !== undefined) return "holds";
-  const run = await ctx.repoContext.workflowRunRepo.findById(
-    createWorkflowId(start.workflowId),
-    createWorkflowRunId(start.runId),
-  );
+  let run = await recordOf(ctx, start);
+  const judged = run === null ? start.owner : undefined;
+  let gone = false;
+  if (judged !== undefined && ownerAlive !== undefined) {
+    gone = !await ownerAlive(judged);
+    // read again: it may have recorded the run just before it ended
+    if (gone) run = await recordOf(ctx, start);
+  }
   if (run && stoppedForAnOperator(run)) return run;
   if (run && !cancelledByShutdown(run)) {
     return isEndedRunStatus(run.status) ? "ended" : "holds";
   }
+  if (run === null && gone) return "lost";
   const since = run?.completedAt ?? new Date(start.recordedAt);
-  return now.getTime() - since.getTime() >
+  if (
+    now.getTime() - since.getTime() >
       SIGNAL_START_ABSENT_GRACE_MS
-    ? "ended"
+  ) return "ended";
+  return run === null && judged !== undefined && ownerAlive !== undefined &&
+      judged.instanceId !== ctx.instanceId
+    ? "undecided"
     : "holds";
+}
+
+function reportOwnerGone(ctx: ConnectionContext, start: SignalStart): void {
+  logger.warn(
+    "Run {runId} of workflow {workflow}, which a signal started, was never recorded and the server that started it is gone, so it no longer holds its item",
+    { runId: start.runId, workflow: start.workflowName },
+  );
+  emitSystemAuditEvent(
+    ctx,
+    "workflow.signal.start_released",
+    `workflow=${start.workflowName} run=${start.runId} reason=owner_gone`,
+  );
 }
 
 function reportReleased(ctx: ConnectionContext, run: WorkflowRun): void {

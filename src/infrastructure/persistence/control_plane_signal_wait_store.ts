@@ -82,6 +82,17 @@ import {
   signalStartRecordKey,
   signalStartWorkflowPrefix,
 } from "../../domain/workflows/signal_start_claim.ts";
+import {
+  decodeSignalStartPayload,
+  encodeSignalStartPayload,
+  SIGNAL_START_PAYLOAD_PREFIX,
+  type SignalStartPayload,
+  type SignalStartPayloadAddress,
+  signalStartPayloadAddressFromKey,
+  signalStartPayloadAddressOf,
+  signalStartPayloadKey,
+  signalStartPayloadWorkflowPrefix,
+} from "../../domain/workflows/signal_start_payload.ts";
 
 export type AtomicControlPlaneStore =
   & ControlPlaneStore
@@ -349,10 +360,47 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
   }
 
   async removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void> {
-    const prefix = signalStartWorkflowPrefix(workflowId);
-    for (const storeKey of await this.#store.list(prefix)) {
-      await this.#store.delete(storeKey);
+    for (
+      const prefix of [
+        signalStartPayloadWorkflowPrefix(workflowId),
+        signalStartWorkflowPrefix(workflowId),
+      ]
+    ) {
+      for (const storeKey of await this.#store.list(prefix)) {
+        await this.#store.delete(storeKey);
+      }
     }
+  }
+
+  async saveSignalStartPayload(record: SignalStartPayload): Promise<void> {
+    await this.#store.put(
+      signalStartPayloadKey(signalStartPayloadAddressOf(record)),
+      encodeSignalStartPayload(record),
+    );
+  }
+
+  async findSignalStartPayload(
+    at: SignalStartPayloadAddress,
+  ): Promise<StoredWaitRecord<SignalStartPayload>> {
+    return decodeSignalStartPayload(
+      await this.#store.get(signalStartPayloadKey(at)),
+      at,
+    );
+  }
+
+  async listSignalStartPayloads(): Promise<SignalStartPayloadAddress[]> {
+    const found: SignalStartPayloadAddress[] = [];
+    for (const key of await this.#store.list(SIGNAL_START_PAYLOAD_PREFIX)) {
+      const at = signalStartPayloadAddressFromKey(key);
+      if (at !== undefined) found.push(at);
+    }
+    return found;
+  }
+
+  async removeSignalStartPayload(
+    at: SignalStartPayloadAddress,
+  ): Promise<void> {
+    await this.#store.delete(signalStartPayloadKey(at));
   }
 
   async highestPendingRecord(at: PendingSlot): Promise<HighestPendingRecord> {

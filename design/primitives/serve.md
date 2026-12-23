@@ -1,6 +1,6 @@
 ---
 audience: operator, maintainer
-last-verified: 2026-10-23 @ 268af553
+last-verified: 2026-12-23 @ 4fe7652f6
 ---
 
 # Serve
@@ -1505,13 +1505,20 @@ not `run`. What serve does, in order:
   the next run. The continuation sweep repeats this for a run that ended where
   nothing released it, for a start with no run record an hour after its claim,
   and for an interrupted run serve will not continue without an operator.
+- A run whose serve ended before recording it is started again by the next sweep
+  that can tell, under the same run ID. "A run its serve lost" in
+  [signals](../enablers/signals.md) has the rules and the cases that wait the
+  hour.
 
 Audit: `workflow.signal.started` carries the receipt, the key and the run. A
 start the deny refuses is an access denial of `run` for
 `service:signal-trigger`. `workflow.signal.start_released` records an
-interrupted run that gave up its item, and `workflow.signal.hold_dropped` a held
-signal dropped without starting a run (the trigger changed, or a deny refused
-its run), with its sender and receipt. No event carries the payload.
+interrupted run that gave up its item, or, with `reason=owner_gone`, a run its
+serve never recorded. `workflow.signal.start_restarted` records that run started
+again, and `workflow.signal.start_dropped` one given up on, with the reason.
+`workflow.signal.hold_dropped` records a held signal dropped without starting a
+run (the trigger changed, or a deny refused its run), with its sender and
+receipt. No event carries the payload.
 
 A signal to a wait writes one control-plane record and nothing else: no run is saved, no
 run claim or registry reservation is taken, nothing is pushed, and the request
@@ -2025,7 +2032,7 @@ as its instance id. The coordination records:
 
 | Key                                         | Writer / cadence                                                | Reader                                                                     |
 | ------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `heartbeats/<instanceId>`                   | `InstanceHeartbeatService` every 30 s; deleted on clean stop, or replaced by a stopped record (`stoppedAt`) when the stop could not push its interrupted runs | Reconciliation (stale after 90 s, or at once when stopped), `run.attach`, run cancel and `run.doctor`, continuation claims, `/api/v1/cluster/instances` (`stopped`) |
+| `heartbeats/<instanceId>`                   | `InstanceHeartbeatService` every 30 s; deleted on clean stop, or replaced by a stopped record (`stoppedAt`) when the stop could not push its interrupted runs | Reconciliation (stale after 90 s, or at once when stopped), `run.attach`, run cancel and `run.doctor`, continuation claims, signal starts with no run record, `/api/v1/cluster/instances` (`stopped`) |
 | `active-runs/<instanceId>/<runId>`          | `writeActiveRun` on run start, deleted on finish                | `run.attach` from another instance; swept when the owner is declared dead |
 | `pending-runs/<id>`                         | Cron and webhook triggers, dual-written with the SQLite tracker | `replayPendingRuns` at boot                                                |
 | `fire-records/<workflowId>/<time>`          | `putIfAbsent` by whichever instance wins the cron fire          | Reaper (4 h TTL)                                                           |
@@ -2035,6 +2042,8 @@ as its instance id. The coordination records:
 | `wait-keys/<workflowId>/<key>/<generation>` | `putIfAbsent` by a `wait_for_signal` step that declares a `key`, before it registers its wait; a release by whoever removes the highest claim | The next step that claims the key; removed with the run record, or with the workflow |
 | `wait-pending/<workflowId>/<key>/<slot>/<number>` | `putIfAbsent` by a signal by key that finds no open wait on a step with `acceptEarly`; a lapse by the sweep over one no wait took | The step that claims the slot, and whoever settles its wait; removed with the claim, or with the workflow |
 | `wait-keys/<workflowId>/<key>/s-<hash>/<generation>`, `wait-pending/<workflowId>/<key>/s-<hash>/<slot>/<number>` | The two rows above, for a step that sets `scope`: one set of records per scope | As above; a lapse of a scope no wait claimed goes a day after it was written |
+| `signal-starts/<workflowId>/<key>/[s-<hash>/]<generation>` | `putIfAbsent` by a signal that starts a run; an end by whoever releases the item | The next signal for the item, and the sweep; removed with the workflow |
+| `signal-start-payloads/<workflowId>/<runId>` | The serve that claimed the item, right after the claim | The sweep that starts a lost run again; removed once the run is recorded, or with the workflow |
 | `token-secrets/*`                           | `ControlPlaneVaultProvider`; `encryption-key` is the co-located key, or a marker with `token-secrets` set | Token auth on every instance                                               |
 
 **Boot.** Before accepting traffic an instance

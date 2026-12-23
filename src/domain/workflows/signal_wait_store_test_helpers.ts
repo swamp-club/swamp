@@ -75,6 +75,16 @@ import {
   signalStartRecordKey,
   signalStartWorkflowPrefix,
 } from "./signal_start_claim.ts";
+import {
+  decodeSignalStartPayload,
+  encodeSignalStartPayload,
+  type SignalStartPayload,
+  type SignalStartPayloadAddress,
+  signalStartPayloadAddressFromKey,
+  signalStartPayloadAddressOf,
+  signalStartPayloadKey,
+  signalStartPayloadWorkflowPrefix,
+} from "./signal_start_payload.ts";
 
 export class InMemorySignalWaitStore implements SignalWaitStore {
   readonly registrations = new Map<string, Uint8Array>();
@@ -82,6 +92,7 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
   readonly keyRecords = new Map<string, Uint8Array>();
   readonly pendingRecords = new Map<string, Uint8Array>();
   readonly signalStartRecords = new Map<string, Uint8Array>();
+  readonly signalStartPayloads = new Map<string, Uint8Array>();
   pendingTaken?: PendingSignalTakenListener;
 
   register(registration: WaitRegistration): Promise<void> {
@@ -239,6 +250,44 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     for (const storeKey of [...this.signalStartRecords.keys()]) {
       if (storeKey.startsWith(prefix)) this.signalStartRecords.delete(storeKey);
     }
+    const payloads = signalStartPayloadWorkflowPrefix(workflowId);
+    for (const storeKey of [...this.signalStartPayloads.keys()]) {
+      if (storeKey.startsWith(payloads)) {
+        this.signalStartPayloads.delete(storeKey);
+      }
+    }
+    return Promise.resolve();
+  }
+
+  saveSignalStartPayload(record: SignalStartPayload): Promise<void> {
+    this.signalStartPayloads.set(
+      signalStartPayloadKey(signalStartPayloadAddressOf(record)),
+      encodeSignalStartPayload(record),
+    );
+    return Promise.resolve();
+  }
+
+  findSignalStartPayload(
+    at: SignalStartPayloadAddress,
+  ): Promise<StoredWaitRecord<SignalStartPayload>> {
+    return Promise.resolve(
+      decodeSignalStartPayload(
+        this.signalStartPayloads.get(signalStartPayloadKey(at)) ?? null,
+        at,
+      ),
+    );
+  }
+
+  listSignalStartPayloads(): Promise<SignalStartPayloadAddress[]> {
+    return Promise.resolve(
+      [...this.signalStartPayloads.keys()].flatMap((key) =>
+        signalStartPayloadAddressFromKey(key) ?? []
+      ),
+    );
+  }
+
+  removeSignalStartPayload(at: SignalStartPayloadAddress): Promise<void> {
+    this.signalStartPayloads.delete(signalStartPayloadKey(at));
     return Promise.resolve();
   }
 

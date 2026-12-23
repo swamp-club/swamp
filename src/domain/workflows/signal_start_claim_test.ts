@@ -321,3 +321,26 @@ Deno.test("endSignalStart: an item keeps only the records a repeated idempotency
   );
   assertEquals(next.generation, 13);
 });
+
+Deno.test("claimSignalStart: two serves starting one lost run again under its run id do not both win", async () => {
+  const store = new InMemorySignalWaitStore();
+  const lost = request();
+  const owner = (instanceId: string) => ({ instanceId, pid: 1 });
+  const claims = await Promise.all(
+    ["one", "two"].map((id) =>
+      claimSignalStart(store, { ...lost, owner: owner(id), restarts: 1 }, NOW)
+    ),
+  );
+  assertEquals(claims.map((claim) => claim.kind).sort(), ["acquired", "held"]);
+});
+
+Deno.test("decodeSignalStartRecord: a malformed owner reads as none, so the record stays readable", async () => {
+  const store = new InMemorySignalWaitStore();
+  const start = await acquire(store, request());
+  const read = decodeSignalStartRecord(
+    new TextEncoder().encode(JSON.stringify({ ...start, owner: { pid: "x" } })),
+    { ...scopedWaitKey(start), generation: start.generation },
+  );
+  assert(read.kind === "found" && read.record.kind === "start");
+  assertEquals(read.record.owner, undefined);
+});
