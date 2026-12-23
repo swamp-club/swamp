@@ -1180,6 +1180,25 @@ Deno.test("createWorkflowValidateDeps: a type step that may replace the instance
   });
 });
 
+Deno.test("createWorkflowValidateDeps: a step giving its inputs as one expression passes as not checked", async () => {
+  await withCredentialType(async ({ modelType, stepInputs }) => {
+    const result = await stepInputs(
+      StepTask.fromData({
+        type: "model_method",
+        modelType: modelType.normalized,
+        modelName: "yt",
+        methodName: "publish",
+        inputs: "${{ inputs.answer }}",
+      }),
+    );
+    assertEquals(result?.passed, true, result?.error);
+    assertEquals(
+      result?.name.endsWith("(inputs resolved at run time, not checked)"),
+      true,
+    );
+  });
+});
+
 Deno.test("createWorkflowValidateDeps: a type step whose instance does not exist, or cannot be known, is checked as before", async () => {
   await withCredentialType(async ({ modelType, stepInputs }) => {
     const absent = await stepInputs(
