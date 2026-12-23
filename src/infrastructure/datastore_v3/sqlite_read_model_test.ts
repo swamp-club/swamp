@@ -4130,6 +4130,213 @@ Deno.test("SqliteReadModel.catchUp: a netted tail reads each of its commits from
   });
 });
 
+const latestKey = (name: string) =>
+  `data/${MODEL_TYPE.normalized}/${MODEL_ID}/${name}/latest`;
+
+const latestPath = (env: Env, name: string) =>
+  join(v3CacheRoot(env.repoDir, ""), ...latestKey(name).split("/"));
+
+async function appendMarker(
+  env: Env,
+  seq: number,
+  name: string,
+  version: number,
+): Promise<string> {
+  const txnId = `txn-${seq}`;
+  await env.store.append(modelCommit(seq, [
+    await putOp({
+      intent: modelIntent({ kind: "data.save", name, version }),
+      key: RecordKey.create(latestKey(name)),
+      inline: base64(String(version)),
+    }),
+  ], { txnId }));
+  return txnId;
+}
+
+/** notes what a marker says at every barrier, where a page's files stand */
+class MarkerWatch extends DurableWriteBatch {
+  constructor(readonly path: string, readonly seen: (string | undefined)[]) {
+    super({ sync: false });
+  }
+  override async barrier(): Promise<void> {
+    await super.barrier();
+    this.seen.push(await readOrAbsent(this.path));
+  }
+}
+
+/** a first catch-up over one commit, as serve makes when it starts */
+async function withBootedModel(
+  fn: (env: Env, readModel: SqliteReadModel, model: {
+    readonly wrote: Set<string>;
+    readonly unit: { open: boolean };
+    readonly seen: (string | undefined)[];
+  }) => Promise<void>,
+  overrides: Partial<SqliteReadModelOptions> = {},
+): Promise<void> {
+  await withEnv(async (env) => {
+    const wrote = new Set<string>();
+    const unit = { open: false };
+    const seen: (string | undefined)[] = [];
+    await appendMarker(env, 1, "old", 1);
+    const readModel = env.open({
+      ownFiles: {
+        wrote: (commit) => wrote.has(commit.txnId),
+        settled: () => !unit.open && wrote.size === 0,
+      },
+      ownWorkApplied: (commit) => {
+        wrote.delete(commit.txnId);
+      },
+      pageSize: 4,
+      writeBatch: () => new MarkerWatch(latestPath(env, "new"), seen),
+      ...overrides,
+    });
+    try {
+      await readModel.catchUp(signal());
+      seen.length = 0;
+      await fn(env, readModel, { wrote, unit, seen });
+    } finally {
+      await readModel.close();
+    }
+  });
+}
+
+for (const tail of [3, TAIL_NET_MIN_COMMITS + 4]) {
+  Deno.test(`SqliteReadModel.catchUp: a marker this process wrote stays at its newest version while ${tail} of its commits are applied (swamp-club#6365)`, async () => {
+    await withBootedModel(async (env, readModel, { wrote, seen }) => {
+      for (let i = 1; i <= tail; i++) {
+        wrote.add(await appendMarker(env, 1 + i, "new", i));
+      }
+      // a run saves a version before its unit commits it
+      const newest = String(tail + 1);
+      await writeLocal(latestPath(env, "new"), newest);
+      await readModel.catchUp(signal());
+      assertEquals(seen.length, Math.ceil(tail / 4));
+      assertEquals(seen, seen.map(() => newest));
+      assertEquals(readModel.cursor(), env.store.highWaterMark().cursor);
+    });
+  });
+}
+
+Deno.test("SqliteReadModel.catchUp: a marker this process wrote and lost is put back at its last version (swamp-club#6365)", async () => {
+  await withBootedModel(async (env, readModel, { wrote }) => {
+    for (let i = 1; i <= 3; i++) {
+      wrote.add(await appendMarker(env, 1 + i, "new", i));
+    }
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "3");
+  });
+});
+
+Deno.test("SqliteReadModel.catchUp: another writer's commit is written, and this process's later one over it (swamp-club#6365)", async () => {
+  await withBootedModel(async (env, readModel, { wrote }) => {
+    wrote.add(await appendMarker(env, 2, "new", 1));
+    await appendMarker(env, 3, "new", 2);
+    await writeLocal(latestPath(env, "new"), "1");
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "2");
+
+    await appendMarker(env, 4, "new", 3);
+    wrote.add(await appendMarker(env, 5, "new", 4));
+    await writeLocal(latestPath(env, "new"), "4");
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "4");
+  });
+});
+
+for (const how of ["a compacted base", "a reset"] as const) {
+  Deno.test(`SqliteReadModel.catchUp: this process's commits after ${how} are written, since older files may stand (swamp-club#6365)`, async () => {
+    await withBootedModel(async (env, readModel, { wrote }) => {
+      for (let i = 1; i <= 6; i++) {
+        wrote.add(await appendMarker(env, 1 + i, "new", i));
+      }
+      await writeLocal(latestPath(env, "new"), "6");
+      if (how === "a compacted base") {
+        await env.store.compactHistory(4);
+      } else {
+        await writeLocal(latestPath(env, "new"), "dropped");
+        readModel.markReplayPending();
+      }
+      await readModel.catchUp(signal());
+      assertEquals(await readOrAbsent(latestPath(env, "new")), "6");
+    });
+  });
+}
+
+Deno.test("SqliteReadModel.catchUp: this process's commits are written after a recovery stopped part way, which put an older version back (swamp-club#6365)", async () => {
+  const stopped = new AbortController();
+  let recovering = false;
+  class StoppingBatch extends DurableWriteBatch {
+    override async barrier(): Promise<void> {
+      await super.barrier();
+      if (recovering) stopped.abort(new Error("stopped"));
+    }
+  }
+  await withBootedModel(async (env, readModel, { wrote }) => {
+    for (let i = 1; i <= 6; i++) {
+      wrote.add(await appendMarker(env, 1 + i, "new", i));
+    }
+    await writeLocal(latestPath(env, "new"), "6");
+    recovering = true;
+    await assertRejects(
+      () =>
+        readModel.recover("", {
+          // past the margin a targeted recovery needs since tracking began
+          ...targetedOptions(Date.now() + 60 * 60 * 1000),
+          signal: stopped.signal,
+        }),
+      Error,
+      "stopped",
+    );
+    recovering = false;
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "4");
+    assertEquals(readModel.isComplete(), true);
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "6");
+  }, { writeBatch: () => new StoppingBatch({ sync: false }) });
+});
+
+Deno.test("SqliteReadModel.catchUp: a commit sent after a catch-up put another writer's value over its file is written (swamp-club#6365)", async () => {
+  await withBootedModel(async (env, readModel, { wrote, unit }) => {
+    unit.open = true;
+    await writeLocal(latestPath(env, "new"), "1");
+    await appendMarker(env, 2, "new", 2);
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "2");
+
+    wrote.add(await appendMarker(env, 3, "new", 1));
+    unit.open = false;
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "1");
+  });
+});
+
+Deno.test("SqliteReadModel.catchUp: a commit sent after a replay put an older value over its file is written (swamp-club#6365)", async () => {
+  await withBootedModel(async (env, readModel, { wrote, unit }) => {
+    await appendMarker(env, 2, "new", 1);
+    unit.open = true;
+    await writeLocal(latestPath(env, "new"), "2");
+    readModel.markReplayPending();
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "1");
+
+    wrote.add(await appendMarker(env, 3, "new", 2));
+    unit.open = false;
+    await readModel.catchUp(signal());
+    assertEquals(await readOrAbsent(latestPath(env, "new")), "2");
+  });
+});
+
+Deno.test("SqliteReadModel.catchUpPartition: a marker this process wrote stays at its newest version (swamp-club#6365)", async () => {
+  await withBootedModel(async (env, readModel, { wrote, seen }) => {
+    for (let i = 1; i <= 6; i++) {
+      wrote.add(await appendMarker(env, 1 + i, "new", i));
+    }
+    await writeLocal(latestPath(env, "new"), "6");
+    await readModel.catchUpPartition("", modelPartition(), signal());
+    assertEquals(seen, ["6", "6"]);
+  });
+});
+
 /** a storage whose prefetch waits until the test lets it finish, or fails */
 class GatedPrefetchStorage extends MemoryStorage {
   readonly gate = Promise.withResolvers<void>();

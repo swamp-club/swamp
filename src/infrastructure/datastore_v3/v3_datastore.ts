@@ -948,6 +948,11 @@ export interface V3Datastore {
    */
   compactIfDue(signal: AbortSignal): Promise<CompactionReport | undefined>;
   /**
+   * from here on a compaction catches the read model up first, for a serve that
+   * reads its checkout while it compacts; one that cannot finish folds nothing
+   */
+  foldBehindReadModel?(): void;
+  /**
    * compactIfDue for an operator who asked: says how far off a run that is not
    * due is. Run only while this process holds the writer lock
    */
@@ -1013,6 +1018,11 @@ interface CheckoutUnits {
    * unapplied ones are kept
    */
   readonly sent: Set<string>;
+  /**
+   * commits to a log this process writes itself, whose files it wrote first;
+   * forgotten once applied, or when their unit drops work over them
+   */
+  readonly wrote: Set<string>;
 }
 
 const datastoreProcessState = processRuntimeSlot<{
@@ -1036,6 +1046,8 @@ const datastoreProcessState = processRuntimeSlot<{
 }));
 
 const MAX_FORWARDED_REMEMBERED = 4096;
+/** above the commits a compaction retains, which a serve may be behind by */
+const MAX_WRITTEN_REMEMBERED = 10_000;
 
 function sweepBatchAt(path: string): Promise<void> {
   return datastoreProcessState().sweepBatches.get(path) ?? Promise.resolve();
@@ -1085,6 +1097,7 @@ function checkoutUnitsFor(stateDir: string): CheckoutUnits {
       droppedGeneration: 0,
       droppedDirs: new Map(),
       sent: new Set(),
+      wrote: new Set(),
     };
     datastoreProcessState().checkoutUnits.set(stateDir, units);
   }
@@ -1357,7 +1370,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           units.open > 0 && units.sent.has(commit.txnId),
         ownWorkApplied: (commit) => {
           units.sent.delete(commit.txnId);
+          units.wrote.delete(commit.txnId);
         },
+        ...(serve === undefined
+          ? {
+            ownFiles: {
+              wrote: (commit: Commit) => units.wrote.has(commit.txnId),
+              settled: () => units.open === 0 && units.wrote.size === 0,
+            },
+          }
+          : {}),
         ...(options.liveWriters !== undefined
           ? { liveWriters: options.liveWriters }
           : {}),
@@ -2027,6 +2049,20 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         removesName ? `${scope}${DEEP_SCOPE_SUFFIX}` : scope,
       );
     },
+    ...(serve === undefined
+      ? {
+        sending: (txnId: string) => {
+          units.wrote.add(txnId);
+          // one forgotten here is replayed over its files, which ends the same
+          if (units.wrote.size > MAX_WRITTEN_REMEMBERED) {
+            units.wrote.delete(units.wrote.values().next().value!);
+          }
+        },
+        notSent: (txnId: string) => {
+          units.wrote.delete(txnId);
+        },
+      }
+      : {}),
     finished: (journalId, keys) => {
       try {
         journal.recordFinished(journalId, namespace, keys.filter(admits));
@@ -2081,7 +2117,10 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       }
       // its files may hold later writes that never committed over the commits
       // it sent: a catch-up puts those commits back
-      for (const txnId of sentTxnIds) units.sent.delete(txnId);
+      for (const txnId of sentTxnIds) {
+        units.sent.delete(txnId);
+        units.wrote.delete(txnId);
+      }
       units.droppedSince = Math.min(units.droppedSince ?? openedAt, openedAt);
       units.droppedGeneration++;
       if (versionDirs.length === 0) return;
@@ -2116,12 +2155,34 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     return run.due ? run.report : undefined;
   };
 
-  const compactRun = (
+  let foldsBehindReadModel = false;
+
+  // a base loaded over a running serve's files would put older versions back
+  const catchUpPastFold = async (
+    signal: AbortSignal,
+    now: Date,
+    before?: Date,
+  ): Promise<void> => {
+    const policy = DEFAULT_COMPACTION_POLICY;
+    const kept = before === undefined ? policy.retainCommits : 0;
+    if (readModel.cursor() >= commitStore.highWaterMark().cursor - kept) return;
+    // without the replicated mark, which may move before the fold reads it
+    const through = compactionTarget(
+      await commitStore.compactionStatus(retentionOf(policy, now, before)),
+      policy,
+      before,
+    );
+    if (through === undefined || readModel.cursor() >= through) return;
+    await observedCatchUp(() => readModel.catchUp(catchUpSignal(signal)));
+  };
+
+  const compactRun = async (
     signal: AbortSignal,
     now: Date,
     before?: Date,
     onBatch?: (totals: CompactionProgress) => void,
   ): Promise<HistoryCompactionRun> => {
+    if (foldsBehindReadModel) await catchUpPastFold(signal, now, before);
     const section = options.commitSection?.();
     return section === undefined
       ? compactHeld(signal, now, before, onBatch)
@@ -2172,7 +2233,10 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     const candidate = await commitStore.compactionStatus(
       retentionOf(policy, now, before, replicated),
     );
-    const through = compactionTarget(candidate, policy, before);
+    const target = compactionTarget(candidate, policy, before);
+    const through = target !== undefined && foldsBehindReadModel
+      ? Math.min(target, readModel.cursor())
+      : target;
     if (withheldDue(candidate, policy, before)) {
       const head = commitStore.highWaterMark().cursor;
       const said = `${replicated}\0${holdReason}`;
@@ -3163,6 +3227,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }
           : {}),
       });
+    },
+    foldBehindReadModel() {
+      foldsBehindReadModel = true;
     },
     compactIfDue(signal) {
       return compact(signal, clock());

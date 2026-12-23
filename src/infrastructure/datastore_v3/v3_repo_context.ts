@@ -4919,6 +4919,7 @@ export class V3MaintenanceTimer {
 
   start(): void {
     if (this.#timer !== undefined) return;
+    this.handle.foldBehindReadModel?.();
     this.#timer = setInterval(() => this.tick(), this.intervalMs);
     Deno.unrefTimer(this.#timer);
     // Files an earlier serve left unsynced are made durable at once, not an

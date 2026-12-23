@@ -386,6 +386,13 @@ export interface UnitTracker {
   /** the metadata keys of data versions whose files are whole */
   finished?(journalId: string, keys: readonly string[]): void;
   /**
+   * before a commit is handed to the sink, landed or not: the checkout's files
+   * already hold its changes
+   */
+  sending?(txnId: string): void;
+  /** the sink never tried it */
+  notSent?(txnId: string): void;
+  /**
    * a root that ended with every commit it sent landed and none dropped or
    * queued: what it touched may be released once its commits are confirmed
    */
@@ -2058,6 +2065,7 @@ async function appendGroupIn(
             }
           }
           unitOutbox.sent.set(group.txnId, group.partition.toString());
+          options.tracker?.sending?.(group.txnId);
           try {
             if (batched !== undefined && !batched.used) {
               batched.used = true;
@@ -2069,6 +2077,7 @@ async function appendGroupIn(
           } catch (error) {
             if (error instanceof CommitNotTriedError) {
               unitOutbox.sent.delete(group.txnId);
+              options.tracker?.notSent?.(group.txnId);
               throw error;
             }
             // queued in the outbox while serve is unreachable: the entry stays,
