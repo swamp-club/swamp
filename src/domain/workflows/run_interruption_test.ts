@@ -23,8 +23,10 @@ import {
   CLEANUP_GRACE_TIMEOUT_MS,
 } from "../models/cancel_cause.ts";
 import {
+  cancelledByShutdown,
   isInterruption,
   RunInterruption,
+  SHUTDOWN_ABORT_MESSAGE,
   stopGraceFor,
 } from "./run_interruption.ts";
 
@@ -78,4 +80,31 @@ Deno.test("stopGraceFor: one cleanup grace more while a run cancelled before the
     ),
     CLEANUP_GRACE_TIMEOUT_MS + 5_000,
   );
+});
+
+Deno.test("RunInterruption: a shutdown's carries the message that tells it from a user cancel", () => {
+  assertEquals(
+    new RunInterruption("server_shutdown").message,
+    SHUTDOWN_ABORT_MESSAGE,
+  );
+});
+
+Deno.test("cancelledByShutdown: true only for a cancelled run with the shutdown's reason", () => {
+  const tags = { cancel_reason: SHUTDOWN_ABORT_MESSAGE };
+  assertEquals(cancelledByShutdown({ status: "cancelled", tags }), true);
+  for (
+    const status of ["running", "suspended", "interrupted", "failed"]
+  ) {
+    assertEquals(cancelledByShutdown({ status, tags }), false, status);
+  }
+  const others: Record<string, string>[] = [
+    {},
+    { cancel_reason: "cancelled by user:alice" },
+  ];
+  for (const other of others) {
+    assertEquals(
+      cancelledByShutdown({ status: "cancelled", tags: other }),
+      false,
+    );
+  }
 });

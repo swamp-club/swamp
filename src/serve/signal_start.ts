@@ -24,6 +24,7 @@ import {
   TRIGGER_CHAIN_TAG,
   TRIGGER_DEPTH_TAG,
 } from "../domain/models/lifecycle_trigger_firing.ts";
+import { cancelledByShutdown } from "../domain/workflows/run_interruption.ts";
 import { isEndedRunStatus } from "../domain/workflows/signal_wait_cleanup.ts";
 import {
   scopedWaitKey,
@@ -340,7 +341,8 @@ function startSignalRun(
 
 /**
  * a run whose record is still missing this long after its item was claimed
- * never started, or its record was lost; either way it no longer holds the item
+ * never started, or its record was lost; either way it no longer holds the
+ * item. A run its shutdown cancelled and never saved interrupted waits as long
  */
 export const SIGNAL_START_ABSENT_GRACE_MS = 60 * 60 * 1000;
 
@@ -433,7 +435,8 @@ async function launchEnded(
       createWorkflowId(start.workflowId),
       createWorkflowRunId(start.runId),
     );
-    return run === null || isEndedRunStatus(run.status);
+    return run === null ||
+      (isEndedRunStatus(run.status) && !cancelledByShutdown(run));
   } catch {
     return false;
   }
@@ -452,8 +455,11 @@ async function runNoLongerHolds(
     createWorkflowRunId(start.runId),
   );
   if (run && stoppedForAnOperator(run)) return run;
-  if (run) return isEndedRunStatus(run.status) ? "ended" : "holds";
-  return now.getTime() - new Date(start.recordedAt).getTime() >
+  if (run && !cancelledByShutdown(run)) {
+    return isEndedRunStatus(run.status) ? "ended" : "holds";
+  }
+  const since = run?.completedAt ?? new Date(start.recordedAt);
+  return now.getTime() - since.getTime() >
       SIGNAL_START_ABSENT_GRACE_MS
     ? "ended"
     : "holds";

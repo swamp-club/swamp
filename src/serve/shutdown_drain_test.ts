@@ -24,14 +24,10 @@ import {
   type DrainableRunRegistry,
   type DrainableTriggerSource,
   runShutdownDrain,
-  SHUTDOWN_ABORT_MESSAGE,
   type StoppedTriggerRun,
 } from "./shutdown_drain.ts";
 import type { ActiveRun } from "./active_run_registry.ts";
-import {
-  isInterruption,
-  RunInterruption,
-} from "../domain/workflows/run_interruption.ts";
+import { isInterruption } from "../domain/workflows/run_interruption.ts";
 import { CLEANUP_GRACE_TIMEOUT_MS } from "../domain/models/cancel_cause.ts";
 import { RunEventBuffer } from "./run_event_buffer.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
@@ -412,11 +408,4 @@ Deno.test("runShutdownDrain: reads the cleanup grace once the drain ends and han
   assertEquals(webhooks.cleanupGraces, [1_000]);
   assertEquals(schedules.cleanupGraces, [1_000]);
   assertEquals(log.includes("registry.drainAll(6000)"), true);
-});
-
-Deno.test("runShutdownDrain: the shutdown interruption carries the message that tells it from a user cancel", () => {
-  assertEquals(
-    new RunInterruption("server_shutdown").message,
-    SHUTDOWN_ABORT_MESSAGE,
-  );
 });

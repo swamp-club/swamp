@@ -2094,6 +2094,9 @@ export class WorkflowRun implements TriggerEvaluationContext {
     this._completedAt = new Date();
     if (reason) {
       this._tags["cancel_reason"] = reason;
+    } else {
+      // left by an earlier shutdown, it would read as that shutdown's cancel
+      delete this._tags["cancel_reason"];
     }
     this.releaseOwnership();
   }

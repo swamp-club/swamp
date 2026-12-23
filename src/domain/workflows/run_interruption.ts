@@ -30,6 +30,23 @@ export class RunInterruption extends Error {
   }
 }
 
+/** the reason every shutdown abort carries, which a user cancel never does */
+export const SHUTDOWN_ABORT_MESSAGE = "server shutdown";
+
+/**
+ * cancelled only until shutdown saves it interrupted, so it has not ended: the
+ * next serve may continue it
+ */
+export function cancelledByShutdown(
+  run: {
+    readonly status: string;
+    readonly tags: Readonly<Record<string, string>>;
+  },
+): boolean {
+  return run.status === "cancelled" &&
+    run.tags["cancel_reason"] === SHUTDOWN_ABORT_MESSAGE;
+}
+
 export function isInterruption(signal: AbortSignal | undefined): boolean {
   return (signal?.aborted ?? false) &&
     signal?.reason instanceof RunInterruption;
