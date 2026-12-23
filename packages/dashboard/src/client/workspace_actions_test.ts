@@ -35,8 +35,8 @@ import {
   workspaceAddress,
 } from "./workspace_actions.ts";
 
-const ALL = { suspend: true, resume: true, delete: true };
-const NONE = { suspend: false, resume: false, delete: false };
+const ALL = { suspend: true, resume: true, delete: true, approve: false };
+const NONE = { suspend: false, resume: false, delete: false, approve: false };
 
 function ws(fields: Partial<ConsoleWorkspace> = {}): ConsoleWorkspace {
   return {
@@ -52,6 +52,7 @@ function ws(fields: Partial<ConsoleWorkspace> = {}): ConsoleWorkspace {
     observedAt: null,
     retryAt: null,
     authMode: null,
+    approvalExpiresAt: null,
     allowed: ALL,
     ...fields,
   };
@@ -139,7 +140,7 @@ Deno.test("workspaceActions: enabled from allowed, with Keep running read from r
   assertEquals(
     enabled({
       ...terminal,
-      allowed: { suspend: true, resume: false, delete: false },
+      allowed: { suspend: true, resume: false, delete: false, approve: false },
     }),
     { "keep-running": false, suspend: true, delete: false },
   );

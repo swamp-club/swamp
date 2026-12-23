@@ -60,7 +60,12 @@ export type DeviceGrantPollErrorCode =
 export class DeviceGrantPollError extends Error {
   readonly code: DeviceGrantPollErrorCode;
 
-  constructor(code: DeviceGrantPollErrorCode, message?: string) {
+  constructor(
+    code: DeviceGrantPollErrorCode,
+    message?: string,
+    /** the HTTP status of an answer that named no known error */
+    readonly status?: number,
+  ) {
     super(message ?? code);
     this.code = code;
     this.name = "DeviceGrantPollError";
@@ -139,6 +144,7 @@ export async function pollForToken(
     throw new DeviceGrantPollError(
       "unknown",
       `Token request failed: ${resp.status} ${data.error ?? resp.statusText}`,
+      resp.status,
     );
   }
   const data = await resp.json();

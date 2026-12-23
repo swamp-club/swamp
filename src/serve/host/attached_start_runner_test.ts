@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import {
   assert,
   assertEquals,
@@ -127,6 +128,7 @@ class World {
     w.host = hostRecord("stopped", { state: "stopped", stopReason: reason });
     return { kind: "stopped", pid: 7, stopReason: reason };
   };
+  approval: PendingGrant | null = null;
   readonly abort = new AbortController();
   /** runs at each sleep, as time passes */
   tick: (world: World) => void = () => {};
@@ -205,6 +207,7 @@ class World {
       withNameLock: (_name, fn) => fn(),
       repository,
       readStatus: () => Promise.resolve(this.status),
+      readApproval: () => Promise.resolve(this.approval),
       writeEnvFile: () => {
         if (this.failAt.writeEnv) return Promise.reject(this.failAt.writeEnv);
         this.envFile = true;
@@ -1073,4 +1076,32 @@ Deno.test("runAttachedStart: Ctrl-C while an owner waits on a restarting host re
   assertEquals(world.envFile, false);
   assertEquals(world.released, 1);
   assertEquals(world.launches, 0);
+});
+
+Deno.test("runAttachedStart: an approval the workspace waits on is told once per code, and only while it is starting", async () => {
+  const world = new World();
+  const approval = (userCode: string) => ({
+    url: "https://club.example/device",
+    userCode,
+    expiresAt: "2026-11-17T10:15:00.000Z",
+  });
+  let ticks = 0;
+  world.tick = (w) => {
+    ticks++;
+    if (w.current()?.wanted === "suspended") {
+      w.status = w.statusAt("stopped", "suspended");
+      return;
+    }
+    if (ticks <= 6) w.status = w.statusAt("starting");
+    if (ticks === 2) w.approval = approval("CODE-1");
+    if (ticks === 5) w.approval = approval("CODE-2");
+    if (ticks === 7) w.status = w.statusAt("ready");
+    if (ticks === 9) w.abort.abort();
+  };
+  const events = await run(world);
+  assertEquals(events.filter((e) => e.kind === "approval"), [
+    { kind: "approval", name: "edge-dns", ...approval("CODE-1") },
+    { kind: "approval", name: "edge-dns", ...approval("CODE-2") },
+  ]);
+  assertEquals(kinds(events).includes("ready"), true);
 });

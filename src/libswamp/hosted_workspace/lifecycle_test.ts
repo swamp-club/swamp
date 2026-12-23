@@ -552,7 +552,11 @@ const ACTIONS = ["suspend", "resume", "delete"] as const;
 async function allowedListed(
   host: TestHost,
   name: string,
-  caller: { rootAdmin: boolean; adminOn: (name: string) => boolean },
+  caller: {
+    rootAdmin: boolean;
+    adminOn: (name: string) => boolean;
+    mayApprove: (name: string) => boolean;
+  },
 ) {
   const events = await collect(
     hostedWorkspaceList(ctx, host.deps({ attachedStart: true }), { caller }),
@@ -588,6 +592,7 @@ Deno.test("hostedWorkspaceList: a gated root's allowed is what each request woul
         allowed = await allowedListed(host, scenario.name, {
           rootAdmin,
           adminOn: () => true,
+          mayApprove: () => true,
         });
       }
       assert(allowed !== undefined, `${scenario.label}: no allowed`);
@@ -621,10 +626,15 @@ Deno.test("hostedWorkspaceList: allowed is false without admin on the workspace,
     await allowedListed(host, "edge-dns", {
       rootAdmin: true,
       adminOn: (name) => name !== "edge-dns",
+      mayApprove: () => false,
     }),
-    { suspend: false, resume: false, delete: false },
+    { suspend: false, resume: false, delete: false, approve: false },
   );
-  const caller = { rootAdmin: true, adminOn: () => true };
+  const caller = {
+    rootAdmin: true,
+    adminOn: () => true,
+    mayApprove: () => true,
+  };
   for (
     const events of [
       await collect(hostedWorkspaceList(ctx, host.deps(), { caller })),

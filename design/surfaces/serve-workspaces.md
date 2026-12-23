@@ -6,22 +6,22 @@ last-verified: 2026-12-02 @ e0ddeea8c
 
 # Serve workspaces
 
-**Status:** Partly built. Addresses with a path, the host, lifecycle and
-sign-in (steps 1 to 15 of the [execution plan](#execution-plan)) are built, as
-are default off (step 24), taking the workspaces from the registry
-(steps 19 to 21), a host with no host folder (steps 22 and 23) and removing the
-host folder layout (step 26): `swamp serve host` reads `<config dir>/host.yaml`,
-lists every entry of the workspace registry, runs a serve for each one whose
-wanted file says `active` and names its folder, and its root takes the
-`workspace.*` requests, creates workspaces in the workspace location and issues
-sign-in codes. A dashboard session cookie per path (step 16), the sign-in
-under a workspace segment (step 17) and the switcher listing the host's
-workspaces (step 18) are built. [One approval for OAuth](#one-approval-for-oauth)
-(steps 28 to 32) is planned.
-It describes how one address hosts several serves, which
-[promoting a local workspace](./workspace-promotion.md) to a server assumes.
-[Serve via a host](./serve-via-host.md) plans running a repo's `swamp serve` as
-a workspace of one persistent host per user, whose root is always `host-root`.
+**Status:** Partly built. Addresses with a path, the host, lifecycle and sign-in
+(steps 1 to 15 of the [execution plan](#execution-plan)) are built, as are
+default off (step 24), taking the workspaces from the registry (steps 19 to 21),
+a host with no host folder (steps 22 and 23) and removing the host folder layout
+(step 26): `swamp serve host` reads `<config dir>/host.yaml`, lists every entry
+of the workspace registry, runs a serve for each one whose wanted file says
+`active` and names its folder, and its root takes the `workspace.*` requests,
+creates workspaces in the workspace location and issues sign-in codes. A
+dashboard session cookie per path (step 16), the sign-in under a workspace
+segment (step 17) and the switcher listing the host's workspaces (step 18) are
+built. [One approval for OAuth](#one-approval-for-oauth) (steps 28 to 32) is
+built only for a workspace that waits on an approval (step 31). It describes how
+one address hosts several serves, which [promoting a local
+workspace](./workspace-promotion.md) to a server assumes. [Serve via a
+host](./serve-via-host.md) plans running a repo's `swamp serve` as a workspace
+of one persistent host per user, whose root is always `host-root`.
 
 ## Outcome
 
@@ -813,12 +813,13 @@ workspace is never renamed.
 
 ### One approval for OAuth
 
-**Status:** Planned (swamp-club#5618), items 28 to 32 of the
-[execution plan](#execution-plan). Today a host in `oauth` mode takes one
-device grant per workspace without a collective key, and on a detached or
-service host each grant's URL and code reach only that workspace's log. With
-this, an operator who has run `swamp auth login` approves nothing, and a grant
-is left only where no credential can do the job.
+**Status:** Needs approval, below, is built: a host in `oauth` mode takes one
+device grant per workspace without a collective key, and an admin approves it in
+the host console. The rest is not. Looking names up with the operator's login
+and the host's own check (items 28 and 30 of the
+[execution plan](#execution-plan)) were cancelled, and registering the client
+with that login (item 29) is planned. The text on them below says what they
+would have done.
 
 **The credential.** Serve, and so `host-root` and every workspace, picks one
 credential for two jobs, registering its OAuth client and looking up names:
@@ -912,8 +913,8 @@ It does not refuse: a host whose workspaces already hold their clients and
 resolved names, from grants approved before, runs with no credential, and
 telling which workspace would need one means reading every workspace's vault,
 as root for a system-wide service, for an answer the next create or new name
-changes. A workspace that does end up needing a grant shows as
-`needs-approval` (below). The service
+changes. A workspace that does end up needing a grant shows that it needs
+approval (below). The service
 gets the enabling user's `SWAMP_CONFIG_DIR` and `SWAMP_API_KEY_FILE` from
 `--club-api-key-file` ([Running it as a service](#running-it-as-a-service)), so
 its credential is that key or the login in that config dir. A system-wide
@@ -927,40 +928,56 @@ own check before it attaches
 ([First-time OAuth approval](./serve-via-host.md#first-time-oauth-approval)),
 and with a stored login reaches its foreground grant only on the fallback.
 
-**Needs approval.** A workspace that still needs a grant (no credential, none
-belonging to its provider, or a refused one) is
-waiting on a person, not crashed. Its serve reports the grant through a status
-line the host reads as it reads log lines (`src/serve/host/child_log_line.ts`),
-and the supervisor gains an observed state `needs-approval` that never counts
-as a crash or a backoff and ends at `ready` or at the grant's expiry, after
-which serve exits and backs off as any start that fails. A grant waits on a
-person for longer than the supervisor's ready deadline
-(`DEFAULT_READY_TIMEOUT_MS`, 120 s, in `src/serve/host/supervisor.ts`), which
-would stop the child as a failed start. So when a child reports a grant, the
-supervisor cancels that deadline and sets one at the grant's expiry instead,
-and a new ready deadline starts once the grant ends. Whoever approves the
-code owns what it makes: the client is registered on their account and names
-are looked up with their token. So the URL and code go only where the operator
-or an admin reads them:
+**Needs approval** (built). A workspace that still needs a grant is waiting on a
+person, not crashed. Its serve waits for as long as the provider says the code
+lives, at most an hour (`runDeviceGrant` in `src/serve/device_grant.ts`), and
+reports the grant to the host as a line on its stdout, in place of a log record
+(`src/serve/grant_line.ts`), then another when the wait ends. A code no one
+approved exits 75, so the host backs off and starts the serve again, which asks
+for a new code. That is never counted as a crash, and it goes on for as long as
+the workspace is wanted active.
 
-- a user-only `<name>.approval.yaml` beside the status file, removed when the
-  grant ends;
-- `swamp serve host status`, and an attached owner's terminal, which follows the
-  status file and reads the approval file beside it, as the user who writes
-  the wanted file in that folder;
-- `swamp serve workspace get` and the dashboard switcher, for a caller with
-  `admin` on `workspace:<name>` or on the root.
+A grant waits for longer than the supervisor's ready deadline
+(`DEFAULT_READY_TIMEOUT_MS`, 120 s, in `src/serve/host/supervisor.ts`). So while
+one is pending the deadline is the code's expiry and a short grace, which lets
+the serve say itself that the code ran out, and a new ready deadline starts once
+the grant ends. The supervisor cuts a child's expiry to the same hour, ignores a
+grant from a child that is not starting or is being stopped, and never lets one
+put off a kill. The serve stays `starting` throughout: the grant is a field
+beside the state, not a state of its own.
+
+Whoever approves the code owns what it makes: the client is registered on their
+account and names are looked up with their token. So the URL and code go only
+where the operator or an admin reads them:
+
+- a user-only `<name>.approval.yaml` beside the status file, written before the
+  status with the same `updatedAt` and removed when the grant ends;
+- the host's own log, and an attached owner's terminal, which follows the
+  status file and reads the approval file beside it;
+- `workspace.get` from a console root, for a caller with both `admin` and `read`
+  on `workspace:<name>` ([host console](./host-console.md#needs-approval)).
+
+The workspace's own log says only that it waits, since `read` on
+`workspace-log:<name>` is a wider permission. No audit event or error has the
+code. A reader takes the approval file only for a status of `starting` with the
+same `updatedAt`, and never after the code expires, so one left by a host that
+died shows nothing.
 
 The status file is not changed. Its schema is strict
 (`src/infrastructure/persistence/hosted_workspace_status_file.ts`), so a new
 state or field would make every older swamp reading a newer host's file call
 it unreadable. While a grant waits, the status file says `starting`, which is
-true, and the approval file is the only sign. A reader that knows it shows
-`needs-approval`; an older one shows a workspace still starting.
+true, and an older reader shows a workspace still starting.
 
-Anyone else sees `needs-approval` with no code. A root in auth mode `none`
-treats every caller as an admin, so there anyone who reaches it sees the code,
-as they reach everything else on that host.
+Anyone else sees that the workspace needs approval, with no code. A root in auth
+mode `none` treats every caller as an admin, so there anyone who reaches it sees
+the code, as they reach everything else on that host.
+
+An app or a delegation is never given the code, whatever its ceiling allows.
+A page is offered as a link only on the root's own provider. That proves the
+site and not who asked: workspace code can print a line of its own with a code
+of its own, and comparing the two codes does not show it. It gains little, since
+that code already gets the approver's token once a real approval is given.
 
 **Trust.** A workspace a team member created registers its client on the
 operator's account and looks names up as the operator, and its admins can add
@@ -1647,7 +1664,8 @@ After 7 an operator who sets each workspace up has a multi-workspace host.
 
 Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
 
-28. **Names are looked up with the operator's login** (swamp-club#5903). One
+28. **Names are looked up with the operator's login** (swamp-club#5903,
+    cancelled). One
     selection for swamp-club calls, a collective key, else the stored login,
     else none, each only for the server it belongs to, moves out of
     `src/cli/serve_check_config_token.ts` into `src/domain/auth/`, beside
@@ -1678,35 +1696,26 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
     register with no grant and reuse that client on the next start, and, with
     `provider` set, a workspace on another provider registers its own there
     while one with `provider` unset still gets the host's client. After 28.
-30. **The host checks its credential before starting** (swamp-club#5905).
+30. **The host checks its credential before starting** (swamp-club#5905,
+    cancelled).
     `swamp serve host` and `swamp serve host daemon enable` warn about an
     `oauth` host with neither a key nor a login for the root's provider,
     per-user and system-wide, and start or install it anyway, as
     [One approval for OAuth](#one-approval-for-oauth) says under Before the
     host starts. Done when both warn with neither and stay quiet with either,
     and enable never refuses for this. After 28 and 29.
-31. **A workspace waiting on a grant needs approval** (swamp-club#5906).
-    `ObservedServeState` gains `needs-approval`, reported through a status line,
-    never a crash or backoff, and the grant's expiry replaces the 120 s ready
-    deadline while it lasts. The status file keeps `starting` and its schema is
-    unchanged; the approval file is the only sign of a grant. The code goes to
-    a user-only approval file, host status, an attached owner's terminal
-    (which reads the approval file as well as the status file), and to admins
-    of the workspace or root in `workspace get` and the switcher. Done when an
-    admin and an attached owner see the code there, a non-admin sees only the
-    state, a child waiting
-    on a grant longer than 120 s is not stopped before the grant expires, and
-    the previous release's reader parses the status file of a workspace
-    waiting on a grant.
+31. **A workspace waiting on a grant needs approval** (swamp-club#6353, in place
+    of #5906). Built as Needs approval in
+    [One approval for OAuth](#one-approval-for-oauth) says. The observed state
+    stays `starting`, with the grant beside it, so nothing that reads a state
+    changed. `swamp serve host status` and the switcher do not show the code.
 32. **The manual** (swamp-club#5907). The serve OAuth and host pages describe
-    the credential order, `daemon enable`'s check and `needs-approval`. After
-    28 to 31.
+    a first-time approval in the console. After 29 and 31.
 
 Issues 16 and 17 need only the first two groups, so the dashboard can proceed
 beside the lifecycle. Issues 19 to 23, 26 and 27 run in order, after issue 10,
 issue 24 needs only issue 8, and issue 25 needs issue 22.
-Issues 28 to 30 run in order on what is built, issue 31 needs nothing beyond
-today's device grant, and issue 32 follows them all.
+Issue 29 needs nothing beyond what is built, and issue 32 follows it.
 Promoting a local workspace builds on issues 13 and 15. See
 [workspace promotion](./workspace-promotion.md).
 

@@ -74,6 +74,7 @@ function status(
     lastExitAt: null,
     readyAt: null,
     retryAt: null,
+    grant: null,
     ...extra,
   };
 }

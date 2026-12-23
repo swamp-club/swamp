@@ -45,6 +45,7 @@ import {
   type HostedWorkspaceWanted,
 } from "../../domain/serve/hosted_workspace.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
+import type { PendingGrant } from "../../domain/serve/pending_grant.ts";
 import type { WorkspaceOwnerLock } from "../../infrastructure/persistence/workspace_owner_lock.ts";
 import type {
   WorkspaceLogFollower,
@@ -101,6 +102,11 @@ export interface AttachedStartDeps {
   readonly readStatus: (
     name: string,
   ) => Promise<ObservedWorkspace | null | undefined>;
+  /** the OAuth approval the workspace's serve waits on, when it was written for `status` */
+  readonly readApproval: (
+    name: string,
+    status: ObservedWorkspace,
+  ) => Promise<PendingGrant | null>;
   readonly writeEnvFile: (name: string) => Promise<void>;
   readonly removeEnvFile: (name: string) => Promise<void>;
   readonly followLog: (name: string) => Promise<WorkspaceLogFollower>;
@@ -167,6 +173,8 @@ export type AttachedStartEvent =
     readonly state: ObservedServeState | null;
     readonly reason: string | null;
   }
+  /** a person has to approve this in a browser before the workspace can start */
+  | ({ readonly kind: "approval"; readonly name: string } & PendingGrant)
   | { readonly kind: "backoff"; readonly reason: string | null }
   | { readonly kind: "ready"; readonly name: string; readonly address: string }
   | {
@@ -297,6 +305,7 @@ async function* attachAndFollow(
 
   let shown: string | null = null;
   let freshAfter: string | undefined;
+  let asked: string | null = null;
   while (true) {
     for (const entry of await follower.poll()) {
       yield entry.kind === "line"
@@ -304,9 +313,11 @@ async function* attachAndFollow(
         : { kind: "log-skipped", count: entry.count };
     }
     const hostRecord = await deps.readHostRecord();
+    const record = readOrUndefined(await deps.repository.findByName(name));
+    const status = await deps.readStatus(name);
     const verdict = followVerdict({
-      record: readOrUndefined(await deps.repository.findByName(name)),
-      status: await deps.readStatus(name),
+      record,
+      status,
       hostLive: isLive(hostRecord),
       mine: held.mine!,
       readyBefore,
@@ -336,6 +347,13 @@ async function* attachAndFollow(
         : new Date(back.goneAt).toISOString();
       shown = null;
       continue;
+    }
+    if (verdict.kind === "waiting" && verdict.state === "starting" && status) {
+      const grant = await deps.readApproval(name, status);
+      if (grant !== null && grant.userCode !== asked) {
+        asked = grant.userCode;
+        yield { kind: "approval", name, ...grant };
+      }
     }
     await deps.sleep(ATTACH_POLL_MS, deps.signal);
   }

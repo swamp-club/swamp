@@ -2533,8 +2533,16 @@ export interface HostedWorkspaceSummaryData {
   retryAt?: string | null;
   /** sent by a gated host's root only: what its serve last reported, running or not */
   authMode?: "none" | "token" | "oauth" | null;
-  /** sent by a gated host's root on list only: what this caller may change */
-  allowed?: { suspend: boolean; resume: boolean; delete: boolean };
+  /** sent by a gated host's root only: when the code of the OAuth approval its serve waits on expires; null when it waits on none */
+  approvalExpiresAt?: string | null;
+  /** sent by a gated host's root on list only: what this caller may do */
+  allowed?: {
+    suspend: boolean;
+    resume: boolean;
+    delete: boolean;
+    /** workspace.get gives this caller the code of a pending approval */
+    approve: boolean;
+  };
 }
 
 export interface HostedWorkspaceChangeData {
@@ -2587,6 +2595,15 @@ export interface WorkspaceGetResponse {
       /** more than extensions holds when some were left out */
       extensionsTotal: number;
       reportedAt: string;
+    } | null;
+    /** sent by a gated host's root only, to a caller who may give the approval; never logged */
+    approval?: {
+      code: string;
+      url: string;
+      host: string;
+      /** null when the URL is not on the root's own provider */
+      link: string | null;
+      secondsLeft: number;
     } | null;
   };
 }

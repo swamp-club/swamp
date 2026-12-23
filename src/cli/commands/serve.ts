@@ -1014,6 +1014,7 @@ import {
   followerUnreadyReason,
 } from "../../serve/follower_feed.ts";
 import { awaitFirstFollowerCatchUp } from "../../serve/follower_ready.ts";
+import type { DeviceGrantOptions } from "../../serve/device_grant.ts";
 import type { ServeCommitEffects } from "../../serve/serve_commit_effects.ts";
 import { wireFollowerPolicy } from "../../serve/follower_policy_wiring.ts";
 import {
@@ -3831,6 +3832,21 @@ export const serveCommand = new Command()
     let grantUsernameResolver: GrantUsernameResolver = unresolvableUsernames(
       usernameSubjectsNeedOAuthMessage(authConfig.mode),
     );
+    // a hosted workspace's log is read by callers who may not see a code, so the host is told instead
+    const reportsGrants = options.hostedWorkspace === true && isJson;
+    const grantPrompt = async (
+      log: (url: string, userCode: string) => void,
+    ): Promise<
+      Pick<DeviceGrantOptions, "onPending" | "onEnded" | "expiredCode">
+    > => {
+      if (!reportsGrants) {
+        return { onPending: ({ url, userCode }) => log(url, userCode) };
+      }
+      const { hostedGrantPrompt } = await import(
+        "../../serve/hosted_grant_prompt.ts"
+      );
+      return hostedGrantPrompt(writeServeJsonLine);
+    };
     if (authConfig.mode === "oauth") {
       const oauthVaultService = await VaultService.fromRepository(
         resolvedRepoDir,
@@ -3873,68 +3889,23 @@ export const serveCommand = new Command()
                 };
               }
 
-              const { startDeviceGrant, pollForToken } = await import(
-                "../../serve/oauth_client.ts"
+              const { runDeviceGrant } = await import(
+                "../../serve/device_grant.ts"
               );
               const { BOOTSTRAP_CLIENT_ID } = await import(
                 "../../serve/oauth_registration.ts"
               );
-              const { DeviceGrantPollError } = await import(
-                "../../serve/oauth_client.ts"
-              );
-
-              const grant = await startDeviceGrant(
+              const tokenResponse = await runDeviceGrant({
                 providerUrl,
-                BOOTSTRAP_CLIENT_ID,
-                signal,
-              );
-
-              const verifyUrl = grant.verificationUriComplete ||
-                grant.verificationUri;
-              logger.info(
-                "First-time OAuth setup — visit {uri} and verify code: {code}",
-                { uri: verifyUrl, code: grant.userCode },
-              );
-
-              let currentIntervalMs = (grant.interval || 5) * 1000;
-              const deadline = Date.now() + grant.expiresIn * 1000;
-              let tokenResponse;
-              while (Date.now() < deadline) {
-                try {
-                  tokenResponse = await pollForToken(
-                    providerUrl,
-                    BOOTSTRAP_CLIENT_ID,
-                    "",
-                    grant.deviceCode,
-                    signal,
-                  );
-                  break;
-                } catch (err) {
-                  if (err instanceof DeviceGrantPollError) {
-                    if (err.code === "slow_down") {
-                      currentIntervalMs += 5000;
-                    }
-                    if (
-                      err.code === "authorization_pending" ||
-                      err.code === "slow_down"
-                    ) {
-                      await new Promise((resolve) =>
-                        setTimeout(resolve, currentIntervalMs)
-                      );
-                      continue;
-                    }
-                    throw new UserError(
-                      `OAuth bootstrap failed: ${err.message}`,
-                    );
-                  }
-                  throw err;
-                }
-              }
-              if (!tokenResponse) {
-                throw new UserError(
-                  "OAuth bootstrap failed: device grant timed out",
-                );
-              }
+                clientId: BOOTSTRAP_CLIENT_ID,
+                failure: "OAuth bootstrap failed",
+                ...await grantPrompt((url, userCode) =>
+                  logger.info(
+                    "First-time OAuth setup — visit {uri} and verify code: {code}",
+                    { uri: url, code: userCode },
+                  )
+                ),
+              });
 
               const resp = await fetch(
                 `${providerUrl}/api/auth/oauth2/register`,
@@ -3950,7 +3921,8 @@ export const serveCommand = new Command()
                     grant_types: ["authorization_code"],
                     scope: "openid profile email collectives",
                   }),
-                  signal,
+                  // the caller's signal has run through the wait for approval
+                  signal: AbortSignal.timeout(60_000),
                 },
               );
               if (!resp.ok) {
@@ -4049,70 +4021,29 @@ export const serveCommand = new Command()
             "OAuth user config changed — device grant required to resolve: {admins}",
             { admins: missingNames },
           );
-          logger.info(
-            "A serve run by a process manager cannot complete a device grant; set SWAMP_API_KEY or --club-api-key-file so it can look usernames up",
-          );
-
-          const { startDeviceGrant, pollForToken, DeviceGrantPollError } =
-            await import(
-              "../../serve/oauth_client.ts"
+          if (!reportsGrants) {
+            logger.info(
+              "A serve run by a process manager cannot complete a device grant; set SWAMP_API_KEY or --club-api-key-file so it can look usernames up",
             );
+          }
+
+          const { runDeviceGrant } = await import(
+            "../../serve/device_grant.ts"
+          );
           const { BOOTSTRAP_CLIENT_ID } = await import(
             "../../serve/oauth_registration.ts"
           );
-          const grantSignal = AbortSignal.timeout(300_000);
-          const grant = await startDeviceGrant(
-            authConfig.oauthProvider,
-            BOOTSTRAP_CLIENT_ID,
-            grantSignal,
-          );
-
-          const verifyUrl = grant.verificationUriComplete ||
-            grant.verificationUri;
-          logger.info(
-            "Visit {uri} and verify code: {code}",
-            { uri: verifyUrl, code: grant.userCode },
-          );
-
-          let currentIntervalMs = (grant.interval || 5) * 1000;
-          const deadline = Date.now() + grant.expiresIn * 1000;
-          let tokenResponse;
-          while (Date.now() < deadline) {
-            try {
-              tokenResponse = await pollForToken(
-                authConfig.oauthProvider,
-                BOOTSTRAP_CLIENT_ID,
-                "",
-                grant.deviceCode,
-                grantSignal,
-              );
-              break;
-            } catch (err) {
-              if (err instanceof DeviceGrantPollError) {
-                if (err.code === "slow_down") {
-                  currentIntervalMs += 5000;
-                }
-                if (
-                  err.code === "authorization_pending" ||
-                  err.code === "slow_down"
-                ) {
-                  await new Promise((resolve) =>
-                    setTimeout(resolve, currentIntervalMs)
-                  );
-                  continue;
-                }
-                throw new UserError(
-                  `OAuth re-registration failed: ${err.message}`,
-                );
-              }
-              throw err;
-            }
-          }
-          if (!tokenResponse) {
-            throw new UserError(
-              "OAuth re-registration failed: device grant timed out",
-            );
-          }
+          const tokenResponse = await runDeviceGrant({
+            providerUrl: authConfig.oauthProvider,
+            clientId: BOOTSTRAP_CLIENT_ID,
+            failure: "OAuth re-registration failed",
+            ...await grantPrompt((url, userCode) =>
+              logger.info(
+                "Visit {uri} and verify code: {code}",
+                { uri: url, code: userCode },
+              )
+            ),
+          });
           accessToken = tokenResponse.accessToken;
         }
       }

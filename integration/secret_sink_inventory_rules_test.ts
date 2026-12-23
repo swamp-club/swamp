@@ -609,6 +609,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "the fingerprint's allowlist (datastore, deployment mode, vault types, " +
       "extension versions), with its folder and a time; no vault value, " +
       "expression or secret reaches it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceApproval":
+      "Writes the approval URL, short-lived code and expiry an OAuth provider " +
+      "gave a hosted serve's device grant, user-only in the host's state " +
+      "folder; they come from the provider, never from an expression.",
     "src/infrastructure/persistence/server_credential_repository.ts: FileServerCredentialRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/shared_datastore_write_tracker.ts: SharedDatastoreWriteTracker":

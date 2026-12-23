@@ -23,6 +23,7 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import {
   describeListedName,
+  type HostedWorkspaceApprover,
   type HostedWorkspaceDeps,
   type HostedWorkspaceDetail,
   hostedWorkspaceErrorEvent,
@@ -39,8 +40,12 @@ export type HostedWorkspaceGetEvent =
 export async function* hostedWorkspaceGet(
   ctx: LibSwampContext,
   deps: HostedWorkspaceDeps,
-  /** the request handler decides rootAdmin; nothing here checks it */
-  input: { name: string; rootAdmin?: boolean },
+  /** the request handler decides rootAdmin and approver; nothing here checks them */
+  input: {
+    name: string;
+    rootAdmin?: boolean;
+    approver?: HostedWorkspaceApprover;
+  },
 ): AsyncIterable<HostedWorkspaceGetEvent> {
   yield* withGeneratorSpan(
     "swamp.hosted_workspace.get",
@@ -57,6 +62,7 @@ export async function* hostedWorkspaceGet(
             names,
             name,
             input.rootAdmin === true,
+            input.approver,
           ),
         };
       } catch (error) {

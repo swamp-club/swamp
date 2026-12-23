@@ -29,6 +29,10 @@ import {
   workspaceServe,
 } from "../../domain/serve/managed_serve.ts";
 import type { AuthMode } from "../../domain/access/serve_auth_config.ts";
+import {
+  MAX_GRANT_LIFETIME_MS,
+  type PendingGrant,
+} from "../../domain/serve/pending_grant.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import type {
   ServeChild,
@@ -39,6 +43,7 @@ import type {
 } from "./serve_process.ts";
 import {
   createServeSupervisor,
+  GRANT_EXIT_GRACE_MS,
   REPO_REPORT_INTERVAL_MS,
   type ServeAdmission,
   type ServeStatus,
@@ -79,6 +84,10 @@ class FakeChild implements ServeChild {
     this.exited = this.#exited.promise;
     this.listening.catch(() => {});
     this.ready.catch(() => {});
+  }
+
+  grant(grant: PendingGrant | null): void {
+    this.events.onGrant?.(grant);
   }
 
   listen(port: number, authMode: AuthMode = "token"): void {
@@ -1058,5 +1067,115 @@ Deno.test("createServeSupervisor: a name given another folder does not keep the 
     "the serve to stop",
   );
   assertEquals(supervisor.lookup(EDGE)?.repo, null);
+  await supervisor.shutdown();
+});
+
+function grantFor(
+  clock: FakeClock,
+  ms: number,
+  userCode = "ABCD",
+): PendingGrant {
+  return {
+    url: "https://club.example/device",
+    userCode,
+    expiresAt: new Date(clock.now() + ms).toISOString(),
+  };
+}
+
+Deno.test("createServeSupervisor: a child waiting on an approval is given until its code expires, then a new ready deadline", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(undefined, (s) => seen.push(s));
+  supervisor.add(spec(EDGE));
+  const child = port.last(EDGE);
+  const grant = grantFor(clock, 900_000);
+  child.grant(grant);
+  assertEquals(supervisor.lookup(EDGE)?.observed, "starting");
+  assertEquals(supervisor.lookup(EDGE)?.grant, grant);
+  assertEquals(seen.at(-1)?.grant, grant);
+  assertEquals(clock.active().length, 1, "the ready deadline is replaced");
+  clock.armed(900_000 + GRANT_EXIT_GRACE_MS);
+
+  child.grant(null);
+  assertEquals(supervisor.lookup(EDGE)?.grant, null);
+  assertEquals(seen.at(-1)?.grant, null);
+  assertEquals(clock.active().length, 1);
+  clock.armed(READY_TIMEOUT_MS);
+
+  await startReady(port, supervisor, EDGE, 41_001);
+  assertEquals(clock.active(), []);
+  child.grant(grant);
+  assertEquals(
+    supervisor.lookup(EDGE)?.grant,
+    null,
+    "a ready child waits on none",
+  );
+  assertEquals(clock.active(), []);
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a code that ran out and exits 75 is asked for again without a crash, however often", async () => {
+  const { port, clock, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  for (let round = 0; round < POLICY.maxCrashesInWindow + 2; round++) {
+    const child = port.last(EDGE);
+    child.grant(grantFor(clock, 900_000, `CODE-${round}`));
+    child.exit(SAFE_RESTART_EXIT_CODE);
+    await waitFor(
+      () => supervisor.lookup(EDGE)?.observed === "backoff",
+      "the serve to back off",
+    );
+    assertEquals(supervisor.lookup(EDGE)?.grant, null);
+    assertEquals(supervisor.lookup(EDGE)?.crashCount, 0);
+    clock.fire(clock.active()[0]);
+  }
+  assertEquals(supervisor.lookup(EDGE)?.observed, "starting");
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a child that outlives its code is stopped, and its approval goes at once", async () => {
+  const seen: ServeStatus[] = [];
+  const { port, clock, supervisor } = harness(undefined, (s) => seen.push(s));
+  supervisor.add(spec(EDGE));
+  const child = port.last(EDGE);
+  child.ignoresTerminate = true;
+  child.grant(grantFor(clock, 60_000));
+  clock.fire(clock.armed(60_000 + GRANT_EXIT_GRACE_MS));
+  assertEquals(child.terminated, 1);
+  assertEquals(seen.at(-1)?.grant, null);
+  child.grant(grantFor(clock, 60_000));
+  assertEquals(supervisor.lookup(EDGE)?.grant, null, "it is being stopped");
+  const kill = clock.armed(STOP_GRACE_MS);
+  clock.fire(kill);
+  assertEquals(child.killed, 1, "a late grant does not put off the kill");
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a suspend ends the wait, and an earlier child's grant is ignored", async () => {
+  const { port, clock, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  const first = port.last(EDGE);
+  first.grant(grantFor(clock, 900_000));
+  supervisor.setWanted(EDGE, "suspended");
+  assertEquals(supervisor.lookup(EDGE)?.grant, null);
+  await waitFor(
+    () => supervisor.lookup(EDGE)?.observed === "stopped",
+    "the serve to stop",
+  );
+  supervisor.setWanted(EDGE, "running");
+  assertEquals(port.of(EDGE).length, 2);
+  first.grant(grantFor(clock, 900_000));
+  assertEquals(supervisor.lookup(EDGE)?.grant, null);
+  await supervisor.shutdown();
+});
+
+Deno.test("createServeSupervisor: a grant cannot hold a start open past the limit", async () => {
+  const { port, clock, supervisor } = harness();
+  supervisor.add(spec(EDGE));
+  port.last(EDGE).grant(grantFor(clock, 30 * 86_400_000));
+  clock.armed(MAX_GRANT_LIFETIME_MS + GRANT_EXIT_GRACE_MS);
+  assertEquals(
+    supervisor.lookup(EDGE)?.grant?.expiresAt,
+    new Date(clock.now() + MAX_GRANT_LIFETIME_MS).toISOString(),
+  );
   await supervisor.shutdown();
 });

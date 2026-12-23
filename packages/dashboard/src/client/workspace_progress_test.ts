@@ -46,6 +46,7 @@ function ws(fields: Partial<ConsoleWorkspace> = {}): ConsoleWorkspace {
     observedAt: null,
     retryAt: null,
     authMode: null,
+    approvalExpiresAt: null,
     allowed: null,
     ...fields,
   };
@@ -252,4 +253,51 @@ Deno.test("withMessages: a workspace's newest message takes the place of its old
     message("b", "one"),
     message("a", "two"),
   ]);
+});
+
+Deno.test("observeList: a resume that waits on an approval is not overdue, and its limit starts again once approved", () => {
+  const waiting: Fields = {
+    state: "starting",
+    approvalExpiresAt: "2026-11-17T10:15:00.000Z",
+  };
+  const before: Fields = { state: "stopped", wanted: "suspended" };
+  const half = CONSOLE_SETTLE_LIMIT_MS / 2;
+  assertEquals(
+    told("resume", before, [
+      waiting,
+      waiting,
+      waiting,
+      waiting,
+      { state: "starting" },
+      { state: "ready" },
+    ], half),
+    ["done: is ready"],
+  );
+  assertEquals(
+    told("resume", before, [
+      waiting,
+      waiting,
+      waiting,
+      { state: "starting" },
+      { state: "starting" },
+    ], half),
+    ["problem: is still not ready: Starting"],
+  );
+});
+
+Deno.test("observeList: a suspend the host does not act on is overdue even while an approval waits", () => {
+  const waiting: Fields = {
+    state: "starting",
+    approvalExpiresAt: "2026-11-17T10:15:00.000Z",
+  };
+  const stuck: Fields = { ...waiting, wanted: "suspended" };
+  assertEquals(
+    told(
+      "suspend",
+      waiting,
+      [stuck, stuck, stuck],
+      CONSOLE_SETTLE_LIMIT_MS / 2,
+    ),
+    ["problem: has still not stopped"],
+  );
 });

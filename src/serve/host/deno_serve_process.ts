@@ -23,6 +23,7 @@ import {
   getSwampLogger,
   RELAYED_LOG_CATEGORY,
 } from "../../infrastructure/logging/logger.ts";
+import { type GrantLine, parseGrantLine } from "../grant_line.ts";
 import { type ListenedServe, parseListeningLine } from "../listening_line.ts";
 import {
   MAX_CHILD_LINE_CHARS,
@@ -123,6 +124,24 @@ export function relayChildLog(
     message: record.message,
   });
   output?.({ source: "record", level: record.level, message: record.message });
+}
+
+/** the host's own log is its operator's alone; the workspace's log has other readers, so the code never goes there */
+export function relayGrant(
+  serve: string,
+  line: GrantLine,
+  events: ServeChildEvents = {},
+): void {
+  if (line.kind === "ended") {
+    events.onGrant?.(null);
+    return;
+  }
+  const { url, userCode } = line.grant;
+  relayLogger.info(
+    "{serve}: First-time OAuth setup — visit {url} and verify code: {userCode}",
+    { serve, url, userCode },
+  );
+  events.onGrant?.(line.grant);
 }
 
 /** true once /ready answers 200; false when the signal aborts first */
@@ -242,7 +261,9 @@ export function childOf(
   const stdoutLines = linesOf(process.stdout);
   const onStdoutLine = (line: string) => {
     const facts = parseRepoReportLine(line);
+    const grant = parseGrantLine(line);
     if (facts !== null) events.onRepoFacts?.(facts);
+    else if (grant !== null) relayGrant(serve, grant, events);
     else relayChildLog(serve, line, output);
   };
   const listening = (async () => {

@@ -451,7 +451,7 @@ Deno.test("handleWorkspaceSignIn: a caller past their cap of unused codes is tol
   assertEquals(f.signInCodes.size, 20);
 });
 
-Deno.test("handleWorkspaceList: on a console root each workspace says what the caller may change, from admin alone, and a root that is not a console says nothing", async () => {
+Deno.test("handleWorkspaceList: on a console root each workspace says what the caller may change, from admin alone, and may approve, from admin and read, and a root that is not a console says nothing", async () => {
   await using f = await folder({ console: true });
   for (const name of ["data-y", "other"]) {
     await handleWorkspaceCreate(
@@ -473,10 +473,14 @@ Deno.test("handleWorkspaceList: on a console root each workspace says what the c
       | undefined;
     return Object.fromEntries((listed ?? []).map((w) => [w.name, w.allowed]));
   };
-  const all = { suspend: true, resume: true, delete: true };
-  const none = { suspend: false, resume: false, delete: false };
-  assertEquals(await allowedOf(f.ctx(), null), { "data-y": all, other: all });
-  // admin on data-* with no read: list needs none, and allowed reads admin alone
+  const all = { suspend: true, resume: true, delete: true, approve: false };
+  const none = { suspend: false, resume: false, delete: false, approve: false };
+  const anyone = { ...all, approve: true };
+  assertEquals(await allowedOf(f.ctx(), null), {
+    "data-y": anyone,
+    other: anyone,
+  });
+  // admin on data-* with no read: list needs none, and only an approval's code, which get gives, needs both
   assertEquals(
     await allowedOf(grantedCtx(f.ctx("oauth"), ["admin"]), {
       kind: "user",

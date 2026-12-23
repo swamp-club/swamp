@@ -44,7 +44,8 @@ const EDGE: ConsoleWorkspace = {
   observedAt: null,
   retryAt: null,
   authMode: null,
-  allowed: { suspend: true, resume: true, delete: true },
+  approvalExpiresAt: null,
+  allowed: { suspend: true, resume: true, delete: true, approve: false },
 };
 
 function render(
@@ -93,7 +94,7 @@ Deno.test("WorkspaceActions: an action the caller may not take is disabled and s
     state: "stopped",
     heldBy: "terminal_closed",
     whose: "operator",
-    allowed: { suspend: false, resume: false, delete: false },
+    allowed: { suspend: false, resume: false, delete: false, approve: false },
   });
   const resume = button(html, "Resume");
   assertStringIncludes(resume, "disabled");

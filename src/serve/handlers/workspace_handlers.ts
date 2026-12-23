@@ -238,6 +238,7 @@ export async function handleWorkspaceList(
           workspaceAccessResource(name),
           ctx,
         ),
+      mayApprove: (name: string) => mayApprove(socket, principal, name, ctx),
     }
     : undefined;
   const data = await outcome(
@@ -290,6 +291,26 @@ export async function handleWorkspaceList(
   });
 }
 
+/**
+ * whoever approves a code owns the OAuth client it makes, so an app or a
+ * delegation is never given one, whatever its ceiling allows
+ */
+function mayApprove(
+  socket: WebSocket,
+  principal: Principal | null,
+  name: string,
+  ctx: ConnectionContext,
+): boolean {
+  const caller = accessCallerOf(socket, principal);
+  if (isIntegrationClient(caller.client) || caller.delegation !== undefined) {
+    return false;
+  }
+  const resource = workspaceAccessResource(name);
+  return wouldAuthorize(socket, principal, "admin", resource, ctx) &&
+    // get, which gives the code, needs read, and admin does not imply it
+    wouldAuthorize(socket, principal, "read", resource, ctx);
+}
+
 // null for a subject serve has not learned a username for
 function creatorNameOf(
   creator: string | null,
@@ -320,6 +341,9 @@ export async function handleWorkspaceGet(
     hostedWorkspaceGet(handlerLibSwampContext(ctx), root.services, {
       name: payload.name,
       rootAdmin: root.console && isRootAdmin(socket, principal, ctx),
+      ...(root.console && mayApprove(socket, principal, payload.name, ctx)
+        ? { approver: { rootProvider: root.rootAccess().oauthProvider } }
+        : {}),
     }),
   );
   if (data === undefined) return;

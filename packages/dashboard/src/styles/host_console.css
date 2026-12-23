@@ -427,6 +427,52 @@
   font-size: 13px;
 }
 
+.host-console-approval {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 16px 12px;
+  padding: 12px;
+  border: 1px solid var(--warning);
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.host-console-approval h3,
+.host-console-approval p {
+  margin: 0;
+}
+
+.host-console-approval h3 {
+  color: var(--warning);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.host-console-approval-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.host-console-approval-code code {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  overflow-wrap: anywhere;
+}
+
+.host-console-approval-url {
+  overflow-wrap: anywhere;
+}
+
+.host-console-approval-note {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
 .host-console-facts {
   display: flex;
   flex-wrap: wrap;

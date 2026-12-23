@@ -39,6 +39,7 @@ import {
   currentProcessStart,
   writeHostRecord,
 } from "../src/infrastructure/persistence/host_record_file.ts";
+import type { PendingGrant } from "../src/domain/serve/pending_grant.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import { HostedWorkspaceFileRepository } from "../src/infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { scanWorkspaces } from "../src/infrastructure/persistence/hosted_workspace_folder_scan.ts";
@@ -123,20 +124,35 @@ const REPO_FACTS = HostedRepoFacts.parse({
   extensionsTotal: 1,
 })!;
 
-/** a spawned child reports its repo, is ready at once and exits when asked */
+/** a spawned child reports its repo, is ready at once, or once approved when it asks, and exits when asked */
 class CountingPort implements ServeProcessPort {
   spawned: string[] = [];
+  asks: PendingGrant | null = null;
+  approve: () => void = () => {};
   spawn(...[spec, events]: Parameters<ServeProcessPort["spawn"]>): ServeChild {
     this.spawned.push(spec.id.kind === "workspace" ? spec.id.name : "root");
+    const ready = Promise.withResolvers<void>();
+    const { asks } = this;
+    if (asks === null) ready.resolve();
+    else {
+      queueMicrotask(() => events?.onGrant?.(asks));
+      this.approve = () => {
+        events?.onGrant?.(null);
+        ready.resolve();
+      };
+    }
     const exited = Promise.withResolvers<ServeChildExit>();
     queueMicrotask(() => events?.onRepoFacts?.(REPO_FACTS));
-    const exit = () => exited.resolve({ code: 0, stderrTail: [] });
+    const exit = () => {
+      ready.reject(new Error("exited"));
+      exited.resolve({ code: 0, stderrTail: [] });
+    };
     return {
       listening: Promise.resolve<ListenedServe>({
         port: 40_000,
         authMode: "oauth",
       }),
-      ready: Promise.resolve(),
+      ready: ready.promise,
       exited: exited.promise,
       terminate: exit,
       reload: () => {},
@@ -1437,5 +1453,130 @@ Deno.test("serve workspace requests: a console root sends what the host knows of
     const listed = await sendRequest(ctx, request("workspace.list"), ALICE);
     assertEquals(JSON.stringify(listed).includes(folder), false);
     assertEquals(JSON.stringify(listed).includes("s3-datastore"), false);
+  });
+});
+
+Deno.test("serve workspace requests: a root admin creates a workspace, is given its approval's code, and sees it ready; no one else is given the code", async () => {
+  await withRoot(async (root) => {
+    const ctx = root.ctx({
+      hostedWorkspaces: {
+        ...root.hosted,
+        console: true,
+        services: { ...root.hosted.services, attachedStart: true },
+      },
+      integrations: WORKSPACE_INTEGRATION,
+      delegations: CONSENTED_TO_WORKSPACES,
+    }, [
+      workspaceGrant(BOB, ["read"], "data-*"),
+      workspaceGrant(ALICE, ["read", "admin"], "data-*"),
+    ]);
+    const audit = recordAudit(ctx);
+    const CODE = "WXYZ-1234";
+    const url = `https://club.example/device?user_code=${CODE}`;
+    const expiresAt = new Date(Date.now() + 900_000).toISOString();
+    root.port.asks = { url, userCode: CODE, expiresAt };
+    type Seen = Record<string, unknown>;
+    const get = async (principal: Principal, client?: string): Promise<Seen> =>
+      reply(
+        await sendRequest(ctx, request("workspace.get", "data-x"), principal, {
+          client,
+        }),
+        "workspace.get",
+      );
+    const listed = async (principal: Principal, client?: string) =>
+      (reply(
+        await sendRequest(ctx, request("workspace.list"), principal, {
+          client,
+        }),
+        "workspace.list",
+      ).workspaces as Seen[]).find((w) => w.name === "data-x");
+    reply(
+      await sendRequest(ctx, request("workspace.create", "data-x"), ALICE),
+      "workspace.create",
+    );
+    reply(
+      await sendRequest(ctx, request("workspace.resume", "data-x"), ALICE),
+      "workspace.resume",
+    );
+    await root.rescan();
+    await waitFor(
+      async () => (await get(ALICE)).approval != null,
+      "the approval to reach the root",
+    );
+
+    const seen = await get(ALICE);
+    assertEquals(seen.state, "starting");
+    const { secondsLeft, ...approval } = seen.approval as Seen;
+    assertEquals(approval, {
+      code: CODE,
+      url,
+      host: "club.example",
+      link: url,
+    });
+    assert(typeof secondsLeft === "number" && secondsLeft > 800);
+    assertEquals(
+      (await listed(ALICE))?.allowed,
+      { suspend: true, resume: true, delete: true, approve: true },
+    );
+
+    const others: [string, Principal, string?][] = [
+      ["read alone", BOB],
+      ["an app a root admin uses", ALICE, "integration:app"],
+    ];
+    for (const [who, principal, client] of others) {
+      const detail = await get(principal, client);
+      const row = await listed(principal, client);
+      assertEquals("approval" in detail, false, who);
+      assertEquals(detail.approvalExpiresAt, expiresAt, who);
+      assertEquals((row?.allowed as Seen).approve, false, who);
+      assertEquals(JSON.stringify([detail, row]).includes(CODE), false, who);
+    }
+    assertEquals(
+      JSON.stringify(await listed(ALICE)).includes(CODE),
+      false,
+      "the list never has the code",
+    );
+    assertEquals(JSON.stringify(audit).includes(CODE), false);
+
+    root.port.approve();
+    await waitFor(
+      async () => (await get(ALICE)).state === "ready",
+      "the workspace to be ready",
+    );
+    assertEquals((await get(ALICE)).approval, null);
+    assertEquals((await get(ALICE)).approvalExpiresAt, null);
+    assertEquals(root.port.spawned, ["data-x"], "the wait was no restart");
+  });
+});
+
+Deno.test("serve workspace requests: a root admin with no other grant may give an approval, and a page off the root's provider is no link", async () => {
+  await withRoot(async (root) => {
+    const ctx = root.ctx({
+      hostedWorkspaces: {
+        ...root.hosted,
+        console: true,
+        services: { ...root.hosted.services, attachedStart: true },
+      },
+    });
+    root.port.asks = {
+      url: "https://evil.example/device",
+      userCode: "ABCD",
+      expiresAt: new Date(Date.now() + 900_000).toISOString(),
+    };
+    for (const type of ["workspace.create", "workspace.resume"]) {
+      reply(await sendRequest(ctx, request(type, "edge-dns"), ALICE), type);
+    }
+    await root.rescan();
+    let approval: Record<string, unknown> | null = null;
+    await waitFor(async () => {
+      const seen = reply(
+        await sendRequest(ctx, request("workspace.get", "edge-dns"), ALICE),
+        "workspace.get",
+      );
+      approval = seen.approval as Record<string, unknown> | null;
+      return approval !== null;
+    }, "the approval to reach the root");
+    assertEquals(approval!["link"], null);
+    assertEquals(approval!["host"], "evil.example");
   });
 });

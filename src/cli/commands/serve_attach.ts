@@ -42,7 +42,10 @@ import {
   hostedWorkspaceLock,
 } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { writeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
-import { readHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import {
+  readHostedWorkspaceApproval,
+  readHostedWorkspaceStatus,
+} from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import {
   getSwampConfigDir,
   getSwampDataDir,
@@ -390,6 +393,8 @@ export function createAttachDeps(options: {
         ? null
         : undefined;
     },
+    readApproval: (name, status) =>
+      readHostedWorkspaceApproval(stateDir, name, status, now()),
     writeEnvFile: (name) =>
       writeAttachedEnvFile(
         stateDir,
