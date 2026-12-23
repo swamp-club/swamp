@@ -122,6 +122,7 @@ import { vaultKindAdapter } from "../domain/extensions/vault_kind_adapter.ts";
 import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapter.ts";
 import { reportKindAdapter } from "../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { setConsoleGuardJsonMode } from "../domain/models/console_guard.ts";
@@ -129,6 +130,7 @@ import { guardV2Pushes } from "../infrastructure/persistence/v2_push_format_guar
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { reportRegistry } from "../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
 import {
   closeV3DatastoresAfterFailure,
   closeV3DatastoresAfterSuccess,
@@ -358,7 +360,9 @@ export { resolveDatastoresDir };
 import { resolveReportsDir } from "./resolve_reports_dir.ts";
 export { resolveReportsDir };
 import { resolveWebhooksDir } from "./resolve_webhooks_dir.ts";
+import { resolveAuditSinksDir } from "./resolve_audit_sinks_dir.ts";
 export { resolveWebhooksDir };
+export { resolveAuditSinksDir };
 
 const logger = getLogger(["swamp", "cli"]);
 
@@ -577,6 +581,10 @@ export async function configureStartupExtensions(
   );
   const sourceReportsDirs = collectDirsForKind(resolvedSources, "reports");
   const sourceWebhooksDirs = collectDirsForKind(resolvedSources, "webhooks");
+  const sourceAuditSinksDirs = collectDirsForKind(
+    resolvedSources,
+    "auditSinks",
+  );
   const mountedSourceDirs = flattenSourceKindDirs(resolvedSources);
 
   const sourceDirsByKind: Partial<Record<ExtensionKind, string[]>> = {
@@ -585,6 +593,7 @@ export async function configureStartupExtensions(
     datastores: sourceDatastoresDirs,
     reports: sourceReportsDirs,
     webhooks: sourceWebhooksDirs,
+    auditSinks: sourceAuditSinksDirs,
   };
   const kindDirs = new Map<ExtensionKind, string[]>(
     [...ownDirs].map(([kind, dirs]) => [
@@ -986,6 +995,24 @@ export async function configureStartupExtensions(
           ),
       )
     );
+    auditSinkTypeRegistry.setLoader(() =>
+      withLoaderContext(
+        auditSinkTypeRegistry,
+        (lockfilePath, repository, localLockfilePath) =>
+          loadUserAuditSinks(
+            repoDir,
+            marker,
+            denoRuntime,
+            mergeManifestDirs(sourceAuditSinksDirs, "auditSinks"),
+            lazyResolver,
+            repository,
+            quiet,
+            effectiveExtDir,
+            lockfilePath,
+            localLockfilePath,
+          ),
+      )
+    );
 
     if (checkLocalFiles) {
       await checkForSupersededSkills(repoDir, marker, deferredWarnings);
@@ -1215,6 +1242,7 @@ export interface DeferredWarning {
     | "datastore"
     | "report"
     | "webhook"
+    | "auditSink"
     | "extensions"
     | "skills"
     | "skill-migration";
@@ -1817,6 +1845,98 @@ async function loadUserWebhooks(
     }
     logger
       .warn`Failed to load user webhook extensions: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+}
+
+async function loadUserAuditSinks(
+  repoDir: string,
+  marker: RepoMarkerData | null,
+  denoRuntime: EmbeddedDenoRuntime,
+  sourceDirs: string[] = [],
+  resolverFactory?: () => Promise<DatastorePathResolver | undefined>,
+  repository?: ExtensionRepository,
+  _quiet = false,
+  extensionsDir?: string,
+  managedLockfilePath?: string,
+  localLockfilePath?: string,
+): Promise<void> {
+  try {
+    const extBase = extensionsDir ?? repoDir;
+    const auditSinksDir = resolveAuditSinksDir(marker);
+    const absoluteAuditSinksDir = isAbsolute(auditSinksDir)
+      ? auditSinksDir
+      : resolve(extBase, auditSinksDir);
+
+    const resolver = resolverFactory ? await resolverFactory() : undefined;
+    const loader = new ExtensionLoader(
+      denoRuntime,
+      auditSinkKindAdapter,
+      repoDir,
+      resolver,
+      repository,
+      new ProcessBundleProber(),
+      createDenoInfoModuleGraphReader,
+      VERSION,
+    );
+    const modelsDir = resolveModelsDir(marker);
+    const lockfilePath = managedLockfilePath ?? join(
+      isAbsolute(modelsDir) ? modelsDir : resolve(repoDir, modelsDir),
+      "upstream_extensions.json",
+    );
+    const pulledDirs = await enumeratePulledExtensionDirs(
+      lockfilePath,
+      repoDir,
+      "auditSinks",
+      undefined,
+      localLockfilePath,
+    );
+
+    if (repository) {
+      auditSinkTypeRegistry.setTypeLoader(async (type) => {
+        await loader.loadSingleType(type);
+      });
+
+      const result = await loader.buildIndex(absoluteAuditSinksDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        indexOnly: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "auditSink");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user audit sink ${failure.file}: ${failure.error}`;
+      }
+    } else {
+      const result = await loader.load(absoluteAuditSinksDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        skipAlreadyRegistered: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "auditSink");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user audit sink ${failure.file}: ${failure.error}`;
+      }
+    }
+  } catch (error) {
+    if (error instanceof UserError) throw error;
+    if (error instanceof Deno.errors.NotFound) return;
+    if (isMissingHomeError(error)) return;
+    if (isTransientError(error)) {
+      throw new UserError(
+        `Failed to load extension audit sinks: ${
+          error instanceof Error ? error.message : String(error)
+        }. ` +
+          "If another swamp process is writing the extension index, retry once it finishes.",
+        "lock_timeout",
+      );
+    }
+    logger
+      .warn`Failed to load user audit sink extensions: ${
       error instanceof Error ? error.message : String(error)
     }`;
   }

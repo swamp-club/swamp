@@ -73,12 +73,14 @@ import { modelKindAdapter } from "../domain/extensions/model_kind_adapter.ts";
 import { vaultKindAdapter } from "../domain/extensions/vault_kind_adapter.ts";
 import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
 import type { DatastorePathResolver } from "../domain/datastore/datastore_path_resolver.ts";
 import type { ExtensionRepository } from "../infrastructure/persistence/extension_repository.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
 import { FileLock } from "../infrastructure/persistence/file_lock.ts";
 import type { OutputMode } from "../presentation/output/output.ts";
 import {
@@ -527,6 +529,30 @@ export function createAutoResolveInstallerAdapter(
       });
     },
 
+    async hotLoadAuditSinks() {
+      const pulledDirs = await enumeratePulledExtensionDirs(
+        lockfilePath,
+        repoDir,
+        "auditSinks",
+      );
+      if (pulledDirs.length === 0) return;
+      const loader = new ExtensionLoader(
+        denoRuntime,
+        auditSinkKindAdapter,
+        repoDir,
+        datastoreResolver,
+        repository,
+        undefined,
+        createDenoInfoModuleGraphReader,
+        VERSION,
+      );
+      const [primary, ...rest] = pulledDirs;
+      await loader.load(primary, {
+        skipAlreadyRegistered: true,
+        additionalDirs: rest,
+      });
+    },
+
     async withInstallLock<T>(fn: () => Promise<T>): Promise<T> {
       const lock = new FileLock(swampPath(repoDir), {
         lockKey: EXTENSION_INSTALL_LOCK_KEY,
@@ -549,7 +575,9 @@ export function createAutoResolveInstallerAdapter(
       await datastoreTypeRegistry.ensureTypeLoaded(normalizedType);
       if (datastoreTypeRegistry.has(normalizedType)) return true;
       await webhookTypeRegistry.ensureTypeLoaded(normalizedType);
-      return webhookTypeRegistry.has(normalizedType);
+      if (webhookTypeRegistry.has(normalizedType)) return true;
+      await auditSinkTypeRegistry.ensureTypeLoaded(normalizedType);
+      return auditSinkTypeRegistry.has(normalizedType);
     },
 
     // Read from the catalog, since hot-loaded types are registered without the

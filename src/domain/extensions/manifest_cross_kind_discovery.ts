@@ -38,6 +38,7 @@ const MANIFEST_KIND_KEYS: readonly ExtensionKind[] = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
 ];
 
 /**

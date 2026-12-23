@@ -27,6 +27,7 @@ import type { ExtensionContentMetadata } from "./extension_content.ts";
 import { vaultTypeRegistry } from "../vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../serve_audit/audit_sink_type_registry.ts";
 import {
   type LockInfo,
   LockTimeoutError,
@@ -126,6 +127,7 @@ export interface ExtensionInstallerPort {
   hotLoadVaults(): Promise<void>;
   hotLoadDatastores(): Promise<void>;
   hotLoadWebhooks(): Promise<void>;
+  hotLoadAuditSinks(): Promise<void>;
   /**
    * distinguishes a local indexing failure from an untrusted registry
    * collective
@@ -584,6 +586,7 @@ export class ExtensionAutoResolver {
       await extensionInstaller.hotLoadVaults();
       await extensionInstaller.hotLoadDatastores();
       await extensionInstaller.hotLoadWebhooks();
+      await extensionInstaller.hotLoadAuditSinks();
       return newModelsCount;
     });
   }
@@ -802,6 +805,18 @@ export async function resolveWebhookType(
 ): Promise<boolean> {
   await webhookTypeRegistry.ensureTypeLoaded(type);
   if (webhookTypeRegistry.has(type)) return true;
+  if (!resolver) return false;
+  if (!type.startsWith("@")) return false;
+
+  return await resolver.resolve(type);
+}
+
+export async function resolveAuditSinkType(
+  type: string,
+  resolver: ExtensionAutoResolver | null,
+): Promise<boolean> {
+  await auditSinkTypeRegistry.ensureTypeLoaded(type);
+  if (auditSinkTypeRegistry.has(type)) return true;
   if (!resolver) return false;
   if (!type.startsWith("@")) return false;
 

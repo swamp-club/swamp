@@ -1,0 +1,82 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals } from "@std/assert";
+import {
+  productionSourceFiles,
+  repoRelative,
+  SRC_DIR,
+} from "./arch_fitness_helpers.ts";
+
+// a file that lists extension kinds names the oldest and a newer one together
+const LIST_MARKERS: readonly [anchor: string, kinds: readonly string[]][] = [
+  ['"reports"', ['"webhooks"', '"auditSinks"']],
+  ['"report"', ['"webhook"', '"auditSink"']],
+  ['"report-bundles"', ['"webhook-bundles"', '"audit-sink-bundles"']],
+];
+
+function withoutComments(source: string): string {
+  return source.split("\n").filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line))
+    .join("\n");
+}
+
+function count(source: string, token: string): number {
+  return source.split(token).length - 1;
+}
+
+Deno.test("extension kinds: a file that lists webhooks beside reports lists audit sinks as often", async () => {
+  const uneven: string[] = [];
+  for await (const file of productionSourceFiles(SRC_DIR)) {
+    const source = withoutComments(await Deno.readTextFile(file));
+    for (const [anchor, kinds] of LIST_MARKERS) {
+      const counts = kinds.map((kind) => count(source, kind));
+      if (!source.includes(anchor) || counts[0] === counts[1]) continue;
+      uneven.push(
+        `${repoRelative(file)}: ${
+          kinds.map((kind, i) => `${kind} x${counts[i]}`).join(", ")
+        }`,
+      );
+    }
+  }
+  assertEquals(uneven, []);
+});
+
+Deno.test("extension kinds: a list that spreads webhook files spreads the audit sink ones next", async () => {
+  const missing: string[] = [];
+  for await (const file of productionSourceFiles(SRC_DIR)) {
+    const lines = (await Deno.readTextFile(file)).split("\n");
+    for (const [i, line] of lines.entries()) {
+      // only a list of every kind; one kind's own list spreads no report files
+      const mixed = /^\s*\.\.\.[\w.]*(report|Report)\w*(Files|EntryPoints),$/
+        .test(lines[i - 1] ?? "");
+      if (!mixed) continue;
+      if (
+        !/^\s*\.\.\.[\w.]*(webhook|Webhook)\w*(Files|EntryPoints),$/.test(line)
+      ) {
+        continue;
+      }
+      const wanted = line.replace("Webhook", "AuditSink")
+        .replace("webhook", "auditSink");
+      if (lines[i + 1] !== wanted) {
+        missing.push(`${repoRelative(file)}:${i + 1}`);
+      }
+    }
+  }
+  assertEquals(missing, []);
+});

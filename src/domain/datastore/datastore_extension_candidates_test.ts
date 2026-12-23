@@ -106,6 +106,7 @@ Deno.test("datastoreExtensionCandidates: leaves out a search hit whose metadata 
           })),
           reports: [],
           webhooks: [],
+          auditSinks: [],
           skills: [],
         },
       }),

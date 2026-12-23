@@ -127,6 +127,7 @@ const sampleContentMetadata: ExtensionContentMetadata = {
   datastores: [],
   reports: [],
   webhooks: [],
+  auditSinks: [],
   skills: [],
 };
 

@@ -43,6 +43,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -91,6 +92,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -144,6 +146,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -173,6 +176,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -250,6 +254,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -291,6 +296,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -356,6 +362,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -397,6 +404,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -450,6 +458,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -479,6 +488,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -516,6 +526,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -532,6 +543,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -587,6 +599,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -605,6 +618,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -648,6 +662,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -664,6 +679,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {
@@ -764,6 +780,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "catalogGaps": {
@@ -827,6 +844,7 @@
       "datastores": [],
       "reports": [],
       "webhooks": [],
+      "auditSinks": [],
       "skills": []
     },
     "archive": {

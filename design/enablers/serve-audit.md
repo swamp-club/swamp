@@ -194,12 +194,67 @@ A store entry without `type` + `config` uses the repo's existing control-plane
 store (the shared datastore). That works for development but logs a startup
 warning; production should use a dedicated store.
 
-An external sink (`audit.sinks`, webhook or syslog) may take a `filter` block
+An external sink (`audit.sinks`: webhook, syslog or an extension type) may take a `filter` block
 with `categories`, `tier` (`management`, `data` or `all`) and `outcomes`.
 Startup and hot-reload warn about each bad value: a filter that is not a
 mapping, an unknown key, a list given as a single value, or an unknown
 category, tier or outcome. The config still loads, and the sink filters by the
 value as written, so a misspelt `tier` still means the sink receives nothing.
+
+Sinks receive events only while audit is on, which needs at least one entry in
+`audit.stores`. `audit.sinks` without stores does nothing.
+
+## Extension sinks
+
+An `audit.sinks` entry whose `type` is `@collective/name` is an extension's
+[audit sink type](../primitives/extensions.md#vaults-datastores-reports-webhooks-and-audit-sinks):
+
+```yaml
+audit:
+  sinks:
+    - type: "@acme/kafka"
+      config:
+        topic: audit
+        password: "@vault=siem:kafka-password"
+      filter:
+        tier: all
+```
+
+`config` belongs to the extension. serve resolves every `@env=`, `@file=` and
+`@vault=` string in it, at any depth, then checks it against the type's
+`configSchema`. A setting beside `type`, `config` and `filter` is unknown.
+
+The extension implements `AuditSinkWriter` (`write`, optional `flush` and
+`close`), not `AuditSink`. `ExtensionAuditSink` keeps serve's rules outside
+third-party code:
+
+- **Never durable.** serve refuses requests while a durable sink is stuck, so
+  whatever the extension returns, it is delivered to like a webhook.
+- **Its name is its type**, so an extension cannot take another sink's name.
+- **Filtered copies.** The filter runs before `write`, an empty batch is never
+  written, and events are cloned, so a sink that changes one changes nothing
+  another sink or the store receives.
+- **Bounded.** `write` has the emitter's 30s timeout. `createSink`, `flush` and
+  `close` have 5s each, so a hung sink cannot hold up startup, a reload or
+  shutdown. The `signal` passed to `createSink` is aborted when serve is done
+  with the sink, whether or not `close` returned.
+- **Redacted errors.** Resolved secrets are removed from every message a sink
+  or its schema raises, since a failed `fetch` quotes its URL.
+- **Trusted.** The type must be local or from a trusted collective, by the same
+  rule as [webhook schemes](../primitives/serve.md). It is checked when
+  the sink is built and again on every write against the trust list in force, so
+  a sink whose collective leaves the list closes at its next write even when the
+  reload that removed it kept the old sinks.
+
+A failed `write` is retried with the same events, so a destination can see an
+event twice; its `id` identifies it. A pulled extension updated on a running
+serve keeps its old sink code until `swamp serve reload`, which refreshes pulled
+types and then builds the sinks again. A reload does not reread a local sink's
+source, as with local webhooks; restart serve after editing one.
+
+Events reach every external sink in plain text, `principalUsername`,
+`principalEmail` and `sourceIp` included. HMAC, when enabled, covers
+`resourceName`, `methodName` and `detail`, never those three.
 
 ## What is audited
 
@@ -642,9 +697,12 @@ hot-reload of external sinks.
 | AlertAction             | Value Object       | `src/domain/serve_audit/`         |
 | AuditSinkHotReloader    | Domain Service     | `src/domain/serve_audit/`         |
 
-## Future phases
+## Phase 6 (completed)
 
-- **Phase 6**: Extension sink API. Extension authors could register custom audit
-  sinks (Kafka, Elasticsearch, etc.) through the AuditSink interface. This needs
-  design work on the trust model, discovery and packaging, sandbox, and
-  lifecycle.
+Extension sinks: see [Extension sinks](#extension-sinks).
+
+| Concept               | DDD Building Block | Location                  |
+| --------------------- | ------------------ | ------------------------- |
+| AuditSinkWriter       | Port Interface     | `src/domain/serve_audit/` |
+| AuditSinkTypeRegistry | Registry           | `src/domain/serve_audit/` |
+| ExtensionAuditSink    | Adapter            | `src/serve/audit_sinks/`  |

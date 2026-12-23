@@ -37,6 +37,7 @@ Deno.test("extractContentMetadata returns empty for no inputs", async () => {
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
     skills: [],
   });
 });
@@ -1136,6 +1137,102 @@ Deno.test("extractContentMetadata extracts webhook with a type annotation", asyn
       webhooksDir,
     );
     assertEquals(result.webhooks, [{
+      fileName: "typed.ts",
+      type: "@otherorg/typed",
+      name: "",
+      description: "",
+    }]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata extracts audit sink type, name, and description", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const auditSinksDir = join(tmpDir, "auditSinks");
+    await Deno.mkdir(auditSinksDir, { recursive: true });
+
+    const auditSinkFile = join(auditSinksDir, "kafka.ts");
+    await Deno.writeTextFile(
+      auditSinkFile,
+      [
+        "export const auditSink = {",
+        '  type: "@myorg/kafka",',
+        '  name: "Kafka",',
+        '  description: "Kafka topic.",',
+        "  createSink(config: Record<string, unknown>) {",
+        "    return { write: () => {} };",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+    const notAuditSink = join(auditSinksDir, "other.ts");
+    await Deno.writeTextFile(
+      notAuditSink,
+      'export const auditSink = { type: "@myorg/other" };',
+    );
+
+    const result = await extractContentMetadata(
+      [],
+      tmpDir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [auditSinkFile, notAuditSink],
+      auditSinksDir,
+    );
+    assertEquals(result.auditSinks, [{
+      fileName: "kafka.ts",
+      type: "@myorg/kafka",
+      name: "Kafka",
+      description: "Kafka topic.",
+    }]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata extracts audit sink with a type annotation", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const auditSinksDir = join(tmpDir, "auditSinks");
+    await Deno.mkdir(auditSinksDir, { recursive: true });
+
+    const auditSinkFile = join(auditSinksDir, "typed.ts");
+    await Deno.writeTextFile(
+      auditSinkFile,
+      [
+        'import type { AuditSinkExport } from "@swamp-club/swamp-testing";',
+        "export const auditSink: AuditSinkExport = {",
+        '  type: "@otherorg/typed",',
+        "  createSink: () => ({ write: () => {} }),",
+        "};",
+      ].join("\n"),
+    );
+
+    const result = await extractContentMetadata(
+      [],
+      tmpDir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [auditSinkFile],
+      auditSinksDir,
+    );
+    assertEquals(result.auditSinks, [{
       fileName: "typed.ts",
       type: "@otherorg/typed",
       name: "",

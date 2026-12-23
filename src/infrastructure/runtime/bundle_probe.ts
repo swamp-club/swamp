@@ -92,6 +92,11 @@ async function adapterFor(kind: LoaderKind): Promise<KindAdapter> {
     case "webhook":
       return (await import("../../domain/extensions/webhook_kind_adapter.ts"))
         .webhookKindAdapter;
+    case "auditSink":
+      return (await import(
+        "../../domain/extensions/audit_sink_kind_adapter.ts"
+      ))
+        .auditSinkKindAdapter;
   }
 }
 

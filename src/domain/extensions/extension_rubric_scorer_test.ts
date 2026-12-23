@@ -55,6 +55,7 @@ function makeManifest(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
     skills: [],
     apps: [],
     include: [],

@@ -63,6 +63,10 @@ function options(vault?: Record<string, string>) {
   return {
     opened: () => opened,
     signal: new AbortController().signal,
+    extensions: {
+      resolveType: () => Promise.resolve(false),
+      trustedCollectives: () => [],
+    },
     openVault: () => {
       opened++;
       return Promise.resolve(

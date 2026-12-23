@@ -66,6 +66,7 @@ import { vaultKindAdapter } from "../../domain/extensions/vault_kind_adapter.ts"
 import { datastoreKindAdapter } from "../../domain/extensions/datastore_kind_adapter.ts";
 import { reportKindAdapter } from "../../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../../domain/extensions/webhook_kind_adapter.ts";
+import { auditSinkKindAdapter } from "../../domain/extensions/audit_sink_kind_adapter.ts";
 import type { DenoRuntime } from "../../domain/runtime/deno_runtime.ts";
 import { createDenoInfoModuleGraphReader } from "../../infrastructure/runtime/deno_info_module_graph_reader.ts";
 import { withSpan } from "../../infrastructure/tracing/mod.ts";
@@ -76,6 +77,7 @@ const KIND_DIRS = [
   "datastores",
   "reports",
   "webhooks",
+  "auditSinks",
 ] as const;
 
 type KindDir = typeof KIND_DIRS[number];
@@ -372,7 +374,8 @@ export class InstallExtensionService {
           | "vault"
           | "datastore"
           | "report"
-          | "webhook";
+          | "webhook"
+          | "auditSink";
         typeNormalized: string;
         bundlePath: string;
         fingerprint: string;
@@ -429,6 +432,17 @@ export class InstallExtensionService {
         return new ExtensionLoader(
           this.denoRuntime,
           webhookKindAdapter,
+          repoDir,
+          undefined,
+          this.repository,
+          this.bundleProber,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
+      case "auditSinks":
+        return new ExtensionLoader(
+          this.denoRuntime,
+          auditSinkKindAdapter,
           repoDir,
           undefined,
           this.repository,

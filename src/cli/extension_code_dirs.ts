@@ -26,6 +26,7 @@ import { resolveBehaviorsDir, resolveModelsDir } from "./resolve_models_dir.ts";
 import { resolveReportsDir } from "./resolve_reports_dir.ts";
 import { resolveVaultsDir } from "./resolve_vaults_dir.ts";
 import { resolveWebhooksDir } from "./resolve_webhooks_dir.ts";
+import { resolveAuditSinksDir } from "./resolve_audit_sinks_dir.ts";
 import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 
 export interface ExtensionDirOptions {
@@ -70,6 +71,7 @@ export function ownExtensionDirs(
       ["datastores", [resolveAbsoluteKindDir(resolveDatastoresDir)]],
       ["reports", [resolveAbsoluteKindDir(resolveReportsDir)]],
       ["webhooks", [resolveAbsoluteKindDir(resolveWebhooksDir)]],
+      ["auditSinks", [resolveAbsoluteKindDir(resolveAuditSinksDir)]],
     ]),
   };
 }

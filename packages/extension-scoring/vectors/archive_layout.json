@@ -54,6 +54,9 @@
         ],
         "webhooks": [
           "w.ts"
+        ],
+        "auditSinks": [
+          "a.ts"
         ]
       },
       "expect": [
@@ -62,7 +65,8 @@
         "vaults/v.ts",
         "datastores/s.ts",
         "reports/r.ts",
-        "webhooks/w.ts"
+        "webhooks/w.ts",
+        "auditSinks/a.ts"
       ]
     },
     {

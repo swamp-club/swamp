@@ -25,7 +25,8 @@ export type DeclarationKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink";
 
 const MODEL_EXPORT = /export\s+const\s+(model|behavior|extension)\s*[=:]/;
 
@@ -42,6 +43,7 @@ export const EXPORT_DECLARATION_PATTERNS: Readonly<
   datastore: /export\s+const\s+datastore\s*[=:]/,
   report: /export\s+const\s+report\s*[=:]/,
   webhook: /export\s+const\s+webhook\s*[=:]/,
+  auditSink: /export\s+const\s+auditSink\s*[=:]/,
 };
 
 /**

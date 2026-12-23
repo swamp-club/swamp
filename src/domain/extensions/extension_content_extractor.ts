@@ -23,6 +23,7 @@ import { normalizeBehaviorTask } from "../workflows/step_task.ts";
 import type {
   ExtensionContentMetadata,
   ExtractedArgument,
+  ExtractedAuditSink,
   ExtractedDatastore,
   ExtractedExtension,
   ExtractedFile,
@@ -74,6 +75,8 @@ export async function extractContentMetadata(
   reportsDir = "",
   webhookFiles: string[] = [],
   webhooksDir = "",
+  auditSinkFiles: string[] = [],
+  auditSinksDir = "",
 ): Promise<ExtensionContentMetadata> {
   const models: ExtractedModel[] = [];
   const extensions: ExtractedExtension[] = [];
@@ -82,6 +85,7 @@ export async function extractContentMetadata(
   const datastores: ExtractedDatastore[] = [];
   const reports: ExtractedReport[] = [];
   const webhooks: ExtractedWebhook[] = [];
+  const auditSinks: ExtractedAuditSink[] = [];
 
   for (const filePath of modelFiles) {
     try {
@@ -163,6 +167,21 @@ export async function extractContentMetadata(
       // Non-fatal: skip files that can't be read or parsed
     }
   }
+  for (const filePath of auditSinkFiles) {
+    try {
+      const content = await readSourceText(filePath);
+      const auditSink = extractAuditSinkFromSource(
+        content,
+        filePath,
+        auditSinksDir,
+      );
+      if (auditSink) {
+        auditSinks.push(auditSink);
+      }
+    } catch {
+      // Non-fatal: skip files that can't be read or parsed
+    }
+  }
 
   return {
     models,
@@ -172,6 +191,7 @@ export async function extractContentMetadata(
     datastores,
     reports,
     webhooks,
+    auditSinks,
     skills: [],
   };
 }
@@ -1767,6 +1787,38 @@ function extractWebhookFromSource(
 
   return {
     fileName: contentFileName(webhooksDir, filePath),
+    type: typeMatch[1],
+    name: nameMatch ? nameMatch[1] : "",
+    description: descMatch ? (descMatch[1] ?? descMatch[2] ?? "") : "",
+  };
+}
+
+function extractAuditSinkFromSource(
+  content: string,
+  filePath: string,
+  auditSinksDir: string,
+): ExtractedAuditSink | null {
+  const auditSinkMatch = content.match(
+    /export\s+const\s+auditSink\s*(?::[^=]*)?=\s*\{/,
+  );
+  if (!auditSinkMatch || auditSinkMatch.index === undefined) return null;
+
+  if (!/createSink/.test(content)) return null;
+
+  const auditSinkStart = auditSinkMatch.index + auditSinkMatch[0].length;
+  const auditSinkBody = extractBalancedBraces(content, auditSinkStart);
+  if (!auditSinkBody) return null;
+
+  const typeMatch = auditSinkBody.match(/type:\s*["']([^"']+)["']/);
+  if (!typeMatch) return null;
+
+  const nameMatch = auditSinkBody.match(/(?<![.\w])name:\s*["']([^"']+)["']/);
+  const descMatch = auditSinkBody.match(
+    /(?<![.\w])description:\s*(?:"([^"]*?)"|'([^']*?)')/,
+  );
+
+  return {
+    fileName: contentFileName(auditSinksDir, filePath),
     type: typeMatch[1],
     name: nameMatch ? nameMatch[1] : "",
     description: descMatch ? (descMatch[1] ?? descMatch[2] ?? "") : "",

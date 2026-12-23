@@ -93,6 +93,7 @@ function makeVersionDetail(
       datastores: [],
       reports: [],
       webhooks: [],
+      auditSinks: [],
       skills: [],
     },
     ...overrides,

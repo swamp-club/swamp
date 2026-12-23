@@ -574,6 +574,7 @@ const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
 const LOCAL_ROOT_DIRS = [
   "pulled-extensions",
   "webhook-bundles",
+  "audit-sink-bundles",
   "audit-wal",
   "app-dev",
   "definitions",

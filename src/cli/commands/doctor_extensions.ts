@@ -67,6 +67,7 @@ import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
 import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
 import { resolveMountedSourceDirs } from "../../infrastructure/persistence/swamp_sources_repository.ts";
@@ -437,6 +438,11 @@ export const doctorExtensionsCommand = withRemoteOptions(
         registry: "webhook",
         ensureLoaded: () => webhookTypeRegistry.ensureLoaded(),
         resetLoadedFlag: () => webhookTypeRegistry.resetLoadedFlag(),
+      },
+      {
+        registry: "auditSink",
+        ensureLoaded: () => auditSinkTypeRegistry.ensureLoaded(),
+        resetLoadedFlag: () => auditSinkTypeRegistry.resetLoadedFlag(),
       },
     ];
 

@@ -57,7 +57,8 @@ export type DoctorRegistryName =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink";
 
 export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "model",
@@ -65,6 +66,7 @@ export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "datastore",
   "report",
   "webhook",
+  "auditSink",
 ];
 
 export interface DoctorRegistryResult {

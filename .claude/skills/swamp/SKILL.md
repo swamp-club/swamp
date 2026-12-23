@@ -44,7 +44,7 @@ no `attributes` or has `attributesOmitted: true`.
   expressions for idempotent execution and assert steps for validation.
 - **Vaults** — secret storage referenced by behaviors at runtime.
 - **Extensions** — TypeScript packages adding behavior types, vault backends,
-  datastores, reports, and webhook handlers.
+  datastores, reports, webhook handlers, and audit sinks.
 - **Grants** — authorization rules for swamp serve access control.
 - **Serve** — exposes the repo over the network with TLS and authentication.
 
@@ -52,31 +52,31 @@ no `attributes` or has `attributesOmitted: true`.
 
 Route to the right guide based on what the user needs.
 
-| User intent                                                                                 | Guide                                                                                                |
-| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Behaviors — create, run, edit, delete, search types                                         | [references/behavior/guide.md](references/behavior/guide.md)                                         |
-| Workflows — design, create, run, validate, DAG, history, fan out a job to matching workers  | [references/workflow/guide.md](references/workflow/guide.md)                                         |
-| Data — list, query, versions, GC, delete                                                    | [references/data/guide.md](references/data/guide.md)                                                 |
-| Combine data from several behaviors (join, group by team, look up, match) for a step        | [references/data/references/joins.md](references/data/references/joins.md)                           |
-| Vaults — create, store/read secrets, expressions                                            | [references/vault/guide.md](references/vault/guide.md)                                               |
-| Reports — run, configure, view, filter                                                      | [references/report/guide.md](references/report/guide.md)                                             |
-| Repository — init, upgrade, datastores, migrate to v3, sources                              | [references/repo/guide.md](references/repo/guide.md)                                                 |
-| Extensions — create behaviors/vaults/datastores/reports/webhooks, smoke test, quality score | [references/extension/guide.md](references/extension/guide.md)                                       |
-| Publishing — push extensions to registry, deprecate                                         | [references/extension-publish/guide.md](references/extension-publish/guide.md)                       |
-| Swamp apps — React apps, charts, capabilities, approval                                     | [references/app/guide.md](references/app/guide.md)                                                   |
-| Swamp's own issues (swamp.club Lab) — file bugs, features, security reports about swamp     | [references/issue/guide.md](references/issue/guide.md)                                               |
-| Run tracking — active runs, stale detection, diagnostics                                    | [references/behavior/guide.md](references/behavior/guide.md)                                         |
-| Lifecycles — state machines on behaviors, attach to others' types, select, adopt, repair    | [references/behavior/lifecycles.md](references/behavior/lifecycles.md)                               |
-| Lifecycle timers and triggers — act after a delay, on a schedule, or on a transition        | [references/behavior/lifecycle-timers-triggers.md](references/behavior/lifecycle-timers-triggers.md) |
-| Architecture — which primitive to use, design trade-offs                                    | [references/architecture/guide.md](references/architecture/guide.md)                                 |
-| Sharing — promote solo repo to team, datastore + vault setup                                | [references/share/guide.md](references/share/guide.md)                                               |
-| Serve — auth, grants, access control, tokens, OAuth                                         | [references/serve/guide.md](references/serve/guide.md)                                               |
-| Serve federation — hub, members, `serve hub join`, serve-hub app; serve.yaml version 2      | [references/serve/federation.md](references/serve/federation.md)                                     |
-| Serve workspaces — `serve host`, `host.yaml`, `serve workspace`: many repos, one address    | [references/serve/host.md](references/serve/host.md)                                                 |
-| Team mode — members' checkouts through serve, Kubernetes, failover, run control, limits     | [references/serve/team-mode.md](references/serve/team-mode.md)                                       |
-| Dashboard theme — white-label colours, logo, name, fonts for serve, dashboard and apps      | [references/serve/dashboard-theme.md](references/serve/dashboard-theme.md)                           |
-| swamp start from another machine — HTTPS (Tailscale, Caddy, certificates), browser sign-in  | [references/start/guide.md](references/start/guide.md)                                               |
-| Troubleshooting — errors, health checks, diagnostics                                        | [references/troubleshooting/guide.md](references/troubleshooting/guide.md)                           |
+| User intent                                                                                             | Guide                                                                                                |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Behaviors — create, run, edit, delete, search types                                                     | [references/behavior/guide.md](references/behavior/guide.md)                                         |
+| Workflows — design, create, run, validate, DAG, history, fan out a job to matching workers              | [references/workflow/guide.md](references/workflow/guide.md)                                         |
+| Data — list, query, versions, GC, delete                                                                | [references/data/guide.md](references/data/guide.md)                                                 |
+| Combine data from several behaviors (join, group by team, look up, match) for a step                    | [references/data/references/joins.md](references/data/references/joins.md)                           |
+| Vaults — create, store/read secrets, expressions                                                        | [references/vault/guide.md](references/vault/guide.md)                                               |
+| Reports — run, configure, view, filter                                                                  | [references/report/guide.md](references/report/guide.md)                                             |
+| Repository — init, upgrade, datastores, migrate to v3, sources                                          | [references/repo/guide.md](references/repo/guide.md)                                                 |
+| Extensions — create behaviors/vaults/datastores/reports/webhooks/audit sinks, smoke test, quality score | [references/extension/guide.md](references/extension/guide.md)                                       |
+| Publishing — push extensions to registry, deprecate                                                     | [references/extension-publish/guide.md](references/extension-publish/guide.md)                       |
+| Swamp apps — React apps, charts, capabilities, approval                                                 | [references/app/guide.md](references/app/guide.md)                                                   |
+| Swamp's own issues (swamp.club Lab) — file bugs, features, security reports about swamp                 | [references/issue/guide.md](references/issue/guide.md)                                               |
+| Run tracking — active runs, stale detection, diagnostics                                                | [references/behavior/guide.md](references/behavior/guide.md)                                         |
+| Lifecycles — state machines on behaviors, attach to others' types, select, adopt, repair                | [references/behavior/lifecycles.md](references/behavior/lifecycles.md)                               |
+| Lifecycle timers and triggers — act after a delay, on a schedule, or on a transition                    | [references/behavior/lifecycle-timers-triggers.md](references/behavior/lifecycle-timers-triggers.md) |
+| Architecture — which primitive to use, design trade-offs                                                | [references/architecture/guide.md](references/architecture/guide.md)                                 |
+| Sharing — promote solo repo to team, datastore + vault setup                                            | [references/share/guide.md](references/share/guide.md)                                               |
+| Serve — auth, grants, access control, tokens, OAuth                                                     | [references/serve/guide.md](references/serve/guide.md)                                               |
+| Serve federation — hub, members, `serve hub join`, serve-hub app; serve.yaml version 2                  | [references/serve/federation.md](references/serve/federation.md)                                     |
+| Serve workspaces — `serve host`, `host.yaml`, `serve workspace`: many repos, one address                | [references/serve/host.md](references/serve/host.md)                                                 |
+| Team mode — members' checkouts through serve, Kubernetes, failover, run control, limits                 | [references/serve/team-mode.md](references/serve/team-mode.md)                                       |
+| Dashboard theme — white-label colours, logo, name, fonts for serve, dashboard and apps                  | [references/serve/dashboard-theme.md](references/serve/dashboard-theme.md)                           |
+| swamp start from another machine — HTTPS (Tailscale, Caddy, certificates), browser sign-in              | [references/start/guide.md](references/start/guide.md)                                               |
+| Troubleshooting — errors, health checks, diagnostics                                                    | [references/troubleshooting/guide.md](references/troubleshooting/guide.md)                           |
 
 ## Common Commands
 

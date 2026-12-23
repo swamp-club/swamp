@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AUDIT_SINK_TYPE_PATTERN } from "../domain/serve_audit/audit_sink_type_registry.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { dirname, join, resolve } from "@std/path";
 import { Cron } from "croner";
@@ -278,8 +279,16 @@ export interface AuditConfig {
   readonly alerts: readonly AlertRuleConfigEntry[];
 }
 
+export type ExtensionAuditSinkType = `@${string}/${string}`;
+
+function isExtensionAuditSinkType(
+  value: string,
+): value is ExtensionAuditSinkType {
+  return AUDIT_SINK_TYPE_PATTERN.test(value);
+}
+
 export interface AuditSinkConfigEntry {
-  readonly type: "webhook" | "syslog";
+  readonly type: "webhook" | "syslog" | ExtensionAuditSinkType;
   readonly config: Record<string, unknown>;
 }
 
@@ -2822,6 +2831,7 @@ function validateAuditConfig(
       "filter",
       "max-pending",
     ]);
+    const knownExtensionSinkKeys = new Set(["type", "config", "filter"]);
     const knownSyslogKeys = new Set([
       "type",
       "host",
@@ -2840,11 +2850,33 @@ function validateAuditConfig(
         );
       }
       const s = sink as Record<string, unknown>;
-      if (typeof s.type !== "string" || !validSinkTypes.has(s.type)) {
+      if (
+        typeof s.type !== "string" ||
+        !(validSinkTypes.has(s.type) || isExtensionAuditSinkType(s.type))
+      ) {
         throw configError(
           path,
-          `Invalid audit.sinks[${i}].type in ${path}: expected one of webhook, syslog`,
+          `Invalid audit.sinks[${i}].type in ${path}: expected webhook, syslog, or an audit sink extension type (@collective/name)`,
         );
+      }
+      if (isExtensionAuditSinkType(s.type)) {
+        checkUnknownKeys(
+          s,
+          knownExtensionSinkKeys,
+          path,
+          `audit.sinks[${i}].`,
+          policy,
+        );
+        if (
+          s.config !== undefined &&
+          (typeof s.config !== "object" || s.config === null ||
+            Array.isArray(s.config))
+        ) {
+          throw configError(
+            path,
+            `Invalid audit.sinks[${i}].config in ${path}: expected a mapping`,
+          );
+        }
       }
       if (s.type === "webhook") {
         checkUnknownKeys(
@@ -3063,7 +3095,10 @@ export function parseAuditConfig(
   if (audit.sinks) {
     for (const raw of audit.sinks) {
       const type = raw.type as string;
-      if (type === "webhook" || type === "syslog") {
+      if (
+        type === "webhook" || type === "syslog" ||
+        isExtensionAuditSinkType(type)
+      ) {
         sinks.push({ type, config: raw });
       }
     }

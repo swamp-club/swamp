@@ -31,7 +31,8 @@ export type FreshnessKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink";
 
 export interface FreshnessCatalogRow {
   source_path: string;

@@ -52,7 +52,8 @@ export type ExtensionContentKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink";
 
 export interface ReviewSource {
   path: string;
@@ -287,7 +288,14 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
     id: "testing-completeness",
     dimension: "Testing Completeness",
     severity: "medium",
-    appliesTo: ["model", "vault", "datastore", "report", "webhook"],
+    appliesTo: [
+      "model",
+      "vault",
+      "datastore",
+      "report",
+      "webhook",
+      "auditSink",
+    ],
     detect: (source) => {
       if (!source.isEntryPoint) return [];
       if (source.path.endsWith("_test.ts")) return [];

@@ -82,6 +82,11 @@ export function kindDirectorySourcePlan(
         dir: input.webhooksDir,
         modules: input.allWebhookFiles,
       },
+      {
+        kind: "auditSinks",
+        dir: input.auditSinksDir,
+        modules: input.allAuditSinkFiles,
+      },
     ],
     graph: { modules: [], edges: [], missing: [] },
     extensionsRoot: input.repoDir,
@@ -94,6 +99,7 @@ export function kindDirectorySourcePlan(
       input.datastoresDir,
       input.reportsDir,
       input.webhooksDir,
+      input.auditSinksDir,
     ],
   });
 }
@@ -128,9 +134,12 @@ export function buildPrepareInput(
     allReportFiles: [],
     reportEntryPoints: [],
     webhooksDir: join(repoDir, "webhooks"),
+    auditSinksDir: join(repoDir, "auditSinks"),
     appsDir: repoDir,
     allWebhookFiles: [],
+    allAuditSinkFiles: [],
     webhookEntryPoints: [],
+    auditSinkEntryPoints: [],
     workflowFiles: [],
     skillDirs: [],
     allSkillFiles: [],

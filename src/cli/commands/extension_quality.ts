@@ -170,8 +170,11 @@ export const extensionQualityCommand = new Command()
             allReportFiles: resolved.allReportFiles,
             reportEntryPoints: resolved.reportEntryPoints,
             webhooksDir: resolved.webhooksDir,
+            auditSinksDir: resolved.auditSinksDir,
             allWebhookFiles: resolved.allWebhookFiles,
+            allAuditSinkFiles: resolved.allAuditSinkFiles,
             webhookEntryPoints: resolved.webhookEntryPoints,
+            auditSinkEntryPoints: resolved.auditSinkEntryPoints,
             appsDir: resolved.appsDir,
             workflowFiles: resolved.workflowFiles,
             skillDirs: resolved.skillDirs,
@@ -223,6 +226,10 @@ export const extensionQualityCommand = new Command()
             webhookFilePaths: [
               ...resolved.allWebhookFiles,
               ...resolved.dataFilesByKind.webhooks,
+            ],
+            auditSinkFilePaths: [
+              ...resolved.allAuditSinkFiles,
+              ...resolved.dataFilesByKind.auditSinks,
             ],
             workflowFilePaths: resolved.workflowFiles.map((w) => w.sourcePath),
             additionalFilePaths: [

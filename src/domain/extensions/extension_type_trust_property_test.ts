@@ -19,12 +19,12 @@
 
 import fc from "fast-check";
 import { assertEquals } from "@std/assert";
-import { evaluateWebhookTypeTrust } from "./webhook_type_trust.ts";
-import type { WebhookTypeOrigin } from "./webhook_type_registry.ts";
+import { evaluateExtensionTypeTrust } from "./extension_type_trust.ts";
+import type { ExtensionOrigin } from "./extension_origin.ts";
 
 const collective = fc.stringMatching(/^[a-z0-9][a-z0-9_-]{0,7}$/);
 const trustList = fc.array(collective, { maxLength: 6 });
-const pulledOrigin: fc.Arbitrary<WebhookTypeOrigin | undefined> = fc.oneof(
+const pulledOrigin: fc.Arbitrary<ExtensionOrigin | undefined> = fc.oneof(
   fc.constant(undefined),
   fc.constant({ kind: "pulled" } as const),
   collective.map((c) =>
@@ -32,18 +32,19 @@ const pulledOrigin: fc.Arbitrary<WebhookTypeOrigin | undefined> = fc.oneof(
   ),
 );
 
-Deno.test("evaluateWebhookTypeTrust: a local type is trusted whatever the list", () => {
+Deno.test("evaluateExtensionTypeTrust: a local type is trusted whatever the list", () => {
   fc.assert(
     fc.property(collective, trustList, (c, list) => {
       assertEquals(
-        evaluateWebhookTypeTrust(`@${c}/hook`, { kind: "local" }, list).trusted,
+        evaluateExtensionTypeTrust(`@${c}/hook`, { kind: "local" }, list)
+          .trusted,
         true,
       );
     }),
   );
 });
 
-Deno.test("evaluateWebhookTypeTrust: a pulled type is trusted exactly when every collective it names is listed", () => {
+Deno.test("evaluateExtensionTypeTrust: a pulled type is trusted exactly when every collective it names is listed", () => {
   fc.assert(
     fc.property(collective, pulledOrigin, trustList, (c, origin, list) => {
       const owner = origin?.kind === "pulled" && origin.extensionName
@@ -52,21 +53,21 @@ Deno.test("evaluateWebhookTypeTrust: a pulled type is trusted exactly when every
       const expected = list.includes(c) &&
         (owner === undefined || list.includes(owner));
       assertEquals(
-        evaluateWebhookTypeTrust(`@${c}/hook`, origin, list).trusted,
+        evaluateExtensionTypeTrust(`@${c}/hook`, origin, list).trusted,
         expected,
       );
     }),
   );
 });
 
-Deno.test("evaluateWebhookTypeTrust: the verdict ignores list order, duplicates and case", () => {
+Deno.test("evaluateExtensionTypeTrust: the verdict ignores list order, duplicates and case", () => {
   fc.assert(
     fc.property(collective, pulledOrigin, trustList, (c, origin, list) => {
       const scheme = `@${c}/hook`;
       const variant = [...list, ...list].reverse().map((x) => x.toUpperCase());
       assertEquals(
-        evaluateWebhookTypeTrust(scheme, origin, variant),
-        evaluateWebhookTypeTrust(scheme, origin, list),
+        evaluateExtensionTypeTrust(scheme, origin, variant),
+        evaluateExtensionTypeTrust(scheme, origin, list),
       );
     }),
   );

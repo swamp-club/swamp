@@ -115,6 +115,14 @@ function renderContentMetadata(
     }
   }
 
+  if (meta.auditSinks && meta.auditSinks.length > 0) {
+    logger.info``;
+    logger.info`Audit sinks (${meta.auditSinks.length}):`;
+    for (const s of meta.auditSinks) {
+      logger.info`  ${s.type} — ${s.description || s.name}`;
+    }
+  }
+
   if (meta.skills.length > 0) {
     logger.info``;
     logger.info`Skills (${meta.skills.length}):`;

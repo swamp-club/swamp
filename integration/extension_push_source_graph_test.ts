@@ -54,6 +54,7 @@ const stubDeps: ExtensionPushPrepareDeps = {
       datastores: [],
       reports: [],
       webhooks: [],
+      auditSinks: [],
       skills: [],
     }),
   analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -141,9 +142,12 @@ async function prepare(
       allReportFiles: resolved.allReportFiles,
       reportEntryPoints: resolved.reportEntryPoints,
       webhooksDir: resolved.webhooksDir,
+      auditSinksDir: resolved.auditSinksDir,
       appsDir: resolved.appsDir,
       allWebhookFiles: resolved.allWebhookFiles,
+      allAuditSinkFiles: resolved.allAuditSinkFiles,
       webhookEntryPoints: resolved.webhookEntryPoints,
+      auditSinkEntryPoints: resolved.auditSinkEntryPoints,
       workflowFiles: resolved.workflowFiles,
       skillDirs: resolved.skillDirs,
       allSkillFiles: resolved.allSkillFiles,
@@ -889,4 +893,63 @@ Deno.test({
       });
     });
   },
+});
+
+async function writeAuditSink(repo: string, body: string): Promise<string> {
+  await write(
+    join(repo, "extensions", "lib", "line.ts"),
+    "export const line = (e: unknown) => JSON.stringify(e);\n",
+  );
+  await write(
+    join(repo, "extensions", "auditSinks", "kafka.ts"),
+    'import { z } from "npm:zod@4.6.7";\nimport { line } from "../lib/line.ts";\n' +
+      'export const auditSink = {\n  type: "@test/kafka",\n' +
+      '  name: "Kafka",\n  description: "Sends audit events to Kafka",\n' +
+      "  configSchema: z.object({ topic: z.string() }),\n" +
+      `  createSink: () => ({ write: (events: unknown[]) => { ${body} } }),\n};\n`,
+  );
+  const manifestPath = join(repo, "manifest.yaml");
+  await write(
+    manifestPath,
+    stringifyYaml({
+      manifestVersion: 1,
+      name: "@test/kafka",
+      version: "2026.12.23.1",
+      minSwampVersion: "20261223.000000.0",
+      auditSinks: ["kafka.ts"],
+    }),
+  );
+  return manifestPath;
+}
+
+const realReaders: ExtensionPushPrepareDeps = {
+  ...stubDeps,
+  extractContentMetadata,
+  analyzeExtensionSafety,
+};
+
+Deno.test("extension push: an audit sink ships its source, shared modules, bundle and metadata", async () => {
+  await withRepo(async (repo) => {
+    const manifestPath = await writeAuditSink(repo, "events.map(line);");
+    const prepared = await prepare(repo, manifestPath, realReaders);
+    assertEquals(prepared.counts.auditSinks, 1);
+    assertEquals(prepared.contentMetadata?.auditSinks, [{
+      fileName: "kafka.ts",
+      type: "@test/kafka",
+      name: "Kafka",
+      description: "Sends audit events to Kafka",
+    }]);
+    const files = await pushDryRun(repo, manifestPath, realReaders);
+    assertEquals(sources(files), ["auditSinks/kafka.ts", "lib/line.ts"]);
+    assertEquals(files.has("audit-sink-bundles/kafka.js"), true);
+  });
+});
+
+Deno.test("extension push: the safety check reads audit sink sources", async () => {
+  await withRepo(async (repo) => {
+    const manifestPath = await writeAuditSink(repo, "eval(line(events));");
+    const prepared = await prepare(repo, manifestPath, realReaders, "collect");
+    const failure = prepared.gateFailures.find((f) => f.gate === "safety");
+    assertStringIncludes(JSON.stringify(failure), "kafka.ts");
+  });
 });

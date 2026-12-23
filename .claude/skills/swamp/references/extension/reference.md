@@ -216,13 +216,14 @@ All extension types follow the same lifecycle:
 
 ## Discovery & Loading
 
-| Type      | Location                        | Export name              | Bundle cache                |
-| --------- | ------------------------------- | ------------------------ | --------------------------- |
-| Behavior  | `extensions/behaviors/**/*.ts`  | `export const behavior`  | (bundled inline)            |
-| Vault     | `extensions/vaults/**/*.ts`     | `export const vault`     | `.swamp/vault-bundles/`     |
-| Datastore | `extensions/datastores/**/*.ts` | `export const datastore` | `.swamp/datastore-bundles/` |
-| Report    | `extensions/reports/*.ts`       | `export const report`    | (bundled inline)            |
-| Webhook   | `extensions/webhooks/**/*.ts`   | `export const webhook`   | `.swamp/webhook-bundles/`   |
+| Type       | Location                        | Export name              | Bundle cache                 |
+| ---------- | ------------------------------- | ------------------------ | ---------------------------- |
+| Behavior   | `extensions/behaviors/**/*.ts`  | `export const behavior`  | (bundled inline)             |
+| Vault      | `extensions/vaults/**/*.ts`     | `export const vault`     | `.swamp/vault-bundles/`      |
+| Datastore  | `extensions/datastores/**/*.ts` | `export const datastore` | `.swamp/datastore-bundles/`  |
+| Report     | `extensions/reports/*.ts`       | `export const report`    | (bundled inline)             |
+| Webhook    | `extensions/webhooks/**/*.ts`   | `export const webhook`   | `.swamp/webhook-bundles/`    |
+| Audit sink | `extensions/auditSinks/**/*.ts` | `export const auditSink` | `.swamp/audit-sink-bundles/` |
 
 Behaviors also load from `extensions/models/**/*.ts`, and either directory
 accepts `export const model` as well as `export const behavior` (see

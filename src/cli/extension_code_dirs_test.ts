@@ -60,6 +60,7 @@ Deno.test("ownExtensionDirs: the defaults under the repo, models with its behavi
       ["datastores", [resolve("/repo/extensions/datastores")]],
       ["reports", [resolve("/repo/extensions/reports")]],
       ["webhooks", [resolve("/repo/extensions/webhooks")]],
+      ["auditSinks", [resolve("/repo/extensions/auditSinks")]],
     ]);
     return Promise.resolve();
   });
@@ -80,6 +81,7 @@ Deno.test("extensionCodeDirs: every own dir, and extension workflows under the r
         resolve("/ext/extensions/datastores"),
         resolve("/ext/extensions/reports"),
         resolve("/ext/extensions/webhooks"),
+        resolve("/ext/extensions/auditSinks"),
       ],
       workflowsDir: resolve("/repo/extensions/workflows"),
     });
