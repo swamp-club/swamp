@@ -513,6 +513,8 @@ export interface CommitBatchReply {
 export interface PartitionCommitsPage {
   readonly head: number;
   readonly commits: readonly unknown[];
+  /** the last seq serve read, sent only for a page it ended early */
+  readonly through?: number;
 }
 
 export interface ChangeEntry {
@@ -1062,12 +1064,14 @@ export class ServeDatastoreClient {
    * instead of answering with a head that reads as a rewind; a serve that does
    * not read it answers as before
    */
+  /** `bounded` lets serve end the page early; only for a caller that moves on by `through` */
   async partitionCommits(
     partition: PartitionKey,
     after: number,
     signal: AbortSignal,
     limit?: number,
     held?: number,
+    bounded = false,
   ): Promise<PartitionCommitsPage> {
     const body = await this.#json(
       {
@@ -1077,6 +1081,7 @@ export class ServeDatastoreClient {
           after: String(after),
           ...(limit === undefined ? {} : { limit: String(limit) }),
           ...(held === undefined || held <= 0 ? {} : { held: String(held) }),
+          ...(bounded ? { bounded: "1" } : {}),
         },
       },
       signal,
@@ -1085,7 +1090,14 @@ export class ServeDatastoreClient {
     if (!isSeq(body.head) || !Array.isArray(body.commits)) {
       throw invalidReply("partitions/{p}/commits", "head and commits");
     }
-    return { head: body.head, commits: body.commits };
+    const through = body.through;
+    if (through === undefined) {
+      return { head: body.head, commits: body.commits };
+    }
+    if (!isSeq(through) || through <= after || through > body.head) {
+      throw invalidReply("partitions/{p}/commits", "a through past after");
+    }
+    return { head: body.head, commits: body.commits, through };
   }
 
   /** with `anchor`, serve checks it too; an older serve ignores it */

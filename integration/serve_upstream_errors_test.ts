@@ -24,6 +24,8 @@ import { join } from "@std/path";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { V3_SERVE_UNREACHABLE_CODE } from "../src/infrastructure/datastore_v3/serve_upstream_errors.ts";
 import { OFFLINE_LEASE_REQUIRED_CODE } from "../src/domain/datastore_v3/offline_write_policy.ts";
+import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
+import { SERVE_DATASTORE_LOG_HEADER } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import { serveUpstreamLocalRoot } from "../src/infrastructure/datastore_v3/serve_upstream_binding.ts";
 import { v3DatastoreFor } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import {
@@ -732,7 +734,9 @@ Deno.test({
         );
         assertEquals(exitCodeForError(error), 75);
         assert(
-          String(error).includes("has not read this datastore from serve yet"),
+          String(error).includes(
+            "has not finished its first read of this datastore",
+          ),
           String(error),
         );
       });
@@ -901,3 +905,141 @@ for (const state of ["rejected", "quarantined"] as const) {
     },
   });
 }
+
+Deno.test({
+  name:
+    "serve upstream errors: a first read cut off after a page is refused while serve does not answer, never shown as the whole datastore, and the next command finishes it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve();
+      const bucket = scratch.bucket();
+      const writer = await scratch.client("w", { bucket });
+      const type = serve.modelType;
+      const web = serve.models.web;
+      for (const version of [1, 2]) {
+        await writeCommand(
+          scratch,
+          writer,
+          serveEnv(serve, "alice-token"),
+          (repos) =>
+            repos.unifiedDataRepo.save(
+              type,
+              web,
+              dataOf("vpc"),
+              json(version),
+            ),
+        );
+      }
+      let pages = 1;
+      const proxy = startProxy(serve.origin, async (request, forward) => {
+        const url = new URL(request.url);
+        if (!url.pathname.endsWith("/changes")) return undefined;
+        if (pages-- <= 0) {
+          const { headers } = await forward();
+          return new Response(
+            new ReadableStream({
+              start: (controller) => controller.error(new Error("cut off")),
+            }),
+            {
+              headers: {
+                [SERVE_DATASTORE_LOG_HEADER]:
+                  headers.get(SERVE_DATASTORE_LOG_HEADER) ?? "",
+              },
+            },
+          );
+        }
+        url.searchParams.set("limit", "1");
+        const headers = new Headers(request.headers);
+        headers.delete("host");
+        return await fetch(`${serve.origin}${url.pathname}${url.search}`, {
+          headers,
+        });
+      });
+      try {
+        const fresh = await scratch.client("fresh", { bucket });
+        const read = () =>
+          readCommand(
+            scratch,
+            fresh,
+            serveEnv(proxy, "alice-token"),
+            (repos) => latestOf(repos, type, web, "vpc"),
+          );
+        for (let command = 0; command < 2; command++) {
+          const error = await assertRejects(read);
+          assertEquals(
+            (error as { code?: string }).code,
+            V3_SERVE_UNREACHABLE_CODE,
+            String(error),
+          );
+        }
+        assert(
+          (await copyContent(fresh, proxy.origin)).commits.length > 0,
+          "the first page was not kept",
+        );
+        pages = Infinity;
+        assertEquals(await read(), { version: 2, content: "2" });
+      } finally {
+        await proxy.close();
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve upstream errors: a landed commit serve hides from this reader is never reported absent",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve();
+      const bucket = scratch.bucket();
+      const partition = partitionOf({
+        kind: "model",
+        type: serve.modelType,
+        id: serve.models.web,
+      });
+      const proxy = startProxy(serve.origin, async (request, forward) => {
+        if (
+          request.method !== "GET" || !request.url.includes("/partitions/")
+        ) {
+          return undefined;
+        }
+        const { headers } = await forward();
+        return Response.json({ head: 3, commits: [], through: 2 }, {
+          headers: {
+            [SERVE_DATASTORE_LOG_HEADER]:
+              headers.get(SERVE_DATASTORE_LOG_HEADER) ?? "",
+          },
+        });
+      });
+      try {
+        const client = await scratch.client("a", { bucket });
+        const error = await readCommand(
+          scratch,
+          client,
+          serveEnv(proxy, "alice-token"),
+          async () => {
+            const port = v3DatastoreFor(client.repoDir, {
+              path: serveUpstreamLocalRoot(client.repoDir, proxy.origin, ""),
+            }).offlineFlushPort;
+            assert(port?.serveCommitOf !== undefined);
+            return await assertRejects(() =>
+              port.serveCommitOf!("", partition, crypto.randomUUID(), 0)
+            );
+          },
+        );
+        assert(String(error).includes("did not advance"), String(error));
+        assert(
+          proxy.requests.every((request) =>
+            !request.search.includes("bounded")
+          ),
+        );
+      } finally {
+        await proxy.close();
+      }
+    });
+  },
+});

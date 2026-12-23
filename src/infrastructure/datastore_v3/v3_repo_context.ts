@@ -1403,7 +1403,7 @@ export async function holdV3Writer(
   if (role === "writer" && serveUpstreamAt(config.path) !== undefined) {
     const handle = v3DatastoreFor(repoDir, config);
     if (
-      options.catchUpAtLock === true && handle.serveHasReadFeed?.() === true
+      options.catchUpAtLock === true && handle.serveFirstReadDone?.() === true
     ) {
       deferTo(handle);
     } else {

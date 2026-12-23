@@ -147,20 +147,24 @@ function formatRequestBytes(bytes: number): string {
 }
 
 /**
- * a read in a checkout that never read from serve, while serve is unreachable:
- * its copy is empty, so an empty answer would look like an empty datastore.
- * Exits 75
+ * a read in a checkout whose first read of the datastore from serve never
+ * finished, while serve does not answer: its copy holds nothing or only a part,
+ * which would look like the whole datastore. Exits 75
  */
 export class ServeNeverReadError extends UserError {
   declare readonly code: typeof V3_SERVE_UNREACHABLE_CODE;
 
   constructor(readonly serveUrl: string, cause: unknown) {
     const reason = cause instanceof Error ? cause.message : String(cause);
+    const unfinished = `this checkout has not finished its first read of ` +
+      `this datastore from serve, so there is nothing complete to show`;
     super(
-      `Swamp could not reach serve at ${serveUrl} (${reason}), and this ` +
-        `checkout has not read this datastore from serve yet, so there is ` +
-        `nothing local to show. Run the command again once serve is ` +
-        `reachable.`,
+      cause instanceof Error && cause.name === "TimeoutError"
+        ? `Serve at ${serveUrl} did not answer in time (${reason}), and ` +
+          `${unfinished}. Serve may be busy or stopped. Run the command ` +
+          `again: the read continues where it stopped.`
+        : `Swamp could not reach serve at ${serveUrl} (${reason}), and ` +
+          `${unfinished}. Run the command again once serve is reachable.`,
       V3_SERVE_UNREACHABLE_CODE,
     );
     this.name = "ServeNeverReadError";

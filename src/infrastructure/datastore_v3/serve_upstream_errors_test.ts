@@ -53,6 +53,7 @@ import {
   serveErrorFromReply,
   ServeLeaseLapsedLatch,
   ServeLeaseLapsedRequestError,
+  ServeNeverReadError,
   ServePreconditionFailedError,
   ServeRateLimitedError,
   ServeStaleSeqError,
@@ -469,4 +470,23 @@ Deno.test("serveErrorFromReply: a 409 txn_id_reused carries the seq its txnId la
   }, "https://serve.test");
   assertInstanceOf(bare, ServeTxnIdReusedError);
   assertEquals(bare.landedSeq, undefined);
+});
+
+Deno.test("ServeNeverReadError: a timeout says serve did not answer in time, any other failure that it could not be reached, both under the unreachable code", () => {
+  const slow = new ServeNeverReadError(
+    SERVE_URL,
+    new DOMException("Serve did not start its reply", "TimeoutError"),
+  );
+  assertEquals(slow.code, V3_SERVE_UNREACHABLE_CODE);
+  assertEquals(slow.message.includes("did not answer in time"), true);
+  assertEquals(slow.message.includes("could not reach"), false);
+  assertEquals(slow.message.includes("continues where it stopped"), true);
+
+  const down = new ServeNeverReadError(
+    SERVE_URL,
+    new TypeError("connection refused"),
+  );
+  assertEquals(down.code, V3_SERVE_UNREACHABLE_CODE);
+  assertEquals(down.message.includes("could not reach serve"), true);
+  assertEquals(down.message.includes("did not answer in time"), false);
 });

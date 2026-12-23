@@ -104,6 +104,8 @@ export class FakeServe implements Client {
   readonly hidden = new Set<string>();
   readonly chunks = new Map<string, Uint8Array>();
   feedPageSize = FAKE_SERVE_MAX_PAGE;
+  /** how many commits a bounded partition page after a seq holds; at least 1 */
+  boundedPageCommits: ((after: number) => number) | undefined;
   readonly requests = {
     changes: 0,
     partitionCommits: 0,
@@ -294,6 +296,7 @@ export class FakeServe implements Client {
     signal: AbortSignal,
     limit?: number,
     held?: number,
+    bounded?: boolean,
   ): Promise<PartitionCommitsPage> {
     this.requests.partitionCommits++;
     this.partitionReads.push({
@@ -331,12 +334,21 @@ export class FakeServe implements Client {
         ),
       );
     }
-    const max = Math.min(limit ?? FAKE_SERVE_MAX_PAGE, FAKE_SERVE_MAX_PAGE);
+    const asked = Math.min(limit ?? FAKE_SERVE_MAX_PAGE, FAKE_SERVE_MAX_PAGE);
+    const max = bounded === true && this.boundedPageCommits !== undefined
+      ? Math.min(asked, this.boundedPageCommits(after))
+      : asked;
     const log = this.#log(partition.toString());
     const commits = log.slice(after, after + max)
       .filter((entry) => this.#visible(entry))
       .map((entry) => entry.json);
-    return Promise.resolve({ head: log.length, commits });
+    return Promise.resolve({
+      head: log.length,
+      commits,
+      ...(max < asked && after + max < log.length
+        ? { through: after + max }
+        : {}),
+    });
   }
 
   /** takes POST commits, as a serve with the commit-batch feature does */
