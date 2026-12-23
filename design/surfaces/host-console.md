@@ -510,6 +510,10 @@ one denial to the audit log and not one per change
 and the cause of a refusal show only while the reply's `observedAt` is the
 list's, so they never describe another status than the state beside them.
 
+The auth mode is on the list, so every caller who can list workspaces sees it,
+and not only those with `read` on one: the table's mark needs it for every row.
+A caller learns the same by opening the workspace's address.
+
 When the host will not run a workspace, `workspace.get` names the cause from a
 fixed list (`src/domain/serve/workspace_refusal.ts`), and the inspector shows
 the page's own text for it in place of the general reason. The host's own words

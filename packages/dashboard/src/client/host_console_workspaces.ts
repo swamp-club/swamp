@@ -119,7 +119,7 @@ const REFUSAL_TEXT: Readonly<Record<ConsoleRefusal, string>> = {
   not_created_here:
     "Its wanted file says deleted, but no request created its folder, so nothing was removed. To stop listing it, run swamp workspace remove on the host's machine.",
   folder_mismatch:
-    "Its wanted file was written for another folder than the one it is registered at. Resume it to run it from there.",
+    "Its wanted file does not name the folder it is registered at. Resume it to run it from that folder.",
   not_a_repo:
     "Its folder is gone or is not a swamp repo. The host starts it once the repo is back.",
   holds_oauth_secret:

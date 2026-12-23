@@ -224,7 +224,8 @@ export function createServeSupervisor(
     }
     if (onStatus === undefined) return;
     const status = statusOf(entry);
-    // the times, the exit and a live child's auth mode are left out: a ready, an exit or a refusal changes a field below too
+    // the times, the exit and a live child's auth mode never change alone:
+    // a ready, an exit or a refusal changes a field below too
     const key = JSON.stringify([
       status.wanted,
       status.observed,

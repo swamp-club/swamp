@@ -347,7 +347,7 @@ export interface HostedWorkspaceActionCaller {
 export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
   /** sent by a gated host's root only; null unless a request created it and its wanted file names who */
   readonly creator?: string | null;
-  /** this and the next three: sent by a gated host's root only; set only while it is ready */
+  /** set only while it is ready; this and the next three are sent by a gated host's root only */
   readonly upSince?: string | null;
   /** its last exit since the host started; code is null for a signal, or a serve that could not be started */
   readonly lastExit?:

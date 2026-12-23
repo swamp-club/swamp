@@ -203,7 +203,6 @@ function factsFileName(name: string): string {
   return `${parseWorkspaceName(name)}${FACTS_FILE_SUFFIX}`;
 }
 
-/** updatedAt is that of the status write the facts belong to */
 export async function writeHostedWorkspaceFacts(
   workspacesDir: string,
   name: string,

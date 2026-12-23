@@ -2568,7 +2568,7 @@ export interface WorkspaceGetResponse {
     creator?: string | null;
     /** sent with creator: the username the root knows for an oauth creator */
     creatorName?: string | null;
-    /** this and the next three: sent by a gated host's root only; set only while it is ready */
+    /** set only while it is ready; this and the next three are sent by a gated host's root only */
     upSince?: string | null;
     /** code is null for a signal, or a serve that could not be started */
     lastExit?: { code: number | null; at: string } | null;

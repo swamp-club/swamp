@@ -39,7 +39,7 @@ export type HostedWorkspaceGetEvent =
 export async function* hostedWorkspaceGet(
   ctx: LibSwampContext,
   deps: HostedWorkspaceDeps,
-  /** rootAdmin: the caller is one of the root's admins, as the request handler decided */
+  /** the request handler decides rootAdmin; nothing here checks it */
   input: { name: string; rootAdmin?: boolean },
 ): AsyncIterable<HostedWorkspaceGetEvent> {
   yield* withGeneratorSpan(
