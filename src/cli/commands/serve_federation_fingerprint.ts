@@ -111,7 +111,7 @@ async function readStaticFacts(
 }
 
 export interface ServeRuntimeFacts {
-  readonly role: "hub" | "member";
+  readonly role: FingerprintProps["federationRole"];
   readonly team: FingerprintProps["team"];
   readonly startedAt: string;
   readonly ready: boolean;

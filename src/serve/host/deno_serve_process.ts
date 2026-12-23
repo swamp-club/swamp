@@ -24,6 +24,10 @@ import {
   RELAYED_LOG_CATEGORY,
 } from "../../infrastructure/logging/logger.ts";
 import { type ListenedServe, parseListeningLine } from "../listening_line.ts";
+import {
+  MAX_CHILD_LINE_CHARS,
+  parseRepoReportLine,
+} from "../repo_report_line.ts";
 import { swampInvocation } from "../swamp_invocation.ts";
 import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
 import { parseChildLogLine } from "./child_log_line.ts";
@@ -31,6 +35,7 @@ import {
   type ChildOutputSink,
   type ServeChild,
   serveChildArgs,
+  type ServeChildEvents,
   type ServeChildExit,
   type ServeProcessPort,
 } from "./serve_process.ts";
@@ -41,15 +46,14 @@ const relayLogger = getSwampLogger(RELAYED_LOG_CATEGORY);
 export const READY_POLL_INTERVAL_MS = 250;
 const READY_ATTEMPT_TIMEOUT_MS = 2_000;
 const STDERR_TAIL_LINES = 20;
-// a child writing without newlines must not grow the host's memory
-export const MAX_LINE_CHARS = 8_192;
 // the last stderr lines explain an exit and the last records are still to be
 // logged, but a grandchild holding a pipe open must not hold the exit back
 const OUTPUT_SETTLE_MS = 1_000;
 
 export function linesOf(
   bytes: ReadableStream<Uint8Array>,
-  maxChars: number = MAX_LINE_CHARS,
+  // a child writing without newlines must not grow the host's memory
+  maxChars: number = MAX_CHILD_LINE_CHARS,
 ): ReadableStreamDefaultReader<string> {
   return bytes
     .pipeThrough(new Utf8DecoderStream())
@@ -184,7 +188,7 @@ export function exitCode(
 }
 
 export const DENO_SERVE_PROCESS_PORT: ServeProcessPort = {
-  spawn(spec) {
+  spawn(spec, events) {
     const cmd = swampInvocation(serveChildArgs(spec));
     let process: Deno.ChildProcess;
     try {
@@ -200,7 +204,7 @@ export const DENO_SERVE_PROCESS_PORT: ServeProcessPort = {
     } catch (error) {
       return unstartedChild(error);
     }
-    return childOf(process, serveIdKey(spec.id), spec.openOutput?.());
+    return childOf(process, serveIdKey(spec.id), spec.openOutput?.(), events);
   },
 };
 
@@ -211,6 +215,7 @@ export function childOf(
   >,
   serve: string,
   output?: ChildOutputSink,
+  events: ServeChildEvents = {},
 ): ServeChild {
   const stdin = process.stdin.getWriter();
   let stdinClosed: Promise<void> | undefined;
@@ -235,7 +240,11 @@ export function childOf(
   })();
 
   const stdoutLines = linesOf(process.stdout);
-  const onStdoutLine = (line: string) => relayChildLog(serve, line, output);
+  const onStdoutLine = (line: string) => {
+    const facts = parseRepoReportLine(line);
+    if (facts !== null) events.onRepoFacts?.(facts);
+    else relayChildLog(serve, line, output);
+  };
   const listening = (async () => {
     const listened = await readListening(stdoutLines, onStdoutLine);
     if (listened === null) throw new Error("serve exited before listening");

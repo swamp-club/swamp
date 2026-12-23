@@ -22,6 +22,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 import type { AuthMode } from "../../domain/access/serve_auth_config.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 import {
   HOSTED_WORKSPACE_WANTED,
   type HostedWorkspaceWanted,
@@ -88,11 +89,17 @@ export async function removeHostedWorkspaceStatus(
   name: string,
 ): Promise<void> {
   await removeIfPresent(join(workspacesDir, statusFileName(name)));
-  for (const beside of [retryFileName(name), factsFileName(name)]) {
+  for (
+    const beside of [
+      retryFileName(name),
+      factsFileName(name),
+      repoFileName(name),
+    ]
+  ) {
     try {
       await removeIfPresent(join(workspacesDir, beside));
     } catch {
-      // a file left behind never pairs with a later status, so it must not stop a removal
+      // each names the status or folder it is for, so one left behind must not stop a removal
     }
   }
 }
@@ -231,6 +238,65 @@ export async function readHostedWorkspaceFacts(
     const { updatedAt, ...facts } = parsed.data;
     if (updatedAt !== status.updatedAt) return null;
     return status.state === "ready" ? facts : { ...facts, upSince: null };
+  } catch {
+    return null;
+  }
+}
+
+export const REPO_FILE_SUFFIX = ".repo.yaml";
+
+// a report arrives as one line of at most 8192 characters
+export const MAX_REPO_FILE_BYTES = 32 * 1024;
+
+const RepoFileSchema = z.object({
+  folder: z.string(),
+  reportedAt: instant,
+  repo: z.unknown(),
+});
+
+/** how a workspace's repo is set up, as its serve last told the host */
+export interface HostedWorkspaceRepoReport {
+  readonly facts: HostedRepoFacts;
+  readonly reportedAt: string;
+}
+
+function repoFileName(name: string): string {
+  return `${parseWorkspaceName(name)}${REPO_FILE_SUFFIX}`;
+}
+
+// a file of its own: the facts file is good for one status write, and this must outlive the host's restart
+export async function writeHostedWorkspaceRepo(
+  workspacesDir: string,
+  name: string,
+  folder: string,
+  report: HostedWorkspaceRepoReport,
+): Promise<void> {
+  await atomicWriteTextFile(
+    join(workspacesDir, repoFileName(name)),
+    stringifyYaml({
+      folder,
+      reportedAt: report.reportedAt,
+      repo: report.facts.toJSON(),
+    }),
+  );
+}
+
+/** null unless it was written for `folder`, and for any failure; it never says which folder it names */
+export async function readHostedWorkspaceRepo(
+  workspacesDir: string,
+  name: string,
+  folder: string,
+): Promise<HostedWorkspaceRepoReport | null> {
+  const path = join(workspacesDir, repoFileName(name));
+  try {
+    const parsed = RepoFileSchema.safeParse(
+      await readBeside(path, MAX_REPO_FILE_BYTES),
+    );
+    if (!parsed.success || parsed.data.folder !== folder) return null;
+    const facts = HostedRepoFacts.parse(parsed.data.repo);
+    return facts === null
+      ? null
+      : { facts, reportedAt: parsed.data.reportedAt };
   } catch {
     return null;
   }

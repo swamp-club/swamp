@@ -20,11 +20,13 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import fc from "fast-check";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 import { HOSTED_WORKSPACE_REFUSALS } from "../../domain/serve/workspace_refusal.ts";
 import {
   type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
   readHostedWorkspaceFacts,
+  readHostedWorkspaceRepo,
   writeHostedWorkspaceFacts,
 } from "./hosted_workspace_status_file.ts";
 
@@ -117,6 +119,40 @@ Deno.test("hosted workspace facts: whatever the file holds, a read gives null or
         if (lastExit === null) return;
         assert(lastExit.code === null || Number.isSafeInteger(lastExit.code));
         assert(isIso(lastExit.at));
+      }),
+    );
+  });
+});
+
+Deno.test("hosted workspace repo: whatever the file holds, a read gives null or facts within their limits and an ISO time", async () => {
+  const anything = fc.oneof(fc.string(), fc.jsonValue());
+  const arbFile = fc.oneof(
+    fc.string(),
+    fc.record({
+      folder: fc.oneof(fc.constant("/repo"), anything),
+      reportedAt: fc.oneof(arbTime, anything),
+      repo: fc.oneof(
+        fc.record({
+          deploymentMode: fc.oneof(fc.constant("local"), anything),
+          datastoreKind: fc.constant("filesystem"),
+          datastoreFormat: fc.constant("v3"),
+          vaultKinds: fc.oneof(fc.array(fc.string()), anything),
+          extensions: fc.oneof(fc.constant([]), anything),
+          extensionsTotal: fc.oneof(fc.nat(), anything),
+        }),
+        anything,
+      ),
+    }).map((file) => JSON.stringify(file)),
+  );
+  await withTempDir(async (dir) => {
+    const path = join(dir, "edge.repo.yaml");
+    await fc.assert(
+      fc.asyncProperty(arbFile, async (text) => {
+        await Deno.writeTextFile(path, text);
+        const read = await readHostedWorkspaceRepo(dir, "edge", "/repo");
+        if (read === null) return;
+        assert(HostedRepoFacts.parse(read.facts.toJSON()) !== null);
+        assertEquals(new Date(read.reportedAt).toISOString(), read.reportedAt);
       }),
     );
   });

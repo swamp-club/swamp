@@ -28,11 +28,13 @@ import {
   type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
   readHostedWorkspaceFacts,
+  readHostedWorkspaceRepo,
   readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { createStatusWriter } from "./status_writer.ts";
-import type { ServeStatus } from "./supervisor.ts";
+import type { ServeRepoReport, ServeStatus } from "./supervisor.ts";
+import { HostedRepoFacts } from "../../domain/serve/hosted_repo_facts.ts";
 
 const NOW = new Date("2026-11-17T10:00:00.000Z");
 
@@ -43,6 +45,7 @@ function status(extra: Partial<ServeStatus> = {}): ServeStatus {
     observed: "starting",
     port: null,
     authMode: null,
+    repo: null,
     refusal: null,
     crashCount: 0,
     restarts: 0,
@@ -536,13 +539,14 @@ Deno.test("createStatusWriter: a status write that fails after its retry file is
   });
 });
 
-Deno.test("createStatusWriter: without consoleFiles neither a retry nor a facts file is written", async () => {
+Deno.test("createStatusWriter: without consoleFiles neither a retry, a facts nor a repo file is written", async () => {
   await withTempDir(async (dir) => {
     const writer = createStatusWriter({ workspacesDir: dir, now: () => NOW });
     writer.report(status({
       observed: "backoff",
       retryAt: RETRY_AT_MS,
       authMode: "token",
+      repo: repoReport("1", NOW.getTime()),
     }));
     await writer.drain();
     assertEquals(
@@ -717,5 +721,80 @@ Deno.test("createStatusWriter: a host that shut down says no serve is up, and ke
     upSince: null,
     lastExit: { code: 0, at: NOW.toISOString() },
     refusal: null,
+  });
+});
+
+const REPO_DIR = "/repos/edge-dns";
+const REPO_FILE = "edge-dns.repo.yaml";
+
+function repoReport(version: string, at: number): ServeRepoReport {
+  const facts = HostedRepoFacts.parse({
+    deploymentMode: "local",
+    datastoreKind: "filesystem",
+    datastoreFormat: "v2",
+    vaultKinds: [],
+    extensions: [{ name: "@swamp/git", version }],
+    extensionsTotal: 1,
+  });
+  assert(facts !== null);
+  return { facts, repoDir: REPO_DIR, at };
+}
+
+Deno.test("createStatusWriter: with consoleFiles, a repo report is written once, read back for its folder, and written again after track", async () => {
+  await withTempDir(async (dir) => {
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      consoleFiles: true,
+      now: () => NOW,
+    });
+    const versionRead = async () =>
+      (await readHostedWorkspaceRepo(dir, "edge-dns", REPO_DIR))?.facts
+        .toJSON().extensions[0].version ?? null;
+    const repo = repoReport("1", NOW.getTime());
+    writer.report(status({ observed: "ready", repo }));
+    await writer.drain();
+    assertEquals(
+      (await readHostedWorkspaceRepo(dir, "edge-dns", REPO_DIR))?.reportedAt,
+      NOW.toISOString(),
+    );
+
+    // a second write would bring the file back
+    await Deno.remove(join(dir, REPO_FILE));
+    writer.report(status({ observed: "stopped", repo }));
+    await writer.drain();
+    assertEquals(await versionRead(), null);
+
+    writer.report(status({ repo: repoReport("2", NOW.getTime() + 1) }));
+    await writer.drain();
+    assertEquals(await versionRead(), "2");
+
+    await writer.forget("edge-dns");
+    await Deno.remove(join(dir, REPO_FILE));
+    writer.track("edge-dns");
+    writer.report(status({ repo }));
+    await writer.drain();
+    assertEquals(await versionRead(), "1");
+  });
+});
+
+Deno.test("createStatusWriter: a repo file that cannot be written lets the status through and is tried with the next one", async () => {
+  await withTempDir(async (dir) => {
+    // a folder in its place makes the file's rename fail
+    await Deno.mkdir(join(dir, REPO_FILE));
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      consoleFiles: true,
+      now: () => NOW,
+    });
+    const repo = repoReport("1", NOW.getTime());
+    writer.report(status({ observed: "ready", repo }));
+    await writer.drain();
+    const read = await readHostedWorkspaceStatus(dir, "edge-dns");
+    assert(read.kind === "found");
+    assertEquals(read.status.state, "ready");
+    await Deno.remove(join(dir, REPO_FILE));
+    writer.report(status({ observed: "stopped", repo }));
+    await writer.drain();
+    assert(await readHostedWorkspaceRepo(dir, "edge-dns", REPO_DIR) !== null);
   });
 });

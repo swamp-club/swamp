@@ -301,7 +301,11 @@ A record is written at the level the child's own repo sets and then passes the
 host's; one longer than 8192 characters is cut. Records a run logs under its own
 method or workflow stay out, as they do from plain serve's log. With OTel log
 export on, a child exports its records itself and the host does not export them
-again. The root alone is also given
+again. A workspace's child also prints a `status: "repo"` line, saying how its
+repo is set up, once it is ready and after a reload that changes it; a gated
+host keeps it for the console
+([How the repo is set up](./host-console.md#how-the-repo-is-set-up)) and any
+other drops it. The root alone is also given
 the state folder and the host's address, as the hidden
 `--host-workspaces-dir` and `--host-address`, which make it the serve that
 takes the [lifecycle requests](#lifecycle). A host started with

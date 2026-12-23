@@ -528,6 +528,27 @@ the host refuses a `none` root off loopback, and behind a proxy unless
 `host.yaml` says the proxy authenticates every caller. A caller who is not an
 admin gets no `folder` key rather than a refusal.
 
+### How the repo is set up
+
+Below the host's facts a Repo group says how the workspace's repo is set up, as
+its own serve last reported it: the datastore's kind and format (v2 or v3), the
+deployment mode, the vault kinds, and the extensions with their versions behind
+a count that opens. Beside its heading is how long ago that was reported. The
+time is always shown, running or not: a serve that has just started, or whose
+report failed, still shows the report before it.
+
+The fields are the fingerprint's own, picked from its allowlist
+(`HostedRepoFacts` in `src/domain/serve/hosted_repo_facts.ts`), so no hostname,
+path, username, grant or secret can be among them. The fingerprint's TLS and
+loopback fields are left out, as the host terminates TLS and every child listens
+on loopback.
+
+The serve reports when it becomes ready and again after a reload that changes
+the facts. Until then the group does not follow the repo: a vault created since,
+or an extension updated with no reload, shows after the next reload or start.
+The extensions are those in the lockfile, so a local one in the repo's own
+folder is not listed. There is no group until the serve has reported.
+
 ## Server-side additions
 
 All are small and additive. None of them touch an ungated host.
@@ -612,6 +633,26 @@ All are small and additive. None of them touch an ungated host.
    reports a status on a change of state, a refusal, a restart or a new try, and
    every ready and exit is one of these, so the facts need no write of their
    own.
+
+8. **How the repo is set up**: `repo` on `workspace.get` from a console root,
+   null until the workspace's serve has reported. `workspace.list` never sends
+   it, since any authenticated principal may list.
+   - The serve collects it in the background once it is ready, so readiness
+     never waits for it, and prints it as one `status: "repo"` line
+     (`src/serve/hosted_repo_reporter.ts`, `src/serve/repo_report_line.ts`). A
+     line names as many extensions as fit in 8192 characters, where the host
+     cuts it, and `extensionsTotal` says how many there are.
+   - The supervisor takes a child's reports at most once every 5 s, the latest
+     winning, since each one causes a status write and that wakes a rescan of
+     every workspace. The status write moves `observedAt`, which is what makes
+     an open inspector read `workspace.get` again.
+   - A gated host writes it to `<name>.repo.yaml` with its time and the folder
+     the serve ran in. The root reads it only for the folder the workspace is
+     registered at, and never sends that folder from it.
+   - Workspace code runs as the host's user and can print the line or write the
+     file, so the host, the root and the page each check it: at most 128
+     characters a value with no control or format character, 24 vault kinds, 200
+     extensions and a 32 KiB regular file. Anything else reads as no report.
 
 ## Reading a workspace's log
 
@@ -721,7 +762,12 @@ and pausing would lose lines, since a new follow starts from a fresh tail.
   writes it only in backoff and never has to clear it.
 - **The host's facts in a file of their own.** For the same reason as the retry
   time. Unlike the status file's, its schema passes over a key it does not know,
-  so the next fact needs no third file.
+  so the next fact the host itself knows needs no third file.
+- **How the repo is set up in a third file.** The facts file speaks for one
+  status write and is written from what the host holds in memory, so a host that
+  restarts has nothing to say of a workspace that stays stopped. The repo file
+  names the folder it is about instead of a status write, so it holds until that
+  workspace reports again.
 - **The root never tries the owner lock.** Holding it, even briefly, would look
   like a live owner to a second `swamp serve`
   ([A second swamp serve](./serve-via-host.md#a-second-swamp-serve)).

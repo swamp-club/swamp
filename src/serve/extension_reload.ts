@@ -835,6 +835,8 @@ export interface ServeReloadOptions {
   auditSinkReloader?: (
     config: ServeConfigFile | null | undefined,
   ) => Promise<number>;
+  /** called once the reload has ended, failed or not; it must not throw or block */
+  onReloaded?: () => void;
 }
 
 export const RELOAD_IN_PROGRESS_ERROR = "Reload already in progress";
@@ -904,6 +906,7 @@ export function performServeReload(
     pulledExtensionsRoot,
   ).finally(() => {
     if (inFlightReload === run) inFlightReload = null;
+    options?.onReloaded?.();
   });
   inFlightReload = run;
   return run;

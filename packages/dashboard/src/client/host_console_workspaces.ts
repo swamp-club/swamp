@@ -83,6 +83,25 @@ export interface ConsoleWorkspaceDetail extends ConsoleWorkspace {
   readonly registeredAt: string | null;
   /** null unless the caller is one of the root's admins */
   readonly folder: string | null;
+  /** null until its serve has told the host */
+  readonly repo: ConsoleRepo | null;
+}
+
+/** how a workspace's repo is set up, as its serve last reported it */
+export interface ConsoleRepo {
+  readonly datastoreKind: string;
+  readonly datastoreFormat: string;
+  readonly deploymentMode: string;
+  readonly vaultKinds: readonly string[];
+  readonly extensions: readonly ConsoleExtension[];
+  /** more than extensions holds when some were left out */
+  readonly extensionsTotal: number;
+  readonly reportedAt: string;
+}
+
+export interface ConsoleExtension {
+  readonly name: string;
+  readonly version: string;
 }
 
 export interface ConsoleExit {
@@ -159,6 +178,46 @@ function exitOf(value: unknown): ConsoleExit | null {
   const when = time(at);
   if (when === null) return null;
   return { code: Number.isSafeInteger(code) ? code as number : null, at: when };
+}
+
+function extensionOf(value: unknown): ConsoleExtension | null {
+  const { name, version } = (value ?? {}) as Record<string, unknown>;
+  return typeof name === "string" && typeof version === "string"
+    ? { name, version }
+    : null;
+}
+
+/** null unless every field reads, so a part of a report never passes for the whole */
+function repoOf(value: unknown): ConsoleRepo | null {
+  const fields = (value ?? {}) as Record<string, unknown>;
+  const datastoreKind = text(fields.datastoreKind);
+  const datastoreFormat = text(fields.datastoreFormat);
+  const deploymentMode = text(fields.deploymentMode);
+  const extensionsTotal = count(fields.extensionsTotal);
+  const reportedAt = time(fields.reportedAt);
+  if (
+    datastoreKind === null || datastoreFormat === null ||
+    deploymentMode === null || extensionsTotal === null ||
+    reportedAt === null || !Array.isArray(fields.vaultKinds) ||
+    !Array.isArray(fields.extensions)
+  ) return null;
+  const vaultKinds = fields.vaultKinds.filter((kind) => text(kind) !== null);
+  const extensions = fields.extensions.map(extensionOf)
+    .filter((extension) => extension !== null);
+  if (
+    vaultKinds.length !== fields.vaultKinds.length ||
+    extensions.length !== fields.extensions.length ||
+    extensions.length > extensionsTotal
+  ) return null;
+  return {
+    datastoreKind,
+    datastoreFormat,
+    deploymentMode,
+    vaultKinds,
+    extensions,
+    extensionsTotal,
+    reportedAt,
+  };
 }
 
 function allowedOf(value: unknown): ConsoleAllowed | null {
@@ -261,6 +320,7 @@ export function parseConsoleWorkspaceDetail(
     refusal: oneOf<ConsoleRefusal>(REFUSALS, fields.refusal),
     registeredAt: time(fields.registeredAt),
     folder: text(fields.folder),
+    repo: repoOf(fields.repo),
   };
 }
 

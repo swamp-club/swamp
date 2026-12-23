@@ -749,6 +749,37 @@ Deno.test("parseConsoleWorkspaceDetail: reads the host's facts, and anything it 
   );
 });
 
+const REPO = {
+  deploymentMode: "durable",
+  datastoreKind: "@swamp/s3-datastore",
+  datastoreFormat: "v3",
+  vaultKinds: ["local_encryption"],
+  extensions: [{ name: "@swamp/git", version: "2026.10.23.1" }],
+  extensionsTotal: 3,
+  reportedAt: "2026-11-17T10:00:00.000Z",
+};
+
+Deno.test("parseConsoleWorkspaceDetail: reads how the repo is set up, and null when any part of it does not read", () => {
+  assertEquals(detailOf({ ...EDGE, repo: REPO }).repo, REPO);
+  assertEquals(detailOf(EDGE).repo, null);
+  for (
+    const repo of [
+      null,
+      "filesystem",
+      { ...REPO, datastoreKind: 5 },
+      { ...REPO, deploymentMode: "" },
+      { ...REPO, vaultKinds: "local_encryption" },
+      { ...REPO, vaultKinds: [null] },
+      { ...REPO, extensions: [null] },
+      { ...REPO, extensions: [{ name: "@swamp/git" }] },
+      { ...REPO, extensionsTotal: 0 },
+      { ...REPO, reportedAt: "recently" },
+    ]
+  ) {
+    assertEquals(detailOf({ ...EDGE, repo }).repo, null, JSON.stringify(repo));
+  }
+});
+
 Deno.test("inspectorReason: every cause the host names has its own text, with no absolute path", () => {
   const texts = HOSTED_WORKSPACE_REFUSALS.map((refusal) => {
     const detail = detailOf({ ...REFUSED_DATA, refusal });

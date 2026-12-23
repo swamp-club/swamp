@@ -604,6 +604,11 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes a hosted serve's auth mode, the cause of a refusal from a fixed " +
       "list, its last exit code and times the host computes, never the " +
       "refusal's or the exit's own text; no expression or secret reaches it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceRepo":
+      "Writes how a hosted workspace's repo is set up, limited to fields of " +
+      "the fingerprint's allowlist (datastore, deployment mode, vault types, " +
+      "extension versions), with its folder and a time; no vault value, " +
+      "expression or secret reaches it.",
     "src/infrastructure/persistence/server_credential_repository.ts: FileServerCredentialRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/shared_datastore_write_tracker.ts: SharedDatastoreWriteTracker":

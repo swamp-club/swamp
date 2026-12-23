@@ -2577,6 +2577,17 @@ export interface WorkspaceGetResponse {
     registeredAt?: string | null;
     /** sent by a gated host's root to its admins only */
     folder?: string | null;
+    /** sent by a gated host's root only: how its repo is set up, as its serve last reported */
+    repo?: {
+      deploymentMode: string;
+      datastoreKind: string;
+      datastoreFormat: string;
+      vaultKinds: string[];
+      extensions: { name: string; version: string }[];
+      /** more than extensions holds when some were left out */
+      extensionsTotal: number;
+      reportedAt: string;
+    } | null;
   };
 }
 

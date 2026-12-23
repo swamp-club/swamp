@@ -21,6 +21,7 @@
 /** @jsxImportSource react */
 import type { ReactNode, RefObject } from "react";
 import {
+  type ConsoleRepo,
   type ConsoleWorkspace,
   type ConsoleWorkspaceDetail,
   creatorLabel,
@@ -129,6 +130,46 @@ function Facts(
   );
 }
 
+/** the time is always said: a serve that is running may not have reported since it started */
+function RepoFacts({ repo }: { repo: ConsoleRepo }) {
+  const { extensions, extensionsTotal } = repo;
+  const leftOut = extensionsTotal - extensions.length;
+  return (
+    <section className="host-console-repo" aria-label="Repo">
+      <h3>
+        Repo{" "}
+        <span className="host-console-repo-when">
+          reported <When at={repo.reportedAt} />
+        </span>
+      </h3>
+      <dl className="host-console-facts">
+        <Fact term="Datastore">
+          {repo.datastoreKind} ({repo.datastoreFormat})
+        </Fact>
+        <Fact term="Deployment mode">{repo.deploymentMode}</Fact>
+        <Fact term="Vaults">
+          {repo.vaultKinds.length === 0 ? "None" : repo.vaultKinds.join(", ")}
+        </Fact>
+        {extensionsTotal === 0 && <Fact term="Extensions">None</Fact>}
+      </dl>
+      {extensionsTotal > 0 && (
+        <details className="host-console-extensions">
+          <summary>
+            {extensionsTotal}{" "}
+            {extensionsTotal === 1 ? "extension" : "extensions"}
+          </summary>
+          <ul>
+            {extensions.map(({ name, version }, index) => (
+              <li key={index} className="mono">{name} {version}</li>
+            ))}
+          </ul>
+          {leftOut > 0 && <p>{leftOut} more not listed</p>}
+        </details>
+      )}
+    </section>
+  );
+}
+
 /** detail is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
   {
@@ -214,6 +255,9 @@ export function WorkspaceDetails(
         : (
           <>
             <Facts workspace={workspace} detail={detail} />
+            {detail !== null && detail.repo !== null && (
+              <RepoFacts key={`${name} repo`} repo={detail.repo} />
+            )}
             <WorkspaceLog
               key={name}
               name={name}

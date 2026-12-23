@@ -66,6 +66,7 @@ function status(
     observed,
     port: null,
     authMode: null,
+    repo: null,
     refusal: null,
     crashCount: 0,
     restarts: 0,
