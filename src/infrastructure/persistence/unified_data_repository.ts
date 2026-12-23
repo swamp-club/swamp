@@ -34,14 +34,8 @@ import {
 } from "./unit_of_work_scope.ts";
 import type { StagedChange } from "../../domain/datastore/unit_of_work.ts";
 import type {
-  ContentSource,
   TypedChange,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
-import {
-  type FileAccess,
-  fileAccessOf,
-} from "../../domain/datastore_v3/file_access.ts";
-import { MAX_INLINE_BYTES } from "../../domain/datastore_v3/op.ts";
 import {
   type DataRemoval,
   type DataVersionFile,
@@ -65,7 +59,7 @@ import {
   assertSafePath,
   resolveRealPath,
 } from "./safe_path.ts";
-import { verifiedContentStream } from "./verified_content_stream.ts";
+import { dataVersionSource } from "./data_version_source.ts";
 import { FileSystemResolvedCopyStore } from "./resolved_copy_store.ts";
 import { materialiseReadablePath } from "../../domain/data/readable_path.ts";
 import { isProcessGone, processHostIdentity } from "../runtime/process.ts";
@@ -495,7 +489,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getMetadataPath(type, modelId, dataName, version),
     );
     const metadata = parseYaml(new TextDecoder().decode(metadataBytes));
-    const raw = await this.rawSource(
+    const raw = await dataVersionSource(
       this.getContentPath(type, modelId, dataName, version),
       metadata,
     );
@@ -508,39 +502,6 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       raw: raw.content,
       ...(raw.access === undefined ? {} : { rawAccess: raw.access }),
     });
-  }
-
-  /**
-   * the stream is checked against the file's size and checksum, so a file
-   * changed before the commit is never committed under metadata that does not
-   * describe it
-   */
-  private async rawSource(
-    contentPath: string,
-    metadata: unknown,
-  ): Promise<{ content: ContentSource; access?: FileAccess }> {
-    const { size, mode } = await Deno.stat(contentPath);
-    const access = fileAccessOf(mode);
-    const withAccess = (content: ContentSource) =>
-      access === undefined ? { content } : { content, access };
-    if (size <= MAX_INLINE_BYTES) {
-      return withAccess(await Deno.readFile(contentPath));
-    }
-    const recorded = metadata as { size?: unknown; checksum?: unknown } | null;
-    const sha256 = recorded?.size === size &&
-        typeof recorded.checksum === "string"
-      ? recorded.checksum
-      : undefined;
-    return withAccess(async () =>
-      verifiedContentStream(
-        (await Deno.open(contentPath)).readable,
-        contentPath,
-        {
-          size,
-          ...(sha256 !== undefined ? { sha256 } : {}),
-        },
-      )
-    );
   }
 
   private async readLatestMarkerBytes(
@@ -694,7 +655,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           version,
         );
       } else if (existsSync(contentPath)) {
-        const raw = await this.rawSource(contentPath, undefined);
+        const raw = await dataVersionSource(contentPath, undefined);
         files = [
           changes.writeContent(
             why,

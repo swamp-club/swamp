@@ -115,6 +115,8 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3BaseFilesOwnerIndexAt",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:startV3ReplicationUpkeep",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:recoverAndMarkTraced",
+  // on the handle its read-only command already opened past the guard
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:landFinishedWhileReading",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:refuseUnlessOwner",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3ClaimCommitLog",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:followV3Datastore",

@@ -640,7 +640,7 @@ async function dataFiles(root: string, dataName: string): Promise<string[]> {
 
 Deno.test({
   name:
-    "v3 killed workflow run: a killed method run's uncommitted data is still removed by recovery (POSIX)",
+    "v3 killed workflow run: a killed method run's finished data is committed by recovery (POSIX)",
   ignore: IGNORE_WINDOWS,
   fn: async () => {
     await withKilledRepos(3, async (repos) => {
@@ -652,18 +652,21 @@ Deno.test({
         "the killed method left its uncommitted data",
       );
       const { repoContext } = await openWriting(repos.repoA);
-      assertEquals(
-        await dataFiles(swampPath(repos.repoA), S1_DATA),
-        [],
-        "recovery removed the uncommitted data",
+      const content = await repoContext.unifiedDataRepo.getContent(
+        ids.typeName,
+        ids.writerId,
+        S1_DATA,
       );
+      assertExists(content, "recovery kept the finished data");
+      // another checkout reads it, so it was committed and not only left here
+      const other = await openWriting(repos.repoB);
       assertEquals(
-        await repoContext.unifiedDataRepo.getContent(
+        await other.repoContext.unifiedDataRepo.getContent(
           ids.typeName,
           ids.writerId,
           S1_DATA,
         ),
-        null,
+        content,
       );
     });
   },

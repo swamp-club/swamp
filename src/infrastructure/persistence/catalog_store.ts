@@ -376,6 +376,21 @@ export const DROPPED_WRITES_SQL = `
     ON catalog_dropped_writes(namespace, partition);
 `;
 
+/**
+ * the data versions a unit finished writing and has not committed, so a
+ * recovery commits them where it removes the rest
+ */
+export const FINISHED_WRITES_SQL = `
+  CREATE TABLE IF NOT EXISTS catalog_finished_writes (
+    id        INTEGER PRIMARY KEY,
+    unit_id   TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    instance  TEXT NOT NULL,
+    UNIQUE (unit_id, namespace, key)
+  );
+`;
+
 /** a table an older swamp created gains the writer's token, empty in its rows */
 export function ensureTouchedInstanceColumn(db: DatabaseSync): void {
   const columns = db.prepare("PRAGMA table_info(catalog_touched)").all() as {
@@ -2586,6 +2601,11 @@ export class CatalogStore {
         this.#prepareCached("DELETE FROM catalog_touched WHERE unit_id = ?")
           .run(unitId);
       }
+      if (this.#hasTable("catalog_finished_writes")) {
+        this.#prepareCached(
+          "DELETE FROM catalog_finished_writes WHERE unit_id = ?",
+        ).run(unitId);
+      }
       if (this.#hasDirtyTable()) {
         const forget = this.#prepareCached(
           `DELETE FROM catalog_dirty WHERE ${DIRTY_NAME_WHERE}
@@ -2723,6 +2743,13 @@ export class CatalogStore {
         ) {
           if (!keep.has(unit_id)) forget.run(unit_id);
         }
+      }
+      if (
+        instance !== undefined && this.#hasTable("catalog_finished_writes")
+      ) {
+        this.#prepareCached(
+          "DELETE FROM catalog_finished_writes WHERE instance = ?",
+        ).run(instance);
       }
       const pin = this.#prepareCached(
         "INSERT OR IGNORE INTO catalog_dirty_pins (namespace, type_normalized, model_id, data_name, partition, txn_id) VALUES (?, ?, ?, ?, ?, ?)",

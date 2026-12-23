@@ -323,6 +323,12 @@ export interface RecoverInterruptedWriterOptions {
    */
   readonly holdsWriterLock: boolean;
   readonly signal?: AbortSignal;
+  /**
+   * commits the versions the writer finished, by its instance, before the rest
+   * is removed; false when this process cannot commit now, which leaves the
+   * whole recovery to one that can
+   */
+  readonly landFinished?: (instance: string) => Promise<boolean>;
 }
 
 /**
@@ -368,6 +374,16 @@ async function recoverMarker(
   options: RecoverInterruptedWriterOptions,
 ): Promise<string[] | undefined> {
   const state = marker.state as "interrupted" | "unknown";
+  const instance = journalInstanceOf(marker);
+  if (
+    options.landFinished !== undefined && instance !== "" &&
+    handle.hasFinishedWrites?.(instance) === true &&
+    !await options.landFinished(instance)
+  ) {
+    logger
+      .debug`Not recovering ${repoDir} yet: its writer finished data only a writing command can commit`;
+    return undefined;
+  }
   // A writer holding the lease commits alone; one judged gone writes no more
   if (options.holdsWriterLock || state === "interrupted") {
     return await recover(handle, repoDir, marker, state, live, options.signal);
@@ -692,6 +708,7 @@ async function recoverLocked(
     logger
       .debug`Recovered ${repoDir} after a swamp process ended without tearing down; nothing was uncommitted`;
   }
+  handle.forgetFinishedWrites?.(journalInstanceOf(marker));
   await Deno.remove(marker.path);
   return removed;
 }

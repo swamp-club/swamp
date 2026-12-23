@@ -45,7 +45,7 @@ const PINNED = [
   "src/infrastructure/datastore_v3/serve_upstream_state.ts :: openStateDatabase",
   "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts :: countPendingOutboxEntries",
   "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts :: openOutboxDatabase",
-  "src/infrastructure/datastore_v3/touched_scope_journal.ts :: TouchedScopeJournal",
+  "src/infrastructure/datastore_v3/touched_scope_journal.ts :: TouchedScopeJournal (x2)",
   "src/infrastructure/datastore_v3/v3_datastore.ts :: v3CheckoutFilterRefusal",
   // a Worker's index build on an open store's file, inside that store's queue:
   // the store's own connection holds the gate shared until the build ends

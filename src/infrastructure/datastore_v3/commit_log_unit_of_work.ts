@@ -383,6 +383,8 @@ export interface UnitTracker {
   writing?(journalId: string, change: StagedChange): void;
   /** the record keys of changes staged, which every write before covers */
   staging?(journalId: string, keys: readonly string[]): void;
+  /** the metadata keys of data versions whose files are whole */
+  finished?(journalId: string, keys: readonly string[]): void;
   /**
    * a root that ended with every commit it sent landed and none dropped or
    * queued: what it touched may be released once its commits are confirmed
@@ -411,6 +413,12 @@ export interface LostWrites {
   readonly versionDirs: readonly string[];
   /** its root ended, so nothing it journaled is still being written */
   readonly rootEnded: boolean;
+}
+
+function savedVersionKey(change: TypedChange): string[] {
+  if (!("put" in change) || change.put.intent.kind !== "data.save") return [];
+  const key = change.put.key.toString();
+  return key.endsWith("/metadata.yaml") ? [key] : [];
 }
 
 export class WriteAfterRefusalError extends UserError {
@@ -769,6 +777,8 @@ export function createCommitLogUnitOfWork(
         return key === undefined ? [] : [key];
       }),
     );
+    const versions = changes.flatMap(savedVersionKey);
+    if (versions.length > 0) options.tracker?.finished?.(journalId, versions);
     const batch: TypedChange[] = [];
     staged.push(batch);
     for (const change of changes) {

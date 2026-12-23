@@ -6910,17 +6910,39 @@ leave every checkout with the same records.
   mtime the recovery sweeps from the epoch: every unowned file in the
   materialised directories is removed, not only recent ones. It runs only
   under the lease, as for any writer that cannot be judged.
-- *Recovery removes, it does not commit.* The run never completed, so its
-  leftovers are removed rather than committed as recovered outputs, and the
-  checkouts agree without the user doing anything: detection alone would
-  leave them disagreeing. A workflow run is kept all the same
+- *Recovery commits what was finished and removes the rest.* A data write
+  whose `await` returned may have been read by another process of the
+  checkout, so its version is never taken back or its number given to other
+  content. As a unit stages a version it has finished writing, it records the
+  version in `catalog_finished_writes`, beside `catalog_touched`. The row is
+  written with `synchronous=OFF`: a killed process loses none, and a power cut
+  can only leave recovery to remove the version. Commits keep their number and
+  their timing. After the outbox recovery and before anything is removed, a
+  recovery that holds the lease commits the dead writer's recorded versions
+  (`finished_write_recovery.ts`), one commit per data name, so a refusal takes
+  no other name with it. It leaves out a version at or below the committed
+  high-water mark (it was committed at a checkpoint, and may have been deleted
+  since, or its number was taken) and one whose files are gone or do not match
+  their metadata. It takes each behavior's own lock first, on a serve member
+  the lease at serve, so it neither takes a number a live run has picked nor
+  is refused under the dead command's lease. A lock that is held defers the
+  whole marker to a later command. A read-only command does this only on a
+  local filesystem datastore, when the lease is free; elsewhere it leaves the
+  files, which this checkout still reads, for the next writing command.
+  Everything else an unfinished run left is removed, so the checkouts agree
+  without the user doing anything: a delete or rename no commit names is
+  undone, and so is an append to a version already committed. A rename undone
+  this way takes with it a version that was never committed under either name.
+  A serve that restarts as a follower removes its killed predecessor's
+  finished versions too: it may commit nothing, and the leader may have used
+  their numbers since. A workflow run is kept all the same
   (swamp-club#3587): it checkpoints as it saves its record (decision 6 of
   "v3 domain model"), so its record and its completed steps' data are
   committed within about two seconds of each save, and the replay puts
   them back. The run
   comes back at its last checkpoint, `running`, with the step that was
-  running still `running`; only what it wrote after that checkpoint is
-  removed. `workflow recover`, `run doctor --fix` and serve's boot reaper
+  running still `running`; of what it wrote after that checkpoint, only the
+  data versions it finished are kept. `workflow recover`, `run doctor --fix` and serve's boot reaper
   then settle it from the run tracker as on v2, and commit the
   `interrupted` record, so every checkout sees it. A run whose last save
   no checkpoint committed, because the root failed to commit at the end,
@@ -8537,12 +8559,12 @@ commit landed is ever dropped. Each was mutation-checked against removing
 |---|---|---|
 | A commit prepared, not yet landed | Lands it once, or drops and reports it | Keeps its files when it landed, removes them otherwise |
 | A commit landed, not yet settled | Settles it, after the chunk check | Keeps its files |
-| Changes staged but never flushed | Nothing: they were never prepared | Removes their files and catalog rows |
-| A run never committed | Nothing | Removes its leftovers; the run stays as its last landed record shows |
+| Changes staged but never flushed | Nothing: they were never prepared | Commits the data versions it finished writing; removes the other files and catalog rows |
+| A run never committed | Nothing | Commits its finished data versions and removes its other leftovers; the run stays as its last landed record shows |
 
 A read-only command's interrupted-writer recovery holds no lease, so it
 cannot recover the outbox, and removes a killed writer's file as
-uncommitted. The next writer's outbox recovery then lands that commit, and
+uncommitted unless it is a finished data version. The next writer's outbox recovery then lands that commit, and
 the file comes back at the next catch-up: the end state is right, but the
 two recoveries disagree in between (swamp-club#3586).
 
