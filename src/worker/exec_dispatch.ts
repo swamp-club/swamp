@@ -286,7 +286,17 @@ export async function runDispatchRunner(
       "swamp.lease.id": dispatch.leaseId,
     }, (observation) => {
       completionTrace = observation.carrier;
-      return withConsoleGuard(run, logs, { jsonMode: true });
+      return withConsoleGuard(
+        async () => {
+          try {
+            return await run();
+          } finally {
+            await remote.endNestedRuns();
+          }
+        },
+        logs,
+        { jsonMode: true },
+      );
     });
 
     const handles = methodResult.dataHandles?.length

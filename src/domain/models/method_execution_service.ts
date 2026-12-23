@@ -17,7 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { StepWithdrawnError } from "../remote/remote_dispatch.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  type RemoteRunModel,
+  StepWithdrawnError,
+} from "../remote/remote_dispatch.ts";
+import {
+  type RunTargetPolicy,
+  WORKER_RUN_TARGETS,
+} from "./worker_run_targets.ts";
 import { cancelCause } from "./cancel_cause.ts";
 import { basename } from "@std/path";
 import type { z } from "zod";
@@ -1527,6 +1535,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     invoke: (
       options: Parameters<NonNullable<MethodContext["runModel"]>>[0],
       callerContext: MethodContext,
+      targets?: RunTargetPolicy,
     ) => ReturnType<NonNullable<MethodContext["runModel"]>>;
   };
 
@@ -1761,6 +1770,38 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     }
   }
 
+  /**
+   * the worker's request arrives on its socket, outside this run, so the call
+   * is bound here to the step's held locks, vault scope and step grants
+   */
+  #remoteRunModel(
+    context: MethodContext,
+    methodName: string,
+  ): RemoteRunModel | undefined {
+    const service = this.modelInvocationService;
+    if (service === undefined) return undefined;
+    // one object for every call and attempt, so the call limits are shared
+    const tracking = context._invocationTracking ?? {
+      depth: 0,
+      ancestors: new Set<string>(),
+      breadthCounter: { count: 0 },
+    };
+    const inCallersScope = AsyncLocalStorage.snapshot();
+    return (options, signal) =>
+      inCallersScope(() =>
+        service.invoke(
+          options,
+          {
+            ...context,
+            methodName,
+            signal: AbortSignal.any([context.signal, signal]),
+            _invocationTracking: tracking,
+          },
+          WORKER_RUN_TARGETS,
+        )
+      );
+  }
+
   async #executeRemotely(
     context: MethodContext,
     executionRequest: import("./execution_envelope.ts").ExecutionRequest,
@@ -1848,6 +1889,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           ? secretReferences
           : undefined,
         redactorSeeds: redactorSeeds.length > 0 ? redactorSeeds : undefined,
+        runRedactor: context.redactor,
+        runModel: this.#remoteRunModel(context, methodName),
         placeArguments: placeData,
         onArgumentsValidated: reportedOnly(validated, context),
         beginLockHandOff: lockHandOffFor(context),
@@ -2699,7 +2742,12 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           const cleared = context.clearedPlacement ?? [];
           throw wordedUserError(
             wordedText((w) =>
-              cleared.length > 0
+              context._invocationProvenance !== undefined
+                ? `Method '${methodName}' on ${w.noun} '${context.modelType.normalized}' ` +
+                  `was called through runModel, which has no placement, and the ` +
+                  `server is running in remote-only mode. Run it as a workflow ` +
+                  `step with a placement block instead.`
+                : cleared.length > 0
                 ? `Method '${methodName}' on ${w.noun} '${context.modelType.normalized}' ` +
                   `has no placement because ${cleared.join(", ")} ${
                     cleared.length === 1 ? "is" : "are"

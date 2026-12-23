@@ -155,7 +155,7 @@ frame set carried by `RpcChannel` (`src/domain/remote/rpc_channel.ts`), with a
 | Direction             | Methods the receiver handles                                                                                                                                            |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability |
-| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.drain`, and the nine `capability.*` verbs; run events ride `rpc.stream`                              |
+| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.drain`, and the ten `capability.*` verbs; run events ride `rpc.stream`                              |
 
 Both sides share the framing, error envelope and `serializeEvent()`. Bulk bytes
 do not use this socket; they go over the HTTP/2 data plane (see
@@ -1193,7 +1193,7 @@ The inventory below walks the `MethodContext`
 (`src/domain/models/model.ts`), the `DataWriter` interface and the injected
 service ports (`UnifiedDataRepository`, `VaultService`, `DefinitionRepository`,
 `OutputRepository`, `DataQueryService`). Each context member is a proxy verb, a
-data-plane route, worker-local, or shipped state. There are nine control-plane
+data-plane route, worker-local, or shipped state. There are ten control-plane
 verbs (`RemoteMethod.capability.*` in `src/domain/remote/protocol.ts`, served by
 `src/serve/capability_service.ts`) plus the data-plane routes
 (`src/serve/data_plane.ts`):
@@ -1209,6 +1209,7 @@ verbs (`RemoteMethod.capability.*` in `src/domain/remote/protocol.ts`, served by
 | `readDefinition` | `definitionRepository.findByName` / `findById` | ws | Lazy-load; no cache. By name, then by id for a UUID (below). A control-plane type reads as not found |
 | `readOutput`     | `outputRepository` execution-history reads                                            | ws + h2   | Single reads on ws; `findAll`/`findByDefinition` via `POST /data/outputs` on v7. A control-plane type reads empty |
 | `resolveModel`   | `findDefinitionByIdOrName` over the definition repository; `definitionRepository.findByNameGlobal` | ws        | Workflow step behavior resolution. Skips control-plane definitions, so one cannot shadow a behavior               |
+| `runModel`       | `ModelInvocationService.invoke` in the dispatching step's context | ws | Runs the target on the orchestrator. No deadline. Needs the `run.model` capability (see [Nested runs from a worker](#nested-runs-from-a-worker)) |
 | resource write   | `POST /data/resource` → `writeResource`                                               | h2        | Durable immediately. Carries the method's `overrides` (tags, lifetime, garbageCollection), validated at serve     |
 | resource delete  | `DELETE /data/resource`                                                               | h2        |                                                                                                                   |
 | file write       | `POST /data/writers` (open) → `/content` (stream + finalize) or `/line` + `/finalize` | h2        | `writeLine` lands per request (live logs). The open carries the writer's `overrides`, validated at serve          |
@@ -1362,16 +1363,57 @@ The remaining context members do not proxy:
   needs it runs on the orchestrator.
 - **`createCelEnvironment`** is the local extension environment (above), with
   no data-access leaves.
-- **Not available on a worker.** `context.runModel()`,
-  `context.approveWorkflowGate()` and `context.rejectWorkflowGate()` return
-  `{ ok: false }` with an error naming the call
-  (`src/worker/remote_method_context.ts`). Nested runs and gate control stay on
-  the orchestrator.
+- **Not available on a worker.** `context.approveWorkflowGate()` and
+  `context.rejectWorkflowGate()` return `{ ok: false }` with an error naming the
+  call (`src/worker/remote_method_context.ts`). Gate control stays on the
+  orchestrator.
 - **Provider code never ships.** Vault and datastore providers run on the
   orchestrator behind `resolveSecret`/`putSecret` and the data verbs; a worker
   speaks verbs, never providers. Report providers do not ship either: checks
   are skipped for remote steps and reports run at the orchestrator (see
   [Checks and reports](#pre-flight-checks-are-skipped-for-remote-steps-reports-run-at-the-orchestrator)).
+
+### Nested runs from a worker
+
+`context.runModel()` on a worker asks the orchestrator to make the nested run.
+The target's method runs in the serve process, not on the worker, so no other
+worker is needed and none is scheduled. The rules of a local call apply
+([Cross-Behavior Invocation](../primitives/behaviors.md#cross-behavior-invocation-contextrunmodel)):
+the target's lock, `calledBy`, output lineage, vault scope, step grants, and the
+depth, cycle and call-count limits.
+
+- **The step's own context.** A worker's request arrives on its control socket,
+  outside the run that dispatched the step. `MethodExecutionService` therefore
+  binds the call to the step's asynchronous context when it dispatches, and the
+  dispatch carries the bound function (`ActiveDispatch.runModel`). A call on the
+  step's own behavior uses the lock the step holds. The worker supplies only
+  what a local caller passes to `runModel`; it cannot name a caller, a principal
+  or a parent run.
+- **Refused targets.** A worker can be compromised without serve being so, and a
+  nested run executes with serve's permissions. `WORKER_RUN_TARGETS`
+  (`src/domain/models/worker_run_targets.ts`) refuses control-plane types and
+  `command/shell`, before any lookup, install or creation. A control-plane
+  definition named by its name reads as not found, as it does to a worker's
+  other reads. Every other installed type may be called, so an extension method
+  that runs a command it is given stays reachable; step grants
+  (`--steps-require-explicit-grant`) narrow that.
+- **Remote-only mode.** A nested run has no placement, so a `--remote-only`
+  serve refuses it, with a message that says to use a placed step.
+- **Write-bearing.** The dispatch is marked write-bearing before the nested run
+  starts, so a worker lost after that fails the step and never repeats the run.
+- **Lifetime.** `DispatchNestedRuns` (`src/serve/dispatch_nested_runs.ts`) holds
+  a dispatch's nested runs. The runner waits for every call before it reports a
+  result, and serve waits for every run before it settles the lease or takes the
+  step's locks back. A lost worker or a cancelled step cancels them first.
+- **What crosses the wire.** Options travel as JSON. The answer holds data
+  handles without their `attributes`, which are the values as the method wrote
+  them, before redaction, or an error message, masked and with the repository
+  path removed. No stack is sent. Every value serve delivers to the worker joins
+  the run's redactor as well as the dispatch's, so one passed on as an argument
+  is masked in the nested run's log and records.
+- **Versions.** Serve offers `run.model` at enrollment. A worker enrolled with
+  an older serve returns `{ ok: false }` naming the upgrade, and an older worker
+  never asks.
 
 ## The execution environment
 
@@ -1518,10 +1560,10 @@ matches and waits. Cancelling a step can therefore wait up to
 
 The supervisor (the worker process) talks to the runner over length-prefixed
 stdio frames (`StdioTransport`), using the same `RpcChannel` as the
-orchestrator–worker control socket. A capability bridge forwards the 9
+orchestrator–worker control socket. A capability bridge forwards the 10
 metadata-RPC capability verbs (`getData`, `queryData`, `listVersions`,
 `deleteData`, `resolveSecret`, `putSecret`, `readDefinition`, `readOutput`,
-`resolveModel`) from the runner to the orchestrator. Data-plane HTTP requests
+`resolveModel`, `runModel`) from the runner to the orchestrator. Data-plane HTTP requests
 go straight from the runner to the orchestrator with a per-dispatch credential.
 
 The runner's first stdin frame is `RunnerBootstrapParams`. It carries a
@@ -2217,6 +2259,9 @@ Two mechanisms decide whether a dispatch is write-bearing:
   observe those side effects. Inheritance is child-wins: step overrides job, job
   overrides workflow.
 
+A nested run a worker asks for marks the dispatch before the run starts, in the
+same way as a data-plane write.
+
 With both `writes: true` and runtime writes, `recordFirstWrite` is a no-op on
 the already-marked dispatch.
 
@@ -2284,6 +2329,10 @@ over the orchestrator's vaults. The writer-version tag distinguishes storage
 contracts; it does not authenticate a record against an actor who can directly
 rewrite trusted server storage. Authenticated storage provenance is outside
 this issue's scope.
+
+A worker can also ask serve to run another behavior's method. Those runs hold
+the step's vault scope and step grants, and cannot target control-plane types or
+`command/shell` (see [Nested runs from a worker](#nested-runs-from-a-worker)).
 
 Proxying everything and shipping code is a net security gain over provisioning
 credentials and extensions onto workers:
@@ -2459,7 +2508,7 @@ credentials and extensions onto workers:
 | Enrollment handshake                 | **New**: token redemption, machine binding, label exchange, session-credential issue                                                         |
 | Built-in worker-management behaviors | **New**: `worker`, `enrollment-token`, `step-lease`; `swamp worker token` + mint behavior                                                    |
 | Remote `MethodContext` adapters      | **New**: proxy implementations of the repository/vault/data-writer ports                                                                     |
-| Capability protocol verbs            | **New**: nine `capability.*` verbs over ws (metadata) plus the h2 data-plane routes (bytes)                                                  |
+| Capability protocol verbs            | **New**: ten `capability.*` verbs over ws (metadata) plus the h2 data-plane routes (bytes)                                                  |
 | Environment shipping                 | **New**: per-dispatch orchestrator env snapshot, worker-memory only                                                                          |
 | Spool + append write modes           | **New**: worker-local spool for `getFilePath`; `POST /data/writers/{id}/line` for `writeLine`                                                |
 | HTTP/2 data plane + auth             | **New**: worker-initiated bulk transfer; bearer-token auth, existing spec-write enforcement                                                  |
@@ -2482,7 +2531,7 @@ In scope:
   covers single-host.
 - One dispatch runner process per dispatch, for crash isolation and a clean
   environment; extension code fetched on a cache miss and loaded in the runner.
-- Remote `MethodContext`: nine capability verbs plus data-plane routes,
+- Remote `MethodContext`: ten capability verbs plus data-plane routes,
   spool-on-finalize `getFilePath`, line appends that land per request. Checks
   skipped for remote steps; reports at the orchestrator.
 - The orchestrator's full env snapshot per dispatch, in worker memory only,
@@ -2548,6 +2597,8 @@ Non-goals for v1:
   (`src/serve/dispatch_service.ts`); partial progress on the worker is lost.
 - **No certificate pinning.** Worker TLS trust is CA-based (`--ca-cert`).
 - **Report bundles do not ship.** Reports run at the orchestrator only.
+- **A nested run's method runs on serve's host.** `runModel` from a worker is not
+  placed. Work that must run on a worker is a workflow step.
 - **`continueCondition` is dropped for remote steps** (see
   [The capability protocol](#the-capability-protocol)).
 - **HTTP/2 is whatever Deno negotiates.** The listener passes no

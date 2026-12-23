@@ -1941,7 +1941,10 @@ export class WorkerGateway {
                 ...(state.forwardedPrefix === undefined
                   ? {}
                   : { forwardedPrefix: state.forwardedPrefix }),
-                capabilities: [DataPlaneCapability.contentRef],
+                capabilities: [
+                  DataPlaneCapability.contentRef,
+                  DataPlaneCapability.runModel,
+                ],
               };
             },
           ).catch((error: unknown) => {

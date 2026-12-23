@@ -77,6 +77,7 @@ import {
 import type { SecretRedactor } from "../secrets/mod.ts";
 import { checkStepAccess } from "../vaults/run_vault_access.ts";
 import type { StepAccessTarget } from "../vaults/run_step_access.ts";
+import type { RunTargetPolicy } from "./worker_run_targets.ts";
 import { InputValidationService } from "../inputs/input_validation_service.ts";
 import {
   extractSensitiveFieldValues,
@@ -301,6 +302,23 @@ function routeArguments(
   return { globalArgs, methodArgs };
 }
 
+function targetTypeRefusal(
+  targets: RunTargetPolicy | undefined,
+  modelType: string,
+): RunModelResult | undefined {
+  switch (targets?.refusal(modelType)) {
+    case "hidden":
+      return wordedFailure((w) =>
+        `A method on a remote worker cannot run swamp's own ${w.noun} type "${modelType}".`
+      );
+    case "refused":
+      return wordedFailure((w) =>
+        `A method on a remote worker cannot run ${w.noun} type "${modelType}" on the orchestrator. ` +
+        `Run the command in the method itself, or in a workflow step placed on a worker.`
+      );
+  }
+}
+
 function isRoutedArgs(
   r: RoutedArgs | RunModelResult,
 ): r is RoutedArgs {
@@ -353,6 +371,7 @@ export class ModelInvocationService {
   async invoke(
     options: RunModelOptions,
     callerContext: MethodContext,
+    targets?: RunTargetPolicy,
   ): Promise<RunModelResult> {
     callerContext._invocationTracking ??= {
       depth: 0,
@@ -382,6 +401,8 @@ export class ModelInvocationService {
 
     if (isRunModelByType(options)) {
       methodName = options.method;
+      const outOfReach = targetTypeRefusal(targets, options.modelType);
+      if (outOfReach) return outOfReach;
       const tagsRefusal = creationTagsRefusal(
         options.definitionTags,
         () => "definitionTags",
@@ -428,13 +449,14 @@ export class ModelInvocationService {
             : await this.#refusedStep(() =>
               existing ? accessTarget(existing.tags) : creationTarget()
             ),
+        targets,
       );
       if (!isResolveSuccess(resolved)) return resolved as RunModelResult;
       definition = resolved.definition;
       modelDef = resolved.modelDef;
     } else {
       methodName = options.method;
-      const resolved = await this.#resolveByDefinition(options);
+      const resolved = await this.#resolveByDefinition(options, targets);
       if (!isResolveSuccess(resolved)) return resolved as RunModelResult;
       definition = resolved.definition;
       modelDef = resolved.modelDef;
@@ -891,12 +913,14 @@ export class ModelInvocationService {
 
   async #resolveByDefinition(
     options: RunModelByDefinition,
+    targets?: RunTargetPolicy,
   ): Promise<ResolveResult> {
     const lookup = await findDefinitionByIdOrName(
       this.#deps.commonDeps.definitionRepository,
       options.definition,
     );
-    if (!lookup) {
+    // a hidden target reads as missing, as every other worker read of it does
+    if (!lookup || targets?.refusal(lookup.type.normalized) === "hidden") {
       return {
         ok: false,
         error: {
@@ -904,6 +928,9 @@ export class ModelInvocationService {
         },
       };
     }
+
+    const outOfReach = targetTypeRefusal(targets, lookup.type.normalized);
+    if (outOfReach) return outOfReach;
 
     const modelDef = await resolveModelType(
       lookup.type,
@@ -930,6 +957,7 @@ export class ModelInvocationService {
     recheck: (
       existing: Definition | undefined,
     ) => Promise<RunModelResult | null>,
+    targets?: RunTargetPolicy,
   ): Promise<ResolveResult> {
     const modelDef = await resolveModelType(
       options.modelType,
@@ -954,6 +982,11 @@ export class ModelInvocationService {
 
     if (existing) {
       if (existing.type.normalized !== modelDef.type.normalized) {
+        if (targets?.refusal(existing.type.normalized) === "hidden") {
+          return wordedFailure((w) =>
+            `The name "${options.name}" is not available for a ${w.noun} of type "${modelDef.type.normalized}".`
+          );
+        }
         return {
           ok: false,
           error: {

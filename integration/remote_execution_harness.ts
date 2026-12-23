@@ -73,6 +73,8 @@ export interface Orchestrator {
   dispatchService: DispatchService;
   serverUrl: string;
   shutdown: () => Promise<void>;
+  /** closes every worker socket, as a network drop would */
+  dropConnections: () => void;
   mintToken: (
     name: string,
     opts?: { maxEnrollments?: number | "unlimited" },
@@ -87,7 +89,7 @@ export interface Orchestrator {
 
 export async function startOrchestrator(
   repoDir: string,
-  opts?: { skipInit?: boolean; trustProxy?: boolean },
+  opts?: { skipInit?: boolean; trustProxy?: boolean; dispatchScope?: boolean },
 ): Promise<Orchestrator> {
   if (!opts?.skipInit) {
     const libCtx = createLibSwampContext({});
@@ -149,8 +151,14 @@ export async function startOrchestrator(
     }
   };
 
-  const capabilityService = new CapabilityService({ repoDir, repoContext });
   const dispatches = new DispatchRegistry();
+  const capabilityService = new CapabilityService({
+    repoDir,
+    repoContext,
+    // serve passes it always; most tests here read outside their dispatch
+    ...(opts?.dispatchScope ? { dispatches } : {}),
+  });
+  const sockets = new Set<WebSocket>();
   const bundles = new BundleRegistry();
   const dispatchService = new DispatchService({
     repoDir,
@@ -194,6 +202,7 @@ export async function startOrchestrator(
           opts?.trustProxy ?? false,
         );
         const { socket, response } = Deno.upgradeWebSocket(req);
+        sockets.add(socket);
         const attachment = gateway.attachTransport(
           {
             send: (data) => {
@@ -210,7 +219,10 @@ export async function startOrchestrator(
             attachment.feed(event.data);
           }
         };
-        socket.onclose = () => attachment.closed();
+        socket.onclose = () => {
+          sockets.delete(socket);
+          attachment.closed();
+        };
         return response;
       }
       const dataPlaneResponse = await dataPlane.handle(req);
@@ -249,6 +261,9 @@ export async function startOrchestrator(
     gateway,
     dispatchService,
     serverUrl: `ws://127.0.0.1:${port}`,
+    dropConnections: () => {
+      for (const socket of sockets) socket.close();
+    },
     shutdown: async () => {
       await server.shutdown();
       // wait for the disconnect and queue records still being written, so they

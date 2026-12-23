@@ -24,6 +24,8 @@ import type {
   DataWriter,
   MethodContext,
   ResourceOutputSpec,
+  RunModelOptions,
+  RunModelResult,
 } from "../domain/models/model.ts";
 import {
   coerceModelType,
@@ -644,10 +646,71 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
   return { writeResource, createFileWriter, getHandles: () => [...handles] };
 }
 
+interface RemoteNestedRuns {
+  runModel: NonNullable<MethodContext["runModel"]>;
+  end: () => Promise<void>;
+}
+
+function createRemoteNestedRuns(
+  options: RemoteContextOptions,
+): RemoteNestedRuns {
+  const { channel, dispatch, signal } = options;
+  const { definitionMeta, methodName } = dispatch.execution;
+  const running = new Set<Promise<unknown>>();
+  let callerEnded = false;
+  const failure = (message: string): RunModelResult => ({
+    ok: false,
+    error: { message },
+  });
+
+  const call = async (request: RunModelOptions): Promise<RunModelResult> => {
+    try {
+      // the channel only logs a frame it cannot encode, which would leave a
+      // call with no deadline waiting for ever
+      const params = JSON.parse(JSON.stringify(request));
+      return await channel.call<RunModelResult>(
+        RemoteMethod.runModel,
+        params,
+        { signal, timeoutMs: null },
+      );
+    } catch (error) {
+      return failure(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return {
+    runModel: (request) => {
+      if (callerEnded) {
+        return Promise.resolve(failure(
+          `runModel was called after ${definitionMeta.name} ${methodName} ended; start nested runs before the method returns`,
+        ));
+      }
+      if (
+        !options.dataPlaneCapabilities.includes(DataPlaneCapability.runModel)
+      ) {
+        return Promise.resolve(failure(
+          "context.runModel() on a remote worker needs a newer orchestrator: upgrade the swamp serve this worker is connected to",
+        ));
+      }
+      const nested = call(request);
+      const settled = () => void running.delete(nested);
+      running.add(nested);
+      nested.then(settled, settled);
+      return nested;
+    },
+    end: async () => {
+      while (running.size > 0) await Promise.allSettled(running);
+      callerEnded = true;
+    },
+  };
+}
+
 export interface RemoteMethodContextResult {
   context: MethodContext;
   getHandles: () => DataHandle[];
   redact: (text: string) => string;
+  /** waits for runModel calls the method left unawaited, then refuses more */
+  endNestedRuns: () => Promise<void>;
 }
 
 export function createRemoteMethodContext(
@@ -662,6 +725,7 @@ export function createRemoteMethodContext(
   const definitionRepository = createRemoteDefinitionRepository(options);
   const outputRepository = createRemoteOutputRepository(options);
   const writers = createRemoteWriters(options);
+  const nestedRuns = createRemoteNestedRuns(options);
 
   const dataQueryService = {
     query: (
@@ -838,11 +902,7 @@ export function createRemoteMethodContext(
       return resolveExtensionFile(extensionFilesDir, relPath);
     },
     createCelEnvironment: createExtensionCelEnvironment,
-    runModel: () =>
-      Promise.resolve({
-        ok: false as const,
-        error: remoteRefusal("context.runModel()", "the runModel call"),
-      }),
+    runModel: nestedRuns.runModel,
     approveWorkflowGate: () =>
       Promise.resolve({
         ok: false as const,
@@ -855,5 +915,10 @@ export function createRemoteMethodContext(
       }),
   };
 
-  return { context, getHandles: writers.getHandles, redact };
+  return {
+    context,
+    getHandles: writers.getHandles,
+    redact,
+    endNestedRuns: nestedRuns.end,
+  };
 }

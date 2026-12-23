@@ -5152,7 +5152,10 @@ Deno.test("WorkerGateway: enrollment tells the worker its data plane stamps log 
   const h = createHarness();
   const { workerChannel } = connectWorkerSocket(h.gateway);
   const result = await enroll(workerChannel);
-  assertEquals(result.capabilities, [DataPlaneCapability.contentRef]);
+  assertEquals(result.capabilities, [
+    DataPlaneCapability.contentRef,
+    DataPlaneCapability.runModel,
+  ]);
 });
 
 const isEnrollRun = (input: RecordedInput) => input.methodName === "enroll";

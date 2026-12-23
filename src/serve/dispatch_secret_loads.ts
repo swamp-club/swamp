@@ -37,7 +37,6 @@ import {
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditOutcome } from "../domain/serve_audit/audit_event.ts";
 import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
-import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import { parseUntrusted } from "../domain/untrusted_parse.ts";
 import {
   runWithVaultAccess,
@@ -55,6 +54,7 @@ import {
   type ActiveDispatch,
   bagReferenceId,
   type DispatchRegistry,
+  registerDeliveredSecret,
 } from "./dispatch_registry.ts";
 
 const logger = getSwampLogger(["serve", "data-plane", "secrets"]);
@@ -310,8 +310,7 @@ export class DispatchSecretLoads {
     }
     // the redactor must know these values before the reply leaves, as for
     // resolveSecret
-    const redactor = dispatch.redactor ??= new SecretRedactor();
-    for (const { value } of loaded) redactor.addSecret(value);
+    for (const { value } of loaded) registerDeliveredSecret(dispatch, value);
     const response: DispatchSecretLoadResponse = { values: loaded };
     return { response: noStore(response, 200), outcome: "success", count };
   }

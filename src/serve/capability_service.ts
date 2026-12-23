@@ -34,7 +34,6 @@ import { createDataId } from "../domain/data/data_id.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
-import { SecretRedactor } from "../domain/secrets/secret_redactor.ts";
 import {
   type DefinitionLookupResult,
   findDefinitionByIdOrName,
@@ -49,6 +48,7 @@ import {
   SECRET_NOT_FOUND_CODE,
   SecretNotFoundError,
 } from "../domain/vaults/secret_not_found_error.ts";
+import type { DataHandle, RunModelResult } from "../domain/models/model.ts";
 import { createModelOutputId } from "../domain/models/model_output.ts";
 import { createDefinitionId } from "../domain/definitions/definition.ts";
 import {
@@ -73,6 +73,8 @@ import {
   ResolveModelParamsSchema,
   type ResolveSecretParams,
   ResolveSecretParamsSchema,
+  type RunModelParams,
+  RunModelParamsSchema,
 } from "../domain/remote/protocol.ts";
 import { MAX_CAPABILITY_PREDICATE_LENGTH } from "../domain/data/data_query_service.ts";
 import {
@@ -82,7 +84,11 @@ import {
 } from "../domain/remote/rpc_channel.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { jsonSafeClone } from "./serializer.ts";
-import type { ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
+import {
+  type ActiveDispatch,
+  type DispatchRegistry,
+  registerDeliveredSecret,
+} from "./dispatch_registry.ts";
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import {
@@ -145,6 +151,12 @@ export function dataContentPath(
   return `/data/${type}/${encodeURIComponent(modelId)}/${
     encodeURIComponent(dataName)
   }/${version}`;
+}
+
+/** attributes are not redacted as the stored record is, so they stay here */
+function workerHandle(handle: DataHandle): Omit<DataHandle, "attributes"> {
+  const { attributes: _attributes, ...rest } = handle;
+  return rest;
 }
 
 export const WORKER_READ_REFUSED_AUDIT_ACTION = "worker.capability.refused";
@@ -632,7 +644,7 @@ export class CapabilityService {
       // since the data plane scrubs resource writes with it; a step with no
       // pre-dispatch secrets gets its redactor here
       if (dispatch) {
-        (dispatch.redactor ??= new SecretRedactor()).addSecret(value);
+        registerDeliveredSecret(dispatch, value);
       }
       return { value };
     });
@@ -806,13 +818,49 @@ export class CapabilityService {
   }
 
   /**
+   * a failed run is a value the calling method reads, so it is not thrown,
+   * which would cut its message; the stack names serve's files and stays here
+   */
+  async runModel(
+    workerName: string,
+    params: RunModelParams & { dispatchId?: string },
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const { dispatchId, ...options } = params;
+    const dispatch = this.#readableDispatch(workerName, dispatchId, "runModel");
+    if (!dispatch?.runModel) {
+      throw new Error("runModel: this dispatch cannot start nested runs");
+    }
+    const result = await dispatch.runModel(options, signal);
+    return jsonSafeClone(
+      result.ok
+        ? { ok: true, resources: result.resources.map(workerHandle) }
+        : {
+          ok: false,
+          error: { message: this.#workerMessage(dispatch, result) },
+        },
+    );
+  }
+
+  #workerMessage(
+    dispatch: ActiveDispatch,
+    { error }: RunModelResult & { ok: false },
+  ): string {
+    let message = error.message;
+    for (const redactor of [dispatch.runRedactor, dispatch.redactor]) {
+      message = redactor?.redact(message) ?? message;
+    }
+    return message.replaceAll(this.#repoDir, "<repo>");
+  }
+
+  /**
    * handler errors are sanitized so internal paths do not leak in rpc.error
    * frames sent to workers
    */
   registerHandlers(channel: RpcChannel, workerName: string): void {
     const safe = <T>(
       verb: string,
-      fn: (params: unknown) => Promise<T>,
+      fn: (params: unknown, ctx: RpcHandlerContext) => Promise<T>,
     ): (params: unknown, ctx: RpcHandlerContext) => Promise<T> =>
     async (params, ctx) => {
       const start = performance.now();
@@ -843,12 +891,15 @@ export class CapabilityService {
           },
           (observation) => {
             ctx.responseTrace = observation.carrier;
-            return fn(params);
+            return fn(params, ctx);
           },
           dispatchTraceCarrier(dispatch?.traceHeaders, ctx.trace),
         );
         const elapsedMs = Math.round(performance.now() - start);
-        if (elapsedMs >= SLOW_HANDLER_WARN_MS) {
+        // a nested run takes as long as its method does
+        if (
+          elapsedMs >= SLOW_HANDLER_WARN_MS && verb !== RemoteMethod.runModel
+        ) {
           capLogger.warn(
             "Handler slow: {verb} for worker {worker} took {elapsedMs}ms (request {requestId})",
             { verb, worker: workerName, elapsedMs, requestId: ctx.requestId },
@@ -972,6 +1023,17 @@ export class CapabilityService {
             ...parseUntrustedOrThrow(ResolveModelParamsSchema, params),
             dispatchId: extractDispatchId(params),
           }),
+      ),
+    );
+    channel.register(
+      RemoteMethod.runModel,
+      safe(
+        RemoteMethod.runModel,
+        (params, ctx) =>
+          this.runModel(workerName, {
+            ...parseUntrustedOrThrow(RunModelParamsSchema, params),
+            dispatchId: extractDispatchId(params),
+          }, ctx.signal),
       ),
     );
   }

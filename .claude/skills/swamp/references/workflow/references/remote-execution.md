@@ -509,6 +509,9 @@ jobs:
         task: ... # inherits workflow labels — dispatched to a worker
 ```
 
+A method's `context.runModel` call has no placement either, so it returns
+`{ ok: false }` in remote-only mode. Make the target a placed step instead.
+
 Built-in control-plane behaviors (`swamp/*` — server tokens, enrollment tokens,
 workers, step leases) are exempt: they always run on the orchestrator regardless
 of remote-only mode.
@@ -541,6 +544,10 @@ authentication yet — same trust model as `swamp serve` itself.
   orchestrator — workers hold no credentials or repository. Writes land at the
   orchestrator immediately and survive a worker crash; a step that wrote and
   then lost its worker fails the run (no-write steps re-dispatch automatically).
+- A method on a worker can call another behavior with `context.runModel`. The
+  target runs on the orchestrator, under its own lock, and the step counts as
+  having written. `command/shell` and `swamp/*` control-plane targets are
+  refused.
 - Steps that mutate external systems (API calls, `kubectl apply`, SSH) without
   calling `writeResource` should declare `writes: true` to prevent re-dispatch
   on worker disconnect. Without the declaration, the orchestrator classifies the

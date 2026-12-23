@@ -47,6 +47,7 @@ import {
 import { LockHolderMarker } from "../datastore/lock_holder_marker.ts";
 import type { WrittenVersion } from "../datastore/datastore_sync_service.ts";
 import { ModelType } from "./model_type.ts";
+import { WORKER_RUN_TARGETS } from "./worker_run_targets.ts";
 import { Definition } from "../definitions/definition.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
@@ -2557,4 +2558,57 @@ Deno.test("ModelInvocationService: a behavior deleted after the access check is 
     }, makeStubContext()));
   assertEquals(result.ok, false);
   assertEquals(saved, []);
+});
+
+Deno.test("ModelInvocationService: a target out of the caller's reach is refused before anything is looked up or created", async () => {
+  let saved = 0;
+  let lookups = 0;
+  const svc = makeSvc({
+    definitionRepo: {
+      findByNameGlobal: () => {
+        lookups++;
+        return Promise.resolve(null);
+      },
+      save: () => {
+        saved++;
+        return Promise.resolve();
+      },
+    },
+  });
+  for (const modelType of ["swamp/grant", "@Swamp::Grant", "command.shell"]) {
+    const result = await svc.invoke(
+      { modelType, name: "x", method: "create" },
+      makeStubContext(),
+      WORKER_RUN_TARGETS,
+    );
+    assertEquals(result.ok, false);
+    assertStringIncludes(
+      (result as RunModelResult & { ok: false }).error.message,
+      "remote worker cannot run",
+    );
+  }
+  assertEquals([lookups, saved], [0, 0]);
+});
+
+Deno.test("ModelInvocationService: a hidden target named by its definition reads as missing, and a shell one is refused", async () => {
+  const refusalOf = async (type: string) => {
+    const definition = Definition.create({ name: "target", type });
+    const svc = makeSvc({
+      definitionRepo: {
+        findByNameGlobal: () =>
+          Promise.resolve({ definition, type: ModelType.create(type) }),
+      },
+    });
+    const result = await svc.invoke(
+      { definition: "target", method: "x" },
+      makeStubContext(),
+      WORKER_RUN_TARGETS,
+    );
+    return (result as RunModelResult & { ok: false }).error.message;
+  };
+  assertEquals(
+    await refusalOf("swamp/grant"),
+    'Definition "target" not found.',
+  );
+  assertStringIncludes(await refusalOf("command/shell"), "cannot run");
 });

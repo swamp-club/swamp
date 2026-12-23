@@ -668,8 +668,11 @@ caller. The field tells a method who called it; it does not guard against
 extension code, which is trusted in the swamp process (see **Runtime
 authorization** above).
 
-**Remote execution:** `context.runModel()` is not available on remote workers.
-Behaviors that need it should run locally or use a workflow for orchestration.
+**Remote execution:** A method on a remote worker can call `context.runModel()`.
+The nested run happens on the orchestrator, in the calling step's context, with
+the rules above. A worker cannot target control-plane types or `command/shell`,
+and a `--remote-only` serve refuses every nested run. See
+[Nested runs from a worker](../enablers/remote-execution.md#nested-runs-from-a-worker).
 
 **Output lineage:** A nested invocation that starts saves a `ModelOutput` record
 for its target with `triggeredBy: "model"`, a `parentOutputId` pointing to the

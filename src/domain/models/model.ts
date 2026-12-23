@@ -348,7 +348,11 @@ export interface MethodContext {
    */
   createCelEnvironment: () => Environment;
 
-  /** calls any installed model's method inline. Not available remotely. */
+  /**
+   * calls any installed model's method inline; from a remote worker the nested
+   * run happens on the orchestrator, which refuses control-plane and shell
+   * targets
+   */
   runModel?: (options: RunModelOptions) => Promise<RunModelResult>;
 
   /**
