@@ -23,11 +23,13 @@ import { join } from "@std/path";
 import {
   AUTO_RESOLVE_INSTALL_DEADLINE_MS,
   createAutoResolveInstallerAdapter,
+  createAutoResolveOutputAdapter,
   EXTENSION_INSTALL_LOCK_MAX_WAIT_MS,
   hotLoadDatastoreDirs,
   isBundleArtifactPath,
   isPulledSkillPath,
 } from "./auto_resolver_adapters.ts";
+import { openOutputHold } from "./committed_output.ts";
 import { createTarGz } from "../infrastructure/archive/tar_archive.ts";
 import { computeChecksum } from "../domain/models/checksum.ts";
 import type { ExtensionArchiveCache } from "../domain/extensions/extension_archive_cache.ts";
@@ -46,7 +48,10 @@ import { modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
 import { z } from "zod";
-import type { ExtensionInstallOutcome } from "../domain/extensions/extension_auto_resolver.ts";
+import type {
+  AutoResolveOutputPort,
+  ExtensionInstallOutcome,
+} from "../domain/extensions/extension_auto_resolver.ts";
 
 function installedVersion(
   outcome: ExtensionInstallOutcome,
@@ -2120,3 +2125,54 @@ Deno.test("auto_resolver_adapters: inspectInstallation finds a shared entry's sk
     await Deno.remove(tmpDir, { recursive: true });
   }
 });
+
+const MESSAGES: {
+  [K in keyof AutoResolveOutputPort]: Parameters<AutoResolveOutputPort[K]>;
+} = {
+  searching: ["@a/b"],
+  installing: ["@a/b", "1", undefined],
+  installed: ["@a/b", "1", 1],
+  notFound: ["@a/b"],
+  networkError: ["@a/b", "offline"],
+  alreadyInstalledButFailed: ["@a/b", "path"],
+  installedWithoutType: ["@a/b", "@a/b/c", "1", "2"],
+  alreadyInstalledTruncated: ["@a/b", "path", ["x.ts"]],
+  legacyInstallation: ["@a/b", ["path"]],
+  recordedLocally: [{
+    name: "@a/b",
+    version: "1",
+    reason: "repo_trusted",
+    shareable: true,
+  }],
+  unrecorded: ["@a/b", "1", ["path"], true],
+  collectiveNotTrusted: ["a", "@a/b"],
+  localSourceFailed: ["@a/b", { file: "x.ts", error: "broken" }],
+  noStableVersion: ["@a/b"],
+  installBusy: ["@a/b", "@a/b", null, 10],
+};
+
+for (const mode of ["log", "json"] as const) {
+  Deno.test(`createAutoResolveOutputAdapter: every message survives a root that did not commit, in ${mode} mode (swamp-club#6359)`, () => {
+    const output = createAutoResolveOutputAdapter(mode);
+    assertEquals(Object.keys(output).sort(), Object.keys(MESSAGES).sort());
+    const saved = console.log;
+    let lines = 0;
+    console.log = () => lines++;
+    const hold = openOutputHold("held");
+    const silent: string[] = [];
+    try {
+      for (const [name, args] of Object.entries(MESSAGES)) {
+        const before = lines;
+        const write = output[name as keyof AutoResolveOutputPort] as (
+          ...args: unknown[]
+        ) => void;
+        write(...args);
+        if (lines === before) silent.push(name);
+      }
+    } finally {
+      hold.end(false);
+      console.log = saved;
+    }
+    assertEquals(silent, []);
+  });
+}

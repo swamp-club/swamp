@@ -2413,6 +2413,11 @@ instead of installing the changed bytes.
 The first resolve (no lockfile entry yet) installs the latest version and
 writes the entry, which then pins later resolves.
 
+The resolver's messages go to stdout as they happen. A command on a v3 datastore
+holds its result until its root commits and drops it on failure, but never holds
+these messages (`writingOutsideHold` in `src/cli/committed_output.ts`): they say
+why a type did not resolve, and an extension that was installed stays installed.
+
 ### Resolution Algorithm
 
 1. **Local registry**: is the type already registered locally?
@@ -2420,8 +2425,8 @@ writes the entry, which then pins later resolves.
    fail to build or validate? A local source outranks a published extension even
    while it is broken, so the resolver reports `localSourceFailed` with the file
    and the error, and installs nothing. `behavior create` repeats both in its
-   own error, since a failed command on a v3 datastore drops its stdout. An add-on that extends the type, or a
-   source that only mentions it, does not count.
+   own error, so that the error explains itself. An add-on that extends the
+   type, or a source that only mentions it, does not count.
 3. **Direct lookup**: try the full type as an extension name, then strip
    trailing segments for shorter candidates (e.g., `@swamp/aws/ec2/instance` →
    `@swamp/aws/ec2/instance` → `@swamp/aws/ec2` → `@swamp/aws`). For

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { writingOutsideHold } from "./committed_output.ts";
 import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import { getLogger } from "@logtape/logtape";
 import {
@@ -711,7 +712,7 @@ function hasFailedSourceUnder(
 export function createAutoResolveOutputAdapter(
   mode: OutputMode,
 ): AutoResolveOutputPort {
-  return {
+  return writingOutsideHold({
     searching(type: string) {
       renderAutoResolveSearching(type, mode);
     },
@@ -786,5 +787,5 @@ export function createAutoResolveOutputAdapter(
     ) {
       renderAutoResolveInstallBusy(type, extension, holder, waitedMs, mode);
     },
-  };
+  });
 }
