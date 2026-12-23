@@ -36,6 +36,7 @@ type AnyOptions = any;
 
 export const extensionTrustRmCommand = new Command()
   .name("rm")
+  .alias("remove")
   .description("Remove a collective from the trusted list")
   .example("Remove trusted collective", "swamp extension trust rm stack72")
   .arguments("<collective:string>")
