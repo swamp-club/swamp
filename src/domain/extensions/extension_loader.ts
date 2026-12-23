@@ -84,6 +84,7 @@ import {
   realCanonicalPath,
 } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { evictRemovedBundles } from "./bundle_eviction.ts";
+import { readUsableBundle, writeBundleFile } from "./bundle_file.ts";
 import { parseExtensionManifest } from "./extension_manifest.ts";
 import {
   checkSwampSupports,
@@ -122,7 +123,12 @@ import {
 } from "./extension_precedence.ts";
 import type { ExtensionOrigin } from "./extension_origin.ts";
 import { isStagingEntryName } from "./install_journal.ts";
-import { markErrorPaths, userErrorCode } from "../errors.ts";
+import {
+  errorPaths,
+  markErrorPaths,
+  UserError,
+  userErrorCode,
+} from "../errors.ts";
 
 /**
  * the ES module registry never evicts modules, so identical bundle bytes map to
@@ -142,6 +148,12 @@ export async function bundleImportUrl(
     `h=${contentHash}`,
   ].filter(Boolean).join("&");
   return `${toFileUrl(bundlePath).href}?${params}`;
+}
+
+/** Deno reports a module its own parser refuses as a TypeError, V8 as a SyntaxError */
+function isParseFailure(error: unknown): error is Error {
+  return error instanceof SyntaxError ||
+    (error instanceof TypeError && error.message.startsWith("SyntaxError:"));
 }
 
 function isIndexedRow(row: ExtensionTypeRow): boolean {
@@ -2014,7 +2026,46 @@ export class ExtensionLoader {
       sourceFingerprint?: string;
     },
   ): Promise<Record<string, unknown>> {
-    return await import(await this.bundleImportTargetByPath(paths));
+    let damage: Error | undefined;
+    try {
+      const module = await import(await this.bundleImportTargetByPath(paths));
+      if (Object.keys(module).length > 0) return module;
+    } catch (error) {
+      if (!isParseFailure(error)) throw error;
+      damage = error;
+    }
+    return await this.importRebuiltBundle(paths, damage);
+  }
+
+  /** bundles end with their exports, so a cut-off one fails to parse or has none */
+  private async importRebuiltBundle(
+    paths: {
+      bundlePath: string;
+      sourcePath: string;
+      sourceFingerprint?: string;
+    },
+    damage: Error | undefined,
+  ): Promise<Record<string, unknown>> {
+    this.logger
+      .debug`Rebuilding the bundle of ${paths.sourcePath}: ${
+      damage?.message ?? "it has no exports"
+    }`;
+    try {
+      await this.rebuildBundle(paths);
+      // the module cache may hold the damaged copy under the unmarked URL
+      return await import(
+        `${await this.bundleImportTargetByPath(paths)}&rebuilt`
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw markErrorPaths(
+        new UserError(
+          `Extension source ${paths.sourcePath} could not be loaded: ${message}`,
+          userErrorCode(error),
+        ),
+        [paths.sourcePath, paths.bundlePath, ...errorPaths(error)],
+      );
+    }
   }
 
   private async bundleImportTargetByPath(
@@ -2036,7 +2087,7 @@ export class ExtensionLoader {
     );
     if (fixed !== js) {
       js = fixed;
-      await Deno.writeTextFile(paths.bundlePath, js);
+      await writeBundleFile(paths.bundlePath, js);
     }
     return await bundleImportUrl(
       paths.bundlePath,
@@ -2083,6 +2134,15 @@ export class ExtensionLoader {
   private async recoverMissingBundle(
     paths: { bundlePath: string; sourcePath: string },
   ): Promise<string> {
+    const js = await this.rebuildBundle(paths);
+    this.logger
+      .info`Recovered missing bundle for ${paths.sourcePath} on demand`;
+    return js;
+  }
+
+  private async rebuildBundle(
+    paths: { bundlePath: string; sourcePath: string },
+  ): Promise<string> {
     const denoPath = await this.denoRuntime.ensureDeno();
     // pulled source reads no Deno config
     const pulled = this.isPulledBoundary(paths.sourcePath);
@@ -2100,9 +2160,7 @@ export class ExtensionLoader {
       pulled,
     );
     await Deno.mkdir(dirname(paths.bundlePath), { recursive: true });
-    await Deno.writeTextFile(paths.bundlePath, js);
-    this.logger
-      .info`Recovered missing bundle for ${paths.sourcePath} on demand`;
+    await writeBundleFile(paths.bundlePath, js);
     return js;
   }
 
@@ -2975,21 +3033,27 @@ export class ExtensionLoader {
         (options?.trustPulledCache ||
           isExpectedBundleFailure(absolutePath, this.repoDir))
       ) {
-        return {
-          js: await Deno.readTextFile(bundlePath),
-          fromCache: true,
-          cacheReason: "trusted-pulled",
-        };
+        const cached = await readUsableBundle(bundlePath);
+        if (cached !== undefined) {
+          return {
+            js: cached,
+            fromCache: true,
+            cacheReason: "trusted-pulled",
+          };
+        }
       }
       if (
         bundleExists && !isPulled && options?.reuseFreshIndexed &&
         await this.isFreshIndexedBundle(absolutePath, boundaryDir, bundlePath)
       ) {
-        return {
-          js: await Deno.readTextFile(bundlePath),
-          fromCache: true,
-          cacheReason: "fresh-indexed",
-        };
+        const cached = await readUsableBundle(bundlePath);
+        if (cached !== undefined) {
+          return {
+            js: cached,
+            fromCache: true,
+            cacheReason: "fresh-indexed",
+          };
+        }
       }
 
       let denoConfigPath: string | undefined;
@@ -3015,7 +3079,7 @@ export class ExtensionLoader {
         const bundleBoundary = this.resolveBundlePath();
         await assertSafePath(bundlePath, bundleBoundary);
         await Deno.mkdir(dirname(bundlePath), { recursive: true });
-        await Deno.writeTextFile(bundlePath, js);
+        await writeBundleFile(bundlePath, js);
         this.logger.debug`Wrote bundle cache: ${bundlePath}`;
       } catch (bundleError) {
         // A catalog error here must not replace the bundle error.
@@ -3026,7 +3090,8 @@ export class ExtensionLoader {
           });
         if (bundleExists) {
           try {
-            const cached = await Deno.readTextFile(bundlePath);
+            const cached = await readUsableBundle(bundlePath);
+            if (cached === undefined) throw bundleError;
             const msg = bundleError instanceof Error
               ? bundleError.message
               : String(bundleError);
@@ -3097,13 +3162,17 @@ export class ExtensionLoader {
 
       try {
         await Deno.stat(bundlePath);
-        let cachedJs = await Deno.readTextFile(bundlePath);
+        let cachedJs = await readUsableBundle(bundlePath);
+        if (cachedJs === undefined) {
+          cachedJs = js;
+          await writeBundleFile(bundlePath, js);
+        }
         const fixed = fixCjsEsmInterop(
           rewriteZodImports(cachedJs, bundlePath),
         );
         if (fixed !== cachedJs) {
           cachedJs = fixed;
-          await Deno.writeTextFile(bundlePath, cachedJs);
+          await writeBundleFile(bundlePath, cachedJs);
         }
         return await bundleImportUrl(
           bundlePath,

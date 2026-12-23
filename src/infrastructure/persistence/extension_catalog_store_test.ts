@@ -3378,12 +3378,30 @@ Deno.test("getFailedLocalSources: returns failed local rows with their error, or
     failed("/repo/extensions/models/a.ts", "ValidationFailed", "schema a");
     failed("/repo/extensions/models/legacy.ts", "BundleBuildFailed", "");
     failed("/pulled/@acme/x/models/x.ts", "BundleBuildFailed", "x", "@acme/x");
+    failed("/repo/extensions/models/unowned.ts", "ValidationFailed", "u", "");
     store.upsert(makeRow({ source_path: "/repo/extensions/models/ok.ts" }));
 
     assertEquals(store.getFailedLocalSources(), [
-      { source_path: "/repo/extensions/models/a.ts", last_error: "schema a" },
-      { source_path: "/repo/extensions/models/legacy.ts", last_error: "" },
-      { source_path: "/repo/extensions/models/z.ts", last_error: "bundle z" },
+      {
+        source_path: "/repo/extensions/models/a.ts",
+        kind: "model",
+        last_error: "schema a",
+      },
+      {
+        source_path: "/repo/extensions/models/legacy.ts",
+        kind: "model",
+        last_error: "",
+      },
+      {
+        source_path: "/repo/extensions/models/unowned.ts",
+        kind: "model",
+        last_error: "u",
+      },
+      {
+        source_path: "/repo/extensions/models/z.ts",
+        kind: "model",
+        last_error: "bundle z",
+      },
     ]);
   });
 });

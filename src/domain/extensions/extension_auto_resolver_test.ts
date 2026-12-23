@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   type AutoResolveOutputPort,
   ExtensionAutoResolver,
@@ -2259,3 +2259,64 @@ Deno.test("ExtensionAutoResolver.setAfterInstall: a hook that throws leaves the 
 
   assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), true);
 });
+
+Deno.test("ExtensionAutoResolver - a failed local source of a trusted collective is reported and nothing is looked up or installed (swamp-club#6316)", async () => {
+  const output = createMockOutput();
+  const installer = createMockInstaller(true, "2026.03.16.1", undefined, [
+    "@swamp/aws/ec2",
+  ]);
+  const asked: unknown[] = [];
+  const find = installer.findFailedLocalSource;
+  installer.findFailedLocalSource = (type, options) => {
+    asked.push(options);
+    return find(type, options);
+  };
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: {
+      getExtension: () => Promise.reject(new Error("must not be asked")),
+      searchExtensions: () => Promise.reject(new Error("must not be asked")),
+    },
+    extensionInstaller: installer,
+    output,
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2"), false);
+  assertEquals(output.calls, [
+    "localSourceFailed:@swamp/aws/ec2:extensions/models/@swamp/aws/ec2.ts:broken @swamp/aws/ec2",
+  ]);
+  assertEquals(installer.installCalls, []);
+  assertEquals(asked, [{ definesType: true }]);
+});
+
+for (const state of ["missing", "intact"] as const) {
+  Deno.test(`resolveModelType: a type that fails to load after the hot load rejects with that error (${state}, swamp-club#6316)`, async () => {
+    const type = `@swamp/load-error-${crypto.randomUUID()}`;
+    const output = createMockOutput();
+    const installer = createMockInstaller(
+      true,
+      "2026.03.16.1",
+      state === "missing" ? { state } : { state, path: "/ext" },
+    );
+    installer.providesType = () =>
+      Promise.reject(new TypeError("broken bundle"));
+    const resolver = new ExtensionAutoResolver({
+      allowedCollectives: ["swamp"],
+      extensionLookup: createMockLookup({
+        [type]: { description: "", latestVersion: "2026.03.16.1" },
+      }),
+      extensionInstaller: installer,
+      output,
+    });
+
+    await assertRejects(
+      () => resolveModelType(type, resolver),
+      TypeError,
+      "broken bundle",
+    );
+    assertEquals(
+      output.calls.filter((c) => /^(notFound|networkError|installed:)/.test(c)),
+      [],
+    );
+  });
+}

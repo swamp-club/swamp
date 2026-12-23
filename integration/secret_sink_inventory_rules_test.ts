@@ -638,7 +638,6 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       CONFIG_WRITE,
     "src/infrastructure/persistence/yaml_workflow_repository.ts: YamlWorkflowRepository":
       AUTHORED_SOURCE,
-    "src/serve/extension_reload.ts: reloadPulledExtensions": CONFIG_WRITE,
     "src/serve/serve_config.ts: writeServeConfigText": CONFIG_WRITE,
     "src/serve/serve_pid_file.ts: writeServePidFiles": CONFIG_WRITE,
     "src/serve/token_record_refresh.ts: serverTokenRecordRefreshOver":

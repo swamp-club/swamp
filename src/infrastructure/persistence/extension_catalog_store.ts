@@ -1866,13 +1866,23 @@ export class ExtensionCatalogStore {
     return cleared;
   }
 
-  getFailedLocalSources(): { source_path: string; last_error: string }[] {
+  /** a failed row with no owner yet is included, so a caller drops pulled paths */
+  getFailedLocalSources(): {
+    source_path: string;
+    kind: string;
+    last_error: string;
+  }[] {
     const stmt = this.db.prepare(
-      "SELECT source_path, last_error FROM bundle_types WHERE state IN ('BundleBuildFailed', 'ValidationFailed') AND extension_name LIKE '@local/%' ORDER BY source_path",
+      "SELECT source_path, kind, last_error FROM bundle_types WHERE state IN ('BundleBuildFailed', 'ValidationFailed') AND (extension_name LIKE '@local/%' OR extension_name = '') ORDER BY source_path",
     );
-    return (stmt.all() as { source_path: string; last_error: string | null }[])
+    return (stmt.all() as {
+      source_path: string;
+      kind: string;
+      last_error: string | null;
+    }[])
       .map((r) => ({
         source_path: r.source_path,
+        kind: r.kind,
         last_error: r.last_error ?? "",
       }));
   }

@@ -112,6 +112,8 @@ export type InstallationInspection =
 export interface FailedLocalSource {
   file: string;
   error: string;
+  /** absolute, so a reader outside this host can have it masked */
+  sourcePath?: string;
 }
 
 export interface ExtensionInstallerPort {
@@ -132,7 +134,13 @@ export interface ExtensionInstallerPort {
    * distinguishes a local indexing failure from an untrusted registry
    * collective
    */
-  findFailedLocalSource(typeNormalized: string): FailedLocalSource | null;
+  findFailedLocalSource(
+    typeNormalized: string,
+    options?: {
+      /** only a source that itself defines the type, not one that mentions or extends it */
+      definesType?: boolean;
+    },
+  ): FailedLocalSource | null;
   /** serializes auto-installs across processes sharing the repository */
   withInstallLock<T>(fn: () => Promise<T>): Promise<T>;
   providesType(normalizedType: string): Promise<boolean>;
@@ -223,6 +231,14 @@ export interface ExtensionAutoResolverConfig {
   output: AutoResolveOutputPort;
 }
 
+/** keeps a failure to load an installed type apart from a failed registry call */
+class TypeLoadError extends Error {
+  constructor(cause: unknown) {
+    super("An installed type failed to load", { cause });
+    this.name = "TypeLoadError";
+  }
+}
+
 export class ExtensionAutoResolver {
   private readonly config: ExtensionAutoResolverConfig;
   /**
@@ -295,6 +311,14 @@ export class ExtensionAutoResolver {
     }
   }
 
+  /** the local source that defines the type but failed to build or validate */
+  failedLocalSource(normalizedType: string): FailedLocalSource | null {
+    return this.config.extensionInstaller.findFailedLocalSource(
+      normalizedType,
+      { definesType: true },
+    );
+  }
+
   async resolve(normalizedType: string): Promise<boolean> {
     const key = normalizedType.startsWith("@")
       ? normalizedType.slice(1)
@@ -359,9 +383,15 @@ export class ExtensionAutoResolver {
   ): Promise<boolean> {
     const { output } = this.config;
 
-    output.searching(normalizedType);
-
     try {
+      // a local source outranks a published extension even while it is broken
+      const failure = this.failedLocalSource(normalizedType);
+      if (failure) {
+        output.localSourceFailed(normalizedType, failure);
+        return false;
+      }
+
+      output.searching(normalizedType);
       const match = await withSpan(
         "swamp.extension.registry_lookup",
         { "swamp.extension.type": normalizedType },
@@ -380,6 +410,7 @@ export class ExtensionAutoResolver {
       output.notFound(normalizedType);
       return false;
     } catch (error) {
+      if (error instanceof TypeLoadError) throw error.cause;
       const message = error instanceof Error ? error.message : String(error);
       if (this.isNetworkError(error)) {
         output.networkError(normalizedType, message);
@@ -478,7 +509,7 @@ export class ExtensionAutoResolver {
       // another process may have installed the extension after this one loaded
       // its registries: load it before blaming the install
       const adopted = await this.hotLoadAll();
-      if (await extensionInstaller.providesType(normalizedType)) {
+      if (await this.installedTypeLoads(normalizedType)) {
         output.installed(
           extensionName,
           inspection.installedVersion ?? version,
@@ -547,7 +578,7 @@ export class ExtensionAutoResolver {
     // a direct candidate is matched by name alone and a lookup without version
     // detail keeps an unchecked hit, so the install may lack the type: say so
     // rather than claim success
-    if (!await extensionInstaller.providesType(normalizedType)) {
+    if (!await this.installedTypeLoads(normalizedType)) {
       output.installedWithoutType(
         extensionName,
         normalizedType,
@@ -589,6 +620,14 @@ export class ExtensionAutoResolver {
       await extensionInstaller.hotLoadAuditSinks();
       return newModelsCount;
     });
+  }
+
+  private async installedTypeLoads(normalizedType: string): Promise<boolean> {
+    try {
+      return await this.config.extensionInstaller.providesType(normalizedType);
+    } catch (error) {
+      throw new TypeLoadError(error);
+    }
   }
 
   private isNetworkError(error: unknown): boolean {
