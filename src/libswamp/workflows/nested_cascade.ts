@@ -208,6 +208,7 @@ export function createNestedCascade(deps: NestedCascadeDeps): NestedCascade {
         );
         await deps.runRepo.save(workflowId, current);
         deps.runTracker?.complete(current.id, "cancelled", reason);
+        deps.runTracker?.closeWithRecord(current.id, "cancelled", reason);
         return current;
       });
     } finally {

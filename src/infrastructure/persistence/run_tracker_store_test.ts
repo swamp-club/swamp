@@ -138,6 +138,71 @@ function readCancelReason(dbPath: string, runId: string): string | null {
   }
 }
 
+for (const from of ["suspended", "interrupted"] as const) {
+  for (const to of ["cancelled", "failed", "completed"] as const) {
+    Deno.test(`RunTrackerStore: closeWithRecord gives a ${from} row its record's ${to} status`, () => {
+      using tempDb = makeTempDb();
+      const store = new RunTrackerStore(tempDb.path);
+      try {
+        store.register(makeRun({ id: "run-1" }));
+        store.markAutoContinued("run-1", "server_crash");
+        store.complete("run-1", from, "owner_process_dead");
+
+        store.closeWithRecord("run-1", to, "parent moved on");
+
+        const row = store.findById("run-1");
+        assertEquals(row?.status, to);
+        assertEquals(row?.cancelReason, "parent moved on");
+        assertEquals(row?.interruptReason, null);
+        assertEquals(row?.autoContinuedFrom, "server_crash");
+      } finally {
+        store.close();
+      }
+    });
+  }
+}
+
+Deno.test("RunTrackerStore: closeWithRecord leaves a running or finished row alone", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    store.register(makeRun({ id: "running" }));
+    store.closeWithRecord("running", "cancelled", "stop");
+    assertEquals(store.findById("running")?.status, "running");
+    for (const status of ["completed", "failed", "cancelled"] as const) {
+      store.register(makeRun({ id: status }));
+      store.complete(status, status, "first");
+      store.closeWithRecord(
+        status,
+        status === "failed" ? "cancelled" : "failed",
+        "second",
+      );
+      assertEquals(store.findById(status)?.status, status);
+      assertEquals(store.findById(status)?.cancelReason, "first");
+    }
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: complete leaves an interrupted row alone, so a run a serve shutdown aborts stays resumable", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    store.register(makeRun({ id: "run-1" }));
+    store.complete("run-1", "interrupted", "server_shutdown");
+
+    store.complete("run-1", "cancelled", "server shutdown");
+
+    const row = store.findById("run-1");
+    assertEquals(row?.status, "interrupted");
+    assertEquals(row?.interruptReason, "server_shutdown");
+    assertEquals(store.reactivate("run-1", 1, "host"), true);
+  } finally {
+    store.close();
+  }
+});
+
 Deno.test("RunTrackerStore: interruptCancelled moves a cancelled row to interrupted, which a resume can reactivate", () => {
   using tempDb = makeTempDb();
   const dbPath = tempDb.path;

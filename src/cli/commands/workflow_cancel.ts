@@ -824,6 +824,42 @@ async function withRunTracker<T>(
   }
 }
 
+/**
+ * the tracker rows follow the records only once those have committed: a commit
+ * that fails throws before any row says cancelled
+ */
+async function runCancelUnit<T>(
+  repoContext: Parameters<typeof runCommandInRootUnit>[0],
+  repoDir: string,
+  reason: string,
+  cancel: () => Promise<T>,
+  cancelledRunIds: (result: T) => readonly string[],
+): Promise<T> {
+  // no push, so the saves stage into the unit instead of reaching the hook
+  // through signalChange's fallback
+  const result = await runCommandInRootUnit(
+    repoContext,
+    { push: undefined },
+    cancel,
+  );
+  const ids = cancelledRunIds(result);
+  if (ids.length === 0) return result;
+  try {
+    await withRunTracker(repoDir, (runTracker) => {
+      for (const id of ids) {
+        runTracker.closeWithRecord(id, "cancelled", reason);
+      }
+      return Promise.resolve();
+    });
+  } catch (error) {
+    cancelLogger
+      .warn`Run history could not be updated after the cancel; run 'swamp run doctor --fix' to correct it: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+  return result;
+}
+
 /** A run to cancel, with its workflow's definition when one still exists. */
 export interface LocalCancelTarget {
   run: WorkflowRun;
@@ -1596,74 +1632,70 @@ export const workflowCancelCommand = withRemoteOptions(
         nested,
         foreign,
         ...settled
-      } =
-        // In a root unit of work with no push, so the run saves stage into
-        // it instead of reaching the hook through signalChange's fallback
-        // (swamp-club#3056). Nothing pushes, as before.
-        await runCommandInRootUnit(
-          repoContext,
-          { push: undefined },
-          () =>
-            withRunTracker(
-              repoDir,
-              async (runTracker) => {
-                const { own, foreign } = splitForeignRuns(
-                  localRuns,
-                  runTracker,
-                  serveMode,
-                );
-                const liveness = localOwnerLiveness();
-                const stopping = own.filter(({ run }) =>
-                  waitsOnOwner(run, runTracker, liveness)
-                ).length;
-                if (stopping > 0 && cliCtx.outputMode !== "json") {
-                  cliCtx.logger
-                    .info`Stopping ${stopping} run(s); waiting up to ${STOP_GRACE_SECONDS}s for cleanup steps to finish (cancel again to stop immediately)`;
-                }
-                const result = await cancelAllLocalRuns(own, reason, {
-                  runRepo,
-                  findEvaluatedWorkflow,
-                  runTracker,
-                  runClaims,
-                  outputRepo: repoContext.outputRepo,
-                  tryBehaviorLock: tryBehaviorLockOf(
-                    datastoreConfig,
-                    repoContext,
-                  ),
-                  preStopped,
-                });
-                // A nested run that was itself active is in the list and
-                // already cancelled; the cascade reaches the suspended ones
-                // the cancelled runs waited on (swamp-club#2867).
-                const cascade = localNestedCascade({
-                  workflowRepo,
-                  runRepo,
-                  runClaims,
-                  findEvaluatedWorkflow,
-                  runTracker,
-                });
-                const nested = emptyNestedCascade();
-                const cancelledIds = new Set(
-                  result.cancelled.map((entry) =>
-                    entry.runId
-                  ),
-                );
-                for (const { run } of own) {
-                  if (!cancelledIds.has(run.id)) continue;
-                  const ended = await runRepo
-                    .findById(createWorkflowId(run.workflowId), run.id)
-                    .catch(() => null);
-                  if (!ended) continue;
-                  mergeNestedCascade(nested, await cascade(ended));
-                }
-                return {
-                  ...result,
-                  nested: nestedCascadeFields(nested),
-                  foreign,
-                };
-              },
-            ),
-        );
+      } = await runCancelUnit(
+        repoContext,
+        repoDir,
+        reason,
+        () =>
+          withRunTracker(
+            repoDir,
+            async (runTracker) => {
+              const { own, foreign } = splitForeignRuns(
+                localRuns,
+                runTracker,
+                serveMode,
+              );
+              const liveness = localOwnerLiveness();
+              const stopping = own.filter(({ run }) =>
+                waitsOnOwner(run, runTracker, liveness)
+              ).length;
+              if (stopping > 0 && cliCtx.outputMode !== "json") {
+                cliCtx.logger
+                  .info`Stopping ${stopping} run(s); waiting up to ${STOP_GRACE_SECONDS}s for cleanup steps to finish (cancel again to stop immediately)`;
+              }
+              const result = await cancelAllLocalRuns(own, reason, {
+                runRepo,
+                findEvaluatedWorkflow,
+                runTracker,
+                runClaims,
+                outputRepo: repoContext.outputRepo,
+                tryBehaviorLock: tryBehaviorLockOf(
+                  datastoreConfig,
+                  repoContext,
+                ),
+                preStopped,
+              });
+              // A nested run that was itself active is in the list and
+              // already cancelled; the cascade reaches the suspended ones
+              // the cancelled runs waited on (swamp-club#2867).
+              const cascade = localNestedCascade({
+                workflowRepo,
+                runRepo,
+                runClaims,
+                findEvaluatedWorkflow,
+                runTracker,
+              });
+              const nested = emptyNestedCascade();
+              const cancelledIds = new Set(
+                result.cancelled.map((entry) => entry.runId),
+              );
+              for (const { run } of own) {
+                if (!cancelledIds.has(run.id)) continue;
+                const ended = await runRepo
+                  .findById(createWorkflowId(run.workflowId), run.id)
+                  .catch(() => null);
+                if (!ended) continue;
+                mergeNestedCascade(nested, await cascade(ended));
+              }
+              return {
+                ...result,
+                nested: nestedCascadeFields(nested),
+                foreign,
+              };
+            },
+          ),
+        (result) => result.cancelled.map((entry) => entry.runId),
+      );
 
       // Runs whose workflow file fails to load are left for the user to
       // decide: the file is not gone, so the workflow is not deleted.
@@ -1785,11 +1817,10 @@ export const workflowCancelCommand = withRemoteOptions(
     }
 
     const previousStatus = run.status;
-    // In a root unit of work with no push, as for --all above
-    // (swamp-club#3056).
-    const { finalRun, nested } = await runCommandInRootUnit(
+    const { finalRun, nested } = await runCancelUnit(
       repoContext,
-      { push: undefined },
+      repoDir,
+      reason,
       () =>
         withRunTracker(
           repoDir,
@@ -1827,6 +1858,7 @@ export const workflowCancelCommand = withRemoteOptions(
             return { finalRun, nested };
           },
         ),
+      ({ finalRun }) => finalRun?.status === "cancelled" ? [finalRun.id] : [],
     );
     if (!finalRun) {
       throw new UserError(`Workflow run no longer exists: ${run.id}`);

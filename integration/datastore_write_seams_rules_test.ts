@@ -820,7 +820,7 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   // into it rather than through signalChange's hook fallback
   "src/cli/commands/model_cancel.ts: createModelCancelCommand (x2)",
   "src/cli/commands/run.ts: runDoctorCommand",
-  "src/cli/commands/workflow_cancel.ts: workflowCancelCommand (x2)",
+  "src/cli/commands/workflow_cancel.ts: runCancelUnit",
   "src/cli/commands/workflow_recover.ts: recoverLocally",
   // their result waits for the root's commit
   "src/cli/commands/workflow_approve.ts: workflowApproveCommand",

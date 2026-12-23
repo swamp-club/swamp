@@ -111,6 +111,15 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    abort. `swamp behavior cancel` stops its run with a plain abort, so it then
    records its `--reason` with `recordCancelReason`, which only fills the
    reason on a `cancelled` row that has none.
+   A run ended by something other than its owner, such as a cancel, a reject
+   or a supersede of a suspended run, or the cancel of a nested run whose
+   parent moved on, has a `suspended` row, or an `interrupted` one when it was
+   recovered after a crash. `closeWithRecord` gives such a row the status its
+   record ended with, after the record is saved; `swamp workflow cancel` waits, for the runs it names,
+   for the commit, so one that fails leaves the row as it was. `complete` keeps
+   ignoring an `interrupted` row: a run serve's shutdown aborts still reports
+   itself `cancelled` after its row was marked `interrupted`, and must stay
+   resumable.
    `swamp serve` shutdown completes the row of each workflow run it aborts as
    `interrupted` with reason `server_shutdown`, whether or not it could save
    or push the run's record (`interruptShutdownRuns`,
@@ -200,18 +209,22 @@ to settle it keeps it forever. `swamp run gc` removes older records on demand:
    row, only after the record is saved. `run doctor` scans recent records
    (7 days) and finds older ones through their workflow row, by workflow
    name and, when the name no longer resolves, by run id under any workflow,
-   so no run is stranded by age or a rename. It does not look at a settled
-   row again. A record that cannot be parsed raises
+   so no run is stranded by age or a rename. This scan does not look at
+   a settled row again. A record that cannot be parsed raises
    `UnreadableRunRecordError`, and a live owner's next save replaces it. `findUnreadableRuns` reads the records the index lists as running or interrupted or does not list, and `run doctor --fix` settles those whose local
    row shows a dead owner through `settleUnreadableRun`, as `failed` rather than `interrupted`, since recovery needs the steps the record lost. It
    reads the record again first, so one its owner repaired is never overwritten.
    Other unreadable records are reported and left alone, among them a record that parses but fails the schema: it is whole, so it is not replaced. Only `findGlobalByStatus`, which falls back to reading the workflow's records when its index cannot be repaired, and `workflow history search`, which names the workflow it leaves out, pass over an unreadable record: the other scans throw, because serve's guard on deleting a workflow
    counts a failed scan as a guarded run and `workflow cancel` decides for itself
    whether to skip one.
-   `settleInterruptedWorkflowRows` marks settled every
-   `interrupted` workflow row whose record is no longer `running`
-   (`record_settled`) or is stored under no workflow (`record_missing`), such
-   as a row reaped while its owner went on to finish the run. It runs at
+   `settleInterruptedWorkflowRows` closes, with the record's status, every
+   `interrupted` workflow row whose record has ended, such as a row reaped
+   while its owner went on to finish the run, and every `suspended` row whose
+   record succeeded or was cancelled, as one ended from another host. It marks settled any
+   other `interrupted` row whose record is no longer `running`
+   (`record_settled`) or is stored under no workflow (`record_missing`). A
+   `suspended` or already settled row is looked up under its own workflow only,
+   since `suspended` rows are never purged. It runs at
    serve boot and in `run doctor --fix`, local and through the `run.doctor`
    handler (swamp-club#2917). A record that arrives by datastore pull after
    its row was settled `record_missing` is no longer found through the row:

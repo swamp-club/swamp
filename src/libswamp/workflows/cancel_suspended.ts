@@ -268,6 +268,7 @@ export async function* workflowCancelSuspended(
         await deps.runRepo.save(workflowId, run);
         if (deps.runTracker) {
           deps.runTracker.complete(run.id, "cancelled", input.reason);
+          deps.runTracker.closeWithRecord(run.id, "cancelled", input.reason);
         }
         const nested = await settleNestedRunsOf(deps, deps.cascade, run)
           .catch(() => undefined);

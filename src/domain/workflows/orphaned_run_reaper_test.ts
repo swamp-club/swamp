@@ -1473,6 +1473,77 @@ Deno.test("settleInterruptedWorkflowRows: settles rows whose record finished or 
   ]);
 });
 
+Deno.test("settleInterruptedWorkflowRows: closes a row whose record ended, settled before or not", async () => {
+  const run = (status: RunStatus) => makeRun({ status });
+  const cancelled = WorkflowRun.fromData({
+    ...run("cancelled").toData(),
+    tags: { cancel_reason: "stop" },
+  });
+  const succeeded = run("succeeded");
+  const failed = run("failed");
+  const interruptedRow = (id: string, reason: string | null) =>
+    ActiveRun.fromData({
+      ...trackerRow(id, { status: "interrupted" }).toData(),
+      settled: reason !== null,
+      cancelReason: reason,
+    });
+  const closed: unknown[][] = [];
+  const runTracker = {
+    findAll: () => [
+      interruptedRow(cancelled.id, "server_crash"),
+      interruptedRow(succeeded.id, null),
+      interruptedRow(failed.id, "record_settled"),
+    ],
+    markSettled: (id: string) => {
+      throw new Error(`${id} was marked settled, not closed`);
+    },
+    closeWithRecord: (...args: unknown[]) => void closed.push(args),
+  } as unknown as RunTrackerRepository;
+  const { find } = recordFinder(
+    new Map([[NAMED_WORKFLOW, [cancelled, succeeded, failed]]]),
+  );
+
+  assertEquals(await settleInterruptedWorkflowRows(runTracker, find), 3);
+
+  assertEquals(closed, [
+    [cancelled.id, "cancelled", "stop"],
+    [succeeded.id, "completed", undefined],
+    [failed.id, "failed", undefined],
+  ]);
+});
+
+Deno.test("settleInterruptedWorkflowRows: closes a suspended row whose record succeeded or was cancelled, not one that can be retried", async () => {
+  const cancelled = makeRun({ status: "cancelled" });
+  const succeeded = makeRun({ status: "succeeded" });
+  const waiting = makeRun({ status: "suspended" });
+  const failed = makeRun({ status: "failed" });
+  const missingId = crypto.randomUUID();
+  const closed: string[] = [];
+  const runTracker = {
+    findAll: () =>
+      [cancelled.id, succeeded.id, waiting.id, failed.id, missingId].map((id) =>
+        trackerRow(id, { status: "suspended" })
+      ),
+    markSettled: (id: string) => {
+      throw new Error(`${id} was marked settled`);
+    },
+    closeWithRecord: (id: string) => void closed.push(id),
+  } as unknown as RunTrackerRepository;
+  const { find, reads } = recordFinder(
+    new Map([
+      [NAMED_WORKFLOW, [cancelled, succeeded, waiting, failed]],
+      [OTHER_WORKFLOW, []],
+    ]),
+  );
+
+  assertEquals(await settleInterruptedWorkflowRows(runTracker, find), 2);
+
+  assertEquals(closed, [cancelled.id, succeeded.id]);
+  // Suspended rows are never purged, so a missing record must not cost a read
+  // of every workflow at each serve boot.
+  assertEquals(reads.filter((read) => read.startsWith(OTHER_WORKFLOW)), []);
+});
+
 Deno.test("suspendedRunOwnerStillRuns: true only while a live local owner's tracker row still says running", () => {
   const run = makeRun({ pid: 4242, status: "suspended" });
   const alive = liveness();

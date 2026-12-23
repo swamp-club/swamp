@@ -24,6 +24,7 @@ import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
 import type { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
 import type { WorkflowRunRepository } from "../../domain/workflows/repositories.ts";
+import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
 import type { WorkflowRunClaims } from "../../domain/workflows/run_claim.ts";
 import { inputsMatch } from "../../domain/workflows/input_matching.ts";
 import { NestedRunLink } from "../../domain/workflows/nested_run_link.ts";
@@ -79,6 +80,7 @@ export interface SupersedeDeps {
    * reported
    */
   cascade?: NestedCascade;
+  runTracker?: Pick<RunTrackerRepository, "closeWithRecord">;
   /**
    * loaded once per start, matched on here and handed to the execution service
    * to replay, so a cache rewritten between the two cannot split them.
@@ -122,6 +124,8 @@ function isSuperseded(
   return inputsMatch(run.inputs, newInputs);
 }
 
+const SUPERSEDED_REASON = "Superseded by new run with matching inputs";
+
 /**
  * settles each cancelled run's unfinished jobs and steps against its evaluated
  * snapshot; only the read stops on abort, and a stopped read supersedes
@@ -130,7 +134,7 @@ function isSuperseded(
 export async function supersedeSuspendedRuns(
   workflow: Workflow,
   newInputs: Readonly<Record<string, unknown>>,
-  { findSuspendedRuns, findEvaluatedWorkflow, runClaims, cascade }:
+  { findSuspendedRuns, findEvaluatedWorkflow, runClaims, cascade, runTracker }:
     SupersedeDeps,
   runRepo: WorkflowRunRepository,
   signal?: AbortSignal,
@@ -180,9 +184,10 @@ export async function supersedeSuspendedRuns(
           workflow,
           findEvaluatedWorkflow,
         ),
-        "Superseded by new run with matching inputs",
+        SUPERSEDED_REASON,
       );
       await runRepo.save(workflow.id, current);
+      runTracker?.closeWithRecord(current.id, "cancelled", SUPERSEDED_REASON);
       return current;
     });
     if (!run) continue;

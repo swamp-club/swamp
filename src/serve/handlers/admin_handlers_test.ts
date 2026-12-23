@@ -1475,7 +1475,7 @@ Deno.test("handleRunDoctor: the fix's run saves stage into a root unit over the 
   assertEquals(settled, ["run-1"]);
 });
 
-Deno.test("handleRunDoctor: fix settles an interrupted row whose renamed workflow's run finished (swamp-club#2917)", async () => {
+Deno.test("handleRunDoctor: fix closes an interrupted row whose renamed workflow's run finished (swamp-club#2917)", async () => {
   await withTempDir(async (dir) => {
     const tracker = new RunTrackerStore(join(dir, "run_tracker.db"));
     try {
@@ -1541,7 +1541,7 @@ Deno.test("handleRunDoctor: fix settles an interrupted row whose renamed workflo
         { fix: true },
         null,
       );
-      assertEquals(tracker.findById(run.id)?.cancelReason, "record_settled");
+      assertEquals(tracker.findById(run.id)?.status, "completed");
     } finally {
       tracker.close();
     }

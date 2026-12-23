@@ -44,7 +44,7 @@ export interface OrphanedNestedRunDeps
     "findById" | "save" | "recordsAreForwarded"
   >;
   findEvaluatedWorkflow?: EvaluatedWorkflowLookup;
-  runTracker?: Pick<RunTrackerRepository, "complete">;
+  runTracker?: Pick<RunTrackerRepository, "complete" | "closeWithRecord">;
   runRecordCurrency?: RunRecordCurrency;
   fetchMissing?: (
     run: { workflowId: string; runId: string },
@@ -218,6 +218,11 @@ export async function settleOrphanedNestedRun(
   );
   await deps.runRepo.save(createWorkflowId(run.workflowId), run);
   deps.runTracker?.complete(run.id, "cancelled", PARENT_ENDED_CANCEL_REASON);
+  deps.runTracker?.closeWithRecord(
+    run.id,
+    "cancelled",
+    PARENT_ENDED_CANCEL_REASON,
+  );
   return {
     kind: "orphaned",
     message: `${self} was not continued: ${why}. It was cancelled.`,

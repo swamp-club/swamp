@@ -556,6 +556,18 @@ export class RunTrackerStore implements RunTrackerRepository {
     `).run(status, now, reason ?? null, runId);
   }
 
+  closeWithRecord(
+    runId: string,
+    status: ActiveRunStatus,
+    reason?: string,
+  ): void {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      UPDATE active_runs SET status = ?, completed_at = ?, cancel_reason = ?
+      WHERE id = ? AND status IN ('suspended', 'interrupted')
+    `).run(status, now, reason ?? null, runId);
+  }
+
   /**
    * only a row owned by pid on hostname that this owner ended, never one
    * interrupted or settled by another process

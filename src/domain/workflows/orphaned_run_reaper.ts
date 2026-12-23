@@ -35,6 +35,7 @@ import {
   type WorkflowRunId,
 } from "./workflow_id.ts";
 import type { UnreadableRun } from "./unreadable_run_record.ts";
+import { trackerStatusForRun } from "./tracker_status.ts";
 import { WorkflowRun } from "./workflow_run.ts";
 
 const logger = getSwampLogger(["workflows", "orphaned-runs"]);
@@ -441,11 +442,17 @@ export interface RunRecordStore {
   listWorkflowIds(): Promise<WorkflowId[]>;
 }
 
+/** thisWorkflowOnly reads the row's own workflow, never every run directory */
+export type RunRecordLookup = (
+  row: ActiveRun,
+  options?: { thisWorkflowOnly?: boolean },
+) => Promise<RunRecord | null>;
+
 export function runRecordFinder(
   runRepo: RunRecordStore,
   workflowRepo: Pick<WorkflowRepository, "findByName">,
-): (row: ActiveRun) => Promise<RunRecord | null> {
-  return async (row) => {
+): RunRecordLookup {
+  return async (row, options) => {
     const runId = createWorkflowRunId(row.id);
     const workflow = row.workflowName
       ? await workflowRepo.findByName(row.workflowName)
@@ -454,6 +461,7 @@ export function runRecordFinder(
       const run = await runRepo.findById(workflow.id, runId);
       if (run) return { run, workflowId: workflow.id };
     }
+    if (options?.thisWorkflowOnly) return null;
     // listed afresh for each miss, never from a snapshot: a record arriving
     // meanwhile must not have its row settled as missing
     for (const workflowId of await runRepo.listWorkflowIds()) {
@@ -465,6 +473,12 @@ export function runRecordFinder(
   };
 }
 
+function rowContradictsRecord(row: ActiveRun, run: WorkflowRun): boolean {
+  if (run.status === "succeeded" || run.status === "cancelled") return true;
+  // a failed run can be retried, which hands its suspended row over
+  return run.status === "failed" && row.status === "interrupted";
+}
+
 /**
  * safe while other swamp processes run: an interrupted row is never taken back
  * by its owner and only its record decides; a row whose record is still running
@@ -472,28 +486,39 @@ export function runRecordFinder(
  */
 export async function settleInterruptedWorkflowRows(
   runTracker: RunTrackerRepository,
-  findRecord: (row: ActiveRun) => Promise<RunRecord | null>,
+  findRecord: RunRecordLookup,
 ): Promise<number> {
   let settled = 0;
   for (const row of runTracker.findAll()) {
     if (
-      row.runKind !== "workflow" || row.status !== "interrupted" ||
-      row.settled
+      row.runKind !== "workflow" ||
+      (row.status !== "interrupted" && row.status !== "suspended")
     ) continue;
+    const unsettled = row.status === "interrupted" && !row.settled;
     let record: RunRecord | null;
     try {
-      record = await findRecord(row);
+      record = await findRecord(row, { thisWorkflowOnly: !unsettled });
     } catch (error) {
       logger.warn(
-        "Could not read the run record of interrupted run {runId}: {error}",
+        "Could not read the run record of {status} run {runId}: {error}",
         {
+          status: row.status,
           runId: row.id,
           error: error instanceof Error ? error.message : String(error),
         },
       );
       continue;
     }
-    if (record?.run.status === "running") continue;
+    if (record !== null && rowContradictsRecord(row, record.run)) {
+      runTracker.closeWithRecord(
+        row.id,
+        trackerStatusForRun(record.run.status),
+        record.run.tags["cancel_reason"],
+      );
+      settled++;
+      continue;
+    }
+    if (!unsettled || record?.run.status === "running") continue;
     runTracker.markSettled(
       row.id,
       record ? "record_settled" : "record_missing",

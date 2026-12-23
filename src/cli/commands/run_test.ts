@@ -429,7 +429,7 @@ Deno.test(
 );
 
 Deno.test(
-  "diagnoseLocalRuns: a settled row's record is not looked up again (swamp-club#2917)",
+  "diagnoseLocalRuns: a settled row's record is read once by --fix, under its own workflow, and never by a diagnosis (swamp-club#2917)",
   withTracker(async (tracker) => {
     const run = strandedRun(DEAD_PID);
     run.interrupt("server_crash");
@@ -443,8 +443,12 @@ Deno.test(
       lookups.push(runId);
       return findById(wfId, runId);
     };
+    runRepo.listWorkflowIds = () => {
+      throw new Error("a settled row must not list every workflow");
+    };
 
     for (const fix of [false, true]) {
+      lookups.length = 0;
       await diagnoseLocalRuns(
         tracker,
         runRepo,
@@ -453,9 +457,9 @@ Deno.test(
         localOwnerLiveness(),
         fix,
       );
+      assertEquals(lookups, fix ? [run.id] : []);
     }
-
-    assertEquals(lookups, []);
+    assertEquals(tracker.findById(run.id)?.interruptReason, "record_settled");
   }),
 );
 

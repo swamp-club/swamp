@@ -616,9 +616,27 @@ export const workflowRunCommand = new Command()
                     ? Promise.resolve(evaluationCheck.cache)
                     : evaluatedWorkflowRepo.findByNameWithProvenance(name),
                 runClaims: createWorkflowRunClaims(unlocked.datastoreConfig),
+                runTracker: {
+                  closeWithRecord: (...row) => {
+                    try {
+                      const tracker = RunTrackerStore.fromSwampDir(
+                        swampPath(repoDir),
+                      );
+                      try {
+                        tracker.closeWithRecord(...row);
+                      } finally {
+                        tracker.close();
+                      }
+                    } catch (error) {
+                      ctx.logger
+                        .warn`Run history could not be updated for a superseded run; run 'swamp run doctor --fix' to correct it: ${
+                        error instanceof Error ? error.message : String(error)
+                      }`;
+                    }
+                  },
+                },
                 // the suspended nested runs a superseded run waited on are
-                // cancelled with it; the tracker is opened for the cascade
-                // alone, which reads each child's owner there
+                // cancelled with it; each child's owner is read in the tracker
                 cascade: async (superseded) => {
                   const tracker = RunTrackerStore.fromSwampDir(
                     swampPath(repoDir),

@@ -189,11 +189,22 @@ Deno.test("settleOrphanedNestedRun: a suspended run whose parent ended is cancel
   cancelAndSettle(chain[0], undefined, "stop");
   runs.add(chain[0]);
   const completed: unknown[][] = [];
+  const closed: unknown[][] = [];
   const refusal = await settleOrphanedNestedRun(
     {
       runRepo: runs,
       workflowRepo,
-      runTracker: { complete: (...args) => void completed.push(args) },
+      runTracker: {
+        complete: (...args) => void completed.push(args),
+        closeWithRecord: (...args) => {
+          assertEquals(
+            runs.saved,
+            [chain[1].id],
+            "the row is closed after the save",
+          );
+          closed.push(args);
+        },
+      },
     },
     chain[1],
     workflows[1],
@@ -211,6 +222,11 @@ Deno.test("settleOrphanedNestedRun: a suspended run whose parent ended is cancel
   assertEquals(completed.map((c) => c.slice(0, 2)), [[
     chain[1].id,
     "cancelled",
+  ]]);
+  assertEquals(closed, [[
+    chain[1].id,
+    "cancelled",
+    PARENT_ENDED_CANCEL_REASON,
   ]]);
 });
 
