@@ -4440,11 +4440,15 @@ replay runs, and a follower whose copy is restored replays in place under a
 running serve. So a catch-up that starts with the index incomplete (after a
 reset, in a full recovery, or resuming either) leaves a `config/` file as it
 stands until the last change the plan holds for it: it skips each write a later
-commit replaces and each removal a later write undoes. The last change always
-runs, through the checkout-copy guard, so a definition deleted for good is
-removed and never reappears on the way. This applies only to a key the read
-model showed (or whose path holds nothing), so a file it did not put there
-replays in full, as does a key the prefix, case or composition rules exclude.
+commit replaces and, for a key that ends written, each removal before that
+write. The last change always runs, through the checkout-copy guard, so a
+definition deleted for good is removed and never reappears on the way. This
+applies only to a key the read model showed, whose file stands under the key's
+own spelling, or whose path holds nothing: a file it did not put there replays
+in full, as does a key the prefix, case or composition rules exclude, judged
+against every config key the state shows and not only those the plan names. A
+key left in place stays a removal candidate, so a newer compacted base met part
+way, which no longer holds it, still removes its file.
 Where no net plan covers them, `#planConfigNet` reads the feed once more from
 the cursor and holds only `config/` keys. A key left in place is not listed as
 unsynced: the state then names an older version than the file, and the reboot

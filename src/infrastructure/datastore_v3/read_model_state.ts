@@ -1677,12 +1677,14 @@ export class ReadModelState {
 
   /** Records files a load is about to write or remove, durably, first. */
   touchKeys(keys: readonly LoadKey[]): void {
-    this.#transaction(() => {
-      const insert = this.#db.prepare(
-        "INSERT OR IGNORE INTO load_touched_keys (namespace, record_key) VALUES (?, ?)",
-      );
-      for (const key of keys) insert.run(key.namespace, key.record_key);
-    });
+    this.#transaction(() => this.#insertTouched(keys));
+  }
+
+  #insertTouched(keys: readonly LoadKey[]): void {
+    const insert = this.#db.prepare(
+      "INSERT OR IGNORE INTO load_touched_keys (namespace, record_key) VALUES (?, ?)",
+    );
+    for (const key of keys) insert.run(key.namespace, key.record_key);
   }
 
   loadCatalogNames(): LoadName[] {
@@ -1728,7 +1730,8 @@ export class ReadModelState {
   /**
    * swaps the staged base in one transaction and marks the index incomplete
    * until a catch-up reaches the feed end; unsynced keys are listed with the
-   * boot, as a commit's are, so a later boot checks them
+   * boot, as a commit's are, so a later boot checks them; keys left in place
+   * stay removal candidates, as the swapped state may not show their files
    */
   finishLoad(
     point: number,
@@ -1740,6 +1743,7 @@ export class ReadModelState {
       }[];
       readonly boot: string;
     },
+    leftInPlace: readonly LoadKey[] = [],
   ): void {
     this.#foldedKeys = undefined;
     this.#transaction(() => {
@@ -1774,6 +1778,7 @@ export class ReadModelState {
           AND m.mark = owed_files.mark AND m.present = 1);
       `);
       for (const record of unreadable) this.#insertUnreadable(record);
+      this.#insertTouched(leftInPlace);
       if (unsynced !== undefined) {
         // what an earlier attempt wrote is as unsynced as what this one wrote
         const resumed = Number(

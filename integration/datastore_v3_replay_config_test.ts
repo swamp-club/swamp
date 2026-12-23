@@ -132,8 +132,11 @@ async function watched(
 
 function invalidate(env: V3Env): void {
   const catalog = new CatalogStore(catalogV3Path(env));
-  catalog.invalidate();
-  catalog.close();
+  try {
+    catalog.invalidate();
+  } finally {
+    catalog.close();
+  }
 }
 
 async function withCaughtUpCheckout(
@@ -256,4 +259,51 @@ for (const compactAt of [1, 3, 6]) {
       });
     });
   }
+}
+
+for (
+  const [what, history, compactAt, crashAt] of [
+    ["the base lacks", ["put", "remove", "put"], 2, 2],
+    ["the tail removes and writes again", ["put", "remove", "put"], 1, 3],
+  ] as const
+) {
+  Deno.test(`read model: a config file ${what} is removed when a newer base, met part way through the replay, no longer holds it (swamp-club#6307)`, async () => {
+    await withV3Env(async (env) => {
+      let seq = 0;
+      const append = async (step: "put" | "remove") => {
+        seq++;
+        await env.store.append(commitOf({
+          seq,
+          partition: PARTITION,
+          namespace: "",
+          ops: [step === "put" ? await put(EDITED, `v${seq}`) : remove(EDITED)],
+        }));
+      };
+      for (const step of history) await append(step);
+      const first = env.openReadModel();
+      try {
+        await catchUp(first);
+      } finally {
+        await first.close();
+      }
+      await env.store.compactHistory(compactAt);
+      invalidate(env);
+      const seen: string[][] = [];
+      const stopped = env.openReadModel({
+        pageSize: 1,
+        writeBatch: () => new WatchedBatch(env, seen, { at: crashAt }),
+      });
+      try {
+        await assertRejects(() => catchUp(stopped), Error, "injected crash");
+      } finally {
+        await stopped.close();
+      }
+      assertEquals((await shown(env))[0], `${EDITED}=v3`);
+
+      await append("remove");
+      await env.store.compactHistory(seq);
+      await watched(env, catchUp);
+      assertEquals((await shown(env))[0], `${EDITED}=absent`);
+    });
+  });
 }

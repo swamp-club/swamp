@@ -213,6 +213,14 @@ export class NetReplayPlanner {
     }
   }
 
+  /** a key no planned commit need name, which another may still collide with */
+  note(namespace: string, key: string): void {
+    if (this.ignored(namespace, key)) return;
+    const keys = this.#keys.get(namespace) ?? new Set<string>();
+    keys.add(key);
+    this.#keys.set(namespace, keys);
+  }
+
   add(commit: NetReplayCommit): void {
     this.#bound = Math.max(this.#bound, commit.position);
     for (const change of commit.changes) {
@@ -331,7 +339,7 @@ export class NetReplayPlanner {
       }
     }
     const eligible = new Set<string>();
-    // managed config files already there, by the position of the last write
+    // position of the last write, 0 for a key that ends removed
     const inPlace = new Map<string, number>();
     const skipped = new Set<string>();
     let replaceable = 0;
@@ -351,7 +359,6 @@ export class NetReplayPlanner {
       if (directoryAbsent(namespace, key.split("/")[0])) {
         eligible.add(id);
       } else if (isManagedConfigKey(key) && leavable(namespace, key)) {
-        // a key removed for good keeps its last removal, which must still run
         inPlace.set(id, final ?? 0);
       } else {
         keptForDirectory += replaced.length;

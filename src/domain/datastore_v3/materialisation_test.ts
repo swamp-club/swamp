@@ -215,6 +215,23 @@ Deno.test("NetReplayPlanner: a config file whose directory was there skips what 
   assertEquals(plan.keptForDirectory, 0);
 });
 
+Deno.test("NetReplayPlanner.note: a key only the state shows still excludes one it collides with", () => {
+  for (const noted of ["config/K", "config/k/under"]) {
+    const planner = new NetReplayPlanner(() => false);
+    for (const position of [1, 2]) {
+      planner.add({
+        namespace: "",
+        partition: "p",
+        position,
+        changes: [change("config/k", true)],
+      });
+    }
+    planner.note("", noted);
+    const plan = planner.finish(() => false, () => true);
+    assertEquals(plan.skipsWrite("", "config/k", 1), false, noted);
+  }
+});
+
 Deno.test("NetReplayPlanner: a config file the read model did not put there replays in full", () => {
   const plan = planOf([
     ["p", [change("config/k", true)]],

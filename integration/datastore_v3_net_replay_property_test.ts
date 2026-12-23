@@ -383,8 +383,11 @@ async function runNow(scenario: Scenario, net: boolean): Promise<unknown> {
     }
     if (held?.replay === "catch-up") {
       const catalog = new CatalogStore(catalogV3Path(env));
-      catalog.invalidate();
-      catalog.close();
+      try {
+        catalog.invalidate();
+      } finally {
+        catalog.close();
+      }
     }
     const replay = (readModel: SqliteReadModel): Promise<unknown> =>
       held?.replay === "recovery"
@@ -440,6 +443,53 @@ function replacesMissing(scenario: Scenario): boolean {
   }
   return false;
 }
+
+const inline = (key: number): OpSpec => ({
+  key,
+  content: { kind: "inline", text: "x" },
+});
+const missing = (key: number): OpSpec => ({
+  key,
+  content: { kind: "missing" },
+});
+const config = (...ops: OpSpec[]): CommitSpec => ({
+  kind: "config",
+  name: "alpha",
+  ops,
+});
+
+// q.yaml is applied before the crash and Q.yaml after it, so the resumed
+// replay's tail holds only one of two keys that may be one file
+const SPELLED_TWICE_IN_STATE = {
+  history: [
+    config(missing(4)),
+    { kind: "data" as const, name: "a" as const, version: 1, remove: false },
+    config(inline(2)),
+    config({ key: 4, tombstone: true }, inline(0)),
+    config(
+      { key: 4, content: { kind: "blob", fill: 1 } },
+      { key: 0, tombstone: true },
+    ),
+    config(inline(0)),
+  ],
+  pageSize: 3,
+  stray: "none" as const,
+  crashAt: 2,
+  compactAt: undefined,
+  baseNetMin: 0,
+};
+
+// the state shows Q.yaml, whose content was unreadable, and a local file
+// spelled q.yaml may stand at its path
+const SPELLED_AS_A_STRAY = {
+  history: [config(missing(4)), config(inline(0)), config(inline(4))],
+  pageSize: 1,
+  stray: "key" as const,
+  crashAt: undefined,
+  compactAt: undefined,
+  baseNetMin: 0,
+  held: { commits: 1, replay: "catch-up" as const },
+};
 
 Deno.test("read model: a net replay ends where a full replay of the same feed ends (swamp-club#3803)", async () => {
   const coverage = {
@@ -501,7 +551,7 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
         }
       },
     ),
-    { numRuns: 150 },
+    { numRuns: 150, examples: [[SPELLED_TWICE_IN_STATE]] },
   );
   console.error(`net replay property coverage: ${JSON.stringify(coverage)}`);
   assert(coverage.baseNetBelowMin > 0);
@@ -558,7 +608,7 @@ Deno.test("read model: a replay over a checkout that holds files ends where a fu
         if (scenario.crashAt !== undefined) coverage.crashed++;
       },
     ),
-    { numRuns: 150 },
+    { numRuns: 150, examples: [[SPELLED_AS_A_STRAY]] },
   );
   console.error(`held checkout coverage: ${JSON.stringify(coverage)}`);
   assert(coverage.skippedWrites > 0 && coverage.skippedRemovals > 0);
