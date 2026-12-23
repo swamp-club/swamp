@@ -61,7 +61,10 @@ import {
 } from "../../presentation/renderers/extension_pull.ts";
 import { createExtensionSearchRenderer } from "../../presentation/renderers/extension_search.tsx";
 import { resolveUniqueLocalSkillsDirs } from "../../domain/repo/skill_dirs.ts";
-import { canonicalExtensionKinds } from "../../domain/repo/swamp_sources.ts";
+import {
+  canonicalExtensionKinds,
+  EXTENSION_CONTENT_TYPES,
+} from "../../domain/repo/swamp_sources.ts";
 import { DEFAULT_SWAMP_CLUB_URL } from "../../domain/auth/auth_credentials.ts";
 import { loadIdentity } from "../load_identity.ts";
 import { createExtensionRegistryLookup } from "../extension_registry_lookup.ts";
@@ -82,6 +85,22 @@ function resolveServerUrl(): string {
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
 
+export function registryContentTypes(typed: readonly string[]): string[] {
+  const types = canonicalExtensionKinds(
+    typed.map((type) => type === "audit-sinks" ? "auditSinks" : type),
+  );
+  for (const type of types) {
+    if (!EXTENSION_CONTENT_TYPES.includes(type)) {
+      throw new UserError(
+        `Invalid content type: "${type}". Must be one of: ${
+          EXTENSION_CONTENT_TYPES.join(", ")
+        } (behaviors is accepted for models, audit-sinks for auditSinks)`,
+      );
+    }
+  }
+  return types;
+}
+
 export const extensionSearchCommand = withRemoteOptions(
   new Command()
     .name("search")
@@ -98,7 +117,9 @@ export const extensionSearchCommand = withRemoteOptions(
     .option("--label <label:string>", "Filter by label", { collect: true })
     .option(
       "--content-type <contentType:string>",
-      "Filter by content type (behaviors or models, workflows, vaults, datastores, reports)",
+      `Filter by content type (behaviors or ${
+        EXTENSION_CONTENT_TYPES.join(", ")
+      })`,
       { collect: true },
     )
     .option(
@@ -131,6 +152,10 @@ export const extensionSearchCommand = withRemoteOptions(
       "swamp extension search --content-type behaviors",
     )
     .example(
+      "Find audit sinks for serve",
+      "swamp extension search --content-type audit-sinks",
+    )
+    .example(
       "Sort by newest",
       "swamp extension search --sort new",
     ),
@@ -149,26 +174,7 @@ export const extensionSearchCommand = withRemoteOptions(
   // the behavior spelling in the registry's model form, duplicates removed, so
   // both the registry and a serve see `models`.
   if (options.contentType !== undefined) {
-    options.contentType = canonicalExtensionKinds(
-      options.contentType as string[],
-    );
-  }
-
-  const validContentTypes = [
-    "models",
-    "workflows",
-    "vaults",
-    "datastores",
-    "reports",
-  ];
-  for (const ct of options.contentType ?? []) {
-    if (!validContentTypes.includes(ct)) {
-      throw new UserError(
-        `Invalid content type: "${ct}". Must be one of: ${
-          validContentTypes.join(", ")
-        } (behaviors is accepted for models)`,
-      );
-    }
+    options.contentType = registryContentTypes(options.contentType as string[]);
   }
 
   for (const ch of options.channel ?? []) {

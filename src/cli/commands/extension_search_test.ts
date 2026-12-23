@@ -19,6 +19,8 @@
 
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
+import { EXTENSION_CONTENT_TYPES } from "../../domain/repo/swamp_sources.ts";
+import { registryContentTypes } from "./extension_search.ts";
 
 Deno.test("extension search: --sort relevance without query throws UserError", () => {
   const sort = "relevance";
@@ -43,49 +45,24 @@ Deno.test("extension search: --sort relevance with query does not throw", () => 
   }
 });
 
-Deno.test("extension search: invalid content type throws UserError", () => {
-  const validContentTypes = [
-    "models",
-    "workflows",
-    "vaults",
-    "datastores",
-  ];
-  const contentType = ["invalid"];
+Deno.test("registryContentTypes: refuses an unknown kind, naming it and the kinds accepted", () => {
   const error = assertThrows(
-    () => {
-      for (const ct of contentType) {
-        if (!validContentTypes.includes(ct)) {
-          throw new UserError(
-            `Invalid content type: "${ct}". Must be one of: ${
-              validContentTypes.join(", ")
-            }`,
-          );
-        }
-      }
-    },
+    () => registryContentTypes(["webhooks", "auditsinks"]),
     UserError,
+    'Invalid content type: "auditsinks"',
   );
-  assertStringIncludes(error.message, "invalid");
-  assertStringIncludes(error.message, "Must be one of");
+  for (const type of EXTENSION_CONTENT_TYPES) {
+    assertStringIncludes(error.message, type);
+  }
 });
 
-Deno.test("extension search: valid content type values are accepted", () => {
-  const validContentTypes = [
-    "models",
-    "workflows",
-    "vaults",
-    "datastores",
-  ];
-  const contentType = ["models", "workflows"];
-  for (const ct of contentType) {
-    if (!validContentTypes.includes(ct)) {
-      throw new UserError(
-        `Invalid content type: "${ct}". Must be one of: ${
-          validContentTypes.join(", ")
-        }`,
-      );
-    }
-  }
+Deno.test("registryContentTypes: accepts every kind an extension can ship", () => {
+  assertEquals(
+    registryContentTypes(EXTENSION_CONTENT_TYPES),
+    [...EXTENSION_CONTENT_TYPES],
+  );
+  assertEquals(registryContentTypes(["audit-sinks"]), ["auditSinks"]);
+  assertEquals(registryContentTypes(["behaviors", "apps"]), ["models", "apps"]);
 });
 
 Deno.test("extension search: invalid sort option throws UserError", () => {

@@ -44,6 +44,13 @@ export const EXTENSION_KINDS: readonly ExtensionKind[] = [
   "workflows",
 ] as const;
 
+/** every kind an extension can ship, as the registry names them */
+export const EXTENSION_CONTENT_TYPES: readonly string[] = [
+  ...EXTENSION_KINDS,
+  "skills",
+  "apps",
+];
+
 /** behaviors is stored as models; every other value is returned unchanged */
 export function canonicalExtensionKind(kind: string): string {
   return kind === BEHAVIOR_EXTENSION_KIND ? MODEL_EXTENSION_KIND : kind;

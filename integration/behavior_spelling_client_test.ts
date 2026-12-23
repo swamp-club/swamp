@@ -508,6 +508,8 @@ Deno.test({
         [["models", "reports", "behaviors"], ["models", "reports"]],
         [["models", "models"], ["models", "models"]],
         [["reports"], ["reports"]],
+        [["audit-sinks", "webhooks"], ["auditSinks", "webhooks"]],
+        [["skills", "apps"], ["skills", "apps"]],
       ]
     ) {
       const payload = await sentPayloadOf(

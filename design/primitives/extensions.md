@@ -828,6 +828,8 @@ which keeps working unchanged:
   `swamp extension search --content-type behaviors` asks the registry for
   `models` (swamp-club#3410). A list that names both collapses to one
   `models`; a list without the behavior spelling is kept as typed.
+  `--content-type` takes every kind an extension can ship
+  (`EXTENSION_CONTENT_TYPES`), and `audit-sinks` for `auditSinks`.
   `behaviours` is not a synonym and is refused naming the value.
 - **Directory.** `extensions/behaviors/` loads beside `extensions/models/`
   only while the models directory is the default. Once `SWAMP_MODELS_DIR`,
