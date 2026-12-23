@@ -247,8 +247,10 @@ third-party code:
   reload that removed it kept the old sinks.
 
 A failed `write` is retried with the same events, so a destination can see an
-event twice; its `id` identifies it. An extension updated on a running serve
-keeps its old sink code until `swamp serve reload` builds the sinks again.
+event twice; its `id` identifies it. A pulled extension updated on a running
+serve keeps its old sink code until `swamp serve reload`, which refreshes pulled
+types and then builds the sinks again. A reload does not reread a local sink's
+source, as with local webhooks; restart serve after editing one.
 
 Events reach every external sink in plain text, `principalUsername`,
 `principalEmail` and `sourceIp` included. HMAC, when enabled, covers

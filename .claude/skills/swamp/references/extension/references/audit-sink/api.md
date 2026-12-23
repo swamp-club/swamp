@@ -110,8 +110,9 @@ audit:
         outcomes: [denied, failure] # optional
 ```
 
-- Apply a change with `swamp serve reload`. Also run it after editing or
-  upgrading the extension: a running sink keeps its old code until then.
+- Apply a `serve.yaml` change or an upgraded pulled extension with
+  `swamp serve reload`. Restart serve after editing a local sink's source: a
+  reload keeps its old code.
 - At startup a sink that cannot be built is skipped with a warning, unless
   `fail-open: false`, which stops serve. A reload with one keeps the old sinks.
 - A pulled type needs its collective trusted:
