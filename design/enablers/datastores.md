@@ -10378,8 +10378,9 @@ before it answers:
 
 - a read, a chunk check, a lock acquire, renewal or release:
   `SERVE_RESPONSE_BASE_MS` (10 s, never more than `SWAMP_SERVE_TIMEOUT_MS`). The
-  setting cannot raise it, so a stopped node is always found in seconds; every
-  read route bounds the work it does before its reply starts instead;
+  setting cannot raise it, so a stopped node is always found in seconds; the
+  feed, the base and a bounded partition page limit the work serve does before
+  its reply starts instead;
 - anything else, a commit or batch above all, which waits for serve to confirm
   the write replicated: `SERVE_COMMIT_RESPONSE_BASE_MS`, serve's own request
   confirm deadline (`SERVE_REQUEST_SYNC_DEADLINE_MS`, 10 s) plus 5 s.

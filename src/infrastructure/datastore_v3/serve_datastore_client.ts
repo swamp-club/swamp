@@ -1060,11 +1060,10 @@ export class ServeDatastoreClient {
   }
 
   /**
-   * with `held`, the seq the copy holds, a follower behind it refuses as behind
-   * instead of answering with a head that reads as a rewind; a serve that does
-   * not read it answers as before
+   * with `held`, the seq the copy holds, a follower behind it refuses instead of
+   * answering with a head that reads as a rewind; `bounded` lets serve end the
+   * page early, only for a caller that moves on by `through`
    */
-  /** `bounded` lets serve end the page early; only for a caller that moves on by `through` */
   async partitionCommits(
     partition: PartitionKey,
     after: number,

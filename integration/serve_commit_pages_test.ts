@@ -255,3 +255,53 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "serve commit pages: a store file replaced between two reads ends the page, and one replaced during the first read is read again",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      await seedHistory(server, 60);
+      const store = server.v3.commitStore;
+      const read = store.changesSince.bind(store);
+      const readPartition = store.readPartition.bind(store);
+      for (const replacedAt of [1, 2]) {
+        for (const route of ["feed", "partition"]) {
+          const from: number[] = [];
+          let generation = 1;
+          const reading = (start: number) => {
+            from.push(start);
+            if (from.length === replacedAt) generation++;
+          };
+          store.fileGeneration = () => generation;
+          store.changesSince = (cursor, limit) => {
+            reading(cursor);
+            return read(cursor, limit);
+          };
+          store.readPartition = (namespace, partition, seq, limit) => {
+            // the head's own check reads one commit
+            if (limit > 1) reading(seq - 1);
+            return readPartition(namespace, partition, seq, limit);
+          };
+          const { body } = await page<
+            Partial<FeedPage> & Partial<PartitionPage>
+          >(
+            route === "feed"
+              ? `${server.url}/changes?cursor=0&limit=20`
+              : `${partitionPath(server)}?after=0&limit=20&bounded=1`,
+          );
+          const kept = (body.changes ?? body.commits)!.length;
+          if (replacedAt === 1) {
+            assertEquals(from.slice(0, 2), [0, 0], route);
+            assertEquals(kept, 20, route);
+          } else {
+            assertEquals(from.length, 2, route);
+            assertEquals(kept, from[1], route);
+          }
+        }
+      }
+    });
+  },
+});

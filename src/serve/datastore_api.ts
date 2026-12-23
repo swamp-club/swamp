@@ -2127,9 +2127,11 @@ class DatastoreApi {
         want,
       );
       // a replaced file is another history: one page never joins the two
-      const readFrom = store.fileGeneration();
-      if (page.length === 0) generation = readFrom;
-      else if (readFrom !== generation) break;
+      if (store.fileGeneration() !== generation) {
+        if (page.length > 0) break;
+        generation = store.fileGeneration();
+        continue;
+      }
       for (const change of read) {
         bytes += jsonBytesOf(change.commit);
         if (page.length > 0 && bytes > MAX_COMMIT_PAGE_BYTES) return page;
@@ -2281,9 +2283,11 @@ class DatastoreApi {
         ),
       );
       // a replaced file is another history: one page never joins the two
-      const readFrom = store.fileGeneration();
-      if (scanned === 0) generation = readFrom;
-      else if (readFrom !== generation) break;
+      if (store.fileGeneration() !== generation) {
+        if (scanned > 0) break;
+        generation = store.fileGeneration();
+        continue;
+      }
       if (page.length === 0) {
         more = false;
         break;
