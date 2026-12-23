@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -344,7 +345,10 @@ export const workflowApproveCommand = withRemoteOptions(
     );
     // a nested run nothing waits on is cancelled instead of approved: settled
     // against its own evaluated snapshot and its tracker row closed
-    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir), {
+      whenRunCommits: (runId, change) =>
+        whenRunCommits(repoContext, runId, change),
+    });
     deps.runTracker = runTracker;
     deps.findEvaluatedWorkflow = (runId) =>
       new YamlEvaluatedWorkflowRepository(

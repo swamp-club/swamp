@@ -219,14 +219,26 @@ interface ActiveRunRow {
   triggered_by?: string | null;
 }
 
+export interface RunTrackerOptions {
+  process?: TrackerProcess;
+  /** holds a change that must follow the run's record until that commits */
+  whenRunCommits?: (runId: string, change: () => void) => void;
+}
+
 export class RunTrackerStore implements RunTrackerRepository {
   private db: DatabaseSync;
   private readonly dbPath: string;
   private closed = false;
   private readonly removeObservationSource: () => void;
   private readonly process: TrackerProcess;
+  private readonly whenRunCommits: NonNullable<
+    RunTrackerOptions["whenRunCommits"]
+  >;
 
-  constructor(dbPath: string, options: { process?: TrackerProcess } = {}) {
+  constructor(dbPath: string, options: RunTrackerOptions = {}) {
+    this.whenRunCommits = options.whenRunCommits ?? ((_runId, change) => {
+      change();
+    });
     this.dbPath = dbPath;
     this.process = options.process ?? localTrackerProcess();
     ensureDirSync(dirname(dbPath));
@@ -561,11 +573,38 @@ export class RunTrackerStore implements RunTrackerRepository {
     status: ActiveRunStatus,
     reason?: string,
   ): void {
-    const now = new Date().toISOString();
+    this.whenRunCommits(runId, () => {
+      if (!this.closed) {
+        this.closeRow(runId, status, reason);
+        return;
+      }
+      // a command closes its tracker before its unit of work commits
+      const reopened = new RunTrackerStore(this.dbPath);
+      try {
+        reopened.closeRow(runId, status, reason);
+      } finally {
+        reopened.close();
+      }
+    });
+  }
+
+  private closeRow(
+    runId: string,
+    status: ActiveRunStatus,
+    reason: string | undefined,
+  ): void {
     this.db.prepare(`
       UPDATE active_runs SET status = ?, completed_at = ?, cancel_reason = ?
       WHERE id = ? AND status IN ('suspended', 'interrupted')
-    `).run(status, now, reason ?? null, runId);
+    `).run(status, new Date().toISOString(), reason ?? null, runId);
+  }
+
+  reopenSuspended(runId: string): void {
+    this.db.prepare(`
+      UPDATE active_runs
+      SET status = 'suspended', completed_at = NULL, cancel_reason = NULL
+      WHERE id = ? AND status IN ('cancelled', 'failed')
+    `).run(runId);
   }
 
   /**
@@ -622,7 +661,8 @@ export class RunTrackerStore implements RunTrackerRepository {
       SET status = 'running', pid = ?, hostname = ?, instance_id = ?,
           host_identity = ?, owner_start_time = ?, heartbeat_at = ?,
           completed_at = NULL
-      WHERE id = ? AND status IN ('suspended', 'failed', 'interrupted')
+      WHERE id = ?
+        AND status IN ('suspended', 'failed', 'interrupted', 'cancelled')
     `).run(
       pid,
       hostname,
@@ -827,8 +867,11 @@ export class RunTrackerStore implements RunTrackerRepository {
     }
   }
 
-  static fromSwampDir(swampDir: string): RunTrackerStore {
-    return new RunTrackerStore(join(swampDir, RUN_TRACKER_DB_NAME));
+  static fromSwampDir(
+    swampDir: string,
+    options: RunTrackerOptions = {},
+  ): RunTrackerStore {
+    return new RunTrackerStore(join(swampDir, RUN_TRACKER_DB_NAME), options);
   }
 
   private rowToData(row: ActiveRunRow): ActiveRunData {

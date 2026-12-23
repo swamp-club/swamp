@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { ServerVersionReplySchema } from "../../serve/reply_schemas.ts";
 import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
 import { Command } from "@cliffy/command";
@@ -327,7 +328,10 @@ export async function resumeRunLocally(
     { isResume: true },
   );
 
-  const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+  const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir), {
+    whenRunCommits: (runId, change) =>
+      whenRunCommits(repoContext, runId, change),
+  });
   const service = new WorkflowExecutionService(
     workflowRepo,
     runRepo,

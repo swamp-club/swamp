@@ -69,7 +69,7 @@ function trackerWith(
     completed,
     findById: (id: string) => (row && row.id === id ? row : null),
     complete: (id: string) => void completed.push(id),
-    closeWithRecord: () => {},
+    closeWithRecord: (id: string) => void completed.push(id),
   };
   return tracker as unknown as RunTrackerRepository & { completed: string[] };
 }

@@ -465,6 +465,11 @@ interface Group {
   readonly principal?: string;
 }
 
+interface RunWaiter {
+  readonly runId: string;
+  readonly fn: () => void;
+}
+
 interface CommitLogState {
   readonly hook: MarkDirtyHook;
   /** the root's outbox unit id, which a child's writes are recorded under */
@@ -478,6 +483,7 @@ interface CommitLogState {
   adopt(
     batches: readonly (readonly TypedChange[])[],
     versionDirs?: readonly string[],
+    runWaiters?: readonly RunWaiter[],
   ): void;
   /**
    * hands what the unit has staged to its nearest open ancestor and stays open;
@@ -602,6 +608,9 @@ export function createCommitLogUnitOfWork(
   let versionDirs: string[] = [];
   let droppedAny = false;
   let queuedAny = false;
+  let runWaiters: RunWaiter[] = [];
+  /** whether the last change of each run's record committed or was dropped */
+  const runCommitted = new Map<string, boolean>();
   /**
    * a refusal that drops only some partitions names them: the commits the unit
    * sent to the others still hold work it goes on to commit
@@ -610,6 +619,9 @@ export function createCommitLogUnitOfWork(
     lost: readonly TypedChange[],
     partitions?: readonly PartitionKey[],
   ): void => {
+    for (const { partition: { identity } } of lost) {
+      if (identity.kind === "run") runCommitted.set(identity.runId, false);
+    }
     if (!touched) return;
     state.noteDropped();
     const named = partitions?.map((partition) => partition.toString());
@@ -786,7 +798,29 @@ export function createCommitLogUnitOfWork(
       batch.some((change) => keys.has(change.partition.toString()))
     );
 
+  const holdsRun = (runId: string): boolean => {
+    const ofRun = ({ partition: { identity } }: {
+      readonly partition: PartitionKey;
+    }) => identity.kind === "run" && identity.runId === runId;
+    return pending.some(ofRun) || staged.some((batch) => batch.some(ofRun));
+  };
+
+  const runCommitWaiters = (): void => {
+    const due = runWaiters.filter(({ runId }) => finished || !holdsRun(runId));
+    runWaiters = runWaiters.filter((waiter) => !due.includes(waiter));
+    for (const { runId, fn } of due) {
+      if (runCommitted.get(runId) !== true) continue;
+      try {
+        fn();
+      } catch (error) {
+        logger
+          .warn`Acting on the committed record of run ${runId} failed: ${error}`;
+      }
+    }
+  };
+
   const runSettlers = async (): Promise<void> => {
+    runCommitWaiters();
     const due = settlers.filter(({ keys }) => finished || !unsettled(keys));
     settlers = settlers.filter((settler) => !due.includes(settler));
     for (const { fn } of due) {
@@ -911,6 +945,9 @@ export function createCommitLogUnitOfWork(
             pending = pending.filter((other) => other !== group);
             if (outcome.value) continue;
             noteCommitted(group, options);
+            if (group.partition.identity.kind === "run") {
+              runCommitted.set(group.partition.identity.runId, true);
+            }
             noteCommandLanded(group.partition, intentKindsOf(group.changes));
             if (!landedKeys.has(group.partition.toString())) {
               landedKeys.add(group.partition.toString());
@@ -1045,8 +1082,9 @@ export function createCommitLogUnitOfWork(
     isOpen: () => ended === undefined,
     parent,
     openedAt,
-    adopt(batches, dirs = []) {
+    adopt(batches, dirs = [], waiters = []) {
       for (const batch of batches) record(batch);
+      for (const waiter of waiters) runWaiters.push(waiter);
       if (dirs.length > 0) touched = true;
       for (const dir of dirs) versionDirs.push(dir);
     },
@@ -1060,8 +1098,9 @@ export function createCommitLogUnitOfWork(
         );
       }
       promoted = true;
-      states.get(target)!.adopt(staged);
+      states.get(target)!.adopt(staged, [], runWaiters);
       staged = [];
+      runWaiters = [];
       streamPuts.clear();
     },
     skipSuperseded,
@@ -1126,8 +1165,9 @@ export function createCommitLogUnitOfWork(
         dropWork(staged.flat());
         throw new WriteAfterRefusalError();
       }
-      states.get(target)!.adopt(staged, versionDirs);
+      states.get(target)!.adopt(staged, versionDirs, runWaiters);
       staged = [];
+      runWaiters = [];
       versionDirs = [];
       streamPuts.clear();
       return;
@@ -1365,6 +1405,19 @@ export function createCommitLogUnitOfWork(
         })
         ? "refused"
         : "settled";
+    },
+    whenRunCommits(runId, fn): void {
+      const id = runId.toLowerCase();
+      if (holdsRun(id)) {
+        runWaiters.push({ runId: id, fn });
+        return;
+      }
+      const ancestor = nearestOpenAncestor(parent);
+      if (ancestor !== undefined) {
+        (ancestor as CommitLogUnitOfWork).whenRunCommits(id, fn);
+        return;
+      }
+      if (runCommitted.get(id) !== false) fn();
     },
     refusalCount: () => refusalCount,
     keptFor: (partition) =>

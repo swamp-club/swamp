@@ -19,6 +19,7 @@
 
 import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import type { WorkflowRunRepository } from "./repositories.ts";
+import { endTrackerRow } from "./tracker_status.ts";
 import type { WorkflowRunId } from "./workflow_id.ts";
 import type { Workflow } from "./workflow.ts";
 import {
@@ -48,7 +49,6 @@ export async function cancelStrandedRun(
     reason,
   );
   await runRepo.save(workflow.id, run);
-  runTracker.complete(run.id, "cancelled");
-  runTracker.closeWithRecord(run.id, "cancelled");
+  endTrackerRow(runTracker, run.id, "cancelled");
   return true;
 }

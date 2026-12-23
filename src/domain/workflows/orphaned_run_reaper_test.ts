@@ -1544,6 +1544,37 @@ Deno.test("settleInterruptedWorkflowRows: closes a suspended row whose record su
   assertEquals(reads.filter((read) => read.startsWith(OTHER_WORKFLOW)), []);
 });
 
+Deno.test("settleInterruptedWorkflowRows: reopens a cancelled or failed row whose record is still suspended, and no other", async () => {
+  const stillSuspended = [
+    makeRun({ status: "suspended" }),
+    makeRun({ status: "suspended" }),
+  ];
+  const cancelled = makeRun({ status: "cancelled" });
+  const running = makeRun();
+  const reopened: string[] = [];
+  const runTracker = {
+    findAll: () => [
+      trackerRow(stillSuspended[0].id, { status: "cancelled" }),
+      trackerRow(stillSuspended[1].id, { status: "failed" }),
+      trackerRow(cancelled.id, { status: "cancelled" }),
+      trackerRow(running.id, { status: "failed" }),
+      trackerRow(crypto.randomUUID(), { status: "cancelled" }),
+    ],
+    reopenSuspended: (id: string) => void reopened.push(id),
+  } as unknown as RunTrackerRepository;
+  const { find, reads } = recordFinder(
+    new Map([
+      [NAMED_WORKFLOW, [...stillSuspended, cancelled, running]],
+      [OTHER_WORKFLOW, []],
+    ]),
+  );
+
+  assertEquals(await settleInterruptedWorkflowRows(runTracker, find), 2);
+
+  assertEquals(reopened, stillSuspended.map((run) => run.id as string));
+  assertEquals(reads.filter((read) => read.startsWith(OTHER_WORKFLOW)), []);
+});
+
 Deno.test("suspendedRunOwnerStillRuns: true only while a live local owner's tracker row still says running", () => {
   const run = makeRun({ pid: 4242, status: "suspended" });
   const alive = liveness();

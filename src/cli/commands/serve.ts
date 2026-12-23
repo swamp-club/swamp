@@ -837,6 +837,7 @@ import {
 import {
   commitsThroughCommitLog,
   runInRootUnitOfWork,
+  whenRunCommits,
 } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { withServerTokenLock } from "../../infrastructure/persistence/server_token_lock.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
@@ -5086,6 +5087,10 @@ export const serveCommand = new Command()
     logger.info("Boot: reaping stale runs via tracker");
     const runTracker = RunTrackerStore.fromSwampDir(
       swampPath(resolvedRepoDir),
+      {
+        whenRunCommits: (runId, change) =>
+          whenRunCommits(repoContext, runId, change),
+      },
     );
     const scrubbedHeaders = runTracker.scrubPendingRunHeaders(
       isSensitiveHeader,

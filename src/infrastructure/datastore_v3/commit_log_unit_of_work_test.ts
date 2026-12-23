@@ -2768,6 +2768,104 @@ Deno.test("createCommitLogUnitOfWork: a greater version landing between the head
   assertEquals(landedPutKeys(sink), [dataKey("a", 1).toString()]);
 });
 
+async function runUnit(fails: () => boolean) {
+  const sink = new MemorySink();
+  sink.beforeAppend = () => {
+    if (fails()) throw new Error("append failed");
+  };
+  const hook = contextHook();
+  const root = createCommitLogUnitOfWork(hook, unitOptions(sink, memory()));
+  const child = createCommitLogUnitOfWork(
+    hook,
+    unitOptions(sink, memory(), { parent: root }),
+  );
+  await child.stageOp({ partition: runPartition(), op: await runPut("r1") });
+  return { root, child };
+}
+
+function runIdOf(partition: PartitionKey): string {
+  const { identity } = partition;
+  if (identity.kind !== "run") throw new Error("not a run partition");
+  return identity.runId;
+}
+
+Deno.test("whenRunCommits: waits in a child until the root's checkpoint commits the run, and runs once", async () => {
+  const { root, child } = await runUnit(() => false);
+  let ran = 0;
+  child.whenRunCommits(runIdOf(runPartition()).toUpperCase(), () => ran++);
+  assertEquals(ran, 0);
+  await child.commit();
+  assertEquals(ran, 0);
+  await root.checkpoint();
+  assertEquals(ran, 1);
+  root.whenRunCommits(runIdOf(runPartition()), () => ran++);
+  assertEquals(ran, 2);
+  await root.commit();
+  assertEquals(ran, 2);
+});
+
+Deno.test("whenRunCommits: a checkpoint from an open child commits the run and releases what waited on it", async () => {
+  const { root, child } = await runUnit(() => false);
+  let ran = 0;
+  child.whenRunCommits(runIdOf(runPartition()), () => ran++);
+  assertEquals(await checkpointFrom(child), true);
+  assertEquals(ran, 1);
+  await child.commit();
+  await root.commit();
+  assertEquals(ran, 1);
+});
+
+Deno.test("whenRunCommits: a commit that fails and is tried again runs it once it lands", async () => {
+  let failing = true;
+  const { root, child } = await runUnit(() => failing);
+  let ran = 0;
+  child.whenRunCommits(runIdOf(runPartition()), () => ran++);
+  await child.commit();
+  await assertRejects(() => root.checkpoint(), Error, "append failed");
+  assertEquals(ran, 0);
+  failing = false;
+  await root.commit();
+  assertEquals(ran, 1);
+});
+
+for (const drop of ["failed commit", "abandoned root", "abandoned child"]) {
+  Deno.test(`whenRunCommits: never runs after a ${drop}`, async () => {
+    const { root, child } = await runUnit(() => drop === "failed commit");
+    let ran = 0;
+    const count = () => ran++;
+    child.whenRunCommits(runIdOf(runPartition()), count);
+    if (drop === "abandoned child") {
+      await child.abandon();
+      await root.commit();
+    } else {
+      await child.commit();
+      if (drop === "abandoned root") await root.abandon();
+      else await assertRejects(() => root.commit(), Error, "append failed");
+      root.whenRunCommits(runIdOf(runPartition()), count);
+    }
+    assertEquals(ran, 0);
+  });
+}
+
+Deno.test("whenRunCommits: a refused run record counts as dropped, and another run's commit does not count", async () => {
+  const sink = new MemorySink();
+  sink.beforeAppend = () => {
+    throw new CommitRejectedError("version-live", "refused");
+  };
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory()),
+  );
+  await uow.stageOp({ partition: runPartition(), op: await runPut("r1") });
+  let ran = 0;
+  uow.whenRunCommits(runIdOf(runPartition()), () => ran++);
+  await assertRejects(() => uow.checkpoint());
+  assertEquals(ran, 0);
+  uow.whenRunCommits(crypto.randomUUID(), () => ran += 10);
+  assertEquals(ran, 10);
+  await uow.abandon();
+});
+
 Deno.test("settlementOf: runs once, when a later checkpoint commits the partition (swamp-club#6300)", async () => {
   const sink = new MemorySink();
   failingOnce(sink);

@@ -210,7 +210,6 @@ Deno.test("RunTrackerStore: interruptCancelled moves a cancelled row to interrup
   try {
     store.register(makeRun({ id: "run-1" }));
     store.complete("run-1", "cancelled", "server shutdown");
-    assertEquals(store.reactivate("run-1", 1, "host"), false);
 
     store.interruptCancelled("run-1", "server_shutdown");
 
@@ -1317,7 +1316,96 @@ for (const status of ["suspended", "failed", "interrupted"] as const) {
   });
 }
 
-for (const status of ["running", "completed", "cancelled"] as const) {
+Deno.test("RunTrackerStore: reactivate hands over a cancelled row, which only a failed commit leaves on a resumable run", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    store.register(makeWorkflowRow("run-1", 1234));
+    store.complete("run-1", "cancelled", "superseded");
+
+    assertEquals(store.reactivate("run-1", 4242, "resuming-host"), true);
+
+    assertEquals(store.findById("run-1")?.status, "running");
+    assertEquals(store.findById("run-1")?.pid, 4242);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: closeWithRecord waits for the record's commit, and then leaves a retry that took the row alone", () => {
+  using tempDb = makeTempDb();
+  const held: (() => void)[] = [];
+  const store = new RunTrackerStore(tempDb.path, {
+    whenRunCommits: (runId, change) => {
+      assertEquals(runId.startsWith("run-"), true);
+      held.push(change);
+    },
+  });
+  try {
+    for (const id of ["run-1", "run-2"]) {
+      store.register(makeRun({ id }));
+      store.complete(id, "suspended");
+      store.closeWithRecord(id, "failed");
+      assertEquals(store.findById(id)?.status, "suspended");
+    }
+    assertEquals(store.reactivate("run-2", 4242, "host"), true);
+    for (const change of held) change();
+    assertEquals(store.findById("run-1")?.status, "failed");
+    assertEquals(store.findById("run-2")?.status, "running");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("RunTrackerStore: a change held past close still lands", () => {
+  using tempDb = makeTempDb();
+  let held = () => {};
+  const store = new RunTrackerStore(tempDb.path, {
+    whenRunCommits: (_runId, change) => {
+      held = change;
+    },
+  });
+  store.register(makeRun({ id: "run-1" }));
+  store.complete("run-1", "suspended");
+  store.closeWithRecord("run-1", "cancelled", "stop");
+  store.close();
+  held();
+  const reopened = new RunTrackerStore(tempDb.path);
+  try {
+    assertEquals(reopened.findById("run-1")?.status, "cancelled");
+  } finally {
+    reopened.close();
+  }
+});
+
+Deno.test("RunTrackerStore: reopenSuspended puts only a cancelled or failed row back", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    for (
+      const [status, after] of [
+        ["cancelled", "suspended"],
+        ["failed", "suspended"],
+        ["completed", "completed"],
+        ["interrupted", "interrupted"],
+      ] as const
+    ) {
+      store.register(makeRun({ id: status }));
+      store.complete(status, status, "why");
+      store.reopenSuspended(status);
+      const row = store.findById(status);
+      assertEquals(row?.status, after);
+      assertEquals(row?.cancelReason, after === "suspended" ? null : "why");
+    }
+    store.register(makeRun({ id: "running" }));
+    store.reopenSuspended("running");
+    assertEquals(store.findById("running")?.status, "running");
+  } finally {
+    store.close();
+  }
+});
+
+for (const status of ["running", "completed"] as const) {
   Deno.test(`RunTrackerStore: reactivate leaves a ${status} row unchanged`, () => {
     using tempDb = makeTempDb();
     const store = new RunTrackerStore(tempDb.path);

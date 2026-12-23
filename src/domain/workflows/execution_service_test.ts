@@ -10622,6 +10622,8 @@ class RecordingRunTracker implements RunTrackerRepository {
 
   closeWithRecord(_runId: string, _status: ActiveRunStatus): void {}
 
+  reopenSuspended(_runId: string): void {}
+
   readonly reactivations: {
     runId: string;
     pid: number;

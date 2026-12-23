@@ -17,7 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import { UserError } from "../errors.ts";
 import { quoteShellWord } from "../shell_word.ts";
 import {
@@ -34,6 +33,7 @@ import {
 } from "./nested_run_link.ts";
 import type { WorkflowRunRepository } from "./repositories.ts";
 import type { Workflow } from "./workflow.ts";
+import { endTrackerRow, type RowEnder } from "./tracker_status.ts";
 import { createWorkflowId } from "./workflow_id.ts";
 import type { WorkflowRun } from "./workflow_run.ts";
 
@@ -44,7 +44,7 @@ export interface OrphanedNestedRunDeps
     "findById" | "save" | "recordsAreForwarded"
   >;
   findEvaluatedWorkflow?: EvaluatedWorkflowLookup;
-  runTracker?: Pick<RunTrackerRepository, "complete" | "closeWithRecord">;
+  runTracker?: RowEnder;
   runRecordCurrency?: RunRecordCurrency;
   fetchMissing?: (
     run: { workflowId: string; runId: string },
@@ -217,12 +217,14 @@ export async function settleOrphanedNestedRun(
     PARENT_ENDED_CANCEL_REASON,
   );
   await deps.runRepo.save(createWorkflowId(run.workflowId), run);
-  deps.runTracker?.complete(run.id, "cancelled", PARENT_ENDED_CANCEL_REASON);
-  deps.runTracker?.closeWithRecord(
-    run.id,
-    "cancelled",
-    PARENT_ENDED_CANCEL_REASON,
-  );
+  if (deps.runTracker) {
+    endTrackerRow(
+      deps.runTracker,
+      run.id,
+      "cancelled",
+      PARENT_ENDED_CANCEL_REASON,
+    );
+  }
   return {
     kind: "orphaned",
     message: `${self} was not continued: ${why}. It was cancelled.`,

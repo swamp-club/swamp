@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
@@ -187,7 +188,10 @@ export const workflowRejectCommand = withRemoteOptions(
         outputMode: cliCtx.outputMode,
       });
 
-    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+    const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir), {
+      whenRunCommits: (runId, change) =>
+        whenRunCommits(repoContext, runId, change),
+    });
     // The evaluated snapshots live where ExecutionService wrote them: the
     // datastore-resolved path, not the repo-dir default.
     const evaluatedWorkflowRepo = new YamlEvaluatedWorkflowRepository(

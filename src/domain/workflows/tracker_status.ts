@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ActiveRunStatus } from "../models/active_run.ts";
+import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import type { WorkflowRun } from "./workflow_run.ts";
 
 /**
@@ -42,4 +43,27 @@ export function trackerStatusForRun(
     case "succeeded":
       return "completed";
   }
+}
+
+export type RowEnder = Pick<
+  RunTrackerRepository,
+  "findById" | "complete" | "closeWithRecord"
+>;
+
+/**
+ * for a run ended by something other than its owner. Only a row a gone owner
+ * left running is completed at once: a held change to a running row could land
+ * on a later retry of the run
+ */
+export function endTrackerRow(
+  runTracker: RowEnder,
+  runId: string,
+  status: ActiveRunStatus,
+  reason?: string,
+): void {
+  if (runTracker.findById(runId)?.status === "running") {
+    runTracker.complete(runId, status, reason);
+    return;
+  }
+  runTracker.closeWithRecord(runId, status, reason);
 }
