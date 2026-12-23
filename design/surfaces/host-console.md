@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-22 @ c8f8019c7
+last-verified: 2026-12-23 @ e6265a76a
 ---
 
 # Host console
@@ -255,6 +255,8 @@ ran out is one.
 
 Failed and Refused are red. Needs approval and Backing off are amber, and so is
 a workspace whose terminal closed. Any other stop was asked for, and is grey.
+The selected row is neutral with an accent bar on its left edge, since an accent
+tint is the same colour as the Ready pill.
 
 **Suspending** and **Removing** are the console's words too, for a change the
 host has accepted and not finished, whoever asked for it. The host reports a
@@ -433,12 +435,22 @@ Removing.
 
 The inspector is there to say why a workspace is failing, so it fills the
 window's height and gives the log all that its header leaves. The header holds
-the name, the state, the reason and the actions. Below it, a line or two of
-facts: restarts, the last change, Held by, Whose, the creator of a workspace
-created here and the address, and what the host knows of the serve
-([The host's facts](#the-hosts-facts)). "Should be", what the host should keep the
-workspace at, shows only when the state differs from it (`wantedDiffers` in
+the name, the state, the reason and the actions. Below it are only the facts that
+explain the state: Should be, Restarts, Last exit, Last change and Held by.
+"Should be", what the host should keep the workspace at, shows only when the
+state differs from it (`wantedDiffers` in
 `packages/dashboard/src/client/host_console_workspaces.ts`).
+
+Every other fact is behind More details, which starts closed for each workspace:
+Whose, the creator of a workspace created here, the address, the rest of what
+the host knows of the serve ([The host's facts](#the-hosts-facts)) and
+[how the repo is set up](#how-the-repo-is-set-up). They would take the height
+the log needs, so a new fact goes there unless it explains the state. Opening it
+shrinks the log to its least height, and past that the inspector scrolls.
+
+Each label sits beside its value, in two columns where they fit and one where
+they do not. The Host view lays out its facts the same way
+(`packages/dashboard/src/views/host_console/Fact.tsx`).
 
 It is a column beside the whole page, not only the list, so it needs no
 scrolling to fit, and it stays in view as the page scrolls. In a window too short for the log's least height
@@ -512,7 +524,8 @@ text on the page, so no terminal escape reaches the clipboard.
 | Registered | How long ago                                                                | get     | `createdAt` in the workspace registry                   |
 | Folder     | To the root's admins only                                                   | get     | The folder the registry names, as its real path         |
 
-Each is left out when it is not known. The page reads `workspace.get` when a
+Last exit is in view and the rest are behind More details. Each is left out when
+it is not known. The page reads `workspace.get` when a
 workspace is chosen and again when the list's `observedAt` or `changedAt` moves.
 A refused read is not sent again until another workspace is chosen, so it adds
 one denial to the audit log and not one per change
@@ -540,7 +553,7 @@ admin gets no `folder` key rather than a refusal.
 
 ### How the repo is set up
 
-Below the host's facts a Repo group says how the workspace's repo is set up, as
+At the end of More details a Repo group says how the workspace's repo is set up, as
 its own serve last reported it: the datastore's kind and format (v2 or v3), the
 deployment mode, the vault kinds, and the extensions with their versions behind
 a count that opens. Beside its heading is how long ago that was reported. The

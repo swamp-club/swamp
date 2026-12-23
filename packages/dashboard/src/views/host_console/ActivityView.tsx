@@ -86,7 +86,7 @@ function Feed({ activity }: { activity: ConsoleActivity }) {
             {formatCount(activity.total)} events in this window.
           </p>
         )}
-      <div className="act-feed">
+      <div className="act-feed host-console-feed">
         <div className="act-row-grid act-feed-head" aria-hidden="true">
           {AUDIT_COLUMNS.map((c, i) => <span key={i}>{c}</span>)}
         </div>

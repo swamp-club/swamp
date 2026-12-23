@@ -49,6 +49,21 @@ const SUSPEND: AuditEvent = {
 const render = (read: ActivityRead) =>
   renderToStaticMarkup(<ActivityView read={read} onRefresh={() => {}} />);
 
+Deno.test("ActivityView: the feed carries the console's own class, which its header's text size hangs on", () => {
+  assertStringIncludes(
+    render({
+      kind: "read",
+      activity: {
+        events: [SUSPEND],
+        total: 1,
+        truncated: false,
+        since: "2026-12-16T12:00:00.000Z",
+      },
+    }),
+    'class="act-feed host-console-feed"',
+  );
+});
+
 const readOf = (
   events: AuditEvent[],
   total = events.length,
