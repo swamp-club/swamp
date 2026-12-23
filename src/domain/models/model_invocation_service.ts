@@ -371,7 +371,6 @@ export class ModelInvocationService {
   async invoke(
     options: RunModelOptions,
     callerContext: MethodContext,
-    targets?: RunTargetPolicy,
   ): Promise<RunModelResult> {
     callerContext._invocationTracking ??= {
       depth: 0,
@@ -379,6 +378,7 @@ export class ModelInvocationService {
       breadthCounter: { count: 0 },
     };
     const tracking = callerContext._invocationTracking;
+    const { targets } = tracking;
 
     if (tracking.depth >= MAX_INVOCATION_DEPTH) {
       return wordedFailure((w) =>
@@ -502,6 +502,7 @@ export class ModelInvocationService {
       depth: tracking.depth + 1,
       ancestors: childAncestors,
       breadthCounter: tracking.breadthCounter,
+      ...(targets ? { targets } : {}),
     };
 
     let routedGlobalArgs: Record<string, unknown> = {};
@@ -919,7 +920,7 @@ export class ModelInvocationService {
       this.#deps.commonDeps.definitionRepository,
       options.definition,
     );
-    // a hidden target reads as missing, as every other worker read of it does
+    // a hidden target reads as missing
     if (!lookup || targets?.refusal(lookup.type.normalized) === "hidden") {
       return {
         ok: false,
@@ -934,7 +935,7 @@ export class ModelInvocationService {
 
     const modelDef = await resolveModelType(
       lookup.type,
-      getAutoResolver(),
+      targets ? null : getAutoResolver(),
     );
     if (!modelDef) {
       return wordedFailure((w) =>
@@ -961,7 +962,7 @@ export class ModelInvocationService {
   ): Promise<ResolveResult> {
     const modelDef = await resolveModelType(
       options.modelType,
-      getAutoResolver(),
+      targets ? null : getAutoResolver(),
     );
     if (!modelDef) {
       return wordedFailure((w) =>

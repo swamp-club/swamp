@@ -588,11 +588,13 @@ for (const r of [result, created]) {
   see [concurrency](../../../behavior/references/concurrency.md).
 - **On a remote worker:** the target runs on the `swamp serve` host, not the
   worker, and its data and lock behave as above. `command/shell` and swamp's own
-  access and worker behaviors return `{ ok: false }`, and so does every call
-  when serve runs with `--remote-only`. `arguments` travel as JSON, returned
-  handles have no `attributes` (read values with `context.readModelData`), and
-  errors have no `stack`. Serve and the worker must both be new enough; an older
-  serve returns `{ ok: false }` saying to upgrade it.
+  behaviors return `{ ok: false }`, for the call and for any `runModel` call its
+  target makes, and so does every call when serve runs with `--remote-only`. The
+  target's extension must already be installed on serve. `arguments` travel as
+  JSON, returned handles have no `attributes` (read values with
+  `context.readModelData`), and errors have no `stack`. Serve and the worker
+  must both be new enough; an older serve returns `{ ok: false }` saying to
+  upgrade it.
 
 ### calledBy — see which behavior called this method
 

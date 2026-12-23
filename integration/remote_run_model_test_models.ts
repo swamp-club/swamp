@@ -73,6 +73,17 @@ defineModel({
         return await writeEntry((args as { text: string }).text, context);
       },
     },
+    relay: {
+      description: "calls what its arguments name",
+      kind: "action",
+      arguments: z.object({ request: z.record(z.string(), z.unknown()) }),
+      execute: async (args, context) => {
+        const result = await context.runModel!(
+          (args as { request: unknown }).request as RunModelOptions,
+        );
+        return await writeEntry(JSON.stringify(result), context);
+      },
+    },
     fail: {
       description: "always fails",
       kind: "action",
@@ -104,17 +115,19 @@ defineModel({
       arguments: z.object({
         request: z.record(z.string(), z.unknown()),
         text: z.string().default("a note"),
+        relayed: z.record(z.string(), z.unknown()).optional(),
         awaited: z.boolean().default(true),
       }),
       execute: async (args, context) => {
-        const { request, text, awaited } = args as {
+        const { request, text, relayed, awaited } = args as {
           request: Record<string, unknown>;
           text: string;
+          relayed?: Record<string, unknown>;
           awaited: boolean;
         };
         const running = context.runModel!({
           ...request,
-          arguments: { text },
+          arguments: relayed ? { request: relayed } : { text },
         } as unknown as RunModelOptions);
         const handle = await context.writeResource!("outcome", "outcome", {
           result: awaited ? JSON.stringify(await running) : "not awaited",

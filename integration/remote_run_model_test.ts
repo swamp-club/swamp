@@ -354,6 +354,25 @@ remoteTest(
   },
 );
 
+remoteTest(
+  "a target cannot reach for the worker what the worker cannot",
+  async (fx) => {
+    for (const modelType of ["command/shell", "swamp/serve-member"]) {
+      const { status, detail } = await fx.call({
+        request: { definition: "ledger", method: "relay" },
+        relayed: { modelType, name: "relayed-target", method: "execute" },
+      });
+      assertEquals(status, "succeeded", detail);
+      const entry = await fx.read(LEDGER_TYPE, fx.ledger, "entry");
+      assertStringIncludes(entry?.text as string, "remote worker cannot run");
+    }
+    assertEquals(
+      await fx.o.repoContext.definitionRepo.findByNameGlobal("relayed-target"),
+      null,
+    );
+  },
+);
+
 remoteTest("an unawaited call ends inside the step", async (fx) => {
   ledgerHooks.wait = () =>
     waitFor(

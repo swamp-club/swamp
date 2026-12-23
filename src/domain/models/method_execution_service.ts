@@ -22,10 +22,7 @@ import {
   type RemoteRunModel,
   StepWithdrawnError,
 } from "../remote/remote_dispatch.ts";
-import {
-  type RunTargetPolicy,
-  WORKER_RUN_TARGETS,
-} from "./worker_run_targets.ts";
+import { WORKER_RUN_TARGETS } from "./worker_run_targets.ts";
 import { cancelCause } from "./cancel_cause.ts";
 import { basename } from "@std/path";
 import type { z } from "zod";
@@ -1535,7 +1532,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     invoke: (
       options: Parameters<NonNullable<MethodContext["runModel"]>>[0],
       callerContext: MethodContext,
-      targets?: RunTargetPolicy,
     ) => ReturnType<NonNullable<MethodContext["runModel"]>>;
   };
 
@@ -1781,10 +1777,13 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     const service = this.modelInvocationService;
     if (service === undefined) return undefined;
     // one object for every call and attempt, so the call limits are shared
-    const tracking = context._invocationTracking ?? {
-      depth: 0,
-      ancestors: new Set<string>(),
-      breadthCounter: { count: 0 },
+    const tracking = {
+      ...(context._invocationTracking ?? {
+        depth: 0,
+        ancestors: new Set<string>(),
+        breadthCounter: { count: 0 },
+      }),
+      targets: WORKER_RUN_TARGETS,
     };
     const inCallersScope = AsyncLocalStorage.snapshot();
     return (options, signal) =>
@@ -1797,7 +1796,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             signal: AbortSignal.any([context.signal, signal]),
             _invocationTracking: tracking,
           },
-          WORKER_RUN_TARGETS,
         )
       );
   }

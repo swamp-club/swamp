@@ -670,7 +670,7 @@ authorization** above).
 
 **Remote execution:** A method on a remote worker can call `context.runModel()`.
 The nested run happens on the orchestrator, in the calling step's context, with
-the rules above. A worker cannot target control-plane types or `command/shell`,
+the rules above. A worker cannot target swamp's own types or `command/shell`, or a type that is not installed,
 and a `--remote-only` serve refuses every nested run. See
 [Nested runs from a worker](../enablers/remote-execution.md#nested-runs-from-a-worker).
 

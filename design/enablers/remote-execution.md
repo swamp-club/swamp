@@ -1391,11 +1391,17 @@ depth, cycle and call-count limits.
   or a parent run.
 - **Refused targets.** A worker can be compromised without serve being so, and a
   nested run executes with serve's permissions. `WORKER_RUN_TARGETS`
-  (`src/domain/models/worker_run_targets.ts`) refuses control-plane types and
-  `command/shell`, before any lookup, install or creation. A control-plane
-  definition named by its name reads as not found, as it does to a worker's
-  other reads. Every other installed type may be called, so an extension method
-  that runs a command it is given stays reachable; step grants
+  (`src/domain/models/worker_run_targets.ts`) refuses control-plane types, the
+  federation records (`swamp/serve-member`, `swamp/serve-share`) and
+  `command/shell`, before any lookup or creation. A definition of one of
+  swamp's own types, named by its name, reads as not found. A test walks the
+  built-in types, so a new one is refused or excepted on purpose. The policy
+  travels in the invocation tracking, so it also holds for every `runModel` call
+  below the worker's: a target cannot reach for the worker what the worker
+  cannot.
+- **Installed types only.** These calls never auto-install a missing extension,
+  as a local call may. Every other installed type may be called, so an extension
+  method that runs a command it is given stays reachable; step grants
   (`--steps-require-explicit-grant`) narrow that.
 - **Remote-only mode.** A nested run has no placement, so a `--remote-only`
   serve refuses it, with a message that says to use a placed step.
@@ -2331,7 +2337,7 @@ rewrite trusted server storage. Authenticated storage provenance is outside
 this issue's scope.
 
 A worker can also ask serve to run another behavior's method. Those runs hold
-the step's vault scope and step grants, and cannot target control-plane types or
+the step's vault scope and step grants, and cannot target swamp's own types or
 `command/shell` (see [Nested runs from a worker](#nested-runs-from-a-worker)).
 
 Proxying everything and shipping code is a net security gain over provisioning

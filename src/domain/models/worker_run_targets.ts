@@ -22,21 +22,30 @@ import {
   normalizeModelTypeName,
 } from "./control_plane_types.ts";
 
-/** which target types a runModel caller may not reach */
+/**
+ * which target types a runModel caller may not reach; a caller held to one also
+ * reaches installed types only
+ */
 export interface RunTargetPolicy {
   /** `hidden` answers as if the target did not exist */
   refusal(modelType: string): "hidden" | "refused" | undefined;
 }
 
+/** the federation hub authorizes members by these records */
+const FEDERATION_TYPES: readonly string[] = [
+  "swamp/serve-member",
+  "swamp/serve-share",
+];
+
 /**
- * a worker's runModel call runs on serve's host: control-plane records stay out
- * of a worker's reach, and the shell would run any command there
+ * a worker's runModel call runs on serve's host: records serve authorizes by
+ * stay out of a worker's reach, and the shell would run any command there
  */
 export const WORKER_RUN_TARGETS: RunTargetPolicy = {
   refusal(modelType) {
     if (isControlPlaneModelType(modelType)) return "hidden";
-    return normalizeModelTypeName(modelType) === "command/shell"
-      ? "refused"
-      : undefined;
+    const name = normalizeModelTypeName(modelType);
+    if (name !== null && FEDERATION_TYPES.includes(name)) return "hidden";
+    return name === "command/shell" ? "refused" : undefined;
   },
 };

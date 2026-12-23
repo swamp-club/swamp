@@ -546,8 +546,8 @@ authentication yet — same trust model as `swamp serve` itself.
   then lost its worker fails the run (no-write steps re-dispatch automatically).
 - A method on a worker can call another behavior with `context.runModel`. The
   target runs on the orchestrator, under its own lock, and the step counts as
-  having written. `command/shell` and `swamp/*` control-plane targets are
-  refused.
+  having written. `command/shell`, swamp's own behaviors and types not installed
+  on serve are refused.
 - Steps that mutate external systems (API calls, `kubectl apply`, SSH) without
   calling `writeResource` should declare `writes: true` to prevent re-dispatch
   on worker disconnect. Without the declaration, the orchestrator classifies the

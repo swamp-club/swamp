@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { RunTargetPolicy } from "./worker_run_targets.ts";
 import { z } from "zod";
 import { isZodSchemaLike } from "../zod_compat.ts";
 import { boundedRecord } from "../untrusted_parse.ts";
@@ -477,6 +478,8 @@ export interface InvocationTracking {
   depth: number;
   ancestors: ReadonlySet<string>;
   breadthCounter: { count: number };
+  /** set by a worker's call, and holds for every run below it */
+  targets?: RunTargetPolicy;
 }
 
 export interface DataHandle {
