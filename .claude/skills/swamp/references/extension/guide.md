@@ -6,16 +6,18 @@ via the [extension-publish guide](../extension-publish/guide.md).
 
 ## Determine Extension Type
 
-| User intent                                     | Type      | Export                   | Location                         |
-| ----------------------------------------------- | --------- | ------------------------ | -------------------------------- |
-| New data source, API integration, automation    | Behavior  | `export const behavior`  | `extensions/behaviors/*.ts`      |
-| Custom secret backend (HashiCorp Vault, 1P, …)  | Vault     | `export const vault`     | `extensions/vaults/*/mod.ts`     |
-| Custom storage backend (GCS, DB, …)             | Datastore | `export const datastore` | `extensions/datastores/*/mod.ts` |
-| Repeatable analysis of behavior/workflow output | Report    | `export const report`    | `extensions/reports/*.ts`        |
-| Custom `swamp serve` webhook auth/response      | Webhook   | `export const webhook`   | `extensions/webhooks/*.ts`       |
+| User intent                                     | Type       | Export                   | Location                         |
+| ----------------------------------------------- | ---------- | ------------------------ | -------------------------------- |
+| New data source, API integration, automation    | Behavior   | `export const behavior`  | `extensions/behaviors/*.ts`      |
+| Custom secret backend (HashiCorp Vault, 1P, …)  | Vault      | `export const vault`     | `extensions/vaults/*/mod.ts`     |
+| Custom storage backend (GCS, DB, …)             | Datastore  | `export const datastore` | `extensions/datastores/*/mod.ts` |
+| Repeatable analysis of behavior/workflow output | Report     | `export const report`    | `extensions/reports/*.ts`        |
+| Custom `swamp serve` webhook auth/response      | Webhook    | `export const webhook`   | `extensions/webhooks/*.ts`       |
+| Send `swamp serve` audit events to a SIEM/queue | Audit sink | `export const auditSink` | `extensions/auditSinks/*.ts`     |
 
 For webhook extensions, read
-[references/webhook/api.md](references/webhook/api.md).
+[references/webhook/api.md](references/webhook/api.md). For audit sinks, read
+[references/audit-sink/api.md](references/audit-sink/api.md).
 
 ## Add a Method to a Behavior Type You Already Have
 

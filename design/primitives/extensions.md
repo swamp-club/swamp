@@ -875,7 +875,7 @@ and how to package them.
 - `name`: scoped name (`@collective/name`).
 - `version`: CalVer version string.
 - At least one of `models` (or `behaviors`), `workflows`, `vaults`,
-  `datastores`, `reports`, `webhooks` or `skills`.
+  `datastores`, `reports`, `webhooks`, `auditSinks` or `skills`.
 
 ### Path Safety
 
@@ -926,7 +926,7 @@ check rejects, since it refuses any tar entry containing `..` or starting with
 A pulled manifest is another author's, so `parseExtensionManifest` bounds it
 before it parses anything (swamp-club#3862). The file may be at most
 `MAX_MANIFEST_BYTES` (1 MiB). Each list (`models`, `behaviors`, `workflows`,
-`vaults`, `drivers`, `datastores`, `reports`, `webhooks`, `skills`, `include`,
+`vaults`, `drivers`, `datastores`, `reports`, `webhooks`, `auditSinks`, `skills`, `include`,
 `additionalFiles`, `binaries`, `platforms` and `dependencies`) may hold at most
 `MAX_MANIFEST_LIST_ENTRIES` (1000) entries. A refusal lists at most
 `MAX_REPORTED_MANIFEST_ISSUES` (20) issues, then a count of the rest.
@@ -1379,13 +1379,13 @@ Because of bootstrap order it always uses the local path: it loads the
 datastore extensions that configure the resolver. Without a resolver (e.g.
 during `repo init` or in tests), loaders fall back to the local `.swamp/` path.
 
-### Vaults, Datastores, Reports, and Webhooks
+### Vaults, Datastores, Reports, Webhooks, and Audit Sinks
 
-Vault, datastore, report and webhook entry points are bundled like behaviors.
+Vault, datastore, report, webhook and audit sink entry points are bundled like behaviors.
 Each gets a compiled `.js` file in its `-bundles/` directory (`vault-bundles/`,
-`datastore-bundles/`, `report-bundles/`, `webhook-bundles/`). Local imports are
+`datastore-bundles/`, `report-bundles/`, `webhook-bundles/`, `audit-sink-bundles/`). Local imports are
 followed as for behaviors, wherever they live. The install-time `KIND_DIRS`
-array covers `["models", "vaults", "datastores", "reports", "webhooks"]`.
+array covers `["models", "vaults", "datastores", "reports", "webhooks", "auditSinks"]`.
 
 Each bundle's export is validated against a Zod schema:
 
@@ -1399,11 +1399,18 @@ Each bundle's export is validated against a Zod schema:
   optional `configSchema`, and `createHandler`. `createHandler` returns the
   handler for `swamp serve` webhook endpoints whose scheme is the type (see
   [serve](serve.md))
+- **Audit sinks**: `export const auditSink` with `type`, `name`,
+  `description`, optional `configSchema`, and `createSink`. `createSink`
+  returns the writer for an `audit.sinks` entry of that type (see
+  [Extension sinks](../enablers/serve-audit.md#extension-sinks)). The type must
+  start with `@`. Push requires `minSwampVersion` in a manifest with
+  `auditSinks`: a swamp without the kind ignores the key and would install an
+  extension that does nothing
 
 ### Collective Validation
 
 Push checks that all content (behavior types, vault types, workflow names,
-datastore types, report names, webhook types) uses the extension name's
+datastore types, report names, webhook types, audit sink types) uses the extension name's
 collective, so an extension cannot register types under another collective.
 
 ### Workflows
@@ -1475,7 +1482,7 @@ source-mode callers get the absolute path and a pointer to the manifest entry.
 ## Import Resolution
 
 When packaging, the CLI reads each entry point's module graph (behavior, vault,
-datastore, report or webhook) with `deno info`, under the same project config
+datastore, report, webhook or audit sink) with `deno info`, under the same project config
 `deno bundle` uses, so the archive's source copy holds every local module the
 bundle was built from (swamp-club#3376). That covers static, side-effect, type
 and literal dynamic imports, and JSON, text or bytes imports, wherever the
@@ -2297,7 +2304,9 @@ trustedCollectives:
 Trust also gates use, not only installation: `swamp serve` refuses a webhook
 route whose extension scheme is a pulled type from an untrusted collective,
 however the extension was installed (see the webhook section of
-[serve](serve.md)). Local extensions are always trusted.
+[serve](serve.md)). The same rule (`evaluateExtensionTypeTrust`,
+`src/domain/extensions/extension_type_trust.ts`) covers audit sink types. Local
+extensions are always trusted.
 
 Membership collectives are cached in `auth.json` during `auth login` and
 `auth whoami`; a run authenticated by an API key source (`SWAMP_API_KEY`,
@@ -2405,7 +2414,7 @@ writes the entry, which then pins later resolves.
    candidate; stripping more would leave a bare collective.
 3. **Search fallback**: otherwise, search the type's collective and take the
    highest-ranked of the top 5 results whose latest version's published metadata
-   lists the type among its behaviors, vaults, datastores or webhooks. Search
+   lists the type among its behaviors, vaults, datastores, webhooks or audit sinks. Search
    ranks by words, so an unchecked hit can be unrelated (a made-up type once
    installed `@swamp/gcp/realtimebidding`). When no result lists the type,
    resolution reports not-found and installs nothing (swamp-club#3246).

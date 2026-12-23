@@ -71,6 +71,7 @@ export interface PackageCacheHashInput {
   datastoreFilePaths: string[];
   reportFilePaths: string[];
   webhookFilePaths: string[];
+  auditSinkFilePaths: string[];
   workflowFilePaths: string[];
   additionalFilePaths: string[];
   binaryFilePaths: string[];
@@ -197,6 +198,16 @@ export async function computePackageCacheHash(
     parts,
     unread,
   );
+  // only when present, so every extension without audit sinks keeps its hash
+  if (input.auditSinkFilePaths.length > 0) {
+    await appendFileGroup(
+      "auditSinks",
+      input.auditSinkFilePaths,
+      rootDir,
+      parts,
+      unread,
+    );
+  }
   await appendFileGroup(
     "workflows",
     input.workflowFilePaths,
@@ -335,6 +346,9 @@ function serializeManifestForHash(manifest: ExtensionManifest): string {
   lines.push(`datastores=${JSON.stringify(manifest.datastores)}`);
   lines.push(`reports=${JSON.stringify(manifest.reports)}`);
   lines.push(`webhooks=${JSON.stringify(manifest.webhooks)}`);
+  if (manifest.auditSinks.length > 0) {
+    lines.push(`auditSinks=${JSON.stringify(manifest.auditSinks)}`);
+  }
   lines.push(`skills=${JSON.stringify(manifest.skills)}`);
   lines.push(`include=${JSON.stringify(manifest.include)}`);
   lines.push(`additionalFiles=${JSON.stringify(manifest.additionalFiles)}`);

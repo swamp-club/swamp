@@ -38,6 +38,7 @@ export type PulledExtensionType =
   | "datastores"
   | "reports"
   | "webhooks"
+  | "auditSinks"
   | "files";
 
 /**

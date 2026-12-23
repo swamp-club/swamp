@@ -270,6 +270,9 @@ async function readSourceMarker(
       webhooksDir: typeof obj.webhooksDir === "string"
         ? obj.webhooksDir
         : undefined,
+      auditSinksDir: typeof obj.auditSinksDir === "string"
+        ? obj.auditSinksDir
+        : undefined,
     };
   } catch {
     return null;
@@ -503,6 +506,7 @@ export function flattenSourceKindDirs(
         source.datastoresDir,
         source.reportsDir,
         source.webhooksDir,
+        source.auditSinksDir,
         source.workflowsDir,
       ]
     ) {
@@ -681,6 +685,8 @@ function resolveKindDir(
       return marker?.reportsDir ?? "extensions/reports";
     case "webhooks":
       return marker?.webhooksDir ?? "extensions/webhooks";
+    case "auditSinks":
+      return marker?.auditSinksDir ?? "extensions/auditSinks";
     case "workflows":
       return marker?.workflowsDir ?? "extensions/workflows";
   }
@@ -707,6 +713,9 @@ function setKindDir(
     case "webhooks":
       resolved.webhooksDir = dir;
       break;
+    case "auditSinks":
+      resolved.auditSinksDir = dir;
+      break;
     case "workflows":
       resolved.workflowsDir = dir;
       break;
@@ -728,6 +737,8 @@ function getKindDir(
       return resolved.reportsDir;
     case "webhooks":
       return resolved.webhooksDir;
+    case "auditSinks":
+      return resolved.auditSinksDir;
     case "workflows":
       return resolved.workflowsDir;
   }

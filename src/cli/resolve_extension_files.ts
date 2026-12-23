@@ -99,6 +99,7 @@ import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 import { resolveDatastoresDir } from "./resolve_datastores_dir.ts";
 import { resolveReportsDir } from "./resolve_reports_dir.ts";
 import { resolveWebhooksDir } from "./resolve_webhooks_dir.ts";
+import { resolveAuditSinksDir } from "./resolve_audit_sinks_dir.ts";
 import { SKILL_DIRS } from "../domain/repo/skill_dirs.ts";
 import { APP_SOURCE_DIR } from "../domain/apps/app_descriptor.ts";
 import {
@@ -152,8 +153,11 @@ export interface ResolvedExtensionFiles {
   reportEntryPoints: string[];
   allReportFiles: string[];
   webhooksDir: string;
+  auditSinksDir: string;
   webhookEntryPoints: string[];
+  auditSinkEntryPoints: string[];
   allWebhookFiles: string[];
+  allAuditSinkFiles: string[];
   /** base for the folders listed under `apps:` */
   appsDir: string;
   workflowFiles: Array<{ sourcePath: string; archiveName: string }>;
@@ -306,6 +310,7 @@ type TypedField =
   | "datastores"
   | "reports"
   | "webhooks"
+  | "auditSinks"
   | "apps"
   | "include";
 
@@ -316,6 +321,7 @@ const TYPED_KIND: Record<TypedField, string> = {
   datastores: "Datastore file",
   reports: "Report file",
   webhooks: "Webhook file",
+  auditSinks: "Audit sink file",
   apps: "App folder",
   include: "Include file",
 };
@@ -444,6 +450,7 @@ async function selectExtensionsRoot(
     "datastores",
     "reports",
     "webhooks",
+    "auditSinks",
     "apps",
     "include",
   ];
@@ -648,6 +655,7 @@ export async function resolveExtensionFiles(
     ...manifest.datastores.map((p) => ({ field: "datastores", path: p })),
     ...manifest.reports.map((p) => ({ field: "reports", path: p })),
     ...manifest.webhooks.map((p) => ({ field: "webhooks", path: p })),
+    ...manifest.auditSinks.map((p) => ({ field: "auditSinks", path: p })),
     ...manifest.skills.map((p) => ({ field: "skills", path: p })),
     ...manifest.include.map((p) => ({ field: "include", path: p })),
     ...manifest.additionalFiles.map((p) => ({
@@ -687,6 +695,7 @@ export async function resolveExtensionFiles(
     datastores: resolveDatastoresDir(marker),
     reports: resolveReportsDir(marker),
     webhooks: resolveWebhooksDir(marker),
+    auditSinks: resolveAuditSinksDir(marker),
     apps: APP_SOURCE_DIR,
     include: modelsField === "behaviors"
       ? behaviorsRel
@@ -712,6 +721,7 @@ export async function resolveExtensionFiles(
   const datastoresDir = typedBase("datastores");
   const reportsDir = typedBase("reports");
   const webhooksDir = typedBase("webhooks");
+  const auditSinksDir = typedBase("auditSinks");
   const appsDir = typedBase("apps");
   const lookup: TypedLookup = {
     extensionsRoot,
@@ -737,6 +747,7 @@ export async function resolveExtensionFiles(
       { field: "datastores", prefix: "datastores/" },
       { field: "reports", prefix: "reports/" },
       { field: "webhooks", prefix: "webhooks/" },
+      { field: "auditSinks", prefix: "auditSinks/" },
       { field: "include", prefix: "models/" },
     ];
     for (const { field, prefix } of typedFieldPrefixes) {
@@ -969,6 +980,16 @@ export async function resolveExtensionFiles(
       webhookRef,
     );
     webhookEntryPoints.push(webhookPath);
+  }
+  const auditSinkEntryPoints: string[] = [];
+  for (const auditSinkRef of manifest.auditSinks) {
+    const auditSinkPath = await findTypedEntry(
+      lookup,
+      "auditSinks",
+      auditSinksDir,
+      auditSinkRef,
+    );
+    auditSinkEntryPoints.push(auditSinkPath);
   }
 
   const skillDirs: Array<{ name: string; absolutePath: string }> = [];
@@ -1206,6 +1227,7 @@ export async function resolveExtensionFiles(
       ...datastoreEntryPoints,
       ...reportEntryPoints,
       ...webhookEntryPoints,
+      ...auditSinkEntryPoints,
     ])
   ) {
     if (await probe.check(ep) !== undefined) symlinkedRoots.add(ep);
@@ -1223,6 +1245,7 @@ export async function resolveExtensionFiles(
       ...datastoreEntryPoints,
       ...reportEntryPoints,
       ...webhookEntryPoints,
+      ...auditSinkEntryPoints,
     ],
     skip: symlinkedRoots,
   });
@@ -1261,6 +1284,7 @@ export async function resolveExtensionFiles(
       { kind: "datastores", dir: datastoresDir, roots: datastoreEntryPoints },
       { kind: "reports", dir: reportsDir, roots: reportEntryPoints },
       { kind: "webhooks", dir: webhooksDir, roots: webhookEntryPoints },
+      { kind: "auditSinks", dir: auditSinksDir, roots: auditSinkEntryPoints },
     ],
   });
   if (!ctx.lenientSources) {
@@ -1280,12 +1304,14 @@ export async function resolveExtensionFiles(
   const allDatastoreFiles = sources.codeFilesByKind.datastores;
   const allReportFiles = sources.codeFilesByKind.reports;
   const allWebhookFiles = sources.codeFilesByKind.webhooks;
+  const allAuditSinkFiles = sources.codeFilesByKind.auditSinks;
   const listed = new Set([
     ...modelEntryPoints,
     ...vaultEntryPoints,
     ...datastoreEntryPoints,
     ...reportEntryPoints,
     ...webhookEntryPoints,
+    ...auditSinkEntryPoints,
     ...Object.values(sources.codeFilesByKind).flat(),
     ...Object.values(sources.dataFilesByKind).flat(),
     ...workflowFiles.map((wf) => wf.sourcePath),
@@ -1312,8 +1338,11 @@ export async function resolveExtensionFiles(
     reportEntryPoints,
     allReportFiles,
     webhooksDir,
+    auditSinksDir,
     webhookEntryPoints,
+    auditSinkEntryPoints,
     allWebhookFiles,
+    allAuditSinkFiles,
     appsDir,
     workflowFiles,
     skillDirs,

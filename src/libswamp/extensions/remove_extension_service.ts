@@ -297,6 +297,7 @@ export class RemoveExtensionService {
       ["datastores", "datastore-bundles"],
       ["reports", "report-bundles"],
       ["webhooks", "webhook-bundles"],
+      ["auditSinks", "audit-sink-bundles"],
     ];
     let bundleDirsRemoved = 0;
     for (const [sourceKind, bundleKind] of BUNDLE_MAPPINGS) {

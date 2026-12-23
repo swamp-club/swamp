@@ -278,8 +278,18 @@ export interface AuditConfig {
   readonly alerts: readonly AlertRuleConfigEntry[];
 }
 
+export type ExtensionAuditSinkType = `@${string}/${string}`;
+
+const EXTENSION_AUDIT_SINK_TYPE_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+$/;
+
+function isExtensionAuditSinkType(
+  value: string,
+): value is ExtensionAuditSinkType {
+  return EXTENSION_AUDIT_SINK_TYPE_PATTERN.test(value);
+}
+
 export interface AuditSinkConfigEntry {
-  readonly type: "webhook" | "syslog";
+  readonly type: "webhook" | "syslog" | ExtensionAuditSinkType;
   readonly config: Record<string, unknown>;
 }
 
@@ -2822,6 +2832,7 @@ function validateAuditConfig(
       "filter",
       "max-pending",
     ]);
+    const knownExtensionSinkKeys = new Set(["type", "config", "filter"]);
     const knownSyslogKeys = new Set([
       "type",
       "host",
@@ -2840,11 +2851,33 @@ function validateAuditConfig(
         );
       }
       const s = sink as Record<string, unknown>;
-      if (typeof s.type !== "string" || !validSinkTypes.has(s.type)) {
+      if (
+        typeof s.type !== "string" ||
+        !(validSinkTypes.has(s.type) || isExtensionAuditSinkType(s.type))
+      ) {
         throw configError(
           path,
-          `Invalid audit.sinks[${i}].type in ${path}: expected one of webhook, syslog`,
+          `Invalid audit.sinks[${i}].type in ${path}: expected webhook, syslog, or an audit sink extension type (@collective/name)`,
         );
+      }
+      if (isExtensionAuditSinkType(s.type)) {
+        checkUnknownKeys(
+          s,
+          knownExtensionSinkKeys,
+          path,
+          `audit.sinks[${i}].`,
+          policy,
+        );
+        if (
+          s.config !== undefined &&
+          (typeof s.config !== "object" || s.config === null ||
+            Array.isArray(s.config))
+        ) {
+          throw configError(
+            path,
+            `Invalid audit.sinks[${i}].config in ${path}: expected a mapping`,
+          );
+        }
       }
       if (s.type === "webhook") {
         checkUnknownKeys(
@@ -3063,7 +3096,10 @@ export function parseAuditConfig(
   if (audit.sinks) {
     for (const raw of audit.sinks) {
       const type = raw.type as string;
-      if (type === "webhook" || type === "syslog") {
+      if (
+        type === "webhook" || type === "syslog" ||
+        isExtensionAuditSinkType(type)
+      ) {
         sinks.push({ type, config: raw });
       }
     }

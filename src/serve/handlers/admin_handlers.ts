@@ -256,6 +256,7 @@ import { modelRegistry } from "../../domain/models/model.ts";
 import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../../domain/webhooks/webhook_type_registry.ts";
+import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
 import type { Principal } from "../../domain/access/principal.ts";
 import {
   accessCallerOf,
@@ -2467,6 +2468,11 @@ export async function handleDoctorExtensions(
         registry: "webhook",
         ensureLoaded: () => webhookTypeRegistry.ensureLoaded(),
         resetLoadedFlag: () => webhookTypeRegistry.resetLoadedFlag(),
+      },
+      {
+        registry: "auditSink",
+        ensureLoaded: () => auditSinkTypeRegistry.ensureLoaded(),
+        resetLoadedFlag: () => auditSinkTypeRegistry.resetLoadedFlag(),
       },
     ];
 

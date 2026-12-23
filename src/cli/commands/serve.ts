@@ -745,7 +745,11 @@ import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../../domain/webhooks/webhook_type_registry.ts";
-import { resolveWebhookType } from "../../domain/extensions/extension_auto_resolver.ts";
+import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
+import {
+  resolveAuditSinkType,
+  resolveWebhookType,
+} from "../../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../../domain/extensions/auto_resolver_context.ts";
 import {
   createExtensionDiscoverer,
@@ -3288,6 +3292,7 @@ export const serveCommand = new Command()
       datastoreTypeRegistry.ensureLoaded(),
       reportRegistry.ensureLoaded(),
       webhookTypeRegistry.ensureLoaded(),
+      auditSinkTypeRegistry.ensureLoaded(),
     ]);
     await recordPulledTypes();
     // the first check of local models records their current state so the first
@@ -5737,6 +5742,11 @@ export const serveCommand = new Command()
           openVault: openAuditVault,
           signal: ac.signal,
           namespace: serveNamespace,
+          extensions: {
+            resolveType: (type: string) =>
+              resolveAuditSinkType(type, getAutoResolver()),
+            trustedCollectives: () => trustedCollectives,
+          },
         };
         const externalSinks = await buildExternalAuditSinks(
           auditConfig.sinks,

@@ -93,7 +93,8 @@ export type ExtensionKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink";
 
 export interface OriginConflict {
   readonly type: string;

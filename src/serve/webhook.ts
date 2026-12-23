@@ -58,10 +58,8 @@ import {
 import type { WebhookResponse } from "../domain/webhooks/webhook_handler.ts";
 import type { WebhookConfigEntry } from "./serve_config.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
-import {
-  evaluateWebhookTypeTrust,
-  untrustedWebhookSchemeMessage,
-} from "../domain/webhooks/webhook_type_trust.ts";
+import { evaluateExtensionTypeTrust } from "../domain/extensions/extension_type_trust.ts";
+import { untrustedWebhookSchemeMessage } from "../domain/webhooks/webhook_type_trust.ts";
 import {
   isExtensionWebhookScheme,
   isWebhookScheme,
@@ -154,13 +152,14 @@ export class WebhookEnvironmentError extends UserError {
 export async function resolveSecret(
   raw: string,
   vault?: VaultSecretResolver,
+  subject = "Webhook secret",
 ): Promise<string> {
   if (raw.startsWith(ENV_PREFIX)) {
     const varName = raw.slice(ENV_PREFIX.length);
     const value = Deno.env.get(varName);
     if (!value) {
       throw new UserError(
-        `Webhook secret references environment variable '${varName}' ` +
+        `${subject} references environment variable '${varName}' ` +
           `(via ${ENV_PREFIX}), but it is not set or is empty`,
       );
     }
@@ -175,7 +174,7 @@ export async function resolveSecret(
     } catch (cause) {
       throw markErrorPaths(
         new UserError(
-          `Webhook secret references file '${filePath}' ` +
+          `${subject} references file '${filePath}' ` +
             `(via ${FILE_PREFIX}), but it could not be read: ${cause}`,
         ),
         [filePath, ...errorPaths(cause)],
@@ -185,7 +184,7 @@ export async function resolveSecret(
     if (!content) {
       throw markErrorPaths(
         new UserError(
-          `Webhook secret file '${filePath}' is empty`,
+          `${subject} file '${filePath}' is empty`,
         ),
         [filePath],
       );
@@ -198,7 +197,7 @@ export async function resolveSecret(
     const colonIdx = ref.indexOf(":");
     if (colonIdx < 1) {
       throw new UserError(
-        `Webhook secret uses ${VAULT_PREFIX} but the format is invalid: ` +
+        `${subject} uses ${VAULT_PREFIX} but the format is invalid: ` +
           `expected '@vault=<vault-name>:<key>', got '${raw}'`,
       );
     }
@@ -206,13 +205,13 @@ export async function resolveSecret(
     const secretKey = ref.slice(colonIdx + 1);
     if (!secretKey) {
       throw new UserError(
-        `Webhook secret uses ${VAULT_PREFIX} but the key is empty: ` +
+        `${subject} uses ${VAULT_PREFIX} but the key is empty: ` +
           `expected '@vault=<vault-name>:<key>', got '${raw}'`,
       );
     }
     if (!vault) {
       throw new UserError(
-        `Webhook secret references vault '${vaultName}' ` +
+        `${subject} references vault '${vaultName}' ` +
           `(via ${VAULT_PREFIX}), but no vault service is available. ` +
           `Ensure a vault is configured in your repo (see 'swamp vault create')`,
       );
@@ -222,7 +221,7 @@ export async function resolveSecret(
       value = await vault.get(vaultName, secretKey);
     } catch (cause) {
       const context =
-        `Webhook secret could not be resolved from vault '${vaultName}', ` +
+        `${subject} could not be resolved from vault '${vaultName}', ` +
         `key '${secretKey}' (via ${VAULT_PREFIX})`;
       if (isVaultUnavailableError(cause)) {
         throw new UserError(`${context}: ${cause.message}`, cause.code);
@@ -434,7 +433,7 @@ export async function resolveExtensionWebhookEndpoints(
           `extension that ships it — find it with 'swamp extension search'.`,
       );
     }
-    const trust = evaluateWebhookTypeTrust(
+    const trust = evaluateExtensionTypeTrust(
       verifier.scheme,
       info.origin,
       trustedCollectives,

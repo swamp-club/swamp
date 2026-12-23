@@ -118,7 +118,14 @@ Deno.test("isGlobPattern: detects glob characters", () => {
 });
 
 Deno.test("EXTENSION_EXPORT_NAMES: covers every non-workflow kind", () => {
-  const expected = ["models", "vaults", "datastores", "reports", "webhooks"];
+  const expected = [
+    "models",
+    "vaults",
+    "datastores",
+    "reports",
+    "webhooks",
+    "auditSinks",
+  ];
   assertEquals(Object.keys(EXTENSION_EXPORT_NAMES).sort(), expected.sort());
 });
 

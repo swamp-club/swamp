@@ -389,6 +389,7 @@ export class ExtensionApiClient {
         datastores: detail.datastores ?? [],
         reports: detail.reports ?? [],
         webhooks: detail.webhooks ?? [],
+        auditSinks: detail.auditSinks ?? [],
         skills: detail.skills ?? [],
         ...(acceptances ? { acceptances } : {}),
       },

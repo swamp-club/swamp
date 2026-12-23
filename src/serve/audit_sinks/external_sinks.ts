@@ -22,6 +22,10 @@ import { closeAuditSinks } from "../../domain/serve_audit/audit_sink_hot_reloade
 import { parseSinkFilter } from "../../domain/serve_audit/sink_filter.ts";
 import type { AuditSinkConfigEntry } from "../serve_config.ts";
 import { resolveSecret, type VaultSecretResolver } from "../webhook.ts";
+import {
+  buildExtensionAuditSink,
+  type ExtensionSinkHost,
+} from "./extension_sink.ts";
 import { SyslogSink } from "./syslog_sink.ts";
 import { WebhookSink } from "./webhook_sink.ts";
 
@@ -32,6 +36,7 @@ export interface ExternalAuditSinkOptions {
   readonly openVault: () => Promise<VaultSecretResolver | undefined>;
   readonly signal: AbortSignal;
   readonly namespace?: string;
+  readonly extensions: ExtensionSinkHost;
   /** skips an entry that cannot be built instead of refusing them all */
   readonly skipFailed?: boolean;
 }
@@ -40,6 +45,7 @@ interface SinkContext {
   readonly vault: VaultSecretResolver | undefined;
   readonly signal: AbortSignal;
   readonly namespace: string | undefined;
+  readonly extensions: ExtensionSinkHost;
 }
 
 export async function buildExternalAuditSinks(
@@ -51,6 +57,7 @@ export async function buildExternalAuditSinks(
     vault: await options.openVault(),
     signal: options.signal,
     namespace: options.namespace,
+    extensions: options.extensions,
   };
   const sinks: AuditSink[] = [];
   for (const entry of entries) {
@@ -78,6 +85,8 @@ function buildSink(
       return buildWebhookSink(entry.config, context);
     case "syslog":
       return buildSyslogSink(entry.config, context);
+    default:
+      return buildExtensionAuditSink(entry, context.vault, context.extensions);
   }
 }
 

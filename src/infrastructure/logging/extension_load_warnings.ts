@@ -23,7 +23,8 @@ export type ExtensionKind =
   | "vault"
   | "datastore"
   | "report"
-  | "webhook";
+  | "webhook"
+  | "auditSink";
 
 /**
  * for consumers that group warnings; a warning raised without one is grouped as
@@ -80,6 +81,8 @@ const HINT_BY_KIND: Record<ExtensionKind, string> = {
     "extensions/reports/ is auto-discovered — running `swamp extension source add` here is a no-op.",
   webhook:
     "extensions/webhooks/ is auto-discovered — running `swamp extension source add` here is a no-op.",
+  auditSink:
+    "extensions/auditSinks/ is auto-discovered — running `swamp extension source add` here is a no-op.",
 };
 
 /**

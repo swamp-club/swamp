@@ -4195,3 +4195,55 @@ Deno.test("parseWebhookConfig: reject-repeats true marks the endpoint, and false
   );
   assertEquals("rejectRepeats" in await parseWebhookConfig(base), false);
 });
+
+function loadAuditSink(sink: Record<string, unknown>, version = 1) {
+  let sinks: unknown;
+  withTempDir((dir) => {
+    writeConfig(dir, {
+      ...(version === 2 ? { version } : {}),
+      audit: {
+        stores: [{ target: "repo" }],
+        sinks: [sink],
+      },
+    });
+    sinks = parseAuditConfig(loadServeConfig(undefined, dir))?.sinks;
+  });
+  return sinks;
+}
+
+Deno.test("loadServeConfig: an audit sink can name an extension type and carry its config", () => {
+  const sink = {
+    type: "@acme/kafka",
+    config: { topic: "audit" },
+    filter: { tier: "all" },
+  };
+  assertEquals(loadAuditSink(sink, 2), [{ type: "@acme/kafka", config: sink }]);
+});
+
+Deno.test("loadServeConfig: refuses an audit sink type that is neither built in nor an extension type", () => {
+  for (const type of ["kafka", "@acme", "@acme/Kafka", "@acme/a/b", 5]) {
+    assertThrows(
+      () => loadAuditSink({ type }),
+      Error,
+      "expected webhook, syslog, or an audit sink extension type",
+    );
+  }
+});
+
+Deno.test("loadServeConfig: refuses an extension audit sink config that is not a mapping", () => {
+  for (const config of ["x", ["x"], null]) {
+    assertThrows(
+      () => loadAuditSink({ type: "@acme/kafka", config }),
+      Error,
+      "expected a mapping",
+    );
+  }
+});
+
+Deno.test("loadServeConfig: version 2 refuses a setting beside config on an extension audit sink", () => {
+  assertThrows(
+    () => loadAuditSink({ type: "@acme/kafka", topic: "audit" }, 2),
+    Error,
+    "audit.sinks[0].topic",
+  );
+});

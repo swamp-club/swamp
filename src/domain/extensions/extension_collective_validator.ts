@@ -20,7 +20,14 @@
 import type { ExtensionContentMetadata } from "./extension_content.ts";
 
 export interface CollectiveMismatch {
-  kind: "model" | "vault" | "workflow" | "datastore" | "report" | "webhook";
+  kind:
+    | "model"
+    | "vault"
+    | "workflow"
+    | "datastore"
+    | "report"
+    | "webhook"
+    | "auditSink";
   identifier: string;
   fileName: string;
 }
@@ -98,6 +105,16 @@ export function validateContentCollectives(
         kind: "webhook",
         identifier: webhook.type,
         fileName: webhook.fileName,
+      });
+    }
+  }
+
+  for (const auditSink of contentMetadata.auditSinks) {
+    if (!auditSink.type.startsWith(collectivePrefix)) {
+      mismatches.push({
+        kind: "auditSink",
+        identifier: auditSink.type,
+        fileName: auditSink.fileName,
       });
     }
   }

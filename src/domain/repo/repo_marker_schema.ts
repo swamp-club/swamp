@@ -125,6 +125,8 @@ export const RepoMarkerSchema = z.strictObject({
   reportsDir: directory("Directory report sources load from").optional(),
   webhooksDir: directory("Directory webhook verifier sources load from")
     .optional(),
+  auditSinksDir: directory("Directory audit sink sources load from")
+    .optional(),
   repoId: z.string().describe("The repository's UUID").optional(),
   telemetryEndpoint: z.string().describe(
     "Endpoint usage telemetry is sent to",

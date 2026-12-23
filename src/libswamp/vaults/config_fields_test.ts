@@ -42,6 +42,7 @@ function metadataFor(
     datastores: [],
     reports: [],
     webhooks: [],
+    auditSinks: [],
     skills: [],
   };
 }

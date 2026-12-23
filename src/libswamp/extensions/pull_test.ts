@@ -1637,6 +1637,39 @@ Deno.test(
   },
 );
 
+for (
+  const dir of [
+    "models",
+    "vaults",
+    "datastores",
+    "reports",
+    "webhooks",
+    "auditSinks",
+  ]
+) {
+  Deno.test(`prepareInstall: the safety check reads ${dir} sources`, async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      await withTempRoot(async (tempRoot) => {
+        const name = uniqueExtName();
+        const archive = await buildSkillArchive({
+          ...splitArchiveSpec(name),
+          files: { [`${dir}/bad.ts`]: "export const x = eval('1');\n" },
+        });
+        const error = await assertRejects(
+          () =>
+            prepareInstall(
+              { name, version: null },
+              skillInstallContext(repoDir, lockfile, { [name]: archive }),
+              { tempRoot },
+            ),
+          UserError,
+        );
+        assertStringIncludes(error.message, "bad.ts");
+      });
+    });
+  });
+}
+
 const CLEAN_MODEL = "export const model = { type: 'thing' };\n";
 
 Deno.test(

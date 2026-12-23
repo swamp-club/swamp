@@ -116,6 +116,7 @@ export const extensionFmtCommand = new Command()
       allDatastoreFiles,
       allReportFiles,
       allWebhookFiles,
+      allAuditSinkFiles,
       additionalFilePaths,
       // The project deno.json push bundles under, so fmt and push format
       // and lint under the same rules.
@@ -137,6 +138,7 @@ export const extensionFmtCommand = new Command()
       ...allDatastoreFiles,
       ...allReportFiles,
       ...allWebhookFiles,
+      ...allAuditSinkFiles,
       ...additionalFilePaths,
     ];
     const tsFiles = allFiles.filter((f) => f.endsWith(".ts"));

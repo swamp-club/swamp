@@ -31,6 +31,7 @@ export const ALWAYS_LOCAL_SUBDIRS = [
   "vault-bundles",
   "report-bundles",
   "webhook-bundles",
+  "audit-sink-bundles",
   "audit-wal",
 ] as const;
 
