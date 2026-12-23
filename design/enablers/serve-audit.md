@@ -238,8 +238,9 @@ third-party code:
   `close` have 5s each, so a hung sink cannot hold up startup, a reload or
   shutdown. The `signal` passed to `createSink` is aborted when serve is done
   with the sink, whether or not `close` returned.
-- **Redacted errors.** Resolved secrets are removed from every message a sink
-  or its schema raises, since a failed `fetch` quotes its URL.
+- **Redacted errors.** Resolved secrets, and the value of every config field the
+  sink's schema marks `sensitive`, are removed from every message a sink or its
+  schema raises, since a failed `fetch` quotes its URL.
 - **Trusted.** The type must be local or from a trusted collective, by the same
   rule as [webhook schemes](../primitives/serve.md). It is checked when
   the sink is built and again on every write against the trust list in force, so

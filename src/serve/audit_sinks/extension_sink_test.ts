@@ -364,6 +364,105 @@ Deno.test("buildExtensionAuditSink: a literal value in a sensitive field is mask
   });
 });
 
+const LITERAL = "written-in-serve-yaml";
+const sensitive = z.string().meta({ sensitive: true });
+const literals: [string, z.ZodTypeAny, Record<string, unknown>, string][] = [
+  ["a field", z.object({ token: sensitive }), { token: LITERAL }, LITERAL],
+  [
+    "a nested array",
+    z.object({ auth: z.object({ tokens: z.array(sensitive) }) }),
+    { auth: { tokens: ["other", LITERAL] } },
+    LITERAL,
+  ],
+  [
+    "a field its schema rewrites, as written",
+    z.object({ token: sensitive.transform((t) => `Bearer:${btoa(t)}`) }),
+    { token: LITERAL },
+    LITERAL,
+  ],
+  [
+    "a field its schema rewrites, as delivered",
+    z.object({ token: sensitive.transform((t) => btoa(t)) }),
+    { token: LITERAL },
+    btoa(LITERAL),
+  ],
+  [
+    "a config its schema turns into one string",
+    z.object({ token: sensitive }).transform(({ token }) => btoa(token)),
+    { token: LITERAL },
+    btoa(LITERAL),
+  ],
+];
+for (const [label, configSchema, config, secret] of literals) {
+  Deno.test(`ExtensionAuditSink: a literal in ${label} never reaches an error when marked sensitive`, async () => {
+    const fail = () => Promise.reject(new Error(`cannot send ${secret}`));
+    await withSink({ write: fail, flush: fail, close: fail }, {
+      info: { configSchema },
+      entry: { config },
+    }, async (build) => {
+      const sink = await build();
+      for (
+        const call of [
+          () => sink.write([event()]),
+          () => sink.flush(),
+          () => sink.close(),
+        ]
+      ) {
+        const error = await assertRejects(call, Error, "cannot send");
+        assert(!Deno.inspect(error).includes(secret), error.message);
+      }
+    });
+    await withSink({ write: () => {} }, {
+      info: {
+        configSchema,
+        createSink: () => {
+          throw new Error(`cannot start with ${secret}`);
+        },
+      },
+      entry: { config },
+    }, async (build) => {
+      const error = await assertRejects(build, UserError, "cannot start");
+      assert(!error.message.includes(secret), error.message);
+    });
+  });
+}
+
+Deno.test("buildExtensionAuditSink: a schema that throws never prints a literal in a sensitive field", async () => {
+  await withSink({ write: () => {} }, {
+    info: {
+      configSchema: z.object({
+        token: sensitive.transform((t) => {
+          throw new Error(`cannot decode ${btoa(t)} from ${t}`);
+        }),
+      }),
+    },
+    entry: { config: { token: LITERAL } },
+  }, async (build) => {
+    const error = await assertRejects(build, UserError, "Invalid config");
+    assert(!error.message.includes(LITERAL), error.message);
+    assert(!error.message.includes(btoa(LITERAL)), error.message);
+  });
+});
+
+Deno.test("ExtensionAuditSink.write: a literal in a field not marked sensitive stays readable in the error", async () => {
+  await withSink(
+    { write: () => Promise.reject(new Error("no topic audit-events")) },
+    {
+      info: { configSchema: z.object({ topic: z.string(), token: sensitive }) },
+      entry: { config: { topic: "audit-events", token: LITERAL } },
+    },
+    async (build) => {
+      const sink = await build();
+      await assertRejects(
+        () => sink.write([event()]),
+        Error,
+        "no topic audit-events",
+      );
+      await sink.close();
+    },
+  );
+});
+
 Deno.test("buildExtensionAuditSink: createSink that throws, hangs or returns no write is refused", async () => {
   const cases: [AuditSinkTypeInfo["createSink"], string][] = [
     [() => {
