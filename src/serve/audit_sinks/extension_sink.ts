@@ -83,8 +83,12 @@ export class ExtensionAuditSink implements AuditSink {
     const collective = this.#options.untrustedCollective();
     if (collective !== undefined) {
       logger.warn(
-        "Audit sink {sink} is closed: this repository no longer trusts collective {collective}. Run 'swamp extension trust add' for it, then 'swamp serve reload'",
-        { sink: this.name, collective },
+        "Audit sink {sink} is closed: this repository no longer trusts its collective. Run {trustCommand}, then {reloadCommand}",
+        {
+          sink: this.name,
+          trustCommand: `swamp extension trust add ${collective}`,
+          reloadCommand: "swamp serve reload",
+        },
       );
       await this.close();
       return;
@@ -195,6 +199,8 @@ export async function buildExtensionAuditSink(
     }
   } catch (error: unknown) {
     controller.abort();
+    // one that finishes starting after its timeout would otherwise stay open
+    created.then((late) => late?.close?.()).catch(() => {});
     throw new UserError(
       `Audit sink '${type}' could not be created: ${redact(messageOf(error))}`,
     );

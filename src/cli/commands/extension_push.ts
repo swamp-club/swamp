@@ -513,7 +513,6 @@ export const extensionPushCommand = new Command()
         ],
         webhookFilePaths: [
           ...allWebhookFiles,
-          ...allAuditSinkFiles,
           ...resolved.dataFilesByKind.webhooks,
         ],
         auditSinkFilePaths: [

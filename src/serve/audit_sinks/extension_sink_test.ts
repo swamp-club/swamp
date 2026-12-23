@@ -390,3 +390,20 @@ Deno.test("buildExtensionAuditSink: createSink that throws, hangs or returns no 
     });
   }
 });
+
+Deno.test("buildExtensionAuditSink: a sink that starts after its timeout is closed", async () => {
+  const start = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  await withSink({ write: () => {} }, {
+    info: {
+      createSink: async () => {
+        await start.promise;
+        return { write: () => {}, close: () => closed.resolve() };
+      },
+    },
+  }, async (build) => {
+    await assertRejects(build, UserError, "did not finish");
+    start.resolve();
+    await closed.promise;
+  });
+});

@@ -62,6 +62,10 @@ Deno.test("extension kinds: a list that spreads webhook files spreads the audit 
   for await (const file of productionSourceFiles(SRC_DIR)) {
     const lines = (await Deno.readTextFile(file)).split("\n");
     for (const [i, line] of lines.entries()) {
+      // only a list of every kind; one kind's own list spreads no report files
+      const mixed = /^\s*\.\.\.[\w.]*(report|Report)\w*(Files|EntryPoints),$/
+        .test(lines[i - 1] ?? "");
+      if (!mixed) continue;
       if (
         !/^\s*\.\.\.[\w.]*(webhook|Webhook)\w*(Files|EntryPoints),$/.test(line)
       ) {

@@ -23,7 +23,10 @@ import type {
   AuditSinkContext,
   AuditSinkWriter,
 } from "../serve_audit/audit_sink_writer.ts";
-import { auditSinkTypeRegistry } from "../serve_audit/audit_sink_type_registry.ts";
+import {
+  AUDIT_SINK_TYPE_PATTERN,
+  auditSinkTypeRegistry,
+} from "../serve_audit/audit_sink_type_registry.ts";
 import {
   EXPORT_DECLARATION_PATTERNS,
   sourceFromExportDeclaration,
@@ -34,11 +37,9 @@ import type {
   ValidationResult,
 } from "./kind_adapter.ts";
 
-const USER_AUDIT_SINK_TYPE_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+$/;
-
 const UserAuditSinkSchema = z.object({
   type: z.string().refine(
-    (t) => USER_AUDIT_SINK_TYPE_PATTERN.test(t),
+    (t) => AUDIT_SINK_TYPE_PATTERN.test(t),
     {
       message: "Audit sink type must match @collective/name",
     },

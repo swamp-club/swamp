@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AUDIT_SINK_TYPE_PATTERN } from "../domain/serve_audit/audit_sink_type_registry.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { dirname, join, resolve } from "@std/path";
 import { Cron } from "croner";
@@ -280,12 +281,10 @@ export interface AuditConfig {
 
 export type ExtensionAuditSinkType = `@${string}/${string}`;
 
-const EXTENSION_AUDIT_SINK_TYPE_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+$/;
-
 function isExtensionAuditSinkType(
   value: string,
 ): value is ExtensionAuditSinkType {
-  return EXTENSION_AUDIT_SINK_TYPE_PATTERN.test(value);
+  return AUDIT_SINK_TYPE_PATTERN.test(value);
 }
 
 export interface AuditSinkConfigEntry {

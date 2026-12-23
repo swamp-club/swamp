@@ -20,6 +20,9 @@
 import type { z } from "zod";
 import type { AuditSinkContext, AuditSinkWriter } from "./audit_sink_writer.ts";
 
+/** the only form serve.yaml can name and an extension can register */
+export const AUDIT_SINK_TYPE_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+$/;
+
 /** where the type's source lives; the extensions context decides it */
 export type AuditSinkTypeOrigin =
   | { readonly kind: "local" }

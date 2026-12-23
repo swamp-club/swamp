@@ -225,7 +225,6 @@ export const extensionQualityCommand = new Command()
             ],
             webhookFilePaths: [
               ...resolved.allWebhookFiles,
-              ...resolved.allAuditSinkFiles,
               ...resolved.dataFilesByKind.webhooks,
             ],
             auditSinkFilePaths: [
