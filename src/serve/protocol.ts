@@ -22,6 +22,7 @@ import type { JoinTokenView } from "../domain/serve/join_token.ts";
 import type { ServeMemberRecord } from "../domain/serve/serve_member.ts";
 import type { ServeMemberLiveRecord } from "../domain/serve/member_live_view.ts";
 import type { HubLinkView } from "../domain/serve/hub_link.ts";
+import type { HostedWorkspaceRefusal } from "../domain/serve/workspace_refusal.ts";
 import type { HostGetData } from "./host/host_summary.ts";
 import type {
   RepoFileListData,
@@ -2530,6 +2531,8 @@ export interface HostedWorkspaceSummaryData {
   observedAt?: string | null;
   /** sent by a gated host's root only: when the host next starts it, set only in backoff */
   retryAt?: string | null;
+  /** sent by a gated host's root only: what its serve last reported, running or not */
+  authMode?: "none" | "token" | "oauth" | null;
   /** sent by a gated host's root on list only: what this caller may change */
   allowed?: { suspend: boolean; resume: boolean; delete: boolean };
 }
@@ -2565,6 +2568,15 @@ export interface WorkspaceGetResponse {
     creator?: string | null;
     /** sent with creator: the username the root knows for an oauth creator */
     creatorName?: string | null;
+    /** set only while it is ready; this and the next three are sent by a gated host's root only */
+    upSince?: string | null;
+    /** code is null for a signal, or a serve that could not be started */
+    lastExit?: { code: number | null; at: string } | null;
+    /** why the host will not run it, as one of a fixed list of causes */
+    refusal?: HostedWorkspaceRefusal | null;
+    registeredAt?: string | null;
+    /** sent by a gated host's root to its admins only */
+    folder?: string | null;
   };
 }
 

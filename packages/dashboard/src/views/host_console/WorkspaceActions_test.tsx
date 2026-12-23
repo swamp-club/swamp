@@ -43,6 +43,7 @@ const EDGE: ConsoleWorkspace = {
   changedAt: null,
   observedAt: null,
   retryAt: null,
+  authMode: null,
   allowed: { suspend: true, resume: true, delete: true },
 };
 

@@ -50,6 +50,7 @@ import type { WorkspaceEnvRead } from "./workspace_env_file.ts";
 import { attachedEnvFile, type AttachedEnvRead } from "./attached_env_file.ts";
 import { namesNeedingOwner, type Ownership } from "./workspace_owners.ts";
 import { NO_OWNER_REASON } from "../../domain/serve/workspace_held_by.ts";
+import type { WorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 
 const logger = getSwampLogger(["serve", "host", "workspaces"]);
@@ -162,7 +163,7 @@ interface Known {
   recordFolder: string | null;
   problem: string | null;
   /** why the host holds it stopped whatever the record says; null when it does not */
-  held: string | null;
+  held: WorkspaceRefusal | null;
   removing: boolean;
   /** bumped when the workspace is added again or removed, so stale cleanup stands down */
   generation: number;
@@ -433,14 +434,18 @@ export function createWorkspaceReconciler(
         ownerless: entry.ownerless !== null,
         envRead: attachedEnvRead,
       });
-    if (held !== entry.held && held !== null) {
+    const heldChanged = held?.reason !== entry.held?.reason;
+    if (heldChanged && held !== null) {
       logger.warn("Workspace {name} is not started: {reason}", {
         name,
-        reason: held,
+        reason: held.reason,
       });
     }
-    const changed = !sameRecord(record, entry.record) || held !== entry.held;
-    statusWriter.setProblem(name, problem ?? held);
+    const changed = !sameRecord(record, entry.record) || heldChanged;
+    statusWriter.setProblem(
+      name,
+      problem === null ? held : { cause: null, reason: problem },
+    );
     const hadFolder = entry.folder !== null;
     entry.record = record;
     entry.recordMatches = recordMatches;
@@ -660,43 +665,74 @@ export function createWorkspaceReconciler(
     recordMatches: boolean,
     envRead: WorkspaceEnvRead,
     owner: { readonly ownerless: boolean; readonly envRead: AttachedEnvRead },
-  ): string | null => {
+  ): WorkspaceRefusal | null => {
     if (record?.needsOwner() === true) {
       if (!attachedStart) {
-        return `Its wanted file says start: attached, which a host runs only with ${SERVE_VIA_HOST_GATE_VARIABLE}=1, so it is not started. Run swamp workspace resume ${name} on the host to run it without an owner`;
+        return {
+          cause: null,
+          reason:
+            `Its wanted file says start: attached, which a host runs only with ${SERVE_VIA_HOST_GATE_VARIABLE}=1, so it is not started. Run swamp workspace resume ${name} on the host to run it without an owner`,
+        };
       }
-      if (owner.ownerless) return NO_OWNER_REASON;
+      if (owner.ownerless) return { cause: null, reason: NO_OWNER_REASON };
     }
     if (record?.wanted === "deleted" && listing.owner === "operator") {
-      return `Its wanted file says deleted, but no request created ${listing.folder}, so nothing was removed. Run swamp workspace remove ${name} on the host to stop listing it`;
+      return {
+        cause: "not_created_here",
+        reason:
+          `Its wanted file says deleted, but no request created ${listing.folder}, so nothing was removed. Run swamp workspace remove ${name} on the host to stop listing it`,
+      };
     }
     if (record !== null && !recordMatches) {
       const written = record.folder === null
         ? "Its wanted file names no folder"
         : `Its wanted file was written for ${record.folder}, not for ${listing.folder}`;
-      return `${written}, so it is not started. Write folder: ${listing.folder} in ${
-        join(workspacesDir, wantedFileName(name))
-      } to start it`;
+      return {
+        cause: "folder_mismatch",
+        reason:
+          `${written}, so it is not started. Write folder: ${listing.folder} in ${
+            join(workspacesDir, wantedFileName(name))
+          } to start it`,
+      };
     }
     if (!listing.isRepo) {
-      return `${listing.folder} is not a swamp repo: it is gone or has no ${REPO_MARKER_FILE}, so it is not started`;
+      return {
+        cause: "not_a_repo",
+        reason:
+          `${listing.folder} is not a swamp repo: it is gone or has no ${REPO_MARKER_FILE}, so it is not started`,
+      };
     }
     if (options.holdsOAuthSecret?.(listing.folder) === true) {
-      return `${listing.folder} holds the OAuth client's secret file named by oauth-client.secret-file in ${
-        options.configSource ?? HOST_CONFIG_FILE
-      }, so it is not started: a repo's own git, sync or team can copy it. Move the file outside every repo the host runs`;
+      return {
+        cause: "holds_oauth_secret",
+        reason:
+          `${listing.folder} holds the OAuth client's secret file named by oauth-client.secret-file in ${
+            options.configSource ?? HOST_CONFIG_FILE
+          }, so it is not started: a repo's own git, sync or team can copy it. Move the file outside every repo the host runs`,
+      };
     }
     if (envRead.kind === "refused") {
-      return `Its environment file ${envRead.path} is refused: ${envRead.reason}, so it is not started. Fix or remove the file to start it`;
+      return {
+        cause: "env_file_refused",
+        reason:
+          `Its environment file ${envRead.path} is refused: ${envRead.reason}, so it is not started. Fix or remove the file to start it`,
+      };
     }
     if (attachedStart && record?.needsOwner() === true) {
       if (owner.envRead.kind === "none") {
-        return `Its owner's environment file ${
-          attachedEnvFile(workspacesDir, name)
-        } is missing, so it is not started. Attach it again, or run swamp workspace resume ${name} on the host to run it without an owner`;
+        return {
+          cause: "owner_env_missing",
+          reason: `Its owner's environment file ${
+            attachedEnvFile(workspacesDir, name)
+          } is missing, so it is not started. Attach it again, or run swamp workspace resume ${name} on the host to run it without an owner`,
+        };
       }
       if (owner.envRead.kind === "refused") {
-        return `Its owner's environment file ${owner.envRead.path} is refused: ${owner.envRead.reason}, so it is not started. Attach it again to write a new one, or run swamp workspace resume ${name} on the host to run it without an owner`;
+        return {
+          cause: "owner_env_refused",
+          reason:
+            `Its owner's environment file ${owner.envRead.path} is refused: ${owner.envRead.reason}, so it is not started. Attach it again to write a new one, or run swamp workspace resume ${name} on the host to run it without an owner`,
+        };
       }
     }
     return null;

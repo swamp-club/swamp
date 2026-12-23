@@ -17,17 +17,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertNotEquals } from "@std/assert";
 import type { HostWorkspaceState } from "./host_workspace_list.ts";
 import type { HostConsoleViews } from "../../../../src/serve/protocol.ts";
+import { HOSTED_WORKSPACE_REFUSALS } from "../../../../src/domain/serve/workspace_refusal.ts";
 import {
   arrangeWorkspaces,
+  authModeMark,
   consoleViewsOf,
   type ConsoleWorkspace,
   creatorLabel,
+  currentDetail,
+  exitText,
   filterWorkspaces,
   heldByLabel,
   heldByShown,
+  inspectorReason,
   isOverdue,
   lastRetryMs,
   nextTryText,
@@ -88,6 +93,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       changedAt: null,
       observedAt: null,
       retryAt: null,
+      authMode: null,
       allowed: null,
     },
     {
@@ -102,6 +108,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       changedAt: "2026-11-17T10:00:00.000Z",
       observedAt: "2026-11-17T11:00:00.000Z",
       retryAt: null,
+      authMode: null,
       allowed: { suspend: true, resume: false, delete: false },
     },
   ]);
@@ -138,6 +145,7 @@ Deno.test("parseConsoleWorkspaceList: drops an entry without a name and reads an
     changedAt: null,
     observedAt: null,
     retryAt: null,
+    authMode: null,
     allowed: null,
   }]);
   assertEquals(Object.keys(listed?.[0] ?? {}).includes("secret"), false);
@@ -239,6 +247,7 @@ function workspaceIn(
     changedAt: null,
     observedAt: null,
     retryAt: null,
+    authMode: null,
     allowed: null,
   };
 }
@@ -432,6 +441,7 @@ const STOPPED: ConsoleWorkspace = {
   changedAt: "2026-11-17T09:00:00.000Z",
   observedAt: "2026-11-17T11:00:00.000Z",
   retryAt: null,
+  authMode: null,
   allowed: null,
 };
 
@@ -599,6 +609,7 @@ const PENDING_BASE: ConsoleWorkspace = {
   changedAt: "2026-11-17T10:00:00.000Z",
   observedAt: "2026-11-17T09:00:00.000Z",
   retryAt: "2026-11-17T10:05:00.000Z",
+  authMode: null,
   allowed: null,
 };
 
@@ -674,4 +685,117 @@ Deno.test("a pending workspace: Held by, the stop time, the reason, the next try
 Deno.test("a pending workspace: the chips and the filter still go by the host's state", () => {
   assertEquals(shownState(PENDING_BASE), "ready");
   assertEquals(stateCounts([PENDING_BASE]).map((c) => c.state), ["ready"]);
+});
+
+const REFUSED_DATA = {
+  ...EDGE,
+  state: "stopped",
+  reason: "The host reported a problem with it.",
+  heldBy: "background",
+  authMode: "none",
+  refusal: "auth_none",
+  upSince: null,
+  lastExit: { code: 0, at: "2026-11-17T10:59:59.000Z" },
+  registeredAt: "2026-10-01T00:00:00.000Z",
+};
+
+function detailOf(data: Record<string, unknown>) {
+  const detail = parseConsoleWorkspaceDetail({ data });
+  assert(detail !== null);
+  return detail;
+}
+
+Deno.test("parseConsoleWorkspaceDetail: reads the host's facts, and anything it does not know as null", () => {
+  const facts = (data: Record<string, unknown>) => {
+    const { authMode, upSince, lastExit, refusal, registeredAt, folder } =
+      detailOf(data);
+    return { authMode, upSince, lastExit, refusal, registeredAt, folder };
+  };
+  assertEquals(facts({ ...REFUSED_DATA, folder: "/srv/edge" }), {
+    authMode: "none",
+    upSince: null,
+    lastExit: { code: 0, at: "2026-11-17T10:59:59.000Z" },
+    refusal: "auth_none",
+    registeredAt: "2026-10-01T00:00:00.000Z",
+    folder: "/srv/edge",
+  });
+  const unknown = {
+    authMode: null,
+    upSince: null,
+    lastExit: null,
+    refusal: null,
+    registeredAt: null,
+    folder: null,
+  };
+  assertEquals(facts(EDGE), unknown);
+  assertEquals(
+    facts({
+      ...EDGE,
+      authMode: "password",
+      upSince: "a while",
+      lastExit: { code: 1 },
+      refusal: "toString",
+      registeredAt: 5,
+      folder: "",
+    }),
+    unknown,
+  );
+  assertEquals(
+    detailOf({
+      ...EDGE,
+      lastExit: { code: null, at: "2026-11-17T10:59:59.000Z" },
+    }).lastExit?.code,
+    null,
+  );
+});
+
+Deno.test("inspectorReason: every cause the host names has its own text, with no absolute path", () => {
+  const texts = HOSTED_WORKSPACE_REFUSALS.map((refusal) => {
+    const detail = detailOf({ ...REFUSED_DATA, refusal });
+    const shown = inspectorReason(detail, detail);
+    assertNotEquals(shown, REFUSED_DATA.reason, refusal);
+    assert(!/(^|\s)(\/|[A-Z]:\\)/.test(shown ?? ""), shown ?? "");
+    return shown;
+  });
+  assertEquals(new Set(texts).size, HOSTED_WORKSPACE_REFUSALS.length);
+});
+
+Deno.test("inspectorReason: the list's reason until the detail names a cause for the same status", () => {
+  const detail = detailOf(REFUSED_DATA);
+  const { reason } = REFUSED_DATA;
+  assertEquals(inspectorReason(detail, null), reason);
+  assertEquals(inspectorReason(detail, { ...detail, refusal: null }), reason);
+  const later = { ...detail, observedAt: "2026-11-17T12:00:00.000Z" };
+  assertEquals(inspectorReason(later, detail), reason);
+  assertEquals(currentDetail(later, detail), null);
+  assertEquals(currentDetail({ ...detail, name: "other" }, detail), null);
+  assertEquals(
+    inspectorReason({ ...detail, state: "ready", reason: null }, detail),
+    null,
+  );
+});
+
+Deno.test("authModeMark: marks only a known mode that is not the root's, and warns for none", () => {
+  const none = detailOf({ ...EDGE, authMode: "none" });
+  assertEquals(authModeMark(none, "oauth"), {
+    label: "auth: none",
+    title: "Its auth mode is none. The host's root uses oauth.",
+    tone: "warning",
+  });
+  assertEquals(authModeMark(none, "none"), null);
+  assertEquals(authModeMark(none, null), null);
+  assertEquals(authModeMark(detailOf(EDGE), "oauth"), null);
+  const stopped = detailOf({ ...EDGE, state: "stopped", authMode: "oauth" });
+  assertEquals(authModeMark(stopped, "none"), {
+    label: "auth: oauth",
+    title:
+      "Its auth mode was, when it last ran, oauth. The host's root uses none.",
+    tone: "plain",
+  });
+});
+
+Deno.test("exitText: the code, or that there was none", () => {
+  const at = "2026-11-17T10:59:59.000Z";
+  assertEquals(exitText({ code: 0, at }), "Code 0");
+  assertEquals(exitText({ code: null, at }), "No exit code");
 });

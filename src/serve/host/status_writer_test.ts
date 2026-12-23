@@ -25,7 +25,9 @@ import {
   workspaceServe,
 } from "../../domain/serve/managed_serve.ts";
 import {
+  type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
+  readHostedWorkspaceFacts,
   readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
@@ -45,6 +47,8 @@ function status(extra: Partial<ServeStatus> = {}): ServeStatus {
     crashCount: 0,
     restarts: 0,
     lastExit: null,
+    lastExitAt: null,
+    readyAt: null,
     retryAt: null,
     ...extra,
   };
@@ -154,10 +158,13 @@ Deno.test("createStatusWriter: the reason is the wanted file problem, then the r
   writer.report(status({
     observed: "failed",
     lastExit: { code: 1, stderrTail: [] },
-    refusal: "auth mode none off loopback",
+    refusal: { cause: "auth_none", reason: "auth mode none off loopback" },
   }));
   await settle();
-  writer.setProblem("edge-dns", "The wanted file cannot be read");
+  writer.setProblem("edge-dns", {
+    cause: null,
+    reason: "The wanted file cannot be read",
+  });
   await settle();
   writer.setProblem("edge-dns", null);
   writer.report(status({
@@ -237,7 +244,7 @@ Deno.test("createStatusWriter: forget waits for the write in flight and drops ev
   writes.release();
   await forgetting;
   writer.report(status({ observed: "stopped", wanted: "deleted" }));
-  writer.setProblem("edge-dns", "unreadable");
+  writer.setProblem("edge-dns", { cause: null, reason: "unreadable" });
   await writer.drain();
   assertEquals(writes.waiting, 0, "nothing is written after forget");
   assertEquals(writes.written.map((w) => w.status.state), ["ready"]);
@@ -487,12 +494,12 @@ Deno.test("createStatusWriter: hands the write a retry time only in backoff and 
   ]);
 });
 
-Deno.test("createStatusWriter: with retryFile, a backoff's time reads back until a later status replaces it", async () => {
+Deno.test("createStatusWriter: with consoleFiles, a backoff's time reads back until a later status replaces it", async () => {
   await withTempDir(async (dir) => {
     let tick = 0;
     const writer = createStatusWriter({
       workspacesDir: dir,
-      retryFile: true,
+      consoleFiles: true,
       now: () => new Date(NOW.getTime() + tick++),
     });
     writer.report(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
@@ -517,7 +524,7 @@ Deno.test("createStatusWriter: a status write that fails after its retry file is
     await Deno.mkdir(statusPath);
     const writer = createStatusWriter({
       workspacesDir: dir,
-      retryFile: true,
+      consoleFiles: true,
       retryMs: 1,
       now: () => new Date(NOW.getTime() + tick++),
     });
@@ -529,10 +536,14 @@ Deno.test("createStatusWriter: a status write that fails after its retry file is
   });
 });
 
-Deno.test("createStatusWriter: without retryFile no retry file is written", async () => {
+Deno.test("createStatusWriter: without consoleFiles neither a retry nor a facts file is written", async () => {
   await withTempDir(async (dir) => {
     const writer = createStatusWriter({ workspacesDir: dir, now: () => NOW });
-    writer.report(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
+    writer.report(status({
+      observed: "backoff",
+      retryAt: RETRY_AT_MS,
+      authMode: "token",
+    }));
     await writer.drain();
     assertEquals(
       [...Deno.readDirSync(dir)].map((entry) => entry.name),
@@ -548,7 +559,7 @@ Deno.test("createStatusWriter: a retry file that cannot be written still lets th
     await Deno.mkdir(join(dir, "edge-dns.retry.yaml"));
     const writer = createStatusWriter({
       workspacesDir: dir,
-      retryFile: true,
+      consoleFiles: true,
       now: () => NOW,
     });
     writer.report(status({ observed: "backoff", retryAt: RETRY_AT_MS }));
@@ -579,4 +590,132 @@ Deno.test("createStatusWriter: writes in the same millisecond carry strictly lat
     new Date(NOW.getTime() + 1).toISOString(),
     new Date(NOW.getTime() + 2).toISOString(),
   ]);
+});
+
+async function factsRead(dir: string): Promise<HostedWorkspaceFacts | null> {
+  const read = await readHostedWorkspaceStatus(dir, "edge-dns");
+  assert(read.kind === "found");
+  return await readHostedWorkspaceFacts(dir, "edge-dns", read.status);
+}
+
+Deno.test("createStatusWriter: with consoleFiles, the facts read back with the status they were written for", async () => {
+  await withTempDir(async (dir) => {
+    let tick = 0;
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      consoleFiles: true,
+      now: () => new Date(NOW.getTime() + tick++),
+    });
+    const readyAt = NOW.getTime() - 60_000;
+    const exited = {
+      lastExit: { code: 1, stderrTail: ["cannot open /srv/secret"] },
+      lastExitAt: NOW.getTime() - 90_000,
+    };
+    const lastExit = { code: 1, at: new Date(exited.lastExitAt).toISOString() };
+    writer.report(status({
+      observed: "ready",
+      authMode: "token",
+      readyAt,
+      ...exited,
+    }));
+    await writer.drain();
+    assertEquals(await factsRead(dir), {
+      authMode: "token",
+      upSince: new Date(readyAt).toISOString(),
+      lastExit,
+      refusal: null,
+    });
+    const text = await Deno.readTextFile(join(dir, "edge-dns.facts.yaml"));
+    assert(!text.includes("secret"), "stderr stays out of it");
+
+    writer.report(status({
+      observed: "stopped",
+      authMode: "none",
+      refusal: { cause: "auth_none", reason: "host.yaml is at /etc/swamp" },
+      ...exited,
+    }));
+    await writer.drain();
+    const refused = { authMode: "none", upSince: null, lastExit } as const;
+    assertEquals(await factsRead(dir), { ...refused, refusal: "auth_none" });
+
+    writer.setProblem("edge-dns", { cause: "not_a_repo", reason: "gone" });
+    await writer.drain();
+    assertEquals(await factsRead(dir), { ...refused, refusal: "not_a_repo" });
+
+    writer.setProblem("edge-dns", { cause: null, reason: "unreadable" });
+    await writer.drain();
+    assertEquals(
+      await factsRead(dir),
+      { ...refused, refusal: null },
+      "the reason shown is the problem's, so the refusal's cause is not",
+    );
+  });
+});
+
+Deno.test("createStatusWriter: with nothing to say no facts file is written, and one left from before does not speak for a later status", async () => {
+  await withTempDir(async (dir) => {
+    let tick = 0;
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      consoleFiles: true,
+      now: () => new Date(NOW.getTime() + tick++),
+    });
+    writer.report(status());
+    await writer.drain();
+    assertEquals(
+      [...Deno.readDirSync(dir)].map((entry) => entry.name),
+      ["edge-dns.status.yaml"],
+    );
+    writer.report(status({ observed: "ready", authMode: "oauth" }));
+    await writer.drain();
+    assertEquals((await factsRead(dir))?.authMode, "oauth");
+    writer.report(status());
+    await writer.drain();
+    assertEquals(await factsRead(dir), null);
+  });
+});
+
+Deno.test("createStatusWriter: a facts file that cannot be written still lets the status through", async () => {
+  await withTempDir(async (dir) => {
+    // a folder in its place makes the facts file's rename fail
+    await Deno.mkdir(join(dir, "edge-dns.facts.yaml"));
+    const writer = createStatusWriter({
+      workspacesDir: dir,
+      consoleFiles: true,
+      now: () => NOW,
+    });
+    writer.report(status({ observed: "ready", authMode: "token" }));
+    await writer.drain();
+    const read = await readHostedWorkspaceStatus(dir, "edge-dns");
+    assert(read.kind === "found");
+    assertEquals(read.status.state, "ready");
+    assertEquals(await factsRead(dir), null);
+  });
+});
+
+Deno.test("createStatusWriter: a host that shut down says no serve is up, and keeps the last mode and exit", async () => {
+  const written: (HostedWorkspaceFacts | null)[] = [];
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    write: (_name, _status, _retryAt, facts) => {
+      written.push(facts);
+      return Promise.resolve();
+    },
+  });
+  writer.report(status({
+    observed: "ready",
+    authMode: "token",
+    readyAt: NOW.getTime(),
+    lastExit: { code: 0, stderrTail: [] },
+    lastExitAt: NOW.getTime(),
+  }));
+  await writer.drain();
+  writer.markShutDown();
+  await writer.drain();
+  assertEquals(written.at(-1), {
+    authMode: "token",
+    upSince: null,
+    lastExit: { code: 0, at: NOW.toISOString() },
+    refusal: null,
+  });
 });

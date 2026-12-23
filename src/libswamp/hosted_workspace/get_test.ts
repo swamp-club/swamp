@@ -31,6 +31,7 @@ import {
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
 import {
   removeHostedWorkspaceStatus,
+  writeHostedWorkspaceFacts,
   writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
@@ -184,8 +185,11 @@ const OBSERVED_AT = "2026-11-17T10:00:00.000Z";
 async function getData(
   deps: Parameters<typeof hostedWorkspaceGet>[1],
   name: string,
+  rootAdmin?: boolean,
 ): Promise<Record<string, unknown>> {
-  const events = await collect(hostedWorkspaceGet(ctx, deps, { name }));
+  const events = await collect(
+    hostedWorkspaceGet(ctx, deps, { name, rootAdmin }),
+  );
   const last = events.at(-1);
   assert(last?.kind === "completed");
   return { ...last.data };
@@ -366,7 +370,7 @@ Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it ca
   );
 });
 
-Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change time or creator", async () => {
+Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change time, creator or fact, even to a root admin", async () => {
   await using host = await testHost();
   const deps = host.deps();
   await collect(hostedWorkspaceCreate(ctx, deps, {
@@ -381,7 +385,7 @@ Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change ti
     changedAt: CHANGED_AT,
     start: "attached",
   }));
-  const data = await getData(deps, "edge-dns");
+  const data = await getData(deps, "edge-dns", true);
   for (
     const key of [
       "start",
@@ -390,6 +394,12 @@ Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change ti
       "observedAt",
       "retryAt",
       "creator",
+      "authMode",
+      "upSince",
+      "lastExit",
+      "refusal",
+      "registeredAt",
+      "folder",
     ]
   ) {
     assert(!(key in data), `${key} is sent`);
@@ -495,4 +505,63 @@ Deno.test("hostedWorkspaceGet: a gated root names no creator when the wanted fil
   await Deno.writeTextFile(join(host.dir, wantedFileName("edge-dns")), "[");
   const data = await getData(deps, "edge-dns");
   assertEquals(data.creator, null);
+});
+
+Deno.test("hostedWorkspaceGet: a gated root sends the host's facts, and the folder to a root admin alone", async () => {
+  await using host = await testHost();
+  const outside = join(host.dir, "..", "projects", "outside");
+  await Deno.mkdir(outside, { recursive: true });
+  await Deno.writeTextFile(join(outside, ".swamp.yaml"), "");
+  const createdAt = "2026-11-17T10:00:00.000Z";
+  await host.store.registry.update((registry) => {
+    registry.register({ name: "outside", path: outside, createdAt });
+  });
+  const deps = host.deps({ attachedStart: true });
+  const factsOf = (data: Record<string, unknown>) => ({
+    authMode: data.authMode,
+    upSince: data.upSince,
+    lastExit: data.lastExit,
+    refusal: data.refusal,
+    registeredAt: data.registeredAt,
+  });
+  assertEquals(factsOf(await getData(deps, "outside")), {
+    authMode: null,
+    upSince: null,
+    lastExit: null,
+    refusal: null,
+    registeredAt: createdAt,
+  });
+  const updatedAt = "2026-11-17T11:00:00.000Z";
+  const facts = {
+    authMode: "none",
+    upSince: null,
+    lastExit: { code: 0, at: "2026-11-17T10:59:59.000Z" },
+    refusal: "auth_none",
+  } as const;
+  await writeHostedWorkspaceFacts(host.dir, "outside", updatedAt, facts);
+  await writeHostedWorkspaceStatus(host.dir, "outside", {
+    state: "stopped",
+    wanted: "suspended",
+    restarts: 0,
+    reason: "set auth.mode, or edit /etc/swamp/host.yaml",
+    updatedAt,
+  });
+  const data = await getData(deps, "outside");
+  assertEquals(factsOf(data), { ...facts, registeredAt: createdAt });
+  const real = await Deno.realPath(outside);
+  assert(!("folder" in data), "folder is sent");
+  assert(!JSON.stringify(data).includes("host.yaml"));
+  assertEquals((await getData(deps, "outside", true)).folder, real);
+});
+
+Deno.test("hostedWorkspaceGet: a registry time that is not one is not repeated", async () => {
+  await using host = await testHost();
+  const outside = join(host.dir, "..", "projects", "outside");
+  await Deno.mkdir(outside, { recursive: true });
+  await Deno.writeTextFile(join(outside, ".swamp.yaml"), "");
+  await host.store.registry.update((registry) => {
+    registry.register({ name: "outside", path: outside, createdAt: "t" });
+  });
+  const data = await getData(host.deps({ attachedStart: true }), "outside");
+  assertEquals(data.registeredAt, null);
 });

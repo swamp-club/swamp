@@ -22,6 +22,7 @@
 import { useEffect, useRef } from "react";
 import {
   type ConsoleWorkspace,
+  type ConsoleWorkspaceDetail,
   isFiltering,
   lastRetryMs,
   noMatchText,
@@ -106,7 +107,8 @@ export interface WorkspacesViewProps {
   /** the newest read failed, so list is an older one */
   unreadable: boolean;
   selected: string | null;
-  selectedCreator: string | null;
+  /** what workspace.get says of it; null until it answers, or when the caller may not read it */
+  selectedDetail: ConsoleWorkspaceDetail | null;
   authMode: string | null;
   /** the strip's last read of host.get */
   host: HostRead;
@@ -176,7 +178,7 @@ export function WorkspacesView(
     list,
     unreadable,
     selected,
-    selectedCreator,
+    selectedDetail,
     authMode,
     host,
     onSelect,
@@ -300,6 +302,7 @@ export function WorkspacesView(
                     links={focus.links}
                     actionSteps={actionSteps}
                     onAction={onAction}
+                    rootAuthMode={authMode}
                     now={now}
                   />
                 )}
@@ -310,7 +313,7 @@ export function WorkspacesView(
         <WorkspaceDetails
           name={selected}
           workspace={selectedWorkspace}
-          creator={selectedCreator}
+          detail={selectedDetail}
           heading={focus.heading}
           onClose={() => onSelect(null)}
           copy={copy}

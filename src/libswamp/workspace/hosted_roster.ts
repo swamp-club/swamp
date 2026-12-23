@@ -44,6 +44,8 @@ export interface HostedWorkspaceFolder {
   readonly fromWantedFile: boolean;
   /** its folder holds another repo than the one its wanted file's create made */
   readonly replaced?: boolean;
+  /** as the registry holds it; absent when listed from its wanted file */
+  readonly registeredAt?: string;
 }
 
 /** what a folder says of the repo in it, read whole or not */
@@ -228,6 +230,7 @@ export async function hostedWorkspaceFolders(input: {
         owner: ownership === "host" ? "host" : "operator",
         isRepo: await isRepo(real),
         fromWantedFile: false,
+        registeredAt: entry.createdAt,
         ...(ownership === "replaced" ? { replaced: true } : {}),
       });
     }

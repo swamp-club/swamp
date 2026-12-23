@@ -21,12 +21,16 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import {
+  type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
+  MAX_FACTS_FILE_BYTES,
   MAX_RETRY_FILE_BYTES,
   MAX_STATUS_FILE_BYTES,
+  readHostedWorkspaceFacts,
   readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
   removeHostedWorkspaceStatus,
+  writeHostedWorkspaceFacts,
   writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "./hosted_workspace_status_file.ts";
@@ -126,6 +130,12 @@ const BACKOFF: HostedWorkspaceStatus = {
   updatedAt: "2026-11-17T10:00:00.000Z",
 };
 const RETRY_AT = "2026-11-17T10:00:08.000Z";
+const FACTS: HostedWorkspaceFacts = {
+  authMode: "token",
+  upSince: null,
+  lastExit: { code: 1, at: "2026-11-17T09:59:59.000Z" },
+  refusal: null,
+};
 
 Deno.test("readHostedWorkspaceRetryAt: reads the time written with the same updatedAt as the status", async () => {
   await withTempDir(async (dir) => {
@@ -209,27 +219,105 @@ Deno.test("readHostedWorkspaceRetryAt: a file it cannot use reads as null, never
   });
 });
 
-Deno.test("removeHostedWorkspaceStatus: removes the retry file with the status file", async () => {
+Deno.test("removeHostedWorkspaceStatus: removes the retry and facts files with the status file", async () => {
   await withTempDir(async (dir) => {
     await writeHostedWorkspaceRetry(dir, "edge-dns", {
       retryAt: RETRY_AT,
       updatedAt: BACKOFF.updatedAt,
     });
+    await writeHostedWorkspaceFacts(
+      dir,
+      "edge-dns",
+      BACKOFF.updatedAt,
+      FACTS,
+    );
     await writeHostedWorkspaceStatus(dir, "edge-dns", BACKOFF);
     await removeHostedWorkspaceStatus(dir, "edge-dns");
     assertEquals([...Deno.readDirSync(dir)], []);
   });
 });
 
-Deno.test("removeHostedWorkspaceStatus: a retry file it cannot remove does not stop the removal", async () => {
+Deno.test("removeHostedWorkspaceStatus: a retry or facts file it cannot remove does not stop the removal", async () => {
   await withTempDir(async (dir) => {
-    const retryPath = join(dir, "edge-dns.retry.yaml");
-    await Deno.mkdir(retryPath);
-    await Deno.writeTextFile(join(retryPath, "inside"), "x");
+    for (const file of ["edge-dns.retry.yaml", "edge-dns.facts.yaml"]) {
+      await Deno.mkdir(join(dir, file));
+      await Deno.writeTextFile(join(dir, file, "inside"), "x");
+    }
     await writeHostedWorkspaceStatus(dir, "edge-dns", BACKOFF);
     await removeHostedWorkspaceStatus(dir, "edge-dns");
     assertEquals(await readHostedWorkspaceStatus(dir, "edge-dns"), {
       kind: "absent",
     });
+  });
+});
+
+Deno.test("readHostedWorkspaceFacts: null without a file or for another status write, and up since only while ready", async () => {
+  await withTempDir(async (dir) => {
+    const ready = { ...BACKOFF, state: "ready", reason: null } as const;
+    const upSince = "2026-11-17T09:00:00.000Z";
+    assertEquals(await readHostedWorkspaceFacts(dir, "edge-dns", ready), null);
+    const facts = { ...FACTS, upSince };
+    await writeHostedWorkspaceFacts(dir, "edge-dns", ready.updatedAt, facts);
+    assertEquals(await readHostedWorkspaceFacts(dir, "edge-dns", ready), facts);
+    assertEquals(
+      await readHostedWorkspaceFacts(dir, "edge-dns", BACKOFF),
+      FACTS,
+    );
+    assertEquals(
+      await readHostedWorkspaceFacts(dir, "edge-dns", {
+        ...ready,
+        updatedAt: "2026-11-17T10:00:00.001Z",
+      }),
+      null,
+    );
+  });
+});
+
+Deno.test("readHostedWorkspaceFacts: a key it does not know is passed over, and any other bad file reads as null", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "edge-dns.facts.yaml");
+    const file = (extra: Record<string, unknown>) =>
+      JSON.stringify({ updatedAt: BACKOFF.updatedAt, ...FACTS, ...extra });
+    const read = async (text: string) => {
+      await Deno.writeTextFile(path, text);
+      return await readHostedWorkspaceFacts(dir, "edge-dns", BACKOFF);
+    };
+    assertEquals(await read(file({ later: { fact: 1 } })), FACTS);
+    for (
+      const text of [
+        "authMode: [unclosed",
+        file({ authMode: "password" }),
+        file({ refusal: "/etc/swamp/host.yaml" }),
+        file({ lastExit: { code: "1", at: BACKOFF.updatedAt } }),
+        file({ lastExit: { code: 1, at: "not a time" } }),
+        file({ upSince: undefined }),
+        file({ later: "x".repeat(MAX_FACTS_FILE_BYTES) }),
+      ]
+    ) assertEquals(await read(text), null, text.slice(0, 60));
+
+    const target = join(dir, "elsewhere.yaml");
+    await Deno.writeTextFile(target, file({}));
+    await Deno.remove(path);
+    await Deno.symlink(target, path, { type: "file" });
+    assertEquals(
+      await readHostedWorkspaceFacts(dir, "edge-dns", BACKOFF),
+      null,
+      "a link",
+    );
+  });
+});
+
+Deno.test("readHostedWorkspaceFacts: a time is sent as a time, without other text the file put in it", async () => {
+  await withTempDir(async (dir) => {
+    const at = "Tue, 17 Nov 2026 09:59:59 GMT (/srv/secret)";
+    assert(!Number.isNaN(Date.parse(at)), "Date.parse accepts the comment");
+    await writeHostedWorkspaceFacts(dir, "edge-dns", BACKOFF.updatedAt, {
+      ...FACTS,
+      lastExit: { code: 1, at },
+    });
+    assertEquals(
+      await readHostedWorkspaceFacts(dir, "edge-dns", BACKOFF),
+      FACTS,
+    );
   });
 });

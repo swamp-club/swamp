@@ -27,6 +27,7 @@ import {
   serveIdKey,
   workspaceServe,
 } from "../../domain/serve/managed_serve.ts";
+import type { HostedWorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { HostedWorkspaceFileRepository } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import type { ListenedServe } from "../listening_line.ts";
@@ -147,6 +148,8 @@ interface Harness extends AsyncDisposable {
   readonly unregistered: string[];
   /** names whose log files were removed, in order */
   readonly removedLogs: string[];
+  /** each name's cause as the status writer was last given it */
+  readonly causes: Map<string, HostedWorkspaceRefusal | null>;
   /** each workspace's environment file as the host would read it */
   readonly envReads: Map<string, WorkspaceEnvRead>;
   /** each attached workspace's owner as the host found it; owned when absent */
@@ -202,6 +205,7 @@ async function harness(
   const stillRegistered = new Set<string>();
   const unregistered: string[] = [];
   const removedLogs: string[] = [];
+  const causes = new Map<string, HostedWorkspaceRefusal | null>();
   const envReads = new Map<string, WorkspaceEnvRead>();
   const owners = new Map<string, Ownership>();
   const attachedEnvReads = new Map<string, AttachedEnvRead>();
@@ -222,7 +226,13 @@ async function harness(
     attachedStart: options.attachedStart,
     attachedChildEnv: (env) => ({ ...env, PINNED: "yes" }),
     repository,
-    statusWriter,
+    statusWriter: {
+      ...statusWriter,
+      setProblem(name, problem) {
+        causes.set(name, problem?.cause ?? null);
+        statusWriter.setProblem(name, problem);
+      },
+    },
     rename: options.rename,
     holdsOAuthSecret: options.holdsOAuthSecret,
     removeLog: (name) => {
@@ -309,6 +319,7 @@ async function harness(
     stillRegistered,
     unregistered,
     removedLogs,
+    causes,
     envReads,
     owners,
     attachedEnvReads,
@@ -1069,6 +1080,7 @@ Deno.test("createWorkspaceReconciler: a registered folder that is no repo is hel
   await h.begin();
   assertEquals(h.port.of("mine").length, 0);
   assert((await reasonOf(h, "mine")).includes("is not a swamp repo"));
+  assertEquals(h.causes.get("mine"), "not_a_repo");
 
   h.registered.set("mine", { folder });
   await h.rescan();
@@ -1090,6 +1102,7 @@ Deno.test("createWorkspaceReconciler: deleted for a registered repo stops it, re
   assert(await exists(join(h.dir, "mine.wanted.yaml")), "wanted file kept");
   assertEquals(h.unregistered, []);
   assert((await reasonOf(h, "mine")).includes("nothing was removed"));
+  assertEquals(h.causes.get("mine"), "not_created_here");
 
   await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
   await h.rescan();
@@ -1195,6 +1208,7 @@ Deno.test("createWorkspaceReconciler: a workspace whose folder holds the OAuth c
   };
   assert(reason.includes("oauth-client.secret-file"), reason);
   assert(reason.includes(folder), reason);
+  assertEquals(h.causes.get("mine"), "holds_oauth_secret");
 
   secretHolder = "";
   await h.rescan();
@@ -1217,10 +1231,12 @@ Deno.test("createWorkspaceReconciler: a wanted file written for another folder s
   };
   assert(reason.includes("written for"), reason);
   assert(reason.includes(`folder: ${folder}`), reason);
+  assertEquals(h.causes.get("mine"), "folder_mismatch");
 
   await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
   await h.rescan();
   await waitFor(() => h.observed("mine") === "ready", "started once named");
+  assertEquals(h.causes.get("mine"), null);
   assert(!(await reasonOf(h, "mine")).includes("written for"));
 });
 
@@ -1437,6 +1453,7 @@ Deno.test("createWorkspaceReconciler: a refused environment file holds a running
   assert(reason.includes(path), reason);
   assert(reason.includes("line 2 is not NAME=value"), reason);
   assert(reason.includes("not started"), reason);
+  assertEquals(h.causes.get("mine"), "env_file_refused");
 
   h.envReads.set("mine", envFound("TEAM=fixed"));
   await h.rescan();
@@ -1662,6 +1679,7 @@ Deno.test("createWorkspaceReconciler: an attached workspace that loses its owner
   await h.rescan();
   await waitFor(() => h.observed("mine") === "stopped", "stopped");
   assertEquals(await reasonOf(h, "mine"), "no owner");
+  assertEquals(h.causes.get("mine"), null);
 
   h.owners.set("mine", "owned");
   await h.rescan();
@@ -1733,6 +1751,7 @@ Deno.test("createWorkspaceReconciler: an attached workspace whose owner's enviro
   const missing = await reasonOf(h, "mine");
   assert(missing.includes(join(h.dir, "mine.env.json")), missing);
   assert(missing.includes("missing"), missing);
+  assertEquals(h.causes.get("mine"), "owner_env_missing");
 
   const path = join(h.dir, "mine.env.json");
   h.attachedEnvReads.set("mine", {
@@ -1743,6 +1762,7 @@ Deno.test("createWorkspaceReconciler: an attached workspace whose owner's enviro
   await h.rescan();
   const refused = await reasonOf(h, "mine");
   assert(refused.includes("262144 bytes"), refused);
+  assertEquals(h.causes.get("mine"), "owner_env_refused");
 
   h.attachedEnvReads.set("mine", OWNER_ENV);
   await h.rescan();
@@ -1759,6 +1779,7 @@ Deno.test("createWorkspaceReconciler: with the gate off an attached record is he
   assertEquals(h.port.of("mine").length, 0);
   const reason = await reasonOf(h, "mine");
   assert(reason.includes("start: attached"), reason);
+  assertEquals(h.causes.get("mine"), null);
   assert(reason.includes("swamp workspace resume mine"), reason);
 
   await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);

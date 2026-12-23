@@ -359,6 +359,19 @@
   font-size: 12px;
 }
 
+.host-console-auth {
+  display: inline-block;
+  margin-left: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.host-console-auth.is-warning {
+  color: var(--warning);
+  font-weight: 600;
+}
+
 .host-console-restarts.is-warning {
   color: var(--warning);
   font-weight: 600;

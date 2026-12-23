@@ -32,6 +32,19 @@ export type ConsoleHeldBy =
   | "terminal_closed"
   | "terminal";
 
+export type ConsoleAuthMode = "none" | "token" | "oauth";
+
+/** why the host will not run a workspace, as workspace.get names it */
+export type ConsoleRefusal =
+  | "auth_none"
+  | "not_created_here"
+  | "folder_mismatch"
+  | "not_a_repo"
+  | "holds_oauth_secret"
+  | "env_file_refused"
+  | "owner_env_missing"
+  | "owner_env_refused";
+
 /** what the caller may change; a flag the root did not send as true is false */
 export interface ConsoleAllowed {
   readonly suspend: boolean;
@@ -54,6 +67,8 @@ export interface ConsoleWorkspace {
   readonly observedAt: string | null;
   /** when the host next starts it; null outside backoff or from an older root */
   readonly retryAt: string | null;
+  /** what its serve last reported, running or not; null until the host has seen it listen */
+  readonly authMode: ConsoleAuthMode | null;
   /** null when the root sent none, so no action is enabled */
   readonly allowed: ConsoleAllowed | null;
 }
@@ -62,6 +77,18 @@ export interface ConsoleWorkspaceDetail extends ConsoleWorkspace {
   readonly creator: string | null;
   /** the username the root knows for an oauth creator */
   readonly creatorName: string | null;
+  readonly upSince: string | null;
+  readonly lastExit: ConsoleExit | null;
+  readonly refusal: ConsoleRefusal | null;
+  readonly registeredAt: string | null;
+  /** null unless the caller is one of the root's admins */
+  readonly folder: string | null;
+}
+
+export interface ConsoleExit {
+  /** null for a signal, or a serve that could not be started */
+  readonly code: number | null;
+  readonly at: string;
 }
 
 const WANTED: ReadonlySet<unknown> = new Set([
@@ -85,6 +112,27 @@ const HELD_BY: ReadonlySet<unknown> = new Set([
   "terminal",
 ]);
 
+const AUTH_MODES: ReadonlySet<unknown> = new Set(["none", "token", "oauth"]);
+const REFUSAL_TEXT: Readonly<Record<ConsoleRefusal, string>> = {
+  auth_none:
+    "Its auth mode is none, which this host refuses. Set auth.mode to token or oauth in its .swamp/serve.yaml, then resume it.",
+  not_created_here:
+    "Its wanted file says deleted, but no request created its folder, so nothing was removed. To stop listing it, run swamp workspace remove on the host's machine.",
+  folder_mismatch:
+    "Its wanted file does not name the folder it is registered at. Resume it to run it from that folder.",
+  not_a_repo:
+    "Its folder is gone or is not a swamp repo. The host starts it once the repo is back.",
+  holds_oauth_secret:
+    "Its folder holds the host's OAuth client secret file. The host starts it once that file is outside every repo the host runs.",
+  env_file_refused:
+    "The host refuses its .swamp/serve.env file, and starts it once the file is fixed or removed. Run swamp serve host status on the host's machine for the details.",
+  owner_env_missing:
+    "The environment file its terminal's swamp serve wrote is missing. Run swamp serve in its repo again, or choose Keep running.",
+  owner_env_refused:
+    "The host refuses the environment file its terminal's swamp serve wrote. Run swamp serve in its repo again, or choose Keep running.",
+};
+const REFUSALS: ReadonlySet<unknown> = new Set(Object.keys(REFUSAL_TEXT));
+
 function oneOf<T>(set: ReadonlySet<unknown>, value: unknown): T | null {
   return set.has(value) ? value as T : null;
 }
@@ -103,6 +151,14 @@ function count(value: unknown): number | null {
       value >= 0
     ? value
     : null;
+}
+
+function exitOf(value: unknown): ConsoleExit | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { code, at } = value as Record<string, unknown>;
+  const when = time(at);
+  if (when === null) return null;
+  return { code: Number.isSafeInteger(code) ? code as number : null, at: when };
 }
 
 function allowedOf(value: unknown): ConsoleAllowed | null {
@@ -131,6 +187,7 @@ function workspaceOf(entry: unknown): ConsoleWorkspace | null {
     changedAt: text(fields.changedAt),
     observedAt: text(fields.observedAt),
     retryAt: time(fields.retryAt),
+    authMode: oneOf<ConsoleAuthMode>(AUTH_MODES, fields.authMode),
     allowed: allowedOf(fields.allowed),
   };
 }
@@ -194,11 +251,65 @@ export function parseConsoleWorkspaceDetail(
   const data = dataOf(payload);
   const workspace = workspaceOf(data);
   if (workspace === null) return null;
+  const fields = data as Record<string, unknown>;
   return {
     ...workspace,
-    creator: text((data as Record<string, unknown>).creator),
-    creatorName: text((data as Record<string, unknown>).creatorName),
+    creator: text(fields.creator),
+    creatorName: text(fields.creatorName),
+    upSince: time(fields.upSince),
+    lastExit: exitOf(fields.lastExit),
+    refusal: oneOf<ConsoleRefusal>(REFUSALS, fields.refusal),
+    registeredAt: time(fields.registeredAt),
+    folder: text(fields.folder),
   };
+}
+
+/** the detail when it was read for the status the list shows, so the two never disagree about the serve */
+export function currentDetail(
+  workspace: ConsoleWorkspace,
+  detail: ConsoleWorkspaceDetail | null,
+): ConsoleWorkspaceDetail | null {
+  return detail !== null && detail.name === workspace.name &&
+      detail.observedAt === workspace.observedAt
+    ? detail
+    : null;
+}
+
+/** the reason with its cause named, once the detail has it */
+export function inspectorReason(
+  workspace: ConsoleWorkspace,
+  detail: ConsoleWorkspaceDetail | null,
+): string | null {
+  const reason = shownReason(workspace);
+  const refusal = currentDetail(workspace, detail)?.refusal ?? null;
+  return reason === null || refusal === null ? reason : REFUSAL_TEXT[refusal];
+}
+
+export interface AuthModeMark {
+  readonly label: string;
+  readonly title: string;
+  readonly tone: "warning" | "plain";
+}
+
+/** set only when both modes are known and differ: marking every none would be noise on a laptop */
+export function authModeMark(
+  workspace: ConsoleWorkspace,
+  rootMode: string | null,
+): AuthModeMark | null {
+  const { authMode, state } = workspace;
+  if (authMode === null || rootMode === null || authMode === rootMode) {
+    return null;
+  }
+  const is = state === "ready" ? "is" : "was, when it last ran,";
+  return {
+    label: `auth: ${authMode}`,
+    title: `Its auth mode ${is} ${authMode}. The host's root uses ${rootMode}.`,
+    tone: authMode === "none" ? "warning" : "plain",
+  };
+}
+
+export function exitText(exit: ConsoleExit): string {
+  return exit.code === null ? "No exit code" : `Code ${exit.code}`;
 }
 
 /** what the host was asked to do and has not finished, worked out from what it should keep */

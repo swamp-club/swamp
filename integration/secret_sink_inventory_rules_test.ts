@@ -600,6 +600,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes when the host next starts a workspace in backoff and the time " +
       "of the status write it pairs with: two times the host computes; no " +
       "expression or secret reaches it.",
+    "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceFacts":
+      "Writes a hosted serve's auth mode, the cause of a refusal from a fixed " +
+      "list, its last exit code and times the host computes, never the " +
+      "refusal's or the exit's own text; no expression or secret reaches it.",
     "src/infrastructure/persistence/server_credential_repository.ts: FileServerCredentialRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/shared_datastore_write_tracker.ts: SharedDatastoreWriteTracker":
