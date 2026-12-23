@@ -20,11 +20,16 @@
 import { join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
+import type { AuthMode } from "../../domain/access/serve_auth_config.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
 import {
   HOSTED_WORKSPACE_WANTED,
   type HostedWorkspaceWanted,
 } from "../../domain/serve/hosted_workspace.ts";
+import {
+  HOSTED_WORKSPACE_REFUSALS,
+  type HostedWorkspaceRefusal,
+} from "../../domain/serve/workspace_refusal.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import {
@@ -83,10 +88,12 @@ export async function removeHostedWorkspaceStatus(
   name: string,
 ): Promise<void> {
   await removeIfPresent(join(workspacesDir, statusFileName(name)));
-  try {
-    await removeIfPresent(join(workspacesDir, retryFileName(name)));
-  } catch {
-    // a retry file left behind never pairs with a later status, so it must not stop a removal
+  for (const beside of [retryFileName(name), factsFileName(name)]) {
+    try {
+      await removeIfPresent(join(workspacesDir, beside));
+    } catch {
+      // a file left behind never pairs with a later status, so it must not stop a removal
+    }
   }
 }
 
@@ -132,15 +139,99 @@ export async function readHostedWorkspaceRetryAt(
   if (status.state !== "backoff") return null;
   const path = join(workspacesDir, retryFileName(name));
   try {
-    if (!(await Deno.lstat(path)).isFile) return null;
-    const text = await readCapped(path, MAX_RETRY_FILE_BYTES);
-    if (text === null || text === "not a file") return null;
-    const parsed = RetryFileSchema.safeParse(parseYaml(text));
+    const parsed = RetryFileSchema.safeParse(
+      await readBeside(path, MAX_RETRY_FILE_BYTES),
+    );
     if (!parsed.success) return null;
     if (parsed.data.updatedAt !== status.updatedAt) return null;
     return Number.isNaN(Date.parse(parsed.data.retryAt))
       ? null
       : parsed.data.retryAt;
+  } catch {
+    return null;
+  }
+}
+
+/** null for a link, a file over `cap` and anything else that is not a small regular file */
+async function readBeside(path: string, cap: number): Promise<unknown> {
+  if (!(await Deno.lstat(path)).isFile) return null;
+  const text = await readCapped(path, cap);
+  return text === null || text === "not a file" ? null : parseYaml(text);
+}
+
+export const FACTS_FILE_SUFFIX = ".facts.yaml";
+
+export const MAX_FACTS_FILE_BYTES = 1024;
+
+const AUTH_MODES = [
+  "none",
+  "token",
+  "oauth",
+] as const satisfies readonly AuthMode[];
+
+// a string Date.parse accepts can still carry other text, so only its time is kept
+const instant = isoTime
+  .refine((value) => !Number.isNaN(Date.parse(value)), "must be a time")
+  .transform((value) => new Date(value).toISOString());
+
+// unlike the status file's, not strict: a fact added later must not make this reader refuse the rest
+const FactsFileSchema = z.object({
+  updatedAt: isoTime,
+  authMode: z.enum(AUTH_MODES).nullable(),
+  upSince: instant.nullable(),
+  lastExit: z.object({
+    code: z.number().int().nullable(),
+    at: instant,
+  }).nullable(),
+  refusal: z.enum(HOSTED_WORKSPACE_REFUSALS).nullable(),
+});
+
+/** what the host knows of a serve beyond its status file; none of it names a host path */
+export interface HostedWorkspaceFacts {
+  /** what the serve last reported in this folder, running or not */
+  readonly authMode: AuthMode | null;
+  /** set only while it is ready */
+  readonly upSince: string | null;
+  /** code is null for a signal, or a serve that could not be started */
+  readonly lastExit:
+    | { readonly code: number | null; readonly at: string }
+    | null;
+  readonly refusal: HostedWorkspaceRefusal | null;
+}
+
+function factsFileName(name: string): string {
+  return `${parseWorkspaceName(name)}${FACTS_FILE_SUFFIX}`;
+}
+
+/** updatedAt is that of the status write the facts belong to */
+export async function writeHostedWorkspaceFacts(
+  workspacesDir: string,
+  name: string,
+  updatedAt: string,
+  facts: HostedWorkspaceFacts,
+): Promise<void> {
+  const { authMode, upSince, lastExit, refusal } = facts;
+  await atomicWriteTextFile(
+    join(workspacesDir, factsFileName(name)),
+    stringifyYaml({ updatedAt, authMode, upSince, lastExit, refusal }),
+  );
+}
+
+/** as readHostedWorkspaceRetryAt: null unless it was written for this status, and for any failure */
+export async function readHostedWorkspaceFacts(
+  workspacesDir: string,
+  name: string,
+  status: HostedWorkspaceStatus,
+): Promise<HostedWorkspaceFacts | null> {
+  const path = join(workspacesDir, factsFileName(name));
+  try {
+    const parsed = FactsFileSchema.safeParse(
+      await readBeside(path, MAX_FACTS_FILE_BYTES),
+    );
+    if (!parsed.success) return null;
+    const { updatedAt, ...facts } = parsed.data;
+    if (updatedAt !== status.updatedAt) return null;
+    return status.state === "ready" ? facts : { ...facts, upSince: null };
   } catch {
     return null;
   }

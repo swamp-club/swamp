@@ -162,7 +162,11 @@ async function withRoot(fn: (root: Root) => Promise<void>): Promise<void> {
     const configDir = join(hostDir, "config");
     const store = hostWorkspaceStore({ dataDir, configDir });
     const port = new CountingPort();
-    const statusWriter = createStatusWriter({ workspacesDir, retryMs: 10 });
+    const statusWriter = createStatusWriter({
+      workspacesDir,
+      retryMs: 10,
+      consoleFiles: true,
+    });
     const supervisor = createServeSupervisor({
       processPort: port,
       onStatus: (status) => statusWriter.report(status),
@@ -1369,5 +1373,54 @@ Deno.test("serve workspace requests: workspace.log is audited once its tail is s
       "success",
       "success",
     ]);
+  });
+});
+
+Deno.test("serve workspace requests: a console root sends what the host knows of a serve, and its folder to a root admin alone", async () => {
+  await withRoot(async (root) => {
+    const folder = await root.importRepo("data-x");
+    const ctx = root.ctx({
+      hostedWorkspaces: {
+        ...root.hosted,
+        console: true,
+        services: { ...root.hosted.services, attachedStart: true },
+      },
+      integrations: WORKSPACE_INTEGRATION,
+      delegations: CONSENTED_TO_WORKSPACES,
+    }, [
+      workspaceGrant(BOB, ["read"], "data-*"),
+      // a ceiling takes away the root admin's fallback, so the app needs its own way in
+      workspaceGrant(ALICE, ["read"], "data-*"),
+    ]);
+    const get = async (principal: Principal, client?: string) =>
+      reply(
+        await sendRequest(ctx, request("workspace.get", "data-x"), principal, {
+          client,
+        }),
+        "workspace.get",
+      );
+    reply(
+      await sendRequest(ctx, request("workspace.resume", "data-x"), ALICE),
+      "workspace.resume",
+    );
+    await root.rescan();
+    await waitFor(
+      async () => (await get(BOB)).state === "ready",
+      "the workspace to be ready",
+    );
+    const seen = await get(BOB);
+    assertEquals(seen.authMode, "oauth");
+    assertEquals(typeof seen.upSince, "string");
+    assertEquals([seen.lastExit, seen.refusal], [null, null]);
+    assertEquals("folder" in seen, false, "read alone does not show a path");
+    assertEquals(JSON.stringify(seen).includes(folder), false);
+    assertEquals((await get(ALICE)).folder, folder);
+    assertEquals(
+      "folder" in await get(ALICE, "integration:app"),
+      false,
+      "an app a root admin uses is held to its ceiling",
+    );
+    const listed = await sendRequest(ctx, request("workspace.list"), ALICE);
+    assertEquals(JSON.stringify(listed).includes(folder), false);
   });
 });

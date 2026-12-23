@@ -42,6 +42,7 @@ function workspaceIn(
     changedAt: null,
     observedAt: null,
     retryAt: null,
+    authMode: null,
     allowed: null,
   };
 }

@@ -18,8 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { hostedWantedOf } from "../../domain/serve/hosted_workspace.ts";
+import type { WorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import {
+  type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
+  writeHostedWorkspaceFacts,
   writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
@@ -32,8 +35,10 @@ const logger = getSwampLogger(["serve", "host", "status"]);
 export type StatusFileWrite = (
   name: string,
   status: HostedWorkspaceStatus,
-  /** set only in backoff, and written only by a writer with retryFile */
+  /** set only in backoff, and written only by a writer with consoleFiles */
   retryAt: string | null,
+  /** null when there is nothing to say; written only by a writer with consoleFiles */
+  facts: HostedWorkspaceFacts | null,
 ) => Promise<void>;
 
 export const DEFAULT_STATUS_RETRY_MS = 5_000;
@@ -44,8 +49,8 @@ export interface StatusWriterOptions {
   readonly workspacesDir: string;
   readonly now?: () => Date;
   readonly write?: StatusFileWrite;
-  /** a gated host writes each backoff's retry time beside the status file */
-  readonly retryFile?: boolean;
+  /** a gated host writes what only its console reads beside the status file: a backoff's retry time, and the facts */
+  readonly consoleFiles?: boolean;
   readonly retryMs?: number;
   readonly maxConcurrentWrites?: number;
 }
@@ -53,8 +58,8 @@ export interface StatusWriterOptions {
 export interface StatusWriter {
   /** from the supervisor's onStatus; the root has no status file */
   report(status: ServeStatus): void;
-  /** a wanted file that cannot be read; null clears it */
-  setProblem(name: string, problem: string | null): void;
+  /** a wanted file that cannot be read, or why the host holds the workspace; null clears it */
+  setProblem(name: string, problem: WorkspaceRefusal | null): void;
   /** takes the workspace out of the write queue, waits for the write in flight, then writes nothing more until track */
   forget(name: string): Promise<void>;
   track(name: string): void;
@@ -68,7 +73,7 @@ interface Slot {
   latest: ServeStatus | null;
   /** epoch ms of the last updatedAt handed out */
   lastWrittenAt: number;
-  problem: string | null;
+  problem: WorkspaceRefusal | null;
   forgotten: boolean;
   dirty: boolean;
   writing: Promise<void> | null;
@@ -83,9 +88,24 @@ interface Slot {
 export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
   const now = options.now ?? (() => new Date());
   const write: StatusFileWrite = options.write ??
-    (async (name, status, retryAt) => {
-      // first, so a reader that sees this backoff also sees its time
-      if (options.retryFile === true && retryAt !== null) {
+    (async (name, status, retryAt, facts) => {
+      // both first, so a reader that sees this status also sees them
+      if (options.consoleFiles === true && facts !== null) {
+        try {
+          await writeHostedWorkspaceFacts(
+            options.workspacesDir,
+            name,
+            status.updatedAt,
+            facts,
+          );
+        } catch (error) {
+          logger.warn(
+            "Writing the facts of workspace {name} failed: {error}",
+            { name, error },
+          );
+        }
+      }
+      if (options.consoleFiles === true && retryAt !== null) {
         try {
           await writeHostedWorkspaceRetry(options.workspacesDir, name, {
             retryAt,
@@ -149,7 +169,9 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
       state: shuttingDown ? "stopped" : status.observed,
       wanted: hostedWantedOf(status.wanted),
       restarts: status.restarts,
-      reason: shuttingDown ? slot.problem : reasonOf(slot.problem, status),
+      reason: shuttingDown
+        ? slot.problem?.reason ?? null
+        : reasonOf(slot.problem, status),
       updatedAt: new Date(slot.lastWrittenAt).toISOString(),
     };
   };
@@ -158,6 +180,26 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
     shuttingDown || status.observed !== "backoff" || status.retryAt === null
       ? null
       : new Date(status.retryAt).toISOString();
+
+  const factsOf = (
+    slot: Slot,
+    status: ServeStatus,
+  ): HostedWorkspaceFacts | null => {
+    const refused = slot.problem ?? (shuttingDown ? null : status.refusal);
+    const facts: HostedWorkspaceFacts = {
+      authMode: status.authMode,
+      upSince: shuttingDown ? null : isoOrNull(status.readyAt),
+      lastExit: status.lastExit === null || status.lastExitAt === null
+        ? null
+        : {
+          code: status.lastExit.code,
+          at: new Date(status.lastExitAt).toISOString(),
+        },
+      refusal: refused?.cause ?? null,
+    };
+    // an older file left in place pairs with no later status, so nothing to say needs no write
+    return Object.values(facts).every((fact) => fact === null) ? null : facts;
+  };
 
   // one write in flight per workspace; a burst coalesces into its last status
   const schedule = (name: string, slot: Slot) => {
@@ -185,6 +227,7 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
             name,
             contentOf(slot, slot.latest),
             retryAtOf(slot.latest),
+            factsOf(slot, slot.latest),
           );
           slot.failure = null;
         } catch (caught) {
@@ -225,7 +268,10 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
 
     setProblem(name, problem) {
       const slot = slotOf(name);
-      if (slot.problem === problem) return;
+      if (
+        slot.problem?.reason === problem?.reason &&
+        slot.problem?.cause === problem?.cause
+      ) return;
       slot.problem = problem;
       schedule(name, slot);
     },
@@ -266,9 +312,16 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
   };
 }
 
-function reasonOf(problem: string | null, status: ServeStatus): string | null {
-  if (problem !== null) return problem;
-  if (status.refusal !== null) return status.refusal;
+function isoOrNull(ms: number | null): string | null {
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+function reasonOf(
+  problem: WorkspaceRefusal | null,
+  status: ServeStatus,
+): string | null {
+  if (problem !== null) return problem.reason;
+  if (status.refusal !== null) return status.refusal.reason;
   if (status.observed !== "backoff" && status.observed !== "failed") {
     return null;
   }

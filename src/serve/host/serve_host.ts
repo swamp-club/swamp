@@ -337,7 +337,7 @@ async function startLocked(
 
   const statusWriter = createStatusWriter({
     workspacesDir: config.stateDir,
-    retryFile: attachedStart,
+    consoleFiles: attachedStart,
   });
   const workspaceLogs = options.serveViaHost
     ? createWorkspaceLogs({ stateDir: config.stateDir })
@@ -652,11 +652,10 @@ export function noAuthAdmission(
   if (refusal === null) return undefined;
   const rootRefusal = rootNoAuthRefusal(config, rootWorkspace);
   return (spec, listened) =>
-    listened.authMode !== "none"
-      ? null
-      : spec.id.kind === "root"
-      ? rootRefusal
-      : refusal;
+    listened.authMode !== "none" ? null : {
+      cause: "auth_none",
+      reason: spec.id.kind === "root" ? rootRefusal ?? refusal : refusal,
+    };
 }
 
 /** a removed workspace answers 404; one not ready answers 503 with its state */

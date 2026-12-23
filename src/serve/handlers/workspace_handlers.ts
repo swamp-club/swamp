@@ -319,6 +319,7 @@ export async function handleWorkspaceGet(
     requestId,
     hostedWorkspaceGet(handlerLibSwampContext(ctx), root.services, {
       name: payload.name,
+      rootAdmin: root.console && isRootAdmin(socket, principal, ctx),
     }),
   );
   if (data === undefined) return;

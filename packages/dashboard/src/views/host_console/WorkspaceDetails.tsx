@@ -22,10 +22,14 @@
 import type { ReactNode, RefObject } from "react";
 import {
   type ConsoleWorkspace,
+  type ConsoleWorkspaceDetail,
+  creatorLabel,
+  currentDetail,
+  exitText,
   heldByShown,
+  inspectorReason,
   pendingChange,
   retryText,
-  shownReason,
   wantedDiffers,
   wantedLabel,
   whoseLabel,
@@ -49,35 +53,66 @@ function Fact({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
+function When({ at }: { at: string }) {
+  return (
+    <time dateTime={at} title={formatAbsoluteTime(at)}>
+      {formatRelativeTime(at)}
+    </time>
+  );
+}
+
 function Facts(
-  { workspace, creator }: {
+  { workspace, detail }: {
     workspace: ConsoleWorkspace;
-    creator: string | null;
+    detail: ConsoleWorkspaceDetail | null;
   },
 ) {
+  const { authMode, state } = workspace;
+  const current = currentDetail(workspace, detail);
+  const upSince = state === "ready" ? current?.upSince ?? null : null;
+  const lastExit = current?.lastExit ?? null;
+  const creator = workspace.whose === "host" ? detail?.creator ?? null : null;
+  const registeredAt = detail?.registeredAt ?? null;
+  const folder = detail?.folder ?? null;
   return (
     <dl className="host-console-facts">
       {pendingChange(workspace) === null && wantedDiffers(workspace) && (
         <Fact term="Should be">{wantedLabel(workspace.wanted)}</Fact>
       )}
+      {upSince !== null && (
+        <Fact term="Up since">{formatAbsoluteTime(upSince)}</Fact>
+      )}
       <Fact term="Restarts">
         {workspace.restarts === null ? "—" : workspace.restarts}
       </Fact>
+      {lastExit !== null && (
+        <Fact term="Last exit">
+          {exitText(lastExit)}, <When at={lastExit.at} />
+        </Fact>
+      )}
       <Fact term="Last change">
-        {workspace.changedAt === null ? "Not recorded" : (
-          <time
-            dateTime={workspace.changedAt}
-            title={formatAbsoluteTime(workspace.changedAt)}
-          >
-            {formatRelativeTime(workspace.changedAt)}
-          </time>
-        )}
+        {workspace.changedAt === null
+          ? "Not recorded"
+          : <When at={workspace.changedAt} />}
       </Fact>
+      {authMode !== null && (
+        <Fact term="Auth mode">
+          {authMode}
+          {state !== "ready" && " when it last ran"}
+        </Fact>
+      )}
       <Fact term="Held by">{heldByShown(workspace)}</Fact>
       <Fact term="Whose">{whoseLabel(workspace.whose)}</Fact>
-      {workspace.whose === "host" && creator !== null && (
+      {creator !== null && (
         <Fact term="Created by">
-          <span className="mono">{creator}</span>
+          <span className="mono">
+            {creatorLabel(creator, detail?.creatorName)}
+          </span>
+        </Fact>
+      )}
+      {registeredAt !== null && (
+        <Fact term="Registered">
+          <When at={registeredAt} />
         </Fact>
       )}
       {workspace.address !== null && (
@@ -85,16 +120,21 @@ function Facts(
           <span className="mono">{workspace.address}</span>
         </Fact>
       )}
+      {folder !== null && (
+        <Fact term="Folder">
+          <span className="mono">{folder}</span>
+        </Fact>
+      )}
     </dl>
   );
 }
 
-/** creator is null until workspace.get answers, or when the caller may not read it */
+/** detail is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
   {
     name,
     workspace,
-    creator,
+    detail,
     heading,
     onClose,
     copy,
@@ -108,7 +148,7 @@ export function WorkspaceDetails(
     name: string;
     /** null once the list no longer has the selected name */
     workspace: ConsoleWorkspace | null;
-    creator: string | null;
+    detail: ConsoleWorkspaceDetail | null;
     heading: RefObject<HTMLHeadingElement | null>;
     onClose: () => void;
     copy: CopyFn;
@@ -122,7 +162,7 @@ export function WorkspaceDetails(
     now: number;
   },
 ) {
-  const reason = workspace === null ? null : shownReason(workspace);
+  const reason = workspace === null ? null : inspectorReason(workspace, detail);
   const retry = workspace === null || pendingChange(workspace) !== null
     ? null
     : retryText(workspace.state, workspace.retryAt, now);
@@ -173,7 +213,7 @@ export function WorkspaceDetails(
         )
         : (
           <>
-            <Facts workspace={workspace} creator={creator} />
+            <Facts workspace={workspace} detail={detail} />
             <WorkspaceLog
               key={name}
               name={name}

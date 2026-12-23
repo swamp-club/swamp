@@ -205,6 +205,15 @@ it from another view starts with none.
 The columns are Name, State and Held by, and each row ends in its one
 [action](#actions). Whose, Restarts and the address are in the inspector.
 
+Beside the name is the workspace's auth mode, such as "auth: none", only when it
+and the root's are both known and differ: amber for `none`, grey otherwise
+(`authModeMark` in `packages/dashboard/src/client/host_console_workspaces.ts`).
+A `none` workspace under an `oauth` root is the case to catch, and marking every
+`none` would be noise on a laptop. The mode is what the serve last reported, so
+one that has not listened since the host started has no mark. The mark is a hint
+and not a check: workspace code runs as the host's user and can write the file
+it is read from.
+
 A click anywhere on a row opens the inspector, except on a link or a button,
 anywhere in the action's cell, or when it ends a text selection (`opensDetails`
 in `packages/dashboard/src/client/workspace_row_click.ts`). The action's cell is
@@ -416,7 +425,8 @@ The inspector is there to say why a workspace is failing, so it fills the
 window's height and gives the log all that its header leaves. The header holds
 the name, the state, the reason and the actions. Below it, a line or two of
 facts: restarts, the last change, Held by, Whose, the creator of a workspace
-created here and the address. "Should be", what the host should keep the
+created here and the address, and what the host knows of the serve
+([The host's facts](#the-hosts-facts)). "Should be", what the host should keep the
 workspace at, shows only when the state differs from it (`wantedDiffers` in
 `packages/dashboard/src/client/host_console_workspaces.ts`).
 
@@ -454,8 +464,8 @@ creator is a subject, so `get` also sends `creatorName`, the username serve has
 learned for that subject from its access lists, OAuth logins or server tokens,
 or null when it has none; the inspector then shows the subject.
 
-No host path, folder or raw stderr reaches the page except through the log. The
-log has its own permission: `read` on `workspace-log:<name>` ([Reading a
+No other host path and no raw stderr reaches the page except through the log.
+The log has its own permission: `read` on `workspace-log:<name>` ([Reading a
 workspace's log](#reading-a-workspaces-log)). Who can read this, in the log's
 toolbar, says so, that the root's admins pass unless a deny refuses them, and
 that each read is audited; in auth mode `none` it says instead that anyone who
@@ -481,6 +491,38 @@ Problems only keeps errors, warnings and every line from stderr, which the host
 records at level `info`. Clearing them leaves the line being read in place, so
 the lines around a match can be read. Copy takes the lines shown, as the cleaned
 text on the page, so no terminal escape reaches the clipboard.
+
+### The host's facts
+
+| Fact       | Shown                                                                       | Sent on | From                                                    |
+| ---------- | --------------------------------------------------------------------------- | ------- | ------------------------------------------------------- |
+| Auth mode  | `none`, `token` or `oauth`, with "when it last ran" unless it is ready      | list    | The child's listening line, kept after the child exits  |
+| Up since   | While it is ready                                                           | get     | When the supervisor saw it become ready                 |
+| Last exit  | Its code, or "No exit code" for a signal or a failed spawn, and how long ago | get     | The supervisor, since the host started                  |
+| Registered | How long ago                                                                | get     | `createdAt` in the workspace registry                   |
+| Folder     | To the root's admins only                                                   | get     | The folder the registry names, as its real path         |
+
+Each is left out when it is not known. The page reads `workspace.get` when a
+workspace is chosen and again when the list's `observedAt` or `changedAt` moves.
+A refused read is not sent again until another workspace is chosen, so it adds
+one denial to the audit log and not one per change
+(`packages/dashboard/src/client/workspace_detail_read.ts`). Up since, Last exit
+and the cause of a refusal show only while the reply's `observedAt` is the
+list's, so they never describe another status than the state beside them.
+
+When the host will not run a workspace, `workspace.get` names the cause from a
+fixed list (`src/domain/serve/workspace_refusal.ts`), and the inspector shows
+the page's own text for it in place of the general reason. The host's own words
+stay in the status file, since they can name a host path. The table keeps the
+general reason.
+
+The folder goes to the root's admins, who can read paths in the log already,
+unless a deny refuses them. A caller through an integration or a delegation is
+held to its ceiling and is not one. In auth mode `none` every caller is a root
+admin, so anyone who reaches that root sees folders, as they can read every log;
+the host refuses a `none` root off loopback, and behind a proxy unless
+`host.yaml` says the proxy authenticates every caller. A caller who is not an
+admin gets no `folder` key rather than a refusal.
 
 ## Server-side additions
 
@@ -552,6 +594,20 @@ All are small and additive. None of them touch an ungated host.
    `src/infrastructure/persistence/hosted_workspace_status_file.ts`). A retry
    file the host cannot write or remove is logged or left, and never holds
    back the status write or a workspace's removal.
+
+7. **The host's facts**: `authMode` on `workspace.list` and `workspace.get`, and
+   `upSince`, `lastExit`, `refusal`, `registeredAt` and, for a root admin,
+   `folder` on `workspace.get`, all from a console root only. A gated host
+   writes the first four to `<name>.facts.yaml` before the status write they
+   belong to, paired by `updatedAt` as the retry file is, and skips the write
+   when it knows none of them. The root reads the file after the status file,
+   takes only known words, whole numbers and times from it, and reads any other
+   file as null (`readHostedWorkspaceFacts` in
+   `src/infrastructure/persistence/hosted_workspace_status_file.ts`). A facts
+   file the host cannot write or remove holds nothing back. The supervisor
+   reports a status on a change of state, a refusal, a restart or a new try, and
+   every ready and exit is one of these, so the facts need no write of their
+   own.
 
 ## Reading a workspace's log
 
@@ -659,6 +715,9 @@ and pausing would lose lines, since a new follow starts from a fresh tail.
   status file gains no field. The retry file is a name every older reader
   passes over, and pairing it to a status write by `updatedAt` means the host
   writes it only in backoff and never has to clear it.
+- **The host's facts in a file of their own.** For the same reason as the retry
+  time. Unlike the status file's, its schema passes over a key it does not know,
+  so the next fact needs no third file.
 - **The root never tries the owner lock.** Holding it, even briefly, would look
   like a live owner to a second `swamp serve`
   ([A second swamp serve](./serve-via-host.md#a-second-swamp-serve)).
@@ -685,8 +744,7 @@ that run the binary belong in `swamp-uat`.
 
 ## Open questions
 
-1. **Should the inspector show the repo folder?** It answers "which repo is
-   this?" best, but the workspace requests deliberately return no host paths.
-   One option shows it only when the root is in auth mode `none` on loopback.
+1. **Should the inspector show the repo folder?** Answered: yes, to the root's
+   admins only ([The host's facts](#the-hosts-facts)).
 2. **Should Access edit `workspace:*` grants, or stay read-only and point to
    `swamp access`?**

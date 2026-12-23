@@ -32,6 +32,7 @@ import {
   serveIdKey,
   type WantedServeState,
 } from "../../domain/serve/managed_serve.ts";
+import type { WorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import type {
@@ -60,11 +61,11 @@ const SYSTEM_CLOCK: SupervisorClock = {
   },
 };
 
-/** null admits the child; a reason stops it and holds it until wanted running */
+/** null admits the child; a refusal stops it and holds it until wanted running */
 export type ServeAdmission = (
   spec: ServeChildSpec,
   listened: ListenedServe,
-) => string | null;
+) => WorkspaceRefusal | null;
 
 export interface ServeSupervisorOptions {
   readonly processPort: ServeProcessPort;
@@ -83,14 +84,18 @@ export interface ServeStatus {
   readonly observed: ObservedServeState;
   /** set only while the serve is ready */
   readonly port: number | null;
-  /** what the live child reported on its listening line */
+  /** what its last child to listen in this folder reported, kept once that child exits */
   readonly authMode: AuthMode | null;
   /** why admission stopped the serve; cleared when it is wanted running */
-  readonly refusal: string | null;
+  readonly refusal: WorkspaceRefusal | null;
   readonly crashCount: number;
   /** spawns after an exit the host did not ask for, over the host's lifetime */
   readonly restarts: number;
   readonly lastExit: ServeChildExit | null;
+  /** epoch ms of lastExit */
+  readonly lastExitAt: number | null;
+  /** epoch ms the serve became ready; set only while it is */
+  readonly readyAt: number | null;
   /** epoch ms of the next spawn; set only in backoff */
   readonly retryAt: number | null;
 }
@@ -112,8 +117,8 @@ export interface ServeSupervisor {
 
 interface LiveChild {
   readonly handle: ServeChild;
+  readonly repoDir: string;
   port: number | null;
-  authMode: AuthMode | null;
   terminating: boolean;
   /** a stop the caller asked for; any other exit is logged as a crash */
   requested: boolean;
@@ -124,7 +129,10 @@ interface Entry {
   serve: ManagedServe;
   child: LiveChild | null;
   lastExit: ServeChildExit | null;
-  refusal: string | null;
+  lastExitAt: number | null;
+  readyAt: number | null;
+  reportedAuth: { readonly mode: AuthMode; readonly repoDir: string } | null;
+  refusal: WorkspaceRefusal | null;
   cancelRetry: (() => void) | null;
   /** the ready deadline, then the kill escalation, of the live child */
   cancelStopTimer: (() => void) | null;
@@ -184,6 +192,12 @@ export function createServeSupervisor(
     settle(entry);
   };
 
+  // a name can be given another repo, whose mode this is not
+  const authModeOf = ({ reportedAuth, child, spec }: Entry): AuthMode | null =>
+    reportedAuth?.repoDir === (child?.repoDir ?? spec.repoDir)
+      ? reportedAuth.mode
+      : null;
+
   const statusOf = (entry: Entry): ServeStatus => {
     const { serve, child } = entry;
     return {
@@ -191,11 +205,13 @@ export function createServeSupervisor(
       wanted: serve.wanted,
       observed: serve.observed,
       port: serve.observed === "ready" ? child?.port ?? null : null,
-      authMode: child?.authMode ?? null,
+      authMode: authModeOf(entry),
       refusal: entry.refusal,
       crashCount: serve.crashCount,
       restarts: entry.restarts,
       lastExit: entry.lastExit,
+      lastExitAt: entry.lastExitAt,
+      readyAt: serve.observed === "ready" ? entry.readyAt : null,
       retryAt: serve.observed === "backoff" ? serve.retryAt ?? null : null,
     };
   };
@@ -208,12 +224,14 @@ export function createServeSupervisor(
     }
     if (onStatus === undefined) return;
     const status = statusOf(entry);
+    // the times, the exit and a live child's auth mode are left out: a ready, an exit or a refusal changes a field below too
     const key = JSON.stringify([
       status.wanted,
       status.observed,
       status.refusal,
       status.restarts,
       status.retryAt,
+      entry.child === null ? status.authMode : null,
     ]);
     if (key === entry.notified) return;
     entry.notified = key;
@@ -257,14 +275,15 @@ export function createServeSupervisor(
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       entry.lastExit = { code: null, stderrTail: [reason] };
+      entry.lastExitAt = clock.now();
       entry.unrequestedExit = true;
       apply(entry, { kind: "exited", code: null });
       return;
     }
     const child: LiveChild = {
       handle,
+      repoDir: entry.spec.repoDir,
       port: null,
-      authMode: null,
       terminating: false,
       requested: false,
     };
@@ -283,13 +302,16 @@ export function createServeSupervisor(
     track(handle.listening.then((listened) => {
       if (entry.child !== child) return;
       child.port = listened.port;
-      child.authMode = listened.authMode;
+      entry.reportedAuth = {
+        mode: listened.authMode,
+        repoDir: child.repoDir,
+      };
       const refusal = admission(entry.spec, listened);
       if (refusal === null || child.terminating) return;
       entry.refusal = refusal;
       logger.warn("Serve {serve} was refused: {reason}", {
         serve: serveIdKey(entry.spec.id),
-        reason: refusal,
+        reason: refusal.reason,
       });
       apply(entry, { kind: "wanted", wanted: "suspended" });
     }, () => {}));
@@ -297,6 +319,7 @@ export function createServeSupervisor(
       if (entry.child !== child || child.terminating) return;
       entry.cancelStopTimer?.();
       entry.cancelStopTimer = null;
+      entry.readyAt = clock.now();
       apply(entry, { kind: "ready" });
     }, () => {}));
     track(handle.exited.then((exit) => onExited(entry, child, exit)));
@@ -306,12 +329,13 @@ export function createServeSupervisor(
   const admission = (
     spec: ServeChildSpec,
     listened: ListenedServe,
-  ): string | null => {
+  ): WorkspaceRefusal | null => {
     if (admit === undefined) return null;
     try {
       return admit(spec, listened);
     } catch (error) {
-      return error instanceof Error ? error.message : String(error);
+      const reason = error instanceof Error ? error.message : String(error);
+      return { cause: null, reason };
     }
   };
 
@@ -323,6 +347,8 @@ export function createServeSupervisor(
     entry.cancelStopTimer = null;
     entry.child = null;
     entry.lastExit = exit;
+    entry.lastExitAt = clock.now();
+    entry.readyAt = null;
     entry.unrequestedExit = !child.requested;
     if (exit.code === SAFE_RESTART_EXIT_CODE && wasReady) {
       logger.info("Serve {serve} exited for a safe restart", {
@@ -370,6 +396,9 @@ export function createServeSupervisor(
         serve: ManagedServe.create(spec.id, policy),
         child: null,
         lastExit: null,
+        lastExitAt: null,
+        readyAt: null,
+        reportedAuth: null,
         refusal: null,
         cancelRetry: null,
         cancelStopTimer: null,
@@ -407,6 +436,7 @@ export function createServeSupervisor(
         positiveWhole("stopGraceMs", spec.stopGraceMs);
       }
       entry.spec = spec;
+      settle(entry);
     },
 
     lookup(id) {

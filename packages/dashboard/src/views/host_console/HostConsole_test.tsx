@@ -25,6 +25,7 @@ import {
   arrangeWorkspaces,
   type ConsoleHeldBy,
   type ConsoleWorkspace,
+  type ConsoleWorkspaceDetail,
   filterWorkspaces,
   heldByLabel,
   NO_FILTERS,
@@ -49,7 +50,19 @@ const EDGE: ConsoleWorkspace = {
   changedAt: "2026-11-17T10:00:00.000Z",
   observedAt: "2026-11-17T10:00:05.000Z",
   retryAt: null,
+  authMode: null,
   allowed: { suspend: true, resume: true, delete: true },
+};
+
+const EDGE_DETAIL: ConsoleWorkspaceDetail = {
+  ...EDGE,
+  creator: "user:alice",
+  creatorName: null,
+  upSince: null,
+  lastExit: null,
+  refusal: null,
+  registeredAt: null,
+  folder: null,
 };
 
 const COST: ConsoleWorkspace = {
@@ -64,6 +77,7 @@ const COST: ConsoleWorkspace = {
   changedAt: null,
   observedAt: "2026-11-17T12:00:00.000Z",
   retryAt: null,
+  authMode: null,
   allowed: { suspend: false, resume: false, delete: false },
 };
 
@@ -108,7 +122,7 @@ function render(
       list={list}
       unreadable={false}
       selected={null}
-      selectedCreator={null}
+      selectedDetail={null}
       authMode="oauth"
       host={{ kind: "loading" }}
       onSelect={() => {}}
@@ -173,12 +187,12 @@ Deno.test("WorkspacesView: the table has a name, a state with its reason, Held b
 });
 
 Deno.test("WorkspacesView: the page never says owner on its own", () => {
-  const html = render({ selected: "edge-dns", selectedCreator: "alice" });
+  const html = render({ selected: "edge-dns", selectedDetail: EDGE_DETAIL });
   assert(!/\bowners?\b/i.test(text(html)), text(html));
 });
 
 Deno.test("WorkspacesView: the selected workspace's details, with its creator when it was created here", () => {
-  const html = render({ selected: "edge-dns", selectedCreator: "alice" });
+  const html = render({ selected: "edge-dns", selectedDetail: EDGE_DETAIL });
   assertStringIncludes(html, 'aria-selected="true"');
   assertStringIncludes(html, "Workspace edge-dns");
   assertStringIncludes(text(html), "Created by alice");
@@ -187,7 +201,10 @@ Deno.test("WorkspacesView: the selected workspace's details, with its creator wh
 });
 
 Deno.test("WorkspacesView: no creator for the operator's own repo, and no change time says so", () => {
-  const html = render({ selected: "cost", selectedCreator: "alice" });
+  const html = render({
+    selected: "cost",
+    selectedDetail: { ...EDGE_DETAIL, ...COST },
+  });
   assert(!html.includes("Created by"));
   assertStringIncludes(html, "Not recorded");
 });
@@ -776,4 +793,69 @@ Deno.test("WorkspacesView: a change pending past the limit says it is still not 
   assert(/still not removed after \d+m/.test(html), html);
   assertStringIncludes(html, ">Removing<");
   assertEquals(html.match(/>Open</g)?.length, 1);
+});
+
+Deno.test("WorkspacesView: the inspector shows how a serve lets people in, where it is, how long it is up and how it last exited", () => {
+  const ready = { ...EDGE, authMode: "token" } as const;
+  const detail: ConsoleWorkspaceDetail = {
+    ...EDGE_DETAIL,
+    ...ready,
+    upSince: "2026-11-17T09:00:00.000Z",
+    lastExit: { code: 3, at: "2026-11-17T08:59:00.000Z" },
+    registeredAt: "2026-10-01T00:00:00.000Z",
+    folder: "/srv/repos/edge",
+  };
+  const shown = (
+    workspace: ConsoleWorkspace,
+    selectedDetail: ConsoleWorkspaceDetail | null,
+  ) =>
+    text(render({
+      list: [workspace],
+      selected: "edge-dns",
+      selectedDetail,
+    }));
+  const html = shown(ready, detail);
+  for (
+    const fact of [
+      "Auth mode token",
+      "Up since 2026-11-17 09:00:00 UTC",
+      "Last exit Code 3,",
+      "Registered",
+      "Folder /srv/repos/edge",
+    ]
+  ) assertStringIncludes(html, fact);
+  assert(!html.includes("when it last ran"));
+
+  const bare = shown(EDGE, null);
+  for (
+    const term of ["Auth mode", "Up since", "Last exit", "Registered", "Folder"]
+  ) assert(!bare.includes(term), term);
+
+  const moved = shown({
+    ...ready,
+    state: "backoff",
+    observedAt: "2026-11-17T10:30:00.000Z",
+  }, detail);
+  assertStringIncludes(moved, "Auth mode token when it last ran");
+  assertStringIncludes(moved, "Folder /srv/repos/edge");
+  assert(!moved.includes("Up since"), "read for an earlier status");
+  assert(!moved.includes("Last exit"), "read for an earlier status");
+});
+
+Deno.test("WorkspacesView: a refused workspace's inspector names the cause", () => {
+  const html = text(render({
+    list: [REFUSED],
+    selected: "refused",
+    selectedDetail: { ...EDGE_DETAIL, ...REFUSED, refusal: "auth_none" },
+  }));
+  assertStringIncludes(html, "Its auth mode is none, which this host refuses.");
+});
+
+Deno.test("WorkspacesView: a row is marked with its auth mode only when it is not the root's", () => {
+  const list = [{ ...EDGE, authMode: "none" } as const];
+  const marked = render({ list, authMode: "oauth" });
+  assertStringIncludes(marked, 'class="host-console-auth is-warning"');
+  assertStringIncludes(text(marked), "auth: none");
+  assert(!render({ list, authMode: "none" }).includes("host-console-auth"));
+  assert(!render({ list, authMode: null }).includes("host-console-auth"));
 });

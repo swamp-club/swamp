@@ -39,7 +39,8 @@ export type HostedWorkspaceGetEvent =
 export async function* hostedWorkspaceGet(
   ctx: LibSwampContext,
   deps: HostedWorkspaceDeps,
-  input: { name: string },
+  /** rootAdmin: the caller is one of the root's admins, as the request handler decided */
+  input: { name: string; rootAdmin?: boolean },
 ): AsyncIterable<HostedWorkspaceGetEvent> {
   yield* withGeneratorSpan(
     "swamp.hosted_workspace.get",
@@ -51,7 +52,12 @@ export async function* hostedWorkspaceGet(
         if (!names.all.includes(name)) throw hostedWorkspaceNotFound(name);
         yield {
           kind: "completed" as const,
-          data: await describeListedName(deps, names, name),
+          data: await describeListedName(
+            deps,
+            names,
+            name,
+            input.rootAdmin === true,
+          ),
         };
       } catch (error) {
         yield hostedWorkspaceErrorEvent(ctx, error);

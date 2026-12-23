@@ -33,6 +33,7 @@ import {
   NO_OWNER_REASON,
 } from "../../domain/serve/workspace_held_by.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
+import type { HostedWorkspaceRefusal } from "../../domain/serve/workspace_refusal.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
 import {
@@ -41,8 +42,10 @@ import {
 } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { scanWorkspaces } from "../../infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import {
+  type HostedWorkspaceFacts,
   type HostedWorkspaceStatus,
   type HostedWorkspaceStatusRead,
+  readHostedWorkspaceFacts,
   readHostedWorkspaceRetryAt,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
@@ -323,6 +326,8 @@ export interface HostedWorkspaceSummary {
   readonly observedAt?: string | null;
   /** sent by a gated host's root only: when the host next starts it, set only in backoff */
   readonly retryAt?: string | null;
+  /** sent by a gated host's root only: what its serve last reported, running or not; null when the host has not seen it listen */
+  readonly authMode?: AuthMode | null;
   /** sent by a gated host's root on list only: what this caller may change */
   readonly allowed?: HostedWorkspaceAllowed;
 }
@@ -342,6 +347,18 @@ export interface HostedWorkspaceActionCaller {
 export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
   /** sent by a gated host's root only; null unless a request created it and its wanted file names who */
   readonly creator?: string | null;
+  /** this and the next three: sent by a gated host's root only; set only while it is ready */
+  readonly upSince?: string | null;
+  /** its last exit since the host started; code is null for a signal, or a serve that could not be started */
+  readonly lastExit?:
+    | { readonly code: number | null; readonly at: string }
+    | null;
+  /** why the host will not run it; null when it will, or for a cause with no name */
+  readonly refusal?: HostedWorkspaceRefusal | null;
+  /** null when the registry cannot be read or names no time */
+  readonly registeredAt?: string | null;
+  /** sent by a gated host's root to its admins only: the one host path a reply holds */
+  readonly folder?: string | null;
 }
 
 export async function summarizeHostedWorkspace(
@@ -356,12 +373,20 @@ async function readHostedWorkspace(
   deps: HostedWorkspaceDeps,
   name: string,
   owner: HostedWorkspaceOwner | undefined,
-): Promise<{ summary: HostedWorkspaceSummary; wanted: HostedWorkspaceRead }> {
+): Promise<{
+  summary: HostedWorkspaceSummary;
+  wanted: HostedWorkspaceRead;
+  facts: HostedWorkspaceFacts | null;
+}> {
   const [wanted, status] = await Promise.all([
     deps.repository.findByName(name),
     readHostedWorkspaceStatus(deps.workspacesDir, name),
   ]);
   const found = status.kind === "found" ? status.status : null;
+  // after the status file, so a list of many workspaces opens no more files at once
+  const facts = deps.attachedStart && found !== null
+    ? await readHostedWorkspaceFacts(deps.workspacesDir, name, found)
+    : null;
   const reason = wanted.kind === "unreadable"
     ? "Its wanted file cannot be read, so the host leaves it as it is."
     : status.kind === "unreadable"
@@ -389,10 +414,11 @@ async function readHostedWorkspace(
         retryAt: found === null
           ? null
           : await readHostedWorkspaceRetryAt(deps.workspacesDir, name, found),
+        authMode: facts?.authMode ?? null,
       }
       : {}),
   };
-  return { summary, wanted };
+  return { summary, wanted, facts };
 }
 
 function holderOf(
@@ -493,19 +519,39 @@ export async function summarizeForCaller(
   };
 }
 
-// list is open to any authenticated principal, so only get, which needs read on the workspace, names a creator
+// list is open to any authenticated principal, so only get, which needs read on the workspace, says these
 export async function describeListedName(
   deps: HostedWorkspaceDeps,
   names: { workspaces: ReadonlyMap<string, HostedWorkspaceFolder> },
   name: string,
+  rootAdmin: boolean,
 ): Promise<HostedWorkspaceDetail> {
-  const owner = names.workspaces.get(name)?.owner;
-  const { summary, wanted } = await readHostedWorkspace(deps, name, owner);
+  const listing = names.workspaces.get(name);
+  const owner = listing?.owner;
+  const { summary, wanted, facts } = await readHostedWorkspace(
+    deps,
+    name,
+    owner,
+  );
   if (!deps.attachedStart) return summary;
   const creator = owner === "host" && wanted.kind === "found"
     ? wanted.workspace.creator
     : null;
-  return { ...summary, creator };
+  return {
+    ...summary,
+    creator,
+    upSince: facts?.upSince ?? null,
+    lastExit: facts?.lastExit ?? null,
+    refusal: facts?.refusal ?? null,
+    registeredAt: instantOf(listing?.registeredAt),
+    ...(rootAdmin ? { folder: listing?.folder ?? null } : {}),
+  };
+}
+
+// the registry checks only that it is text, which could be anything
+function instantOf(value: string | undefined): string | null {
+  const ms = value === undefined ? NaN : Date.parse(value);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
 }
 
 /** a workspace the host would run, or a wanted file with or without one */

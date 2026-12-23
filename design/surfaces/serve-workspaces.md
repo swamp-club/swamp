@@ -979,8 +979,8 @@ delete refuses it and only the root's admins may suspend or resume it.
 | Request             | Does                                                                                           | Needs on the root                |
 | ------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------- |
 | `workspace.create`  | Makes the folder in the workspace location, sets up the repo, writes its `serve.yaml` with the caller as its first admin | `write` on `workspace:<name>`    |
-| `workspace.list`    | Names, addresses and states. A console root also sends, on each, `allowed`: whether this caller may suspend, resume or delete it ([host console](./host-console.md#actions)) | any authenticated principal      |
-| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state. A console root also sends `start`, `heldBy` and `changedAt` ([host console](./host-console.md#the-workspace-table)), and `creator` for one a request created, with `creatorName` beside it ([inspector](./host-console.md#the-inspector)) | `read` on `workspace:<name>`     |
+| `workspace.list`    | Names, addresses and states. A console root also sends, on each, `allowed`: whether this caller may suspend, resume or delete it ([host console](./host-console.md#actions)), and its `authMode` ([host's facts](./host-console.md#the-hosts-facts)) | any authenticated principal      |
+| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state. A console root also sends `start`, `heldBy` and `changedAt` ([host console](./host-console.md#the-workspace-table)), and `creator` for one a request created, with `creatorName` beside it ([inspector](./host-console.md#the-inspector)), and what the host knows of the serve, with its folder for a root admin ([host's facts](./host-console.md#the-hosts-facts)) | `read` on `workspace:<name>`     |
 | `workspace.suspend` | Stops its serve and keeps everything; `resume` starts it again                                 | `admin` on `workspace:<name>`    |
 | `workspace.delete`  | Stops its serve and removes its folder and its registry entry; refuses the operator's own      | `admin` on `workspace:<name>`    |
 | `workspace.sign-in` | A single-use code the named workspace redeems for a token of its own (see [Sign-in](#sign-in)) | any person signed in to the root |
@@ -1123,7 +1123,9 @@ stdin, initialises the repo, writes `serve.yaml` and seeds the name cache. The
 root's process never loads another workspace's extensions, and never registers
 another workspace's `_token-secrets` vault, which is process-wide.
 
-What the services return reaches remote callers, so it names no host path.
+What the services return reaches remote callers, so it names no host path, but
+for the folder a console root's `get` sends the root's admins
+([the host's facts](./host-console.md#the-hosts-facts)).
 `get` and `list` describe the host's reason by state (backing off, failed, a
 removal being retried, another problem) and never repeat it: it can hold host
 paths and the serve's own stderr. The reason itself stays in the status file. A

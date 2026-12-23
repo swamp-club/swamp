@@ -21,17 +21,19 @@
 /** @jsxImportSource react */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSwamp } from "../../client/SwampProvider.tsx";
+import {
+  type DetailReader,
+  startDetailReader,
+} from "../../client/workspace_detail_read.ts";
 import { useRequest } from "../../client/useRequest.ts";
 import { serverVersionFrom } from "../../client/server_version.ts";
 import {
   type ConsoleViews,
   consoleViewsOf,
-  type ConsoleWhose,
   type ConsoleWorkspace,
-  creatorLabel,
+  type ConsoleWorkspaceDetail,
   needsAttention,
   NO_CONSOLE_VIEWS,
-  parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
 } from "../../client/host_console_workspaces.ts";
 import { parseHostWorkspaceList } from "../../client/host_workspace_list.ts";
@@ -122,40 +124,28 @@ function nextRead(previous: ListRead, payload: unknown): ListRead {
   return { kind: "read", failed: false, payload, list };
 }
 
-/**
- * Asks workspace.get for the creator of a workspace created here. A reply for
- * an earlier selection is dropped; a refused or failed get shows no creator.
- */
-function useSelectedCreator(
-  selected: string | null,
-  whose: ConsoleWhose | null,
-): string | null {
+/** what workspace.get says of the selected workspace; null until it answers, or when the caller may not read it */
+function useSelectedDetail(
+  workspace: ConsoleWorkspace | null,
+): ConsoleWorkspaceDetail | null {
   const { request } = useSwamp();
-  const [answer, setAnswer] = useState<
-    { name: string; creator: string | null } | null
-  >(null);
+  const [detail, setDetail] = useState<ConsoleWorkspaceDetail | null>(null);
+  const readerRef = useRef<DetailReader | null>(null);
   useEffect(() => {
-    setAnswer(null);
-    if (selected === null || whose !== "host") return;
-    let current = true;
-    request("workspace.get", { name: selected }).then(
-      (payload) => {
-        if (!current) return;
-        const detail = parseConsoleWorkspaceDetail(payload);
-        setAnswer({
-          name: selected,
-          creator: detail?.creator == null
-            ? null
-            : creatorLabel(detail.creator, detail.creatorName),
-        });
-      },
-      () => {},
-    );
+    const reader = startDetailReader({
+      read: (name) => request("workspace.get", { name }),
+      onDetail: setDetail,
+    });
+    readerRef.current = reader;
     return () => {
-      current = false;
+      readerRef.current = null;
+      reader.stop();
     };
-  }, [selected, whose, request]);
-  return answer !== null && answer.name === selected ? answer.creator : null;
+  }, [request]);
+  // the reader compares what matters, so each list read may build the workspace afresh
+  useEffect(() => readerRef.current?.show(workspace), [request, workspace]);
+  // the render a new choice causes still has the last one's
+  return detail?.name === workspace?.name ? detail : null;
 }
 
 /** keys on the name and whether it is listed, never the workspace object each list read builds afresh */
@@ -458,11 +448,9 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     [read],
   );
 
-  // a failed read keeps the last known whose, so the creator is not fetched again
-  const whose = list?.find((w) => w.name === selected)?.whose ?? null;
-  const creator = useSelectedCreator(selected, whose);
-  const listed = selected !== null &&
-    (list?.some((w) => w.name === selected) ?? false);
+  const selectedWorkspace = list?.find((w) => w.name === selected) ?? null;
+  const detail = useSelectedDetail(selectedWorkspace);
+  const listed = selectedWorkspace !== null;
   const [log, onLogRetry] = useWorkspaceLog(selected, listed);
 
   const onSelect = useCallback((name: string | null) => {
@@ -544,7 +532,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               list={list}
               unreadable={unreadable}
               selected={selected}
-              selectedCreator={creator}
+              selectedDetail={detail}
               authMode={authMode}
               host={hostRead}
               onSelect={onSelect}

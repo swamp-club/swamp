@@ -22,6 +22,7 @@
 import { type ReactNode, type RefObject, useId, useState } from "react";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import {
+  authModeMark,
   type ConsoleWorkspace,
   heldByShown,
   isOverdue,
@@ -214,6 +215,21 @@ function RowAction(
   );
 }
 
+function AuthMark(
+  { workspace, rootAuthMode }: {
+    workspace: ConsoleWorkspace;
+    rootAuthMode: string | null;
+  },
+) {
+  const mark = authModeMark(workspace, rootAuthMode);
+  if (mark === null) return null;
+  return (
+    <span className={`host-console-auth is-${mark.tone}`} title={mark.title}>
+      {mark.label}
+    </span>
+  );
+}
+
 /** a Resume the host refused, until it no longer applies */
 function refusalOf(
   workspace: ConsoleWorkspace,
@@ -267,6 +283,7 @@ export function WorkspaceTable(
     links,
     actionSteps,
     onAction,
+    rootAuthMode,
     now,
   }: {
     arrangement: WorkspaceArrangement;
@@ -278,6 +295,8 @@ export function WorkspaceTable(
     links: RefObject<Map<string, HTMLAnchorElement>>;
     actionSteps: ActionSteps;
     onAction: (name: string, event: ActionEvent) => void;
+    /** null until known, when no row is marked */
+    rootAuthMode: string | null;
     /** epoch ms the next try and a pending change are counted from */
     now: number;
   },
@@ -322,6 +341,7 @@ export function WorkspaceTable(
           >
             {name}
           </a>
+          <AuthMark workspace={workspace} rootAuthMode={rootAuthMode} />
         </td>
         <td role="cell" className="host-console-state-cell">
           <WorkspaceState workspace={workspace} now={now}>

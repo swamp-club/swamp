@@ -45,6 +45,7 @@ function ws(fields: Partial<ConsoleWorkspace> = {}): ConsoleWorkspace {
     changedAt: "2026-11-17T10:00:00.000Z",
     observedAt: null,
     retryAt: null,
+    authMode: null,
     allowed: null,
     ...fields,
   };

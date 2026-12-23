@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
 import {
+  writeHostedWorkspaceFacts,
   writeHostedWorkspaceRetry,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
@@ -228,9 +229,15 @@ Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and 
     reason: "exited with code 1",
     updatedAt,
   });
+  await writeHostedWorkspaceFacts(host.dir, "edge-dns", updatedAt, {
+    authMode: "token",
+    upSince: null,
+    lastExit: null,
+    refusal: null,
+  });
   assertEquals(
-    (await listed(gated)).map(({ retryAt }) => retryAt),
-    ["2026-11-17T10:00:10.000Z"],
+    (await listed(gated)).map(({ retryAt, authMode }) => [retryAt, authMode]),
+    [["2026-11-17T10:00:10.000Z", "token"]],
   );
   for (const summary of await listed(host.deps())) {
     for (
@@ -241,7 +248,7 @@ Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and 
   }
 });
 
-Deno.test("hostedWorkspaceList: never names a creator, which only get sends", async () => {
+Deno.test("hostedWorkspaceList: never names a creator, a folder or a fact other than the auth mode, which only get sends", async () => {
   await using host = await testHost();
   const gated = host.deps({ attachedStart: true });
   await collect(hostedWorkspaceCreate(ctx, gated, {
@@ -255,7 +262,17 @@ Deno.test("hostedWorkspaceList: never names a creator, which only get sends", as
     assert(last?.kind === "completed");
     assertEquals(last.data.workspaces.length, 1);
     for (const summary of last.data.workspaces) {
-      assert(!("creator" in summary), "creator is sent");
+      for (
+        const key of [
+          "creator",
+          "folder",
+          "upSince",
+          "lastExit",
+          "refusal",
+          "registeredAt",
+        ]
+      ) assert(!(key in summary), `${key} is sent`);
+      assertEquals("authMode" in summary, deps === gated);
     }
   }
 });

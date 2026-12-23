@@ -393,6 +393,9 @@ the status write it belongs to (`writeHostedWorkspaceRetry` in
 `src/infrastructure/persistence/hosted_workspace_status_file.ts`). Only a console
 root reads it ([The inspector](./host-console.md#the-inspector)); every
 other reader passes over the name, and it is removed with the status file.
+`<name>.facts.yaml` works the same way in every state: the auth mode the serve
+last reported, when it became ready, its last exit and why the host refused it
+([The host's facts](./host-console.md#the-hosts-facts)).
 
 ### A second `swamp serve`
 

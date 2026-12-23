@@ -135,9 +135,15 @@ const FOLLOW_END_REASONS: ReadonlySet<string> = new Set<LogEnd>([
   "lagged",
 ]);
 
-function refusalOf(error: unknown): LogRefusal {
+/** the root refused the caller, so asking again gets the same answer and one more denial in its audit log */
+export function isDenied(error: unknown): boolean {
   const code = requestErrorInfo(error)?.code;
-  if (code !== undefined && DENIED_CODES.has(code)) return "denied";
+  return code !== undefined && DENIED_CODES.has(code);
+}
+
+function refusalOf(error: unknown): LogRefusal {
+  if (isDenied(error)) return "denied";
+  const code = requestErrorInfo(error)?.code;
   if (code === LOG_UNAVAILABLE_CODE) return "unavailable";
   return "error";
 }
