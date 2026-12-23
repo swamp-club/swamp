@@ -94,6 +94,10 @@ export function HeldByLegend() {
           <strong>{`${heldByLabel(heldBy)}:`}</strong> {meaning}
         </li>
       ))}
+      <li>
+        <strong>Stopping:</strong>{" "}
+        being suspended or removed, and its serve has not exited yet.
+      </li>
       <li>Keep running turns a terminal workspace into a background one.</li>
     </ul>
   );

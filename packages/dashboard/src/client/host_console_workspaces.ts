@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { formatDuration } from "../lib/format.ts";
 import type { HostWorkspaceState } from "./host_workspace_list.ts";
+import { CONSOLE_SETTLE_LIMIT_MS } from "./root_workspace_reader.ts";
 
 export type ConsoleWanted = "active" | "suspended" | "deleted";
 
@@ -199,6 +201,64 @@ export function parseConsoleWorkspaceDetail(
   };
 }
 
+/** what the host was asked to do and has not finished, worked out from what it should keep */
+export type PendingChange = "suspending" | "removing";
+
+function isUp(state: HostWorkspaceState): boolean {
+  return state === "ready" || state === "starting" || state === "backoff";
+}
+
+export function pendingChange(
+  workspace: ConsoleWorkspace,
+): PendingChange | null {
+  const { wanted, state, whose } = workspace;
+  // the host never removes a repo its user registered, whatever the wanted file says
+  if (wanted === "deleted") return whose === "operator" ? null : "removing";
+  // a failed workspace stays failed when it is suspended
+  return wanted === "suspended" && isUp(state) ? "suspending" : null;
+}
+
+export function pendingLabel(pending: PendingChange): string {
+  return pending === "suspending" ? "Suspending" : "Removing";
+}
+
+/** a suspend stops the serve whatever was wrong with it, so only a removal keeps the reason */
+export function shownReason(workspace: ConsoleWorkspace): string | null {
+  return pendingChange(workspace) === "suspending" ? null : workspace.reason;
+}
+
+/** a change is pending and its serve may still be up */
+export function isStopping(workspace: ConsoleWorkspace): boolean {
+  return pendingChange(workspace) !== null && isUp(workspace.state);
+}
+
+function pendingForMs(
+  workspace: ConsoleWorkspace,
+  nowMs: number,
+): number | null {
+  if (pendingChange(workspace) === null || workspace.changedAt === null) {
+    return null;
+  }
+  const since = Date.parse(workspace.changedAt);
+  return Number.isNaN(since) ? null : Math.max(0, nowMs - since);
+}
+
+/** how long a change has been pending; null when none is, or without a time */
+export function pendingFor(
+  workspace: ConsoleWorkspace,
+  nowMs: number,
+): string | null {
+  const ms = pendingForMs(workspace, nowMs);
+  if (ms === null) return null;
+  const seconds = Math.floor(ms / 1000);
+  return seconds < 60 ? `${seconds}s` : formatDuration(seconds * 1000);
+}
+
+export function isOverdue(workspace: ConsoleWorkspace, nowMs: number): boolean {
+  const ms = pendingForMs(workspace, nowMs);
+  return ms !== null && ms >= CONSOLE_SETTLE_LIMIT_MS;
+}
+
 /** whole seconds to the next try, 0 once it is due; null outside backoff or without a time */
 function secondsToRetry(
   state: HostWorkspaceState,
@@ -228,6 +288,7 @@ export function nextTryText(
   workspace: ConsoleWorkspace,
   nowMs: number,
 ): string | null {
+  if (pendingChange(workspace) !== null) return null;
   const seconds = secondsToRetry(workspace.state, workspace.retryAt, nowMs);
   if (seconds === null) return null;
   return seconds === 0 ? "trying again now" : `next try in ${seconds}s`;
@@ -309,6 +370,7 @@ export function stateLabel(state: ShownState): string {
 
 // changedAt is the wanted file's time, which for a closed terminal is when it started the workspace
 export function stoppedAt(workspace: ConsoleWorkspace): string | null {
+  if (isStopping(workspace)) return null;
   switch (workspace.heldBy) {
     case "stopped_by_terminal":
       return workspace.changedAt;
@@ -346,6 +408,7 @@ export type RestartsTone = "failed" | "warning";
 
 export function restartsTone(workspace: ConsoleWorkspace): RestartsTone | null {
   const { state, restarts } = workspace;
+  if (pendingChange(workspace) !== null) return null;
   if (state === "failed") return "failed";
   // the count lasts until the host restarts, so on a settled workspace it is history
   return (state === "starting" || state === "backoff") &&
@@ -445,6 +508,11 @@ export function heldByLabel(heldBy: ConsoleHeldBy | null): string {
     case null:
       return "Unknown";
   }
+}
+
+/** Held by as a row shows it: nothing is said to have let go of a serve that is still up */
+export function heldByShown(workspace: ConsoleWorkspace): string {
+  return isStopping(workspace) ? "Stopping" : heldByLabel(workspace.heldBy);
 }
 
 export function whoseLabel(whose: ConsoleWhose | null): string {

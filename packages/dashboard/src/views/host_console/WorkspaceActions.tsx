@@ -20,7 +20,13 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
 import { type RefObject, useEffect, useRef } from "react";
-import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import {
+  type ConsoleWorkspace,
+  isOverdue,
+  isStopping,
+  type PendingChange,
+  pendingChange,
+} from "../../client/host_console_workspaces.ts";
 import { workspaceViewHref } from "../../client/console_route.ts";
 import {
   type ActionButton,
@@ -34,6 +40,7 @@ import type { CopyFn } from "../AuditStates.tsx";
 import { ConfirmActionDialog } from "./ConfirmActionDialog.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { MoreMenu } from "./MoreMenu.tsx";
+import { showWorkspaceLog } from "./WorkspaceLog.tsx";
 
 /** a sent action disables its button or takes it away, so focus goes to the heading; Cancel gives it back */
 function useActionFocus(
@@ -54,17 +61,69 @@ function useActionFocus(
   return opener;
 }
 
+function pendingText(
+  pending: PendingChange,
+  stopping: boolean,
+  overdue: boolean,
+): string {
+  if (pending === "suspending") {
+    return overdue
+      ? "Its serve has still not stopped."
+      : "Stopping its serve. Running work gets time to finish.";
+  }
+  if (overdue) {
+    return stopping
+      ? "Its serve has still not stopped, so its folder is not removed yet."
+      : "Its folder has still not been removed.";
+  }
+  return stopping
+    ? "Stopping its serve, then removing its folder. Running work gets time to finish."
+    : "Removing its folder and everything in it.";
+}
+
+/** takes the actions' place until the host has done what it was asked */
+function PendingNote(
+  { workspace, pending, now }: {
+    workspace: ConsoleWorkspace;
+    pending: PendingChange;
+    now: number;
+  },
+) {
+  const overdue = isOverdue(workspace, now);
+  const stopping = isStopping(workspace);
+  return (
+    <p className="host-console-pending">
+      {pendingText(pending, stopping, overdue)}
+      {overdue && stopping && (
+        <>
+          {" "}
+          <button
+            type="button"
+            className="host-console-link"
+            onClick={showWorkspaceLog}
+          >
+            Go to its log
+          </button>
+        </>
+      )}
+    </p>
+  );
+}
+
 /** Keyed by the workspace's name, since each workspace has its own step. */
 export function WorkspaceActions(
-  { workspace, step, onEvent, copy, heading }: {
+  { workspace, step, onEvent, copy, heading, now }: {
     workspace: ConsoleWorkspace;
     step: ActionStep;
     onEvent: (event: ActionEvent) => void;
     copy: CopyFn;
     /** takes the focus once an action is sent */
     heading: RefObject<HTMLElement | null>;
+    /** epoch ms a pending change is counted from */
+    now: number;
   },
 ) {
+  const pending = pendingChange(workspace);
   const set = workspaceActions(workspace);
   const { primary, secondary, remove } = inspectorActions(set);
   const opener = useActionFocus(step, heading);
@@ -103,6 +162,9 @@ export function WorkspaceActions(
   };
   return (
     <div className="host-console-actions">
+      {pending !== null && (
+        <PendingNote workspace={workspace} pending={pending} now={now} />
+      )}
       <div
         className="host-console-action-row"
         role="group"
@@ -157,7 +219,7 @@ export function WorkspaceActions(
           </MoreMenu>
         )}
       </div>
-      {step.kind === "refused" && (
+      {step.kind === "refused" && pending === null && (
         <div className="notice notice-danger" role="alert">
           {step.message}
         </div>

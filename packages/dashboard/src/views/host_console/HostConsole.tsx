@@ -63,7 +63,16 @@ import {
   nextCreateStep,
   type SettleTarget,
   settleWatch,
+  type WorkspaceAction,
 } from "../../client/workspace_actions.ts";
+import {
+  type ActionMessage,
+  followAction,
+  type FollowedActions,
+  observeList,
+  withAccepted,
+  withMessages,
+} from "../../client/workspace_progress.ts";
 import { browserTimers } from "../../client/serve_socket.ts";
 import {
   type HostRead,
@@ -78,6 +87,7 @@ import { useAttentionTitle } from "../../hooks/useAttentionTitle.ts";
 import { useConsoleRoute } from "../../hooks/useConsoleRoute.ts";
 import { useShellChrome } from "../../hooks/useShellChrome.ts";
 import { AccessPage } from "./AccessView.tsx";
+import { ActionMessages } from "./ActionMessages.tsx";
 import { ActivityPage } from "./ActivityView.tsx";
 import { NewWorkspaceDialog } from "./NewWorkspaceDialog.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
@@ -206,10 +216,48 @@ function hurryFor(
   before: readonly ConsoleWorkspace[] | null,
 ): void {
   const watch = settleWatch(target, before);
-  reader?.hurry((payload) => {
+  reader?.hurry(target.name, (payload) => {
     const list = parseConsoleWorkspaceList(payload);
     return list !== null && watch(list);
   });
+}
+
+interface ActionProgress {
+  readonly followed: FollowedActions;
+  readonly messages: readonly ActionMessage[];
+  /** an action the host accepted, with the list as it was when it was sent */
+  readonly accept: (
+    target: { readonly action: WorkspaceAction; readonly name: string },
+    before: readonly ConsoleWorkspace[] | null,
+  ) => void;
+  readonly observe: (list: readonly ConsoleWorkspace[]) => void;
+  readonly dismiss: (message: ActionMessage) => void;
+}
+
+/** follows this page's own actions to their end; onDeleted hears of each workspace one removed */
+function useActionProgress(onDeleted: (name: string) => void): ActionProgress {
+  const [followed, setFollowed] = useState<FollowedActions>({});
+  const [messages, setMessages] = useState<readonly ActionMessage[]>([]);
+  const current = useRef(followed);
+  const move = useCallback((next: FollowedActions) => {
+    current.current = next;
+    setFollowed(next);
+  }, []);
+  const accept = useCallback<ActionProgress["accept"]>((target, before) => {
+    move(followAction(current.current, target, before, Date.now()));
+    setMessages((was) => was.filter((m) => m.name !== target.name));
+  }, [move]);
+  const observe = useCallback((list: readonly ConsoleWorkspace[]) => {
+    if (Object.keys(current.current).length === 0) return;
+    const progress = observeList(current.current, list, Date.now());
+    move(progress.followed);
+    setMessages((was) => withMessages(was, progress.messages));
+    progress.deleted.forEach(onDeleted);
+  }, [move, onDeleted]);
+  const dismiss = useCallback((message: ActionMessage) => {
+    setMessages((was) => was.filter((m) => m !== message));
+  }, []);
+  return { followed, messages, accept, observe, dismiss };
 }
 
 /** each workspace keeps its own step, so a request still out or refused survives a change of selection */
@@ -220,6 +268,7 @@ function useWorkspaceAction(
   ) => Promise<unknown>,
   reader: { readonly current: ConsoleReader | null },
   list: { readonly current: readonly ConsoleWorkspace[] | null },
+  onAccepted: ActionProgress["accept"],
 ): [ActionSteps, (name: string, event: ActionEvent) => void] {
   const [steps, setSteps] = useState<ActionSteps>({});
   const current = useRef(steps);
@@ -240,12 +289,14 @@ function useWorkspaceAction(
     const before = list.current;
     request(ACTION_REQUEST[next.action], { name }).then(
       () => {
+        const target = { action: next.action, name };
         move({ type: "done" });
-        hurryFor(reader.current, { action: next.action, name }, before);
+        onAccepted(target, before);
+        hurryFor(reader.current, target, before);
       },
       (error) => move({ type: "failed", message: messageOf(error) }),
     );
-  }, [request, reader, list]);
+  }, [request, reader, list, onAccepted]);
   return [steps, onEvent];
 }
 
@@ -355,6 +406,15 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     route.kind === "workspaces",
   );
 
+  const openRef = useRef({ selected, select });
+  openRef.current = { selected, select };
+  const onDeleted = useCallback((name: string) => {
+    if (openRef.current.selected === name) openRef.current.select(null);
+  }, []);
+  const { followed, messages, accept, observe, dismiss } = useActionProgress(
+    onDeleted,
+  );
+
   const readerRef = useRef<ConsoleReader | null>(null);
   useEffect(() => {
     const reader = startConsoleListReader({
@@ -363,6 +423,10 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
       visibility: pageVisibility,
       onReply: (payload) => {
         setRead((previous) => nextRead(previous, payload));
+        const list = payload === null
+          ? null
+          : parseConsoleWorkspaceList(payload);
+        if (list !== null) observe(list);
         hostReaderRef.current?.tick();
       },
     });
@@ -371,11 +435,15 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
       readerRef.current = null;
       reader.stop();
     };
-  }, [request, hostReaderRef]);
+  }, [request, hostReaderRef, observe]);
 
-  const list = read.kind === "loading" ? undefined : read.list;
+  const readList = read.kind === "loading" ? undefined : read.list;
   const listRef = useRef<readonly ConsoleWorkspace[] | null>(null);
-  listRef.current = list ?? null;
+  listRef.current = readList ?? null;
+  const list = useMemo(
+    () => readList && withAccepted(readList, followed),
+    [readList, followed],
+  );
   useAttentionTitle(list?.filter(needsAttention).length ?? 0);
   const unreadable = read.kind === "read" && read.failed;
   const hostList = useMemo<RootListView>(
@@ -409,6 +477,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     request,
     readerRef,
     listRef,
+    accept,
   );
   const [createStep, onCreate, setCreating] = useNewWorkspace(
     request,
@@ -487,6 +556,12 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               onLogRetry={onLogRetry}
             />
           )}
+        <ActionMessages
+          messages={messages}
+          selected={selected}
+          onDismiss={dismiss}
+          onSelect={onSelect}
+        />
         {createStep !== null && (
           <NewWorkspaceDialog
             step={createStep}

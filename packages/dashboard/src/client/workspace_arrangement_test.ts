@@ -25,7 +25,7 @@ import {
   filterWorkspaces,
   type WorkspaceArrangement,
 } from "./host_console_workspaces.ts";
-import { holdArrangement } from "./workspace_arrangement.ts";
+import { holdArrangement, rowsNear } from "./workspace_arrangement.ts";
 
 function workspaceIn(
   name: string,
@@ -98,4 +98,18 @@ Deno.test("holdArrangement: a row the filter no longer matches stays until the h
     ["a:starting"],
     [],
   ]);
+});
+
+Deno.test("rowsNear: the rows after a name across both groups, then those before it, nearest first", () => {
+  const arrangement = arrangeWorkspaces([
+    workspaceIn("a", "ready"),
+    workspaceIn("b", "failed"),
+    workspaceIn("c", "ready"),
+    workspaceIn("d", "failed"),
+  ]);
+  // shown as b, d, a, c
+  assertEquals(rowsNear(arrangement, "d"), ["a", "c", "b"]);
+  assertEquals(rowsNear(arrangement, "c"), ["a", "d", "b"]);
+  assertEquals(rowsNear(arrangement, "gone"), []);
+  assertEquals(rowsNear(arrangeWorkspaces([]), "a"), []);
 });

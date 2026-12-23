@@ -92,6 +92,16 @@ Deno.test("workspaceActions: each action is shown only in the states the design 
       heldBy: "not_running",
     }, ["resume", "delete"]],
     ["being removed", { wanted: "deleted", state: "stopped" }, []],
+    ["being suspended", { wanted: "suspended", heldBy: "not_running" }, []],
+    ["suspended by its terminal and still up", {
+      wanted: "suspended",
+      heldBy: "stopped_by_terminal",
+    }, []],
+    ["failed when it was suspended", {
+      wanted: "suspended",
+      state: "failed",
+      heldBy: "not_running",
+    }, ["resume", "delete"]],
     ["the operator's repo", { whose: "operator" }, ["suspend"]],
     ["whose cannot be read", { whose: null }, ["suspend"]],
   ];
@@ -103,6 +113,10 @@ Deno.test("workspaceActions: each action is shown only in the states the design 
 Deno.test("workspaceActions: Open only when ready; the operator's repo names the remove command", () => {
   assertEquals(workspaceActions(ws()).open, true);
   assertEquals(workspaceActions(ws({ state: "starting" })).open, false);
+  for (const wanted of ["suspended", "deleted"] as const) {
+    assertEquals(workspaceActions(ws({ wanted })).open, false, wanted);
+    assertEquals(rowAction(ws({ wanted })), null, wanted);
+  }
   assertEquals(workspaceActions(ws()).removeCommand, null);
   assertEquals(
     workspaceActions(ws({ whose: "operator" })).removeCommand,
@@ -234,6 +248,12 @@ Deno.test("settleWatch: each action settles on its end state, and one already th
   );
   assertEquals(suspend(list({})), false);
   assertEquals(suspend(list({ state: "stopped" })), true);
+  assertEquals(suspend(list({ state: "failed" })), false);
+  assertEquals(
+    suspend(list({ state: "failed", wanted: "suspended" })),
+    true,
+    "the host leaves it failed",
+  );
 
   const resumeFailed = settleWatch(
     { action: "resume", name: "edge-dns" },

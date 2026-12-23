@@ -27,6 +27,8 @@ import {
   creatorLabel,
   filterWorkspaces,
   heldByLabel,
+  heldByShown,
+  isOverdue,
   lastRetryMs,
   nextTryText,
   NO_CONSOLE_VIEWS,
@@ -34,8 +36,11 @@ import {
   parseConsoleViews,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
+  pendingChange,
+  pendingFor,
   restartsTone,
   retryText,
+  shownReason,
   shownState,
   stateCounts,
   stateFilterOf,
@@ -449,7 +454,7 @@ Deno.test("stoppedAt: the wanted file's time for a terminal's stop, the status f
 
 Deno.test("restartsTone: failed for a failed workspace, a warning for restarts while it is coming up, else nothing", () => {
   const tone = (state: HostWorkspaceState, restarts: number | null) =>
-    restartsTone({ ...STOPPED, state, restarts });
+    restartsTone({ ...STOPPED, wanted: "active", state, restarts });
   assertEquals(tone("failed", 5), "failed");
   assertEquals(tone("failed", 0), "failed");
   for (const state of ["backoff", "starting"] as const) {
@@ -580,4 +585,93 @@ Deno.test("wantedDiffers: only a state the host should keep agrees", () => {
   assertEquals(agreeing("suspended"), ["stopped", null]);
   assertEquals(agreeing("deleted"), []);
   assertEquals(agreeing(null), []);
+});
+
+const PENDING_BASE: ConsoleWorkspace = {
+  name: "edge-dns",
+  address: null,
+  wanted: "suspended",
+  state: "ready",
+  restarts: 2,
+  reason: "Its serve exited, and the host starts it again shortly.",
+  whose: "host",
+  heldBy: "stopped_by_terminal",
+  changedAt: "2026-11-17T10:00:00.000Z",
+  observedAt: "2026-11-17T09:00:00.000Z",
+  retryAt: "2026-11-17T10:05:00.000Z",
+  allowed: null,
+};
+
+Deno.test("pendingChange: suspending while the serve may be up, removing until it is gone, and nothing for any other pair", () => {
+  const states = [
+    "ready",
+    "starting",
+    "backoff",
+    "failed",
+    "stopped",
+    null,
+  ] as const;
+  const read = (wanted: ConsoleWorkspace["wanted"]) =>
+    states.map((state) => pendingChange({ ...PENDING_BASE, wanted, state }));
+  const none = states.map(() => null);
+  assertEquals(read("active"), none);
+  assertEquals(read(null), none);
+  assertEquals(read("suspended"), [
+    "suspending",
+    "suspending",
+    "suspending",
+    null,
+    null,
+    null,
+  ]);
+  assertEquals(read("deleted"), states.map(() => "removing"));
+  assertEquals(
+    pendingChange({ ...PENDING_BASE, wanted: "deleted", whose: "operator" }),
+    null,
+    "the host never removes the operator's repo",
+  );
+});
+
+Deno.test("pendingFor: whole seconds since the change, never below zero, and overdue from 120 s", () => {
+  const at = (seconds: number) =>
+    Date.parse("2026-11-17T10:00:00.000Z") + seconds * 1000;
+  assertEquals(pendingFor(PENDING_BASE, at(12.9)), "12s");
+  assertEquals(pendingFor(PENDING_BASE, at(-30)), "0s");
+  assertEquals(pendingFor(PENDING_BASE, at(130)), "2m 10s");
+  assertEquals(isOverdue(PENDING_BASE, at(119)), false);
+  assertEquals(isOverdue(PENDING_BASE, at(120)), true);
+  const untimed = { ...PENDING_BASE, changedAt: null };
+  assertEquals(pendingFor(untimed, at(130)), null);
+  assertEquals(isOverdue(untimed, at(130)), false);
+  const stopped = { ...PENDING_BASE, state: "stopped" } as const;
+  assertEquals(pendingFor(stopped, at(130)), null);
+  assertEquals(isOverdue(stopped, at(130)), false);
+});
+
+Deno.test("a pending workspace: Held by, the stop time, the reason, the next try and the restarts say nothing against it", () => {
+  const backoff = { ...PENDING_BASE, state: "backoff" } as const;
+  assertEquals(heldByShown(backoff), "Stopping");
+  assertEquals(stoppedAt(backoff), null);
+  assertEquals(shownReason(backoff), null);
+  assertEquals(nextTryText(backoff, 0), null);
+  assertEquals(restartsTone(backoff), null);
+
+  const removing = {
+    ...PENDING_BASE,
+    wanted: "deleted",
+    state: "stopped",
+    heldBy: "not_running",
+    reason: "Removing it failed.",
+  } as const;
+  assertEquals(heldByShown(removing), "Not running");
+  assertEquals(shownReason(removing), "Removing it failed.");
+  assertEquals(
+    heldByShown({ ...backoff, wanted: "active" }),
+    "Stopped by its terminal",
+  );
+});
+
+Deno.test("a pending workspace: the chips and the filter still go by the host's state", () => {
+  assertEquals(shownState(PENDING_BASE), "ready");
+  assertEquals(stateCounts([PENDING_BASE]).map((c) => c.state), ["ready"]);
 });

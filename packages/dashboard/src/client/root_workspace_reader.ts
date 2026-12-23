@@ -144,39 +144,53 @@ export interface ConsoleListReaderDeps {
 }
 
 export interface ConsoleReader extends Reader {
-  /** reads now and every second until a reply is settled or the limit, counted from now even while hidden, passes */
-  hurry(settled: (payload: unknown) => boolean): void;
+  /**
+   * Reads now and every second until a reply is settled or the limit, counted
+   * from now even while hidden, passes. Each name has one watch, its newest.
+   */
+  hurry(name: string, settled: (payload: unknown) => boolean): void;
 }
 
 export function startConsoleListReader(
   deps: ConsoleListReaderDeps,
 ): ConsoleReader {
-  let settled: ((payload: unknown) => boolean) | null = null;
-  let limit: number | null = null;
-  const calm = () => {
-    settled = null;
-    if (limit !== null) deps.timers.clearTimer(limit);
-    limit = null;
+  const watches = new Map<
+    string,
+    { settled: (payload: unknown) => boolean; limit: number }
+  >();
+  const calm = (name: string) => {
+    const watch = watches.get(name);
+    if (watch !== undefined) deps.timers.clearTimer(watch.limit);
+    watches.delete(name);
   };
   const reader = startListReader(
     deps,
     () =>
-      settled === null ? CONSOLE_LIST_INTERVAL_MS : CONSOLE_SETTLE_INTERVAL_MS,
+      watches.size === 0
+        ? CONSOLE_LIST_INTERVAL_MS
+        : CONSOLE_SETTLE_INTERVAL_MS,
     CONSOLE_LIST_INTERVAL_MS,
     (payload) => {
-      if (settled !== null && payload !== null && settled(payload)) calm();
+      if (payload !== null) {
+        for (const [name, { settled }] of [...watches]) {
+          if (settled(payload)) calm(name);
+        }
+      }
       deps.onReply(payload);
     },
   );
   return {
-    hurry(next) {
-      calm();
-      settled = next;
-      limit = deps.timers.setTimer(calm, CONSOLE_SETTLE_LIMIT_MS);
+    hurry(name, settled) {
+      calm(name);
+      const limit = deps.timers.setTimer(
+        () => calm(name),
+        CONSOLE_SETTLE_LIMIT_MS,
+      );
+      watches.set(name, { settled, limit });
       reader.readNow();
     },
     stop() {
-      calm();
+      for (const name of [...watches.keys()]) calm(name);
       reader.stop();
     },
   };

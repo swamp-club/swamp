@@ -25,6 +25,7 @@ import {
   isFiltering,
   lastRetryMs,
   noMatchText,
+  pendingChange,
   stateCounts,
   type StateFilter,
   type WorkspaceArrangement,
@@ -37,6 +38,7 @@ import {
   type ActionSteps,
   IDLE,
 } from "../../client/workspace_actions.ts";
+import { rowsNear } from "../../client/workspace_arrangement.ts";
 import { useNowUntil } from "../../hooks/useNowUntil.ts";
 import { useRowInView } from "../../hooks/useRowInView.ts";
 import type { CopyFn } from "../AuditStates.tsx";
@@ -124,26 +126,45 @@ export interface WorkspacesViewProps {
   onHover: (hovered: boolean) => void;
 }
 
+/** the element that had the focus is gone from the page */
+function focusIsLost(): boolean {
+  return document.activeElement === null ||
+    document.activeElement === document.body;
+}
+
 /** focus follows a change of selection, so neither a page load nor a reconnect moves it */
-function useSelectionFocus(selected: string | null) {
+function useSelectionFocus(
+  selected: string | null,
+  arrangement: WorkspaceArrangement,
+) {
   const heading = useRef<HTMLHeadingElement>(null);
   const links = useRef(new Map<string, HTMLAnchorElement>());
   const filter = useRef<HTMLInputElement>(null);
   const create = useRef<HTMLButtonElement>(null);
   const last = useRef(selected);
+  const lastRows = useRef(arrangement);
   useEffect(() => {
     const was = last.current;
+    const rows = lastRows.current;
     last.current = selected;
+    lastRows.current = arrangement;
     if (was === selected) return;
     if (selected !== null) {
       heading.current?.focus({ preventScroll: true });
     } else if (was !== null) {
       const row = links.current.get(was);
+      const near = rowsNear(rows, was);
       // useRowInView has placed the list
       if (row !== undefined) row.focus({ preventScroll: true });
-      else (filter.current ?? create.current)?.focus();
+      // the row went as the inspector closed, so its delete closed it and not the reader
+      else if (near.length > 0 && !focusIsLost()) return;
+      else {
+        const next = near.map((name) => links.current.get(name))
+          .find((link) => link !== undefined);
+        (next ?? filter.current ?? create.current)?.focus();
+      }
     }
-  }, [selected]);
+  }, [selected, arrangement]);
   return { heading, links, filter, create };
 }
 
@@ -168,7 +189,7 @@ export function WorkspacesView(
     onHover,
   }: WorkspacesViewProps,
 ) {
-  const focus = useSelectionFocus(selected);
+  const focus = useSelectionFocus(selected, arrangement);
   const selectedWorkspace = selected === null || !list
     ? null
     : list.find((w) => w.name === selected) ?? null;
@@ -179,11 +200,14 @@ export function WorkspacesView(
   const showsTable = !!list && (list.length > 0 || selected !== null);
   const filtering = isFiltering(filters);
   const shown = [...arrangement.attention, ...arrangement.rest];
-  // a selected workspace the filter hides still counts down in its details
+  // a selected workspace the filter hides still counts in its details
+  const counted = selectedWorkspace === null
+    ? shown
+    : [...shown, selectedWorkspace];
   const now = useNowUntil(
-    lastRetryMs(
-      selectedWorkspace === null ? shown : [...shown, selectedWorkspace],
-    ),
+    counted.some((w) => pendingChange(w) !== null)
+      ? Infinity
+      : lastRetryMs(counted),
   );
   const inspecting = showsTable && selected !== null;
   return (

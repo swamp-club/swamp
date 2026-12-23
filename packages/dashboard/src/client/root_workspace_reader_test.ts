@@ -576,7 +576,7 @@ Deno.test("startConsoleListReader: hurry reads at once and every second until a 
     onReply: (payload) => replies.push(payload),
   });
   await waitFor(() => replies.length === 1, "first read");
-  reader.hurry((payload) => payload === "settled");
+  reader.hurry("a", (payload) => payload === "settled");
   await waitFor(() => replies.length === 2, "read at once");
   assertEquals(
     timers.pending().sort((a, b) => a - b),
@@ -611,7 +611,7 @@ Deno.test("startConsoleListReader: hurry ends at the settle limit counted from t
     onReply: (payload) => replies.push(payload),
   });
   await waitFor(() => replies.length === 1, "first read");
-  reader.hurry(() => false);
+  reader.hurry("a", () => false);
   await waitFor(() => replies.length === 2, "read at once");
   visibility.set(false);
   assertEquals(timers.pending(), [CONSOLE_SETTLE_LIMIT_MS]);
@@ -623,7 +623,7 @@ Deno.test("startConsoleListReader: hurry ends at the settle limit counted from t
   reader.stop();
 });
 
-Deno.test("startConsoleListReader: a newer hurry replaces an older one, a failed read settles nothing, and stop clears the limit", async () => {
+Deno.test("startConsoleListReader: a newer hurry replaces an older one of the same name, a failed read settles nothing, and stop clears the limit", async () => {
   const timers = fakeTimers();
   const replies: unknown[] = [];
   let fail = false;
@@ -636,13 +636,13 @@ Deno.test("startConsoleListReader: a newer hurry replaces an older one, a failed
   await waitFor(() => replies.length === 1, "first read");
   fail = true;
   let asked = 0;
-  reader.hurry(() => {
+  reader.hurry("a", () => {
     asked++;
     return true;
   });
   await waitFor(() => replies.length === 2, "failed read");
   assertEquals(asked, 0, "a failed read is not offered to settled");
-  reader.hurry(() => false);
+  reader.hurry("a", () => false);
   await waitFor(() => replies.length === 3, "second hurry reads");
   assertEquals(
     timers.pending().filter((ms) => ms === CONSOLE_SETTLE_LIMIT_MS).length,
@@ -669,7 +669,7 @@ Deno.test("startConsoleListReader: while hurried, a read still out is waited on 
     onReply: (payload) => replies.push(payload),
   });
   await waitFor(() => replies.length === 1, "first read");
-  reader.hurry(() => false);
+  reader.hurry("a", () => false);
   assertEquals(reads, 2);
   for (let tick = 1; tick < 5; tick++) {
     timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
@@ -699,11 +699,53 @@ Deno.test("startConsoleListReader: a slow read answered within 5 s while hurried
     onReply: (payload) => replies.push(payload),
   });
   await waitFor(() => replies.length === 1, "first read");
-  reader.hurry(() => false);
+  reader.hurry("a", () => false);
   timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
   timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
   answer("slow");
   await waitFor(() => replies.length === 2, "slow reply");
   assertEquals(replies, ["first", "slow"]);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: several names are watched at once, each to its own end, and reads stay fast until the last", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let answer = "none";
+  const reader = startConsoleListReader({
+    read: () => Promise.resolve(answer),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  const asked: string[] = [];
+  const watch = (name: string) => {
+    reader.hurry(name, (payload) => {
+      asked.push(name);
+      return payload === "both" || payload === name;
+    });
+  };
+  const limits = () =>
+    timers.pending().filter((ms) => ms === CONSOLE_SETTLE_LIMIT_MS).length;
+  watch("a");
+  await waitFor(() => replies.length === 2, "first watch reads");
+  watch("b");
+  await waitFor(() => replies.length === 3, "second watch reads");
+  assertEquals(limits(), 2);
+
+  answer = "a";
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  await waitFor(() => replies.length === 4, "a settles");
+  assertEquals(limits(), 1);
+  asked.length = 0;
+  answer = "both";
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  await waitFor(() => replies.length === 5, "b settles");
+  assertEquals(asked, ["b"]);
+  assertEquals(limits(), 0);
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  await waitFor(() => replies.length === 6, "after both");
+  assertEquals(timers.pending(), [CONSOLE_LIST_INTERVAL_MS]);
   reader.stop();
 });

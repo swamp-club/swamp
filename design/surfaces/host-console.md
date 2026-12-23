@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-22 @ 1545f3713
+last-verified: 2026-12-22 @ c8f8019c7
 ---
 
 # Host console
@@ -239,6 +239,24 @@ says what is wrong.
 Failed and Refused are red. Backing off is amber, and so is a workspace whose
 terminal closed. Any other stop was asked for, and is grey.
 
+**Suspending** and **Removing** are the console's words too, for a change the
+host has accepted and not finished, whoever asked for it. The host reports a
+serve that is stopping as ready or starting until it exits, so the page works
+them out from what the workspace should be: Suspending when it is wanted
+suspended and is still ready, starting or backing off, and Removing when it is
+wanted deleted and is not Your repo, which the host never removes
+(`pendingChange` in `packages/dashboard/src/client/host_console_workspaces.ts`).
+A failed workspace that is suspended stays failed, so it is not Suspending. The
+word is only what the row and the inspector show: the chips, the filter and the
+Needs attention group still go by the host's state, so no row moves.
+
+Beside the word is how long it has been pending, counted each second from
+`changedAt` by the browser's clock. After 120 s it reads "still not stopped
+after 2m 10s". While the serve may still be up, Held by reads Stopping, and the
+restart count, the next try, Should be and a suspend's old reason are left out.
+A suspend that is resumed before the serve exits reads Ready while it drains,
+since the list does not say that a stop is under way.
+
 Beside the state is a time: how long ago it failed or was refused, when the next
 try is, or how long ago it was suspended. A failure's and a refusal's is
 `observedAt`, the host's last status write, so it can read too recent: a host
@@ -344,8 +362,13 @@ and Delete stay in the inspector with their confirmations.
 Resume is also shown for a workspace created without starting it, which has no
 status yet, and never while a terminal holds the workspace: a resume clears
 `start`, so the terminal's `swamp serve` exits, and only Keep running, whose
-confirmation says so, offers that. No action is shown for a workspace being
-removed.
+confirmation says so, offers that.
+
+No action is shown while a workspace is Suspending or Removing, Open included,
+since its serve is on its way out. The copy actions and the remove command
+stay. One line in the inspector takes their place, "Stopping its serve. Running
+work gets time to finish.", and after 120 s says the serve has still not
+stopped, with a button to its log.
 
 Whether an action is enabled comes from the root: a console root's
 `workspace.list` sends, on each workspace, `allowed`, saying whether this
@@ -366,6 +389,26 @@ almost always Your repo, so Keep running is in practice a root admin's action. A
 terminal's own Ctrl-C does not undo it
 ([The attached start](./serve-via-host.md#the-attached-start)).
 
+### How an action ended
+
+The page follows each of its own actions to its end and says so in a message at
+the bottom of the page, on every console view: "homelab suspended", "ml-sandbox
+failed again" (`packages/dashboard/src/client/workspace_progress.ts`). Each
+workspace has its own, so several can be under way. The messages sit in a live
+region that is always on the page, which a screen reader announces. One that
+went well leaves after 10 s, not while it is pointed at or focused. A failure
+stays until it is dismissed or the workspace is sent another action, and links
+to its details.
+
+An action not settled ([Refresh](#refresh)) after 120 s is said to be still
+under way, once, and still followed. That is judged only on a list read after
+the limit, so a tab that was hidden never says it of an action that has ended. A
+workspace that was failed and fails again while no list was read is told by
+`observedAt`, which the host has written since. A change someone else makes in
+the meantime ends the following without a message, and someone else's own
+actions get none. A reconnect starts the console again, so an action under way
+then gets no message, but its row still says Suspending or Removing.
+
 ## The inspector
 
 The inspector is there to say why a workspace is failing, so it fills the
@@ -384,11 +427,14 @@ above it. It covers nothing, so it needs no focus trap.
 
 Choosing a workspace moves focus to the inspector's heading. Closing it, by its
 button, Escape or Back, returns focus to that workspace's row without scrolling
-the list, or to the name filter when the row is gone or filtered out. A page
-load or a reconnect moves no focus. Cancelling a confirmation returns focus to
-the button that asked, and sending an action moves it to the heading, since the
-button is then disabled or gone. Escape in the log's find, the More menu or a
-dialog acts on that alone.
+the list, or to the name filter when the row is gone or filtered out. When a
+delete sent from this page lands with its inspector open, the inspector closes
+and focus goes to the next row, else the one before it, unless the reader has
+moved the focus elsewhere. A workspace someone else deleted keeps its inspector,
+which says it is no longer on the host. A page load or a reconnect moves no
+focus. Cancelling a confirmation returns focus to the button that asked, and
+sending an action moves it to the heading, since the button is then disabled or
+gone. Escape in the log's find, the More menu or a dialog acts on that alone.
 
 For a workspace in backoff, the reason also counts down to the host's next
 try, "The host tries again in 8s.", from `retryAt` on the list, ticking each
@@ -582,12 +628,14 @@ on screen under a notice that it could not be read just now; only a root never
 read shows the error in its place. After one of its own actions it reads every
 1 s until the state settles, or until 120 s pass, the host's ready deadline
 (`DEFAULT_READY_TIMEOUT_MS` in `src/serve/host/supervisor.ts`), counted from the
-action even while the tab is hidden. Settled means: Suspend, stopped or not
-running; Resume, ready or failed; Keep running, no longer held by its terminal;
-Delete, gone from the list; New workspace, listed, and ready or failed when
-started. A workspace already in that state when the action was sent, such as a
-failed one resumed, settles only after a read shows it leave it
-(`settleWatch` in `packages/dashboard/src/client/workspace_actions.ts`). A pushed
+action even while the tab is hidden. Each workspace is watched on its own, and
+the fast reads last until none is left. Settled means: Suspend, stopped or not
+running, or failed while wanted suspended; Resume, ready or failed; Keep
+running, no longer held by its terminal; Delete, gone from the list; New
+workspace, listed, and ready or failed when started. A workspace already in that
+state when the action was sent, such as a failed one resumed, settles only after
+a read shows it leave it (`settleWatch` in
+`packages/dashboard/src/client/workspace_actions.ts`). A pushed
 `workspace.watch` stream can come later if polling proves heavy.
 
 The inspector's log follow keeps running while the tab is hidden: a quiet

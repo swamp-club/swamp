@@ -46,7 +46,11 @@ const EDGE: ConsoleWorkspace = {
   allowed: { suspend: true, resume: true, delete: true },
 };
 
-function render(workspace: ConsoleWorkspace, step: ActionStep = IDLE): string {
+function render(
+  workspace: ConsoleWorkspace,
+  step: ActionStep = IDLE,
+  now = 0,
+): string {
   return renderToStaticMarkup(
     <WorkspaceActions
       workspace={workspace}
@@ -54,6 +58,7 @@ function render(workspace: ConsoleWorkspace, step: ActionStep = IDLE): string {
       onEvent={() => {}}
       copy={copy}
       heading={{ current: null }}
+      now={now}
     />,
   );
 }
@@ -180,4 +185,53 @@ Deno.test("WorkspaceActions: Delete and the copies sit in a closed menu, and its
   assert(!menu[1].includes("<dialog"));
   assertStringIncludes(html, "<dialog");
   assertStringIncludes(html, 'aria-expanded="false"');
+});
+
+Deno.test("WorkspaceActions: while a change is pending one line takes the actions' place, and the copies stay", () => {
+  const changedAt = "2026-11-17T10:00:00.000Z";
+  const soon = Date.parse(changedAt) + 5_000;
+  const late = Date.parse(changedAt) + 120_000;
+  const suspending: ConsoleWorkspace = {
+    ...EDGE,
+    wanted: "suspended",
+    heldBy: "not_running",
+    changedAt,
+  };
+  const html = render(suspending, IDLE, soon);
+  assertStringIncludes(
+    html,
+    "Stopping its serve. Running work gets time to finish.",
+  );
+  for (
+    const label of ["Open", "Suspend", "Resume", "Delete", "Go to its log"]
+  ) {
+    assert(!html.includes(`>${label}<`), label);
+  }
+  assertStringIncludes(html, "Copy address");
+
+  const stuck = render(suspending, IDLE, late);
+  assertStringIncludes(stuck, "Its serve has still not stopped.");
+  assertStringIncludes(stuck, ">Go to its log<");
+
+  const removing: ConsoleWorkspace = { ...suspending, wanted: "deleted" };
+  assertStringIncludes(
+    render(removing, IDLE, soon),
+    "Stopping its serve, then removing its folder.",
+  );
+  const stopped: ConsoleWorkspace = { ...removing, state: "stopped" };
+  assertStringIncludes(render(stopped, IDLE, soon), "Removing its folder");
+  // the log says nothing of a removal
+  assert(!render(stopped, IDLE, late).includes("Go to its log"));
+});
+
+Deno.test("WorkspaceActions: a refusal goes once a change is pending", () => {
+  const refused: ActionStep = {
+    kind: "refused",
+    action: "suspend",
+    message: "Not allowed.",
+  };
+  assertStringIncludes(render(EDGE, refused), "Not allowed.");
+  assert(
+    !render({ ...EDGE, wanted: "suspended" }, refused).includes("Not allowed."),
+  );
 });

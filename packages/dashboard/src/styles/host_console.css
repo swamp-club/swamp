@@ -479,6 +479,69 @@
   gap: 10px;
 }
 
+.host-console-pending {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.host-console-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.host-console-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Fixed, so a message moves nothing and shows beside or over an open inspector alike. */
+.host-console-messages {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 48px));
+  pointer-events: none;
+}
+
+.host-console-messages:focus {
+  outline: none;
+}
+
+.host-console-message {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--success);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface);
+  box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.35);
+  font-size: 13px;
+  pointer-events: auto;
+}
+
+.host-console-message.is-problem {
+  border-left-color: var(--danger);
+}
+
+.host-console-message p {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .host-console-action-row {
   display: flex;
   flex-wrap: wrap;
