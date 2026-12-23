@@ -1769,3 +1769,24 @@ Deno.test("cancelOrphanedMethodRuns: a run whose behavior lock another process h
   assertEquals(closed.map((r) => r.id), [settledMeanwhile.id]);
   assertEquals(released, 1);
 });
+
+Deno.test("reapOrphanedWorkflowRuns: a suspended run it is given is interrupted and stamped, its cut-off step unknown", async () => {
+  const data = makeRun({ instanceId: "serve-a" }).toData();
+  data.status = "suspended";
+  data.jobs[0].steps[0].status = "failed";
+  data.jobs[0].steps[0].stoppedByAbort = true;
+  const run = WorkflowRun.fromData(data);
+
+  const result = await reapOrphanedWorkflowRuns(
+    [{ run, workflowId: WORKFLOW_ID }],
+    () => Promise.resolve(),
+    noStepStarts,
+    () => ({ status: "interrupted" }),
+    unexpectedPidCheck,
+  );
+
+  assertEquals(result.reaped, 1);
+  assertEquals(run.status, "interrupted");
+  assertEquals(run.unknownSteps(), ["step1"]);
+  assertEquals(run.continuableSince !== undefined, true);
+});

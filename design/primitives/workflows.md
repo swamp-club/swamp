@@ -5671,6 +5671,11 @@ them. A step that failed on its own before the abort stays `failed`. The
 nested run stays `cancelled`: the parent's step starts a new one when it runs
 again. Cleanup steps that ran after the abort are not run a second time.
 
+A run waiting at a gate in one job while a step of another was cut off is
+interrupted the same way, and keeps its wait. A signal for it is still accepted
+and applied once the run is put back; an approval, a rejection and a cancel are
+refused until then.
+
 The rule is `interrupt`'s, not the shutdown's, so it holds for every interrupt:
 a run whose owner died after its abort stopped a step but before it recorded
 its cancellation (`interruptOrphaned`: the crash reaper, a dead peer
@@ -5768,6 +5773,11 @@ acknowledgement.
 2. `swamp workflow resume <workflow> --run <id>` re-enters the executor. Each
    reset step's guard is evaluated: truthy (the work finished before the crash)
    skips the step, otherwise it runs again.
+
+A run that still holds an approval or signal wait of its own is not resumed:
+the reset leaves it `suspended` as it was before the interruption, not marked
+`recovered`, and `workflow recover` says so. Its decision or signal wakes it as
+usual, under `autoResume`, and the reset steps run with that resume.
 
 When unknown steps have no guards, `--acknowledge-unknown` accepts the risk of
 re-running steps whose external side effects may already have happened.
@@ -5869,7 +5879,9 @@ under the same run id through the serve resume launcher, under the run's
 recorded principal and vault scope, with every refusal a resume already has
 (such as a run started through a delegation that has ended). A run serve
 recovered but did not resume before it stopped is `recoveredAutomatically`,
-and the continuation sweep finishes it under `autoContinue`. A run reset by
+and the continuation sweep finishes it under `autoContinue`. A run with a wait
+of its own is only reset: serve puts it back to `suspended`, settles its tracker
+row, and leaves the resume to the wait. A run reset by
 `swamp workflow recover` still waits for its operator. `swamp workflow recover`
 takes the same claim before it resets anything. Serve keeps that claim for the
 whole continued run, so recover refuses while the holder is a serve whose

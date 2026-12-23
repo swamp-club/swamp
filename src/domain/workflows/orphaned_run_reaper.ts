@@ -83,7 +83,8 @@ export async function reapOrphanedWorkflowRuns(
   let skipped = 0;
 
   for (const { run, workflowId } of runs) {
-    if (run.status !== "running") continue;
+    // a suspended one is passed only when a shutdown cut work of it off
+    if (run.status !== "running" && run.status !== "suspended") continue;
 
     const tracked = trackerLookup(run.id);
     // a row of one instance against a record another instance now owns says

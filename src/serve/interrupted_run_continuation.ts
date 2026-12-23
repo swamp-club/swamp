@@ -542,15 +542,24 @@ async function launch(
     }
     return { kind: "deferred" };
   }
-  emitSystemAuditEvent(ctx, "workflow.auto_continue", detail);
-  logger.info(
-    "Run {runId} of workflow {workflow}, interrupted by {reason}, is continued automatically",
-    {
-      runId: run.id,
-      workflow: run.workflowName,
-      reason: run.tags["interrupt_reason"] ?? "unknown",
-    },
-  );
+  const continuedRun = {
+    runId: run.id,
+    workflow: run.workflowName,
+    reason: run.tags["interrupt_reason"] ?? "unknown",
+  };
+  if (run.holdsOwnWait) {
+    emitSystemAuditEvent(ctx, "workflow.auto_continue", `${detail} waits=true`);
+    logger.info(
+      "Run {runId} of workflow {workflow}, interrupted by {reason}, waits for its approval or signal again; the steps cut off run once it is settled",
+      continuedRun,
+    );
+  } else {
+    emitSystemAuditEvent(ctx, "workflow.auto_continue", detail);
+    logger.info(
+      "Run {runId} of workflow {workflow}, interrupted by {reason}, is continued automatically",
+      continuedRun,
+    );
+  }
   const completion = registry.get(run.id)?.completion;
   if (run.triggerSource === "schedule" && completion !== undefined) {
     ctx.continuedScheduledRuns?.add(

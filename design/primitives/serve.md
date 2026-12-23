@@ -2062,7 +2062,8 @@ as its instance id. The coordination records:
    reap pushes what it interrupted, and pushes once when the previous
    shutdown in this checkout left `.swamp/serve-unpushed-interrupts.json`. It
    reads each run that file names by id, since the status index does not
-   notice a pull that put a record back to `running`, and removes the file
+   notice a pull that put a record back to `running`, or to `suspended` with
+   cut-off work in it, and removes the file
    once the push lands (`pushSettledAtBoot`,
    `src/serve/unpushed_interrupts.ts`, swamp-club#3958). Where heartbeats are
    written, a tracker row of one instance is not trusted for a record another
@@ -2115,7 +2116,10 @@ stopped heartbeat is stale at once. It marks that peer's `running` tracker rows
 `interrupted` with reason `remote_instance_dead`, interrupts its YAML
 workflow-run records and deletes its `active-runs/` records. Only then does it
 remove the heartbeat, so a crash mid-reconcile leaves the heartbeat for another
-instance once the claim expires.
+instance once the claim expires. A `suspended` run is interrupted too, but only
+when the peer's own `active-runs/` records name it and the shutdown rule for
+suspended runs (below) finds cut-off work in it: a suspended record can still
+name an instance that no longer drives it.
 
 This instance's cache holds a peer's run only if it hydrated after the run
 started: the runtime data poller pulls `data/` and `auto-definitions/`, never
@@ -2355,8 +2359,13 @@ stamped `continuableSince`, and the next boot (or a new leader) continues it by
 itself when every step the abort cut off has a guard (swamp-club#4693, see
 Automatic continuation under Recovery in `design/primitives/workflows.md`). A run a user or a
 webhook cancel request cancelled before the abort is not reported and stays
-`cancelled`. It loads them with one scan of the running and cancelled runs
-started since the earliest of their starts, less 60 s. That scan filters on a
+`cancelled`. A run can also be `suspended` when the abort reaches it: one job
+waits for an approval or a signal while a step of another is in flight. Such a
+run is interrupted when a step of its own was cut off, or when a nested run it
+waits on was, at any depth (`suspendedOverCutOff`); one that only waits is left
+as it is. A nested child that suspends after the abort keeps its parent's step
+waiting on it, so the resume adopts that child. Shutdown loads the runs with one
+scan of the running, cancelled and suspended runs started since the earliest of their starts, less 60 s. That scan filters on a
 record's first start, which a resume (manual, past an approval gate, or an
 automatic continuation) can predate by far, so a run the scan missed is read
 by its id; without that, a run resumed long after it began ended `cancelled`
@@ -2383,8 +2392,8 @@ Shutdown does not track the child runs of nested workflows, but a child in
 flight takes its parent's interruption and starts no cleanup either
 (swamp-club#4802). Shutdown finds each child an interrupted run's workflow step
 started among the runs it loaded, through the child's `parentRun` link
-(`WorkflowRun.startedByStepOf`). A child still running, or cancelled with the
-shutdown's reason, is cut off. A child a user cancelled, or one an earlier
+(`WorkflowRun.startedByStepOf`). A child still running, cancelled with the
+shutdown's reason, or suspended over cut-off work, is cut off. A child a user cancelled, or one an earlier
 attempt of the step started, is left alone, and the parent's resume re-runs
 that step. For each cut-off child, the parent's step is parked waiting on the
 child (`WorkflowRun.awaitCutOffNestedRun`, which sets the step's `nestedRun`

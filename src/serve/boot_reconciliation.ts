@@ -66,6 +66,7 @@ import type {
   VaultProvider,
 } from "../domain/vaults/vault_provider.ts";
 import type { WorkflowRunRepository } from "../domain/workflows/repositories.ts";
+import { suspendedOverCutOff } from "../domain/workflows/run_interruption.ts";
 import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import {
   createWorkflowId,
@@ -1240,13 +1241,19 @@ export async function reconcileRemoteInterruptedRuns(
           const yamlRuns = await workflowRunRepo.findGlobalByStatus(
             "running",
           );
+          // a suspended run comes only from the gone instance's own list: its
+          // record can name that instance while a live one still drives it
+          const refreshedRuns = refreshed.map(({ run }) => run);
           const seen = new Set(yamlRuns.map(({ run }) => run.id));
           for (const entry of refreshed) {
             if (!seen.has(entry.run.id)) yamlRuns.push(entry);
           }
           for (const { run, workflowId } of yamlRuns) {
             if (!run.instanceId || !deadSet.has(run.instanceId)) continue;
-            if (run.status !== "running") continue;
+            if (
+              run.status !== "running" &&
+              !suspendedOverCutOff(run, refreshedRuns)
+            ) continue;
             // Read before the interrupt: it hands a resumed run back to the
             // owner it had before the resume.
             const deadInstanceId = run.instanceId;

@@ -46,6 +46,7 @@ import { keepActiveRunRecords } from "./active_run_tracker.ts";
 import {
   cancelledByShutdown,
   SHUTDOWN_ABORT_MESSAGE,
+  suspendedOverCutOff,
 } from "../domain/workflows/run_interruption.ts";
 import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import {
@@ -112,6 +113,13 @@ export interface ShutdownInterruptResult {
    */
   readonly unpushed?: readonly string[];
 }
+
+/** a run waiting beside the step cut off reads suspended */
+const LEFT_BY_ABORT: ReadonlySet<string> = new Set([
+  "running",
+  "cancelled",
+  "suspended",
+]);
 
 /** a run a user cancelled before the shutdown is never continued for them */
 function cutOffByShutdown(
@@ -185,7 +193,7 @@ export async function interruptShutdownRuns(
     | undefined;
   try {
     allRuns = await repoContext.workflowRunRepo.findGlobalByStatus(
-      ["running", "cancelled"],
+      ["running", "cancelled", "suspended"],
       earliestCutoff,
     );
   } catch (err) {
@@ -222,7 +230,7 @@ export async function interruptShutdownRuns(
         workflowId,
         createWorkflowRunId(run.runId),
       );
-      if (found?.status === "running" || found?.status === "cancelled") {
+      if (found && LEFT_BY_ABORT.has(found.status)) {
         loaded.push({ run: found, workflowId });
       }
     } catch (err) {
@@ -240,6 +248,13 @@ export async function interruptShutdownRuns(
   const childRunIds: string[] = [];
   const topLevelIds = new Set(workflowRuns.map((r) => r.runId));
   type LoadedRun = (typeof loaded)[number];
+  const leftCutOff = (run: WorkflowRun): boolean =>
+    cutOffByShutdown(run, undefined) ||
+    suspendedOverCutOff(
+      run,
+      loaded.map((entry) => entry.run),
+      (nested) => cutOffByShutdown(nested, undefined),
+    );
   // A parent is saved waiting on its children before their fences close: a
   // failed parent save leaves them unfenced, and a failed child save leaves
   // the parent waiting on it rather than starting a second child.
@@ -248,11 +263,15 @@ export async function interruptShutdownRuns(
     for (const candidate of loaded) {
       if (
         topLevelIds.has(candidate.run.id) ||
-        !cutOffByShutdown(candidate.run, undefined)
+        !(candidate.run.status === "suspended" ||
+          cutOffByShutdown(candidate.run, undefined))
       ) {
         continue;
       }
-      if (parent.awaitCutOffNestedRun(candidate.run)) linked.push(candidate);
+      if (
+        parent.awaitsNestedRun(candidate.run) ||
+        parent.awaitCutOffNestedRun(candidate.run)
+      ) linked.push(candidate);
     }
     return linked;
   };
@@ -279,8 +298,7 @@ export async function interruptShutdownRuns(
     // parent's resume adopts
     if (
       current &&
-      (current.status === "running" || current.status === "cancelled") &&
-      cutOffByShutdown(current, undefined)
+      leftCutOff(current)
     ) {
       return { run: current, workflowId: linked.workflowId };
     }
@@ -405,12 +423,14 @@ export async function interruptShutdownRuns(
             continue;
           }
           if (
-            match &&
-            (match.run.status === "running" ||
-              match.run.status === "cancelled")
+            match?.run.status === "suspended" && !leftCutOff(match.run)
           ) {
+            continue;
+          }
+          if (match && LEFT_BY_ABORT.has(match.run.status)) {
             // judged before the interrupt overwrites the record's status
-            const cutOff = cutOffByShutdown(match.run, run.controller);
+            const cutOff = match.run.status === "suspended" ||
+              cutOffByShutdown(match.run, run.controller);
             match.run.interrupt("server_shutdown");
             if (cutOff) match.run.markContinuable(new Date());
             const children = cutOff ? linkCutOffChildren(match.run) : [];

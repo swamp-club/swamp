@@ -5370,3 +5370,57 @@ Deno.test("WorkflowRun: the item a signal started the run for round-trips, and a
   const back = WorkflowRun.fromData(run.toData());
   assertEquals(back.signalItem, { key: "pr-opened", scopeHash: "0a1b2c" });
 });
+
+function waitingBesideCutOff(): WorkflowRun {
+  const step = (name: string) =>
+    Step.create({ name, task: StepTask.manualApproval("ok?") });
+  const run = WorkflowRun.create(Workflow.create({
+    name: "waiting-wf",
+    jobs: [
+      Job.create({ name: "main", steps: [step("slow")] }),
+      Job.create({ name: "gate", steps: [step("approve")] }),
+    ],
+  }));
+  run.start(1, "serve-a");
+  for (const job of run.jobs) {
+    job.start();
+    job.steps[0].start();
+  }
+  run.jobs[1].steps[0].waitForApproval("ok?");
+  run.suspend();
+  run.jobs[0].steps[0].failStoppedByAbort("aborted");
+  run.jobs[0].fail();
+  return run;
+}
+
+Deno.test("WorkflowRun.holdsCutOffStep: a step the abort stopped or left running counts, one that failed by itself does not", () => {
+  const run = waitingBesideCutOff();
+  assertEquals(run.holdsCutOffStep, true);
+  const slow = run.jobs[0].steps[0];
+  slow.fail("its own error");
+  const own = run.toData();
+  own.jobs[0].steps[0].stoppedByAbort = undefined;
+  assertEquals(WorkflowRun.fromData(own).holdsCutOffStep, false);
+  own.jobs[0].steps[0].status = "running";
+  assertEquals(WorkflowRun.fromData(own).holdsCutOffStep, true);
+});
+
+for (const by of ["serve", "an operator"] as const) {
+  Deno.test(`WorkflowRun.resetUnknownStepsForRecovery: a run ${by} recovers beside its own wait is suspended as before it was cut off`, () => {
+    const run = waitingBesideCutOff();
+    run.interrupt("server_shutdown");
+    assertEquals(run.unknownSteps(), ["slow"]);
+    assertEquals(run.holdsOwnWait, true);
+
+    run.resetUnknownStepsForRecovery(
+      by === "serve" ? { holder: "serve:a", at: new Date() } : undefined,
+    );
+
+    const stored = WorkflowRun.fromData(run.toData());
+    assertEquals(stored.status, "suspended");
+    assertEquals(stored.jobs[0].steps[0].status, "pending");
+    assertEquals(stored.jobs[1].steps[0].status, "waiting_approval");
+    assertEquals(stored.awaitsResumeAfterRecovery, false);
+    assertEquals(stored.awaitsAutomaticContinuation, false);
+  });
+}
