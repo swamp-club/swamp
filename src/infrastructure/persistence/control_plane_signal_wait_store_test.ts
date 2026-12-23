@@ -918,3 +918,39 @@ Deno.test("ControlPlaneSignalWaitStore: pending addresses of an unscoped item le
   );
   assertEquals((await store.listPendingAddresses()).length, 2);
 });
+
+Deno.test("ControlPlaneSignalWaitStore: a start's payload is replaced, found, listed and removed, and goes with its workflow", async () => {
+  const store = new ControlPlaneSignalWaitStore(memoryStore());
+  const now = new Date("2026-03-01T00:00:00.000Z");
+  const [gone, kept] = [crypto.randomUUID(), crypto.randomUUID()];
+  const starts = [];
+  for (const workflowId of [gone, kept]) {
+    const claim = await claimSignalStart(
+      store,
+      startRequest(workflowId, "A"),
+      now,
+    );
+    assert(claim.kind === "acquired");
+    starts.push(claim.start);
+    await store.saveSignalStartPayload({ start: claim.start, payload: {} });
+  }
+  await store.saveSignalStartPayload({
+    start: starts[1],
+    payload: { title: "two" },
+    lost: true,
+  });
+  const found = await store.findSignalStartPayload(starts[1]);
+  assert(found.kind === "found");
+  assertEquals(found.record.payload, { title: "two" });
+  assertEquals(found.record.lost, true);
+
+  assertEquals((await store.listSignalStartPayloads()).length, 2);
+  assertEquals(await store.countOpenSignalStarts(kept), 1);
+  await store.removeSignalStartRecordsOfWorkflow(gone);
+  assertEquals(await store.listSignalStartPayloads(), [{
+    workflowId: kept,
+    runId: starts[1].runId,
+  }]);
+  await store.removeSignalStartPayload(starts[1]);
+  assertEquals((await store.findSignalStartPayload(starts[1])).kind, "absent");
+});

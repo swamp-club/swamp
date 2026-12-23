@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
@@ -29,6 +34,7 @@ import {
 } from "./signal.ts";
 import {
   releaseSignalStart,
+  restartLostStart,
   type SignalRunStart,
   type SignalRunStarter,
   type SignalRunStartResult,
@@ -44,6 +50,7 @@ import {
   endSignalStart,
   MAX_OPEN_SIGNAL_STARTS,
 } from "../../domain/workflows/signal_start_claim.ts";
+import type { SignalStartPayload } from "../../domain/workflows/signal_start_payload.ts";
 
 const NOW = new Date("2026-03-01T00:00:00.000Z");
 const KEY = "pr-opened";
@@ -548,4 +555,202 @@ Deno.test("workflowSignal: a store error while starting an older held signal ref
   assertEquals(h.started.length, 1);
   h.waits.listPendingAddresses = list;
   assertEquals((await signal(h, { scope: "PR-7" })).kind, "started");
+});
+
+const OWNER = { instanceId: "here", pid: 1 };
+
+/** a run lost before it was recorded, whose item the sweep has released */
+async function lostStart(
+  h: Harness,
+  overrides: Partial<SignalStartPayload["start"]> = {},
+): Promise<SignalStartPayload> {
+  h.deps.startOwner = OWNER;
+  await signal(h, {
+    scope: "PR-1",
+    payload: { title: "one" },
+    idempotencyKey: "k-1",
+  });
+  const { start } = h.started[0];
+  const kept = await h.waits.findSignalStartPayload(start);
+  assert(kept.kind === "found");
+  const lost: SignalStartPayload = {
+    start: { ...kept.record.start, ...overrides },
+    payload: kept.record.payload,
+    lost: true,
+  };
+  await h.waits.saveSignalStartPayload(lost);
+  await endSignalStart(h.waits, start, NOW, { notStarted: true });
+  return lost;
+}
+
+function restartDeps(h: Harness, told: string[], workflow = h.workflow) {
+  return {
+    store: h.waits,
+    findWorkflowById: () => Promise.resolve(workflow),
+    startRun: h.deps.startRun!,
+    now: () => NOW,
+    owner: OWNER,
+    onRestarted: () => told.push("restarted"),
+    onStartDropped: (_start: unknown, why: string) => told.push(why),
+  };
+}
+
+Deno.test("workflowSignal: the payload of a run it starts is kept with its owner, and removed when the server refuses the run", async () => {
+  const h = harness(triggered());
+  h.deps.startOwner = OWNER;
+  await signal(h, { scope: "PR-1", payload: { title: "one" } });
+  const kept = await h.waits.findSignalStartPayload(h.started[0].start);
+  assert(kept.kind === "found");
+  assertEquals(kept.record.payload, { title: "one" });
+  assertEquals(kept.record.start.owner, OWNER);
+
+  const refused = harness(triggered());
+  refused.deps.startOwner = OWNER;
+  refused.refuse.message = "full.";
+  await signal(refused, { scope: "PR-1", payload: { title: "one" } });
+  assertEquals(await refused.waits.listSignalStartPayloads(), []);
+});
+
+Deno.test("workflowSignal: a run starts even when its payload cannot be kept", async () => {
+  const h = harness(triggered());
+  h.deps.startOwner = OWNER;
+  h.waits.saveSignalStartPayload = () => Promise.reject(new Error("full"));
+  await signal(h, { scope: "PR-1", payload: { title: "one" } });
+  assertEquals(h.started.length, 1);
+});
+
+Deno.test("restartLostStart: starts the run once, and leaves it alone while a run holds the item", async () => {
+  const h = harness(triggered());
+  const told: string[] = [];
+  const lost = await lostStart(h);
+  assertEquals(
+    await restartLostStart({ ...restartDeps(h, told), owner: undefined }, lost),
+    "left",
+  );
+  assertEquals(await restartLostStart(restartDeps(h, told), lost), "restarted");
+  assertEquals(h.started.length, 2);
+  assertEquals(h.started[1].start.runId, lost.start.runId);
+  assertEquals(await restartLostStart(restartDeps(h, told), lost), "busy");
+  assertEquals(h.started.length, 2);
+  assertEquals(told, ["restarted"]);
+  assertEquals((await h.waits.listSignalStartPayloads()).length, 1);
+});
+
+Deno.test("restartLostStart: a signal sent again under its idempotency key already started a run, so the lost one is dropped", async () => {
+  const h = harness(triggered());
+  const told: string[] = [];
+  const lost = await lostStart(h);
+  await signal(h, {
+    scope: "PR-1",
+    payload: { title: "one" },
+    idempotencyKey: "k-1",
+  });
+  assertEquals(h.started.length, 2);
+  await endSignalStart(h.waits, h.started[1].start, NOW);
+  assertEquals(await restartLostStart(restartDeps(h, told), lost), "dropped");
+  assertEquals(h.started.length, 2);
+  assertEquals(
+    (await h.waits.findSignalStartPayload(lost.start)).kind,
+    "absent",
+  );
+});
+
+Deno.test("restartLostStart: a run that cannot be started again is dropped with its reason, and one the server has no room for waits", async () => {
+  const cases = [
+    { why: "restart_limit", start: { restarts: 3 }, outcome: "dropped" },
+    {
+      why: "trigger_removed",
+      start: { workflowName: "x" },
+      outcome: "dropped",
+    },
+    { why: "invalid_payload", payload: {}, outcome: "dropped" },
+    { why: "start_denied", denied: true as const, outcome: "dropped" },
+    { why: undefined, denied: undefined, refuse: true, outcome: "left" },
+  ];
+  for (const each of cases) {
+    const h = harness(triggered());
+    const told: string[] = [];
+    const lost = await lostStart(h, each.start);
+    if (each.payload) lost.payload = each.payload;
+    if (each.denied || each.refuse) h.refuse.message = "no.";
+    if (each.denied) h.refuse.denied = true;
+    const outcome = await restartLostStart(restartDeps(h, told), lost);
+    const label = JSON.stringify(each);
+    assertEquals(outcome, each.outcome, label);
+    assertEquals(told, each.why ? [each.why] : [], label);
+    assertEquals(h.started.length, 1, label);
+    const kept = await h.waits.findSignalStartPayload(lost.start);
+    assertEquals(
+      kept.kind,
+      each.outcome === "left" ? "found" : "absent",
+      label,
+    );
+    if (kept.kind === "found") {
+      assertEquals(kept.record.lost, true);
+      assertEquals(kept.record.start.restarts, undefined);
+    }
+    const current = await currentSignalStart(h.waits, {
+      workflowId: h.workflow.id,
+      key: KEY,
+      scope: "PR-1",
+    });
+    assertEquals(current.kind, "free", label);
+  }
+});
+
+Deno.test("restartLostStart: a run another serve started again and saw end, while this one prepared to, is not started twice", async () => {
+  const h = harness(triggered());
+  const told: string[] = [];
+  const lost = await lostStart(h);
+  const other = { ...restartDeps(h, told), owner: { instanceId: "b", pid: 2 } };
+  const outcome = await restartLostStart({
+    ...restartDeps(h, told),
+    findWorkflowById: async () => {
+      assertEquals(await restartLostStart(other, lost), "restarted");
+      await endSignalStart(h.waits, h.started[1].start, NOW);
+      return h.workflow;
+    },
+  }, lost);
+  assertEquals(outcome, "dropped");
+  assertEquals(h.started.length, 2);
+  assertEquals(told, ["restarted"]);
+  assertEquals(await h.waits.listSignalStartPayloads(), []);
+  assertEquals(
+    (await currentSignalStart(h.waits, {
+      workflowId: h.workflow.id,
+      key: KEY,
+      scope: "PR-1",
+    })).kind,
+    "free",
+  );
+});
+
+Deno.test("restartLostStart: a run settled once its item is held is not started, and a check that fails frees the item and keeps the payload", async () => {
+  for (const fails of [false, true]) {
+    const h = harness(triggered());
+    const lost = await lostStart(h);
+    let asked = 0;
+    const restarting = restartLostStart({
+      ...restartDeps(h, []),
+      isSettled: () =>
+        ++asked === 1
+          ? Promise.resolve(false)
+          : fails
+          ? Promise.reject(new Error("unreadable"))
+          : Promise.resolve(true),
+    }, lost);
+    if (fails) await assertRejects(() => restarting, Error, "unreadable");
+    else assertEquals(await restarting, "dropped");
+    assertEquals(h.started.length, 1);
+    const kept = await h.waits.findSignalStartPayload(lost.start);
+    assertEquals(kept.kind, fails ? "found" : "absent");
+    assertEquals(
+      (await currentSignalStart(h.waits, {
+        workflowId: h.workflow.id,
+        key: KEY,
+        scope: "PR-1",
+      })).kind,
+      "free",
+    );
+  }
 });

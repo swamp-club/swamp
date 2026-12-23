@@ -49,6 +49,8 @@ import {
 import { signalTriggerInputs } from "../../domain/workflows/signal_trigger_inputs.ts";
 import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
+  dropStartPayload,
+  keepStartPayload,
   type SignalRunStarter,
   type SignalTriggerStartDeps,
   startHeldSignals,
@@ -362,6 +364,8 @@ export interface WorkflowSignalDeps {
   startRun?: SignalRunStarter;
   /** told of a held signal dropped while a signal is delivered, for the audit */
   onHeldSignalDropped?: SignalTriggerStartDeps["onDropped"];
+  /** the serve that startRun starts runs on, recorded with each item it claims */
+  startOwner?: SignalTriggerStartDeps["owner"];
 }
 
 export function createWorkflowSignalDeps(
@@ -1324,6 +1328,7 @@ async function deliverToTrigger(
     ...(deps.onHeldSignalDropped
       ? { onDropped: deps.onHeldSignalDropped }
       : {}),
+    ...(deps.startOwner ? { owner: deps.startOwner } : {}),
   };
   // twice: a claim lost to another signal's start holds the item for that run
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -1428,6 +1433,7 @@ async function deliverToTrigger(
         ? { idempotencyKey: input.idempotencyKey }
         : {}),
       ...(input.chain !== undefined ? { chain: input.chain } : {}),
+      ...(deps.startOwner !== undefined ? { owner: deps.startOwner } : {}),
     }, now);
     if (claim.kind === "held") {
       // the same signal, sent twice at the same moment: one started the run
@@ -1446,6 +1452,11 @@ async function deliverToTrigger(
       return { error: unreadableRecord(`holding ${named}`) };
     }
     if (claim.kind === "contended") break;
+    await keepStartPayload(
+      store,
+      claim.start,
+      input.payload as Record<string, unknown>,
+    );
     const result = await startRun({
       workflow,
       start: claim.start,
@@ -1460,6 +1471,7 @@ async function deliverToTrigger(
       } catch {
         // Left for the sweep, which ends a start whose run never existed.
       }
+      await dropStartPayload(store, claim.start);
       return {
         error: result.denied
           ? refused(

@@ -19,6 +19,10 @@
 
 import { z } from "zod";
 import { maxOf } from "../array_extrema.ts";
+import {
+  type OrchestratorOwner,
+  RecordOwnerField,
+} from "../models/worker/orchestrator_owner.ts";
 import { generationFromKey } from "./continuation_claim.ts";
 import {
   isIdempotencyKey,
@@ -79,6 +83,10 @@ export const SignalStartSchema = z.object({
   chain: StoredSignalChainSchema,
   /** the receipt of the held signal this start was made from */
   fromHold: z.string().uuid().optional(),
+  /** the serve that claimed the item; none in a record an older serve wrote */
+  owner: RecordOwnerField,
+  /** times the run was started again after its serve ended before recording it */
+  restarts: z.number().int().min(1).optional(),
 });
 
 export type SignalStart = z.infer<typeof SignalStartSchema>;
@@ -226,6 +234,7 @@ export interface SignalStartRecords {
   /** items of the workflow a run holds, counted from record names alone */
   countOpenSignalStarts(workflowId: string): Promise<number>;
 
+  /** the payloads kept for its starts go with them */
   removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void>;
 }
 
@@ -241,6 +250,8 @@ export interface SignalStartRequest {
   idempotencyKey?: string;
   chain?: SignalChain;
   fromHold?: string;
+  owner?: OrchestratorOwner;
+  restarts?: number;
 }
 
 export type SignalStartClaim =
@@ -322,13 +333,17 @@ export async function claimSignalStart(
         : {}),
       ...(request.chain !== undefined ? { chain: { ...request.chain } } : {}),
       ...(request.fromHold !== undefined ? { fromHold: request.fromHold } : {}),
+      ...(request.owner !== undefined ? { owner: { ...request.owner } } : {}),
+      ...(request.restarts !== undefined ? { restarts: request.restarts } : {}),
     };
     const stored = await store.createSignalStartRecord(start);
     if (
       // the run id, not the receipt: two releases of one held signal share
-      // its receipt, and only one of them starts a run
+      // its receipt, and only one of them starts a run. Two serves starting a
+      // lost run again share its run id, so the owner decides between them
       stored.kind === "found" && stored.record.kind === "start" &&
-      stored.record.runId === start.runId
+      stored.record.runId === start.runId &&
+      stored.record.owner?.instanceId === start.owner?.instanceId
     ) return { kind: "acquired", start: stored.record };
     // another claimant or an end took the generation: read again
   }

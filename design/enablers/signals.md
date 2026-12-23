@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [workflows, behaviors, serve]
-last-verified: 2026-12-17 @ 171998d6b
+last-verified: 2026-12-23 @ 4fe7652f6
 ---
 
 # Signals
@@ -386,15 +386,53 @@ about line 270); serve's `startRun` where it builds its signal deps
 - **The launch keeps a suspended run's item.** After the launch returns, serve
   reads the run record and releases the item only when the run ended or never
   got a record; a suspended or parked run keeps it.
+- **A run its serve lost.** Each start records the serve that claimed the item
+  (`owner`: instance, pid and host). Once the item is claimed, the signal's
+  payload is kept under `signal-start-payloads/`
+  (`src/domain/workflows/signal_start_payload.ts`), and it is removed as soon as
+  the run is recorded. When a sweep finds a start with no run record whose owner
+  is gone, it reads the record once more, releases the item and starts the run
+  again under the same run ID (`restartLostStart`). The sender's run ID stays
+  true, and a signal held for the run is still taken by it. The owner is judged
+  by its process on the same host, and by its heartbeat elsewhere.
+- **What a restart checks.** The payload is mapped again, and the workflow must
+  still have its name and trigger. The run is decided for
+  `service:signal-trigger` under the grants in force then, and attributed to the
+  original sender. A run a user cancelled is not started again, nor is one whose
+  signal was sent again under its idempotency key and started a run. A run is
+  started again three times at most, so a launch that ends serve cannot loop. A
+  server with no room tries again at a later sweep.
+- **The kept payload is plaintext**, as a held signal's is, in the same store.
+  It is never logged or audited.
+- **When the sweep looks.** On its first pass, then every ten minutes. While a
+  start with no run record belongs to another serve that still counts as alive,
+  it looks again after the stale TTL (90 seconds by default), since a serve that
+  has just ended on another host still has a fresh heartbeat.
 - **Who is told.** A caller who may not read the workflow, or a WebSocket client
   that does not send `acceptsStarted`, gets the receipt alone (`accepted`). The
   HTTP action route sends no `acceptsStarted`, so released integration clients
   keep reading `accepted`. The HTTP signal route answers `202` with
   `status: started`. Serve advertises the `signal-start` capability.
-- **Known limits.** A crash between claiming the item and starting the run can
-  drop a signal released from a hold, and holds the item, with every signal for
-  it held, until the sweep releases a start with no run record an hour on. A
-  signal held for a run that ends elsewhere than its launch starts the next run
+- **Known limits.** Some starts with no run record still hold their item, with
+  every signal for it held, for an hour after the claim, and their run is not
+  started again:
+  - one whose owner cannot be judged: a claim an older serve wrote, or, on a
+    filesystem datastore, where serve writes no heartbeats, an owner on another
+    host or in another container;
+  - any on a synced datastore, such as S3 or GCS, where a serve that ended may
+    have run steps without pushing the run's record;
+  - one in a repository that keeps its run records outside the datastore.
+
+  A crash between claiming the item and keeping the payload releases the item
+  without starting the run; the sender had no answer yet. A run whose record a
+  v3 failover lost releases its item too, and is not started again, since its
+  payload is gone once it is recorded. A signal that arrives between the release
+  and the restart can start its run first, and the lost one waits for that run to
+  end. A serve on another host that is alive but writes no heartbeat for the
+  stale TTL counts as gone, so a run it has not recorded yet can start twice. With
+  the continuation sweep off (an interval of 0), nothing here runs.
+
+  A signal held for a run that ends elsewhere than its launch starts the next run
   at the next sweep or the item's next signal, not at once. Instances sharing a
   datastore see only their own runs in flight, so one whose run has written no
   record an hour after its claim, still queued on locks, can have its item

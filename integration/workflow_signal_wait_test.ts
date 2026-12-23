@@ -2008,6 +2008,10 @@ Deno.test("signal wait: a new run opens its waits without reading every registra
       removeSignalStartRecord: (at) => h.waits.removeSignalStartRecord(at),
       removeSignalStartRecordsOfWorkflow: (w) =>
         h.waits.removeSignalStartRecordsOfWorkflow(w),
+      saveSignalStartPayload: (r) => h.waits.saveSignalStartPayload(r),
+      findSignalStartPayload: (at) => h.waits.findSignalStartPayload(at),
+      listSignalStartPayloads: () => h.waits.listSignalStartPayloads(),
+      removeSignalStartPayload: (at) => h.waits.removeSignalStartPayload(at),
       highestPendingRecord: (at) => h.waits.highestPendingRecord(at),
       createPendingRecord: (r) => h.waits.createPendingRecord(r),
       findPendingRecord: (at) => h.waits.findPendingRecord(at),

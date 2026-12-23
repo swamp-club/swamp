@@ -642,7 +642,9 @@ export {
   type WorkflowSignalStartedData,
 } from "./workflows/signal.ts";
 export {
+  dropStartPayload,
   releaseSignalStart,
+  restartLostStart,
   type SignalRunStart,
   type SignalRunStarter,
   type SignalRunStartResult,

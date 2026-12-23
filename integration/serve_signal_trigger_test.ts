@@ -47,6 +47,7 @@ import { interruptShutdownRuns } from "../src/serve/shutdown_interrupt.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
+import { RunInterruption } from "../src/domain/workflows/run_interruption.ts";
 import {
   handleSignalHttpRequest,
   matchSignalRoute,
@@ -845,14 +846,14 @@ Deno.test({
         // the resume has no launch of its own, so the save hook alone counts
         const second = serveCtx(repo, grants);
         await resume(second);
-        assertEquals(await sweepSignalStarts(second), 0);
+        assertEquals((await sweepSignalStarts(second)).acted, 0);
         assertEquals(await holderOf(repo, workflow, "PR-1"), runId);
         assertEquals(await stopServe(repo, second), [runId]);
         assertEquals(await holderOf(repo, workflow, "PR-1"), runId);
 
         const third = serveCtx(repo, grants);
         await resume(third);
-        assertEquals(await sweepSignalStarts(third), 0);
+        assertEquals((await sweepSignalStarts(third)).acted, 0);
         assertEquals((await runsOf(repo, workflow)).length, 1);
 
         step.finish();
@@ -973,5 +974,155 @@ Deno.test({
       await suspendedRun(repo, workflow, data.runId as string);
       await settled(ctx);
     });
+  },
+});
+
+const GONE = { instanceId: "gone-serve", pid: 1, host: "h" };
+const ownerAlive = (owner: { instanceId: string }) =>
+  Promise.resolve(owner.instanceId !== GONE.instanceId);
+
+/** what a serve killed between claiming an item and recording its run leaves */
+async function leftByGoneServe(
+  repo: ServeRepo,
+  workflow: Workflow,
+  owner = GONE,
+): Promise<string> {
+  const claim = await claimSignalStart(waitStore(repo), {
+    workflowId: workflow.id,
+    workflowName: workflow.name,
+    key: KEY,
+    scope: "PR-7",
+    runId: crypto.randomUUID(),
+    receiptId: crypto.randomUUID(),
+    receivedAt: new Date().toISOString(),
+    submittedBy: "user:caller",
+    idempotencyKey: "delivery-1",
+    owner,
+  }, new Date());
+  assert(claim.kind === "acquired", claim.kind);
+  await waitStore(repo).saveSignalStartPayload({
+    start: claim.start,
+    payload: { title: "Lost" },
+  });
+  return claim.start.runId;
+}
+
+function servingAs(
+  repo: ServeRepo,
+  workflow: Workflow,
+  instanceId: string,
+): ReturnType<typeof serveCtx> {
+  return Object.assign(
+    serveCtx(repo, [
+      workflowGrant(["signal", "read"], workflow.name),
+      SERVICE_RUN,
+    ]),
+    { signalStartOwner: { instanceId, pid: Deno.pid } },
+  );
+}
+
+Deno.test({
+  name:
+    "serve signal trigger: two serves sweeping at once start a run a gone serve lost once, under its run id, with its inputs and sender",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const runId = await leftByGoneServe(repo, workflow);
+      const serves = ["one", "two"].map((id) => servingAs(repo, workflow, id));
+      await Promise.all(
+        serves.map((ctx) => sweepSignalStarts(ctx, new Date(), { ownerAlive })),
+      );
+
+      const run = await suspendedRun(repo, workflow, runId);
+      assertEquals(run.inputs, { pr: "PR-7", title: "Lost" });
+      assertEquals(run.initiatedBy, "user:caller");
+      for (const ctx of serves) await settled(ctx);
+      assertEquals((await runsOf(repo, workflow)).length, 1);
+      await waitFor(
+        async () =>
+          (await waitStore(repo).listSignalStartPayloads()).length === 0,
+        "the payload is removed once the run is recorded",
+      );
+
+      const again = replyOf(
+        await signalByKey(serves[0], workflow.name, "PR-7", { title: "Lost" }, {
+          idempotencyKey: "delivery-1",
+        }),
+      );
+      assertEquals(
+        (again.started as Record<string, unknown>)?.runId,
+        runId,
+        JSON.stringify(again),
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: an item a live serve claimed is still held, with no run record, for another serve's sweep",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      await leftByGoneServe(repo, workflow, {
+        ...GONE,
+        instanceId: "live-serve",
+      });
+      const ctx = servingAs(repo, workflow, "one");
+      await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+      assertEquals((await runsOf(repo, workflow)).length, 0);
+      const reply = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-7", {
+          title: "Next",
+          verdict: "ship",
+        }),
+      );
+      assertEquals(
+        (reply.pending as Record<string, unknown>)?.heldForRun,
+        true,
+        JSON.stringify(reply),
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a launch a stop or a cancel aborts still records its run, so no later sweep starts it again",
+  ...opts,
+  fn: async () => {
+    for (
+      const reason of [
+        new RunInterruption("server_shutdown"),
+        new Error("cancelled by a user"),
+      ]
+    ) {
+      await withServeRepo(async (repo) => {
+        const workflow = await triggeredWorkflow(repo);
+        const ctx = servingAs(repo, workflow, "one");
+        const register = ctx.activeRunRegistry.register.bind(
+          ctx.activeRunRegistry,
+        );
+        ctx.activeRunRegistry.register = (run) => {
+          register(run);
+          run.controller.abort(reason);
+        };
+        const started = replyOf(
+          await signalByKey(ctx, workflow.name, "PR-7", { title: "Cut off" }),
+        ).started as Record<string, unknown>;
+        await settled(ctx);
+        const recorded = async () =>
+          (await runsOf(repo, workflow)).map((run) => run.id);
+        assertEquals(await recorded(), [started.runId]);
+        assertEquals(await waitStore(repo).listSignalStartPayloads(), []);
+
+        const next = servingAs(repo, workflow, "two");
+        await sweepSignalStarts(next, new Date(), { ownerAlive });
+        assertEquals(next.activeRunRegistry.list().length, 0);
+        assertEquals(await recorded(), [started.runId]);
+      });
+    }
   },
 });
