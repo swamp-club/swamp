@@ -182,8 +182,9 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // content file records (swamp-club#3693). The builders run only inside
   // stageTyped, which returns before them on every v2 context.
   "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
-  "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/file_access.ts",
-  "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/op.ts",
+  "src/infrastructure/persistence/data_version_source.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
+  "src/infrastructure/persistence/data_version_source.ts -> src/domain/datastore_v3/file_access.ts",
+  "src/infrastructure/persistence/data_version_source.ts -> src/domain/datastore_v3/op.ts",
   "src/infrastructure/persistence/unified_data_repository.ts -> src/domain/datastore_v3/repository_changes.ts",
   "src/infrastructure/persistence/yaml_output_repository.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
   "src/infrastructure/persistence/yaml_output_repository.ts -> src/domain/datastore_v3/repository_changes.ts",

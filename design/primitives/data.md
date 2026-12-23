@@ -183,8 +183,10 @@ subprocess is synced by `finalizeVersion` (`contentSynced: false`).
 **Durable** means two things here (swamp-club#4017):
 
 - **It survives a process or worker crash.** Every write lands when its `await`
-  returns, in every format. Nothing is held back to commit at the end, so a
-  method that writes and then throws keeps its writes
+  returns, in every format, so a method that writes and then throws keeps its
+  writes. On v3 the commit that other checkouts read comes later, at the
+  command's end or a checkpoint; if the process is killed first, the next
+  command in the checkout commits the versions it had finished writing
   ([remote-execution.md](../enablers/remote-execution.md#writes-are-immediately-durable-not-staged)).
 - **It survives a power cut.** A version's content, and the directory entries
   that reach it, are on disk before anything publishes it: the `latest` marker

@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  type FinishedName,
+  finishedNameChanges,
+  finishedNames,
+} from "./finished_write_recovery.ts";
 import { isUuid } from "../../domain/models/uuid.ts";
 import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import type { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
@@ -203,6 +208,7 @@ import {
 import {
   AppendUnrecordedError,
   type CommitLogUnitOfWork,
+  leaseLostRefusalOf,
   MayLandLaterError,
   PartitionsRefusedError,
   type TypedChange,
@@ -833,6 +839,20 @@ export interface V3Datastore {
   writerFence(): number | undefined;
   /** the writer instance this handle's commits carry */
   readonly commitWriterInstance: string;
+  /** whether a writer left whole versions it had not committed */
+  hasFinishedWrites?(instance: string): boolean;
+  /**
+   * run only while this process holds the writer lease. Each behavior's lock is
+   * taken first, or a live run could lose the version number it picked; one
+   * `lockOf` cannot take is deferred
+   */
+  landFinishedWrites?(
+    instance: string,
+    lockOf: (
+      partition: PartitionKey,
+    ) => Promise<(() => Promise<void>) | undefined>,
+  ): Promise<{ readonly landed: number; readonly deferred: boolean }>;
+  forgetFinishedWrites?(instance: string): void;
   /** run only while this process holds the writer lock */
   recoverInterruptedWriter(
     since: number,
@@ -2007,6 +2027,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         removesName ? `${scope}${DEEP_SCOPE_SUFFIX}` : scope,
       );
     },
+    finished: (journalId, keys) => {
+      try {
+        journal.recordFinished(journalId, namespace, keys.filter(admits));
+      } catch (error) {
+        logger
+          .warn`Recording a finished v3 write failed; a crash before its commit would lose it: ${error}`;
+      }
+    },
     staging: (journalId, keys) => {
       const scopes = journal.recordedFor(journalId, namespace);
       for (const key of keys) {
@@ -2043,7 +2071,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     holdsDropped: (journalId, partition) =>
       droppedOf(partition.toString()).some((row) => row.unitId === journalId),
     dropped: (openedAt, versionDirs, sentTxnIds, lost) => {
-      if (lost !== undefined) recordLost(lost);
+      if (lost !== undefined) {
+        recordLost(lost);
+        journal.dropFinished(
+          lost.journalId,
+          namespace,
+          [...lost.keys.values()].flat(),
+        );
+      }
       // its files may hold later writes that never committed over the commits
       // it sent: a catch-up puts those commits back
       for (const txnId of sentTxnIds) units.sent.delete(txnId);
@@ -2190,6 +2225,41 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     });
   };
 
+  const landFinishedName = async (
+    finished: FinishedName,
+  ): Promise<number | "deferred"> => {
+    const { partition } = finished.changes;
+    const { changes, versions } = await finishedNameChanges(
+      cacheRoot,
+      finished,
+      sink.dataHighWater === undefined
+        ? await commitStore.dataHighWater(namespace, partition, finished.name)
+        : await sink.dataHighWater(namespace, partition, finished.name),
+    );
+    if (versions === 0) return 0;
+    const fence = options.writerFence?.();
+    // untracked: the dead writer's own scopes already cover these files
+    const unit = createCommitLogUnitOfWork(() => Promise.resolve(), {
+      admits,
+      sink,
+      chunkStore,
+      namespace: unitNamespace,
+      writer,
+      signal: lifetime.signal,
+      ...(fence === undefined ? {} : { fence }),
+    });
+    try {
+      await unit.stageOps(changes);
+      await unit.commit();
+      return versions;
+    } catch (error) {
+      if (leaseLostRefusalOf(error) !== undefined) return "deferred";
+      if (!(error instanceof PartitionsRefusedError)) throw error;
+      logger
+        .warn`Data ${finished.name} of ${partition.toString()} that an interrupted command had written was refused by the datastore, so it is removed: ${error}`;
+      return 0;
+    }
+  };
   return {
     // The path as configured: the writer lock and callers key on it.
     datastorePath: options.datastorePath,
@@ -2323,6 +2393,38 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     owedCount: () => readModel.owedCount(),
     writerFence() {
       return commitStore.writerFence();
+    },
+    hasFinishedWrites: (instance) =>
+      journal.finishedBy(instance, namespace).length > 0,
+    forgetFinishedWrites: (instance) =>
+      journal.forgetFinishedBy(instance, namespace),
+    async landFinishedWrites(instance, lockOf) {
+      const partitions = Map.groupBy(
+        finishedNames(journal.finishedBy(instance, namespace)),
+        ({ changes }) => changes.partition.toString(),
+      );
+      let landed = 0;
+      let deferred = false;
+      for (const names of partitions.values()) {
+        const release = await lockOf(names[0].changes.partition);
+        if (release === undefined) {
+          deferred = true;
+          continue;
+        }
+        try {
+          for (const finished of names) {
+            const outcome = await landFinishedName(finished);
+            if (outcome === "deferred") deferred = true;
+            else {
+              landed += outcome;
+              journal.forgetFinishedBy(instance, namespace, finished.keys);
+            }
+          }
+        } finally {
+          await release();
+        }
+      }
+      return { landed, deferred };
     },
     recoverInterruptedWriter(since, signal, recoverOptions) {
       return readModel.recover(namespace, {

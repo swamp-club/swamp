@@ -436,11 +436,11 @@ async function killOneBesideALive(
   killed.stop();
 }
 
-async function stagedVersionExists(
+async function stagedVersionDir(
   repoDir: string,
   dataName: string,
   version: number,
-): Promise<boolean> {
+): Promise<string | undefined> {
   for await (
     const entry of walk(join(repoDir, ".swamp", "data"), {
       includeFiles: false,
@@ -448,10 +448,19 @@ async function stagedVersionExists(
     })
   ) {
     if (entry.path.endsWith(join(dataName, String(version)))) {
-      return await exists(join(entry.path, "raw"));
+      return entry.path;
     }
   }
-  return false;
+  return undefined;
+}
+
+async function stagedVersionExists(
+  repoDir: string,
+  dataName: string,
+  version: number,
+): Promise<boolean> {
+  const dir = await stagedVersionDir(repoDir, dataName, version);
+  return dir !== undefined && await exists(join(dir, "raw"));
 }
 
 Deno.test({
@@ -467,6 +476,12 @@ Deno.test({
       const next = startWriter("next");
       try {
         await killOneBesideALive(repos, { killed, live });
+        // as an append the kill cut off leaves it
+        await Deno.writeTextFile(
+          join((await stagedVersionDir(repos.repoA, "d-k", 2))!, "raw"),
+          "half",
+          { append: true },
+        );
         backdateTracking(repos.repoA);
         await opened(next, repos.repoA, repos.modelType.normalized);
         next.send({ kind: "write", id: "n1", model: "mn", data: "d-n" });
@@ -474,7 +489,7 @@ Deno.test({
         assertEquals(
           await stagedVersionExists(repos.repoA, "d-k", 2),
           false,
-          "the killed writer's uncommitted v2 is removed",
+          "the killed writer's half-written v2 is removed",
         );
         assertEquals(await latestOf(repos.repoA, "d-k"), "1");
         assertEquals(
@@ -538,7 +553,11 @@ Deno.test({
         assertEquals(await written(after, "a1"), 1);
         await closed(after);
         assertEquals(await listWriterMarkerFiles(repos.repoA), []);
-        assertEquals(await stagedVersionExists(repos.repoA, "d-k", 2), false);
+        assertEquals(
+          await stagedVersionExists(repos.repoA, "d-k", 2),
+          true,
+          "the killed writer's finished v2 is committed",
+        );
         await assertCheckoutsAgree(repos, datastorePath, "once quiet");
       } finally {
         killed.stop();

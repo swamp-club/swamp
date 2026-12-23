@@ -30,6 +30,7 @@ import { dataNameOfKey } from "../../domain/datastore_v3/recovery_scope.ts";
 import {
   DROPPED_WRITES_SQL,
   ensureTouchedInstanceColumn,
+  FINISHED_WRITES_SQL,
   TOUCHED_TRACKING_SQL,
 } from "../persistence/catalog_store.ts";
 import {
@@ -126,6 +127,9 @@ export class TouchedScopeJournal {
   #db: DatabaseSync | undefined;
   #insert: StatementSync | undefined;
   #dropped: StatementSync | undefined;
+  /** unsynced: a killed process loses no row, and a power cut only removes more */
+  #unsynced: DatabaseSync | undefined;
+  #finish: StatementSync | undefined;
   readonly #recorded = new Map<string, Set<string>>();
 
   constructor(catalogPath: string, instance: string = writerInstance()) {
@@ -179,6 +183,58 @@ export class TouchedScopeJournal {
     this.#recorded.delete(unitId);
   }
 
+  /** the metadata keys of versions whose files are whole, before their commit */
+  recordFinished(
+    unitId: string,
+    namespace: string,
+    keys: readonly string[],
+  ): void {
+    if (this.#open() === undefined) return;
+    this.#finish ??= this.#openUnsynced().prepare(
+      "INSERT OR IGNORE INTO catalog_finished_writes (unit_id, namespace, key, instance) VALUES (?, ?, ?, ?)",
+    );
+    for (const key of keys) {
+      this.#finish.run(unitId, namespace, key, this.#instance);
+    }
+  }
+
+  /** dropped work is never a recovery's to commit */
+  dropFinished(
+    unitId: string,
+    namespace: string,
+    keys: Iterable<string>,
+  ): void {
+    const drop = this.#open()?.prepare(
+      "DELETE FROM catalog_finished_writes WHERE unit_id = ? AND namespace = ? AND key = ?",
+    );
+    for (const key of keys) drop?.run(unitId, namespace, key);
+  }
+
+  finishedBy(instance: string, namespace: string): string[] {
+    return (this.#open()?.prepare(
+      "SELECT key FROM catalog_finished_writes WHERE instance = ? AND namespace = ? GROUP BY key ORDER BY MIN(id)",
+    ).all(instance, namespace) as { key: string }[] | undefined ?? [])
+      .map((row) => row.key);
+  }
+
+  forgetFinishedBy(
+    instance: string,
+    namespace: string,
+    keys?: readonly string[],
+  ): void {
+    const db = this.#open();
+    if (keys === undefined) {
+      db?.prepare(
+        "DELETE FROM catalog_finished_writes WHERE instance = ? AND namespace = ?",
+      ).run(instance, namespace);
+      return;
+    }
+    const forget = db?.prepare(
+      "DELETE FROM catalog_finished_writes WHERE instance = ? AND namespace = ? AND key = ?",
+    );
+    for (const key of keys) forget?.run(instance, namespace, key);
+  }
+
   /** synced before the drop is reported, so whoever locks next sees it */
   recordDropped(
     unitId: string,
@@ -221,9 +277,20 @@ export class TouchedScopeJournal {
   close(): void {
     this.#insert = undefined;
     this.#dropped = undefined;
+    this.#finish = undefined;
+    this.#unsynced?.close();
+    this.#unsynced = undefined;
     this.#db?.close();
     this.#db = undefined;
     this.#recorded.clear();
+  }
+
+  #openUnsynced(): DatabaseSync {
+    if (this.#unsynced === undefined) {
+      this.#unsynced = new DatabaseSync(this.#path);
+      this.#unsynced.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=OFF");
+    }
+    return this.#unsynced;
   }
 
   #open(): DatabaseSync | undefined {
@@ -241,6 +308,7 @@ export class TouchedScopeJournal {
       db.exec(TOUCHED_TRACKING_SQL);
       ensureTouchedInstanceColumn(db);
       db.exec(DROPPED_WRITES_SQL);
+      db.exec(FINISHED_WRITES_SQL);
     } catch (error) {
       db.close();
       throw error;

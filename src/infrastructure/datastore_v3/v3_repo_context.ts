@@ -187,7 +187,16 @@ import {
 } from "../../domain/datastore_v3/litestream_replication.ts";
 import { ReplicationGroupCommit } from "../../domain/datastore_v3/replication_group_commit.ts";
 import { HeadPublishPacer } from "../../domain/datastore_v3/head_publish_pacer.ts";
-import { closeServeLockClients } from "./serve_lock.ts";
+import {
+  type DistributedLock,
+  LockTimeoutError,
+} from "../../domain/datastore/distributed_lock.ts";
+import { FileLock } from "../persistence/file_lock.ts";
+import { closeServeLockClients, createServeLock } from "./serve_lock.ts";
+import {
+  heldServeLeaseOf,
+  leaseLockKeyOfPartition,
+} from "./serve_lease_registry.ts";
 import type {
   CatchUpRequest,
   DeliveredCatchUp,
@@ -2461,6 +2470,8 @@ async function recoverAndMarkTraced(
       () =>
         recoverInterruptedWriter(handle, repoDir, {
           holdsWriterLock: true,
+          landFinished: (instance) =>
+            landFinishedWrites(config, handle, repoDir, instance),
         }),
     );
   } catch (error) {
@@ -2497,6 +2508,119 @@ async function recoverAndMarkTraced(
       commits: handle.commitWriterInstance,
       ...(options.sections === true ? { sections: true } : {}),
     });
+  }
+}
+
+/** a live holder ends soon or keeps the behavior for long; neither is waited out */
+const FINISHED_WRITE_LOCK_WAIT_MS = 1_000;
+/** once one is held the marker is deferred anyway, so the rest barely wait */
+const FINISHED_WRITE_LOCK_WAIT_AFTER_HELD_MS = 50;
+
+async function lockForLanding(
+  config: V3DatastoreConfig,
+  partition: PartitionKey,
+  maxWaitMs: number,
+): Promise<(() => Promise<void>) | undefined> {
+  const key = leaseLockKeyOfPartition(partition);
+  if (key === undefined) return undefined;
+  const options = { maxWaitMs };
+  let lock: DistributedLock | undefined;
+  if (serveUpstreamAt(config.path) !== undefined) {
+    if (serveOfflineAt(config.path) !== undefined) return undefined;
+    // an explicit lease this checkout holds already covers the commit
+    if (heldServeLeaseOf(config.path, partition) !== undefined) {
+      return () => Promise.resolve();
+    }
+    lock = createServeLock(config.path, {
+      ...options,
+      lockKey: key,
+      root: config.path,
+    });
+  } else {
+    lock = new FileLock(config.path, {
+      ...options,
+      lockKey: config.namespace ? `${config.namespace}/${key}` : key,
+      fairQueue: true,
+      contentionLogLevel: "debug",
+    });
+  }
+  if (lock === undefined) return undefined;
+  try {
+    await lock.acquire();
+  } catch (error) {
+    if (
+      error instanceof LockTimeoutError ||
+      error instanceof ServeUnreachableError
+    ) {
+      return undefined;
+    }
+    throw error;
+  }
+  const held = lock;
+  return () => held.release();
+}
+
+/** false when a behavior's lock was held, so its versions wait for a later command */
+async function landFinishedWrites(
+  config: V3DatastoreConfig,
+  handle: V3Datastore,
+  repoDir: string,
+  instance: string,
+): Promise<boolean> {
+  let waitMs = FINISHED_WRITE_LOCK_WAIT_MS;
+  const outcome = await handle.landFinishedWrites?.(
+    instance,
+    async (partition) => {
+      const release = await lockForLanding(config, partition, waitMs);
+      if (release === undefined) {
+        waitMs = FINISHED_WRITE_LOCK_WAIT_AFTER_HELD_MS;
+      }
+      return release;
+    },
+  );
+  if (outcome === undefined) return true;
+  if (outcome.landed > 0) {
+    logger
+      .info`Committed ${outcome.landed} data version(s) an interrupted command had finished writing in ${repoDir}`;
+  }
+  return !outcome.deferred;
+}
+
+/**
+ * a read-only command commits only on a local datastore: elsewhere a commit
+ * needs the replica or serve, which only a writing command holds
+ */
+async function landFinishedWhileReading(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  handle: V3Datastore,
+  instance: string,
+): Promise<boolean> {
+  if (
+    !takesCommitSections(config, {}) ||
+    claimRefusal(
+        handle.commitStore.owner(),
+        ownerCheckOf(config, undefined),
+      ) !== undefined
+  ) {
+    return false;
+  }
+  let release: V3WriterLockRelease;
+  try {
+    release = await acquireV3WriterLock(config.path, {
+      maxWaitMs: 0,
+      fenceStore: handle,
+    });
+  } catch (error) {
+    if (error instanceof V3WriterBusyError) return false;
+    throw error;
+  }
+  try {
+    const fence = v3WriterFence(config.path);
+    if (fence !== undefined) await recoverV3Outbox(handle, fence);
+    return await landFinishedWrites(config, handle, repoDir, instance);
+  } finally {
+    await release({ clean: false });
   }
 }
 
@@ -2856,6 +2980,8 @@ export async function v3RepositoryFactoryConfig(
     try {
       await recoverInterruptedWriter(handle, repoDir, {
         holdsWriterLock: false,
+        landFinished: (instance) =>
+          landFinishedWhileReading(config, repoDir, handle, instance),
       });
     } catch (error) {
       logger
