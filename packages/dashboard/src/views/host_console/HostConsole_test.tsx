@@ -893,6 +893,67 @@ Deno.test("WorkspacesView: the inspector shows how the repo is set up and when t
   assert(!text(shown(EDGE, null)).includes("Datastore"));
 });
 
+Deno.test("WorkspacesView: the facts that explain the state are in view, and the rest are behind a closed More details", () => {
+  const failed = { ...EDGE, state: "failed", authMode: "token" } as const;
+  const shown = (selectedDetail: ConsoleWorkspaceDetail | null) => {
+    const html = render({
+      list: [failed],
+      selected: "edge-dns",
+      selectedDetail,
+    });
+    const inspector = html.slice(html.indexOf("host-console-inspector"));
+    const start = inspector.indexOf(
+      '<details class="host-console-more-details"><summary>More details</summary>',
+    );
+    assert(start !== -1, "More details is there, and closed");
+    const end = inspector.indexOf('aria-label="Log of edge-dns"');
+    const terms = (part: string) =>
+      [...part.matchAll(/<dt>(.*?)<\/dt>/g)].map(([, term]) => term);
+    return {
+      inView: terms(inspector.slice(0, start)),
+      behind: terms(inspector.slice(start, end)),
+    };
+  };
+  const inView = ["Should be", "Restarts", "Last change", "Held by"];
+  assertEquals(
+    shown({
+      ...EDGE_DETAIL,
+      ...failed,
+      lastExit: { code: 3, at: "2026-11-17T08:59:00.000Z" },
+      registeredAt: "2026-10-01T00:00:00.000Z",
+      folder: "/srv/repos/edge",
+      repo: {
+        deploymentMode: "durable",
+        datastoreKind: "filesystem",
+        datastoreFormat: "v3",
+        vaultKinds: [],
+        extensions: [],
+        extensionsTotal: 0,
+        reportedAt: "2026-11-17T10:00:00.000Z",
+      },
+    }),
+    {
+      inView: inView.toSpliced(2, 0, "Last exit"),
+      behind: [
+        "Auth mode",
+        "Whose",
+        "Created by",
+        "Registered",
+        "Address",
+        "Folder",
+        "Datastore",
+        "Deployment mode",
+        "Vaults",
+        "Extensions",
+      ],
+    },
+  );
+  assertEquals(shown(null), {
+    inView,
+    behind: ["Auth mode", "Whose", "Address"],
+  });
+});
+
 Deno.test("WorkspacesView: a refused workspace's inspector names the cause", () => {
   const html = text(render({
     list: [REFUSED],

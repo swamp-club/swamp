@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { AuthMode } from "../../client/connection.ts";
 import {
   type ConsoleView,
@@ -56,6 +56,7 @@ import { isPlainLeftClick } from "../../routes.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { activityReadOfError } from "./ActivityView.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { Fact } from "./Fact.tsx";
 
 export type { HostRead };
 
@@ -154,15 +155,6 @@ export function recordLabel(
     : "Stale: the host that wrote it is gone";
 }
 
-function Row({ term, children }: { term: string; children: ReactNode }) {
-  return (
-    <>
-      <dt>{term}</dt>
-      <dd>{children}</dd>
-    </>
-  );
-}
-
 function HostRecordFacts({ read, now }: { read: HostRead; now: number }) {
   if (read.kind === "loading") return <div className="loading">Loading</div>;
   if (read.kind === "failed" || read.record === null) {
@@ -178,30 +170,30 @@ function HostRecordFacts({ read, now }: { read: HostRead; now: number }) {
   // every string from the reply is text here: an address is never a link
   return (
     <dl className="host-console-facts">
-      <Row term="Address">
+      <Fact term="Address">
         <span className="mono">{record.address}</span>
-      </Row>
-      <Row term="Version">
+      </Fact>
+      <Fact term="Version">
         <span className="mono">{record.version}</span>
-      </Row>
-      <Row term="Started by">{STARTED_BY_LABELS[record.startedBy]}</Row>
-      <Row term="State">{STATE_LABELS[record.state]}</Row>
-      <Row term="Record">{recordLabel(record)}</Row>
+      </Fact>
+      <Fact term="Started by">{STARTED_BY_LABELS[record.startedBy]}</Fact>
+      <Fact term="State">{STATE_LABELS[record.state]}</Fact>
+      <Fact term="Record">{recordLabel(record)}</Fact>
       {record.uptimeMs !== null && (
-        <Row term="Started">
+        <Fact term="Started">
           {formatShortDateTime(
             instanceStartedAt(record.uptimeMs, read.receivedAt),
           )}, up {formatDuration(
             hostUptimeAt(record.uptimeMs, read.receivedAt, now),
           )}
-        </Row>
+        </Fact>
       )}
       {record.capabilities !== null && (
-        <Row term="Capabilities">
+        <Fact term="Capabilities">
           {record.capabilities.length === 0
             ? "None"
             : <span className="mono">{record.capabilities.join(", ")}</span>}
-        </Row>
+        </Fact>
       )}
     </dl>
   );
@@ -216,8 +208,8 @@ function RootFacts(
 ) {
   return (
     <dl className="host-console-facts">
-      <Row term="Workspace">host-root, at /</Row>
-      <Row term="Auth mode">
+      <Fact term="Workspace">host-root, at /</Fact>
+      <Fact term="Auth mode">
         {authMode === null ? "Not read yet" : (
           <span
             className={authMode === "none" ? "mono host-console-warn" : "mono"}
@@ -225,32 +217,32 @@ function RootFacts(
             {authMode}
           </span>
         )}
-      </Row>
-      <Row term="Health">
+      </Fact>
+      <Fact term="Health">
         {health.kind === "read"
           ? (health.ready ? "Ready" : "Degraded")
           : health.kind === "denied"
           ? "Not available to you"
           : "Not read yet"}
-      </Row>
+      </Fact>
       {health.kind === "read" && (
-        <Row term="Started">
+        <Fact term="Started">
           {formatShortDateTime(
             instanceStartedAt(health.uptimeMs, health.receivedAt),
           )}
-        </Row>
+        </Fact>
       )}
       {serverVersion !== null && (
-        <Row term="Version">
+        <Fact term="Version">
           <span className="mono" title={serverVersion.version}>
             {serverVersion.shortVersion}
           </span>
-        </Row>
+        </Fact>
       )}
       {serverVersion !== null && serverVersion.gitSha !== "" && (
-        <Row term="Git SHA">
+        <Fact term="Git SHA">
           <span className="mono">{serverVersion.gitSha}</span>
-        </Row>
+        </Fact>
       )}
     </dl>
   );

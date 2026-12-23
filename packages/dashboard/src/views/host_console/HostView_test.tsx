@@ -101,6 +101,20 @@ Deno.test("HostView: shows the host record, the root's health and version, and t
   }
 });
 
+Deno.test("HostView: each label is wrapped with its value, so the two never part", () => {
+  const html = render();
+  const lists = [
+    ...html.matchAll(/<dl class="host-console-facts">(.*?)<\/dl>/g),
+  ].map(([, body]) => body);
+  assertEquals(lists.length, 2);
+  for (const list of lists) {
+    assertEquals(
+      list.replace(/<div><dt>[^<]+<\/dt> <dd>.*?<\/dd><\/div>/g, ""),
+      "",
+    );
+  }
+});
+
 Deno.test("HostView: stopping the host is a command to copy, not a button that stops it", () => {
   const html = render();
   assertEquals(/<button[^>]*>\s*Stop/i.test(html), false);

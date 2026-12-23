@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import type { ReactNode, RefObject } from "react";
+import type { RefObject } from "react";
 import {
   type ConsoleRepo,
   type ConsoleWorkspace,
@@ -43,17 +43,10 @@ import type {
 import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { ApprovalPanel } from "./ApprovalPanel.tsx";
+import { Fact } from "./Fact.tsx";
 import { WorkspaceActions } from "./WorkspaceActions.tsx";
 import { WorkspaceLog } from "./WorkspaceLog.tsx";
 import { WorkspaceStatus } from "./WorkspaceTable.tsx";
-
-function Fact({ term, children }: { term: string; children: ReactNode }) {
-  return (
-    <div>
-      <dt>{term}</dt> <dd>{children}</dd>
-    </div>
-  );
-}
 
 function When({ at }: { at: string }) {
   return (
@@ -63,26 +56,18 @@ function When({ at }: { at: string }) {
   );
 }
 
-function Facts(
+/** the facts that explain the state */
+function StateFacts(
   { workspace, detail }: {
     workspace: ConsoleWorkspace;
     detail: ConsoleWorkspaceDetail | null;
   },
 ) {
-  const { authMode, state } = workspace;
-  const current = currentDetail(workspace, detail);
-  const upSince = state === "ready" ? current?.upSince ?? null : null;
-  const lastExit = current?.lastExit ?? null;
-  const creator = workspace.whose === "host" ? detail?.creator ?? null : null;
-  const registeredAt = detail?.registeredAt ?? null;
-  const folder = detail?.folder ?? null;
+  const lastExit = currentDetail(workspace, detail)?.lastExit ?? null;
   return (
     <dl className="host-console-facts">
       {pendingChange(workspace) === null && wantedDiffers(workspace) && (
         <Fact term="Should be">{wantedLabel(workspace.wanted)}</Fact>
-      )}
-      {upSince !== null && (
-        <Fact term="Up since">{formatAbsoluteTime(upSince)}</Fact>
       )}
       <Fact term="Restarts">
         {workspace.restarts === null ? "—" : workspace.restarts}
@@ -97,37 +82,65 @@ function Facts(
           ? "Not recorded"
           : <When at={workspace.changedAt} />}
       </Fact>
-      {authMode !== null && (
-        <Fact term="Auth mode">
-          {authMode}
-          {state !== "ready" && " when it last ran"}
-        </Fact>
-      )}
       <Fact term="Held by">{heldByShown(workspace)}</Fact>
-      <Fact term="Whose">{whoseLabel(workspace.whose)}</Fact>
-      {creator !== null && (
-        <Fact term="Created by">
-          <span className="mono">
-            {creatorLabel(creator, detail?.creatorName)}
-          </span>
-        </Fact>
-      )}
-      {registeredAt !== null && (
-        <Fact term="Registered">
-          <When at={registeredAt} />
-        </Fact>
-      )}
-      {workspace.address !== null && (
-        <Fact term="Address">
-          <span className="mono">{workspace.address}</span>
-        </Fact>
-      )}
-      {folder !== null && (
-        <Fact term="Folder">
-          <span className="mono">{folder}</span>
-        </Fact>
-      )}
     </dl>
+  );
+}
+
+/** the rest, closed at first so the log keeps its height */
+function MoreDetails(
+  { workspace, detail }: {
+    workspace: ConsoleWorkspace;
+    detail: ConsoleWorkspaceDetail | null;
+  },
+) {
+  const { authMode, state } = workspace;
+  const upSince = state === "ready"
+    ? currentDetail(workspace, detail)?.upSince ?? null
+    : null;
+  const creator = workspace.whose === "host" ? detail?.creator ?? null : null;
+  const registeredAt = detail?.registeredAt ?? null;
+  const folder = detail?.folder ?? null;
+  const repo = detail?.repo ?? null;
+  return (
+    <details className="host-console-more-details">
+      <summary>More details</summary>
+      <dl className="host-console-facts">
+        {upSince !== null && (
+          <Fact term="Up since">{formatAbsoluteTime(upSince)}</Fact>
+        )}
+        {authMode !== null && (
+          <Fact term="Auth mode">
+            {authMode}
+            {state !== "ready" && " when it last ran"}
+          </Fact>
+        )}
+        <Fact term="Whose">{whoseLabel(workspace.whose)}</Fact>
+        {creator !== null && (
+          <Fact term="Created by">
+            <span className="mono">
+              {creatorLabel(creator, detail?.creatorName)}
+            </span>
+          </Fact>
+        )}
+        {registeredAt !== null && (
+          <Fact term="Registered">
+            <When at={registeredAt} />
+          </Fact>
+        )}
+        {workspace.address !== null && (
+          <Fact term="Address" wide>
+            <span className="mono">{workspace.address}</span>
+          </Fact>
+        )}
+        {folder !== null && (
+          <Fact term="Folder" wide>
+            <span className="mono">{folder}</span>
+          </Fact>
+        )}
+      </dl>
+      {repo !== null && <RepoFacts repo={repo} />}
+    </details>
   );
 }
 
@@ -261,10 +274,12 @@ export function WorkspaceDetails(
               copy={copy}
               now={now}
             />
-            <Facts workspace={workspace} detail={detail} />
-            {detail !== null && detail.repo !== null && (
-              <RepoFacts key={`${name} repo`} repo={detail.repo} />
-            )}
+            <StateFacts workspace={workspace} detail={detail} />
+            <MoreDetails
+              key={`${name} details`}
+              workspace={workspace}
+              detail={detail}
+            />
             <WorkspaceLog
               key={name}
               name={name}
