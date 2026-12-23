@@ -66,8 +66,10 @@ import {
   checkpointFrom,
   commitLogParentFor,
   createCommitLogUnitOfWork,
+  type LostWrites,
   partitionLockCountForTesting,
   PathOnlyChangeRefusedError,
+  WriteAfterRefusalError,
 } from "./commit_log_unit_of_work.ts";
 import {
   AT,
@@ -2840,3 +2842,159 @@ for (const end of ["abandon", "commit"] as const) {
     assertEquals(ended, ["dropped", "ended", "released"]);
   });
 }
+
+/** the tracker of a checkout that holds what was dropped until `restored` */
+function holdingTracker() {
+  const lost: LostWrites[] = [];
+  const checkout = { restored: false };
+  return {
+    lost,
+    checkout,
+    tracker: {
+      opened: () => {},
+      ended: () => {},
+      dropped: (
+        _openedAt: number,
+        _versionDirs: readonly string[],
+        _sentTxnIds: readonly string[],
+        writes?: LostWrites,
+      ) => {
+        if (writes !== undefined) lost.push(writes);
+      },
+      holdsDropped: () => lost.length > 0 && !checkout.restored,
+    },
+  };
+}
+
+function refuseOnce(sink: MemorySink, during: () => Promise<void>) {
+  let refused = false;
+  sink.beforeAppend = async (commit) => {
+    if (refused || !commit.partition.equals(MODEL)) return;
+    refused = true;
+    await during();
+    throw new CommitRejectedError("version-live", "taken");
+  };
+}
+
+Deno.test("createCommitLogUnitOfWork: a refusal names the keys it dropped, and what the unit wrote over them meanwhile goes with them (swamp-club#6304)", async () => {
+  const sink = new MemorySink();
+  const { lost, tracker } = holdingTracker();
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory(), { tracker }),
+  );
+  refuseOnce(sink, async () => {
+    await uow.stageOp({ partition: MODEL, op: await savePut("a", 2) });
+    await uow.stageOp({ partition: MODEL, op: await savePut("b", 1) });
+  });
+  await uow.stageOp({ partition: MODEL, op: await savePut("a", 1) });
+  await assertRejects(() => uow.checkpoint(), PartitionsRefusedError);
+  assertEquals(lost.length, 1);
+  assertEquals(lost[0].rootEnded, false);
+  assertEquals(lost[0].versionDirs, []);
+  assertEquals([...lost[0].keys], [[
+    MODEL.toString(),
+    [dataKey("a", 1).toString(), dataKey("a", 2).toString()],
+  ]]);
+  await assertRejects(() => uow.commit(), PartitionsRefusedError);
+  assertEquals(
+    sink.commitsOf(MODEL).flatMap((commit) =>
+      commit.ops.map((op) => "key" in op ? op.key.toString() : op.kind)
+    ),
+    [dataKey("b", 1).toString()],
+  );
+});
+
+Deno.test("createCommitLogUnitOfWork: a write of a refused name is refused, from a child too, until the checkout has it back (swamp-club#6304)", async () => {
+  const sink = new MemorySink();
+  const { checkout, tracker } = holdingTracker();
+  const hook = contextHook();
+  const root = createCommitLogUnitOfWork(
+    hook,
+    unitOptions(sink, memory(), { tracker }),
+  );
+  refuseOnce(sink, () => Promise.resolve());
+  await root.stageOp({ partition: MODEL, op: await savePut("a", 1) });
+  await assertRejects(() => root.checkpoint(), PartitionsRefusedError);
+  root.acknowledgeRefusals();
+  const again = await savePut("a", 2);
+  await assertRejects(
+    () => root.stageOp({ partition: MODEL, op: again }),
+    WriteAfterRefusalError,
+  );
+  const child = createCommitLogUnitOfWork(
+    hook,
+    unitOptions(sink, memory(), { parent: root, tracker }),
+  );
+  await assertRejects(
+    () => child.stageOp({ partition: MODEL, op: again }),
+    WriteAfterRefusalError,
+  );
+  await child.commit();
+  await root.stageOp({ partition: MODEL, op: await savePut("b", 1) });
+  checkout.restored = true;
+  await root.stageOp({ partition: MODEL, op: again });
+  await root.commit();
+  assertEquals(
+    sink.commitsOf(MODEL).flatMap((commit) => commit.ops.length),
+    [2],
+  );
+});
+
+Deno.test("createCommitLogUnitOfWork: an abandoned root names every key it staged and says it ended (swamp-club#6304)", async () => {
+  const sink = new MemorySink();
+  const { lost, tracker } = holdingTracker();
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory(), { tracker }),
+  );
+  await uow.stageOp({ partition: MODEL, op: await savePut("a", 1) });
+  await uow.stageOp({ partition: runPartition(), op: await runPut("r") });
+  await uow.abandon();
+  assertEquals(lost.map((writes) => writes.rootEnded), [true]);
+  assertEquals([...lost[0].keys], [[
+    MODEL.toString(),
+    [dataKey("a", 1).toString()],
+  ]]);
+});
+
+Deno.test("createCommitLogUnitOfWork: a refusal drops only its own partition's part of a batch staged over it (swamp-club#6304)", async () => {
+  const sink = new MemorySink();
+  const { lost, tracker } = holdingTracker();
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory(), { tracker }),
+  );
+  refuseOnce(sink, async () => {
+    await uow.stageOps([
+      { partition: MODEL, op: await savePut("a", 2) },
+      { partition: AUTO, op: await autoPut() },
+    ]);
+  });
+  await uow.stageOp({ partition: MODEL, op: await savePut("a", 1) });
+  await assertRejects(() => uow.checkpoint(), PartitionsRefusedError);
+  uow.acknowledgeRefusals();
+  await uow.commit();
+  assertEquals([...lost[0].keys.keys()], [MODEL.toString()]);
+  assertEquals(sink.commitsOf(MODEL), []);
+  assertEquals(sink.commitsOf(AUTO).length, 1);
+});
+
+Deno.test("createCommitLogUnitOfWork: a direct append of a refused name is refused until the checkout has it back (swamp-club#6304)", async () => {
+  const sink = new MemorySink();
+  const { checkout, tracker } = holdingTracker();
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory(), { tracker }),
+  );
+  refuseOnce(sink, () => Promise.resolve());
+  await uow.stageOp({ partition: MODEL, op: await savePut("a", 1) });
+  await assertRejects(() => uow.checkpoint(), PartitionsRefusedError);
+  uow.acknowledgeRefusals();
+  const again = { partition: MODEL, op: await savePut("a", 2) };
+  await assertRejects(() => uow.appendNow([again]), WriteAfterRefusalError);
+  checkout.restored = true;
+  await uow.appendNow([again]);
+  await uow.commit();
+  assertEquals(sink.commitsOf(MODEL).length, 1);
+});

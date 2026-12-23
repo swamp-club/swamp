@@ -286,6 +286,11 @@ export class ServeLock implements DistributedLock {
     return this.#lease;
   }
 
+  /** false once the lease lapsed; true for a hold only this machine knows of */
+  get held(): boolean {
+    return this.#localOnly || (this.#lease !== undefined && !this.#lost);
+  }
+
   /**
    * Takes the lock at serve, asking again until `maxWaitMs` has passed.
    *

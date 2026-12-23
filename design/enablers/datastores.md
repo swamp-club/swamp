@@ -7263,14 +7263,43 @@ ever replaced it.
   live: workflow runs hold model locks per step, not per run, and definition
   partitions take no model lock, so a per-key replay or restore could
   overwrite another live unit's files. Recovering once nothing is open
-  reuses the tested recovery and has no such race.
-- *Serve does not recover while it runs.* Its read handlers open no unit, so
-  a recovery's catalog rebuild would show them an empty or partial catalog.
-  A refused request's files therefore stay in serve's checkout until serve
-  stops. Each dropped version there can skip one data version number (never
-  reuse one), and a later write of the name reads the dropped version as its
-  latest and builds on it (swamp-club#6304); shutdown takes the teardown path above, or keeps the
-  marker for serve's next start.
+  reuses the tested recovery and has no such race. A behavior's data is the
+  exception, below: its lock keeps other writers out.
+- *Dropped data goes back before the behavior's lock does*
+  (swamp-club#6304). Until it did, the next write of the name read the dropped
+  version as its latest and committed data derived from it. When a unit drops
+  work, the paths it wrote are recorded per behavior in
+  `catalog_dropped_writes`, synced, in the catalog database. Every behavior
+  lock `createModelLock` hands out on v3 puts them back (`restoringDropped`,
+  `restoreDroppedWrites`): before it is released, and again right after it is
+  acquired, for what an earlier release could not. Serve's single
+  attempt (`tryAcquireModelLock`) restores once it holds the lock too. The restore holds the lock
+  and a commit section, so no other holder writes the behavior and no commit
+  lands meanwhile. It sets `latest`, then the catalog rows, then removes the
+  dropped files, so a reader in any process resolves a committed version
+  throughout. It never rebuilds the checkout.
+  - *It fails closed.* A restore that fails at release is logged and its rows
+    stay; one that fails after an acquire releases the lock and fails the run
+    with `datastore_dropped_writes_not_restored` before it writes anything.
+  - *Open work is judged by the files.* A read or list run writes without the
+    lock, and a unit's `catalog_touched` rows stay until it ends, long after it
+    committed. So when another open unit recorded the name, every file under it
+    other than the dropped ones is compared with the commits. A difference is
+    uncommitted work: nothing is put back, and the next holder fails with the
+    same code until that run ends. A caller that only tries the lock
+    reads that as busy.
+  - *A commit that may still land keeps its files.* While the outbox holds an
+    entry for the behavior, the rows stay, and the next holder may build on a
+    version whose commit is not confirmed.
+  - *A run does not build on its own refused write.* A unit that already wrote
+    a name again when its first write is refused drops both, and a later write
+    of the name fails with `datastore_write_after_refusal` until the lock's
+    release has put the name back.
+- *The rest still waits for teardown.* Definitions, run records and outputs
+  whose write never reached a commit are put back by the recovery above when
+  the command, or serve, ends. That recovery now also leaves alone what
+  another live process of the checkout recorded: it used to delete the files of
+  that process's open write.
 - *Allocation keeps reading version directories.* Version allocation still
   takes the greatest version directory into account on v3: the `mkdir` claim
   is what keeps two units of one process apart before either commits. Once

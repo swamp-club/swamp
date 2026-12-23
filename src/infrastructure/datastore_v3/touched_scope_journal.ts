@@ -28,6 +28,7 @@ import {
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { dataNameOfKey } from "../../domain/datastore_v3/recovery_scope.ts";
 import {
+  DROPPED_WRITES_SQL,
   ensureTouchedInstanceColumn,
   TOUCHED_TRACKING_SQL,
 } from "../persistence/catalog_store.ts";
@@ -109,6 +110,12 @@ export function scopeCovers(scope: string, key: string): boolean {
     key.startsWith(`${covered}/`);
 }
 
+export interface DroppedWrites {
+  readonly id: number;
+  readonly unitId: string;
+  readonly paths: readonly string[];
+}
+
 /**
  * the write-ahead side of the catalog's touched scopes: its own connection
  * syncs each record fully, so no file a signal names is on disk without it
@@ -118,6 +125,7 @@ export class TouchedScopeJournal {
   readonly #instance: string;
   #db: DatabaseSync | undefined;
   #insert: StatementSync | undefined;
+  #dropped: StatementSync | undefined;
   readonly #recorded = new Map<string, Set<string>>();
 
   constructor(catalogPath: string, instance: string = writerInstance()) {
@@ -171,8 +179,48 @@ export class TouchedScopeJournal {
     this.#recorded.delete(unitId);
   }
 
+  /** synced before the drop is reported, so whoever locks next sees it */
+  recordDropped(
+    unitId: string,
+    namespace: string,
+    partition: string,
+    paths: readonly string[],
+  ): void {
+    const db = this.#open();
+    if (db === undefined) throw new Error("this checkout has no catalog yet");
+    db.prepare(
+      "INSERT INTO catalog_dropped_writes (unit_id, namespace, partition, paths) VALUES (?, ?, ?, ?)",
+    ).run(unitId, namespace, partition, JSON.stringify(paths));
+  }
+
+  /** what this checkout's writers dropped of the partition, not put back yet */
+  droppedOf(namespace: string, partition: string): DroppedWrites[] {
+    const db = this.#open();
+    if (db === undefined) return [];
+    this.#dropped ??= db.prepare(
+      "SELECT id, unit_id, paths FROM catalog_dropped_writes WHERE namespace = ? AND partition = ? ORDER BY id",
+    );
+    return (this.#dropped.all(namespace, partition) as {
+      id: number;
+      unit_id: string;
+      paths: string;
+    }[]).map((row) => ({
+      id: row.id,
+      unitId: row.unit_id,
+      paths: JSON.parse(row.paths) as string[],
+    }));
+  }
+
+  forgetDropped(rows: readonly DroppedWrites[]): void {
+    const forget = this.#open()?.prepare(
+      "DELETE FROM catalog_dropped_writes WHERE id = ?",
+    );
+    for (const { id } of rows) forget?.run(id);
+  }
+
   close(): void {
     this.#insert = undefined;
+    this.#dropped = undefined;
     this.#db?.close();
     this.#db = undefined;
     this.#recorded.clear();
@@ -192,6 +240,7 @@ export class TouchedScopeJournal {
       db.exec("PRAGMA synchronous=FULL");
       db.exec(TOUCHED_TRACKING_SQL);
       ensureTouchedInstanceColumn(db);
+      db.exec(DROPPED_WRITES_SQL);
     } catch (error) {
       db.close();
       throw error;
