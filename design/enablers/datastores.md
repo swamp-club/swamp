@@ -1238,9 +1238,12 @@ of `assertSyncServiceRoundTripConformance` checks the promise.
 
 This is a v2 mechanism. On a v3 datastore an invalidate makes the read model
 replay every commit (see "Rebuilds"), so a v3 path never invalidates: the read
-model's catch-up writes the catalog rows. Every invalidate on serve's paths is
+model's catch-up writes the catalog rows. Every invalidate on serve's paths,
+the managed-config boot step in `src/cli/managed_config_sync.ts` included, is
 pinned with the reason it cannot run on v3
-(`integration/serve_catalog_invalidate_rules_test.ts`, swamp-club#4387).
+(`integration/serve_catalog_invalidate_rules_test.ts`, swamp-club#4387). That
+boot step restores pulled extensions on v3 too, and a restore invalidates
+nothing, since the catalog does not index extension sources (swamp-club#6306).
 
 A pull that resolves to `0` changed nothing in the local cache, so the catalog
 is still accurate. Skipping the invalidation then avoids a full catalog

@@ -540,7 +540,6 @@ export async function pullManagedConfigAtBoot(
   }
   if (deps.restoreMissingExtensions) {
     await deps.restoreMissingExtensions();
-    deps.catalogInvalidate();
   }
   if (deps.extensionWorkflowRepo) {
     await refreshExtensionWorkflowDirs(

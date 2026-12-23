@@ -956,7 +956,7 @@ Deno.test("pullManagedConfigAtBoot: a restore runs after the pull and before pul
     });
 
     assertEquals(calls, ["pull", "restore"]);
-    assertEquals(invalidations, 2);
+    assertEquals(invalidations, 1);
     const workflows = await extensionWorkflowRepo.findAll();
     assertEquals(workflows.map((w) => w.name), ["pkg-b-deploy"]);
   });
@@ -1204,7 +1204,7 @@ Deno.test("restorePinnedExtensions: an unreadable lockfile restores nothing", as
   });
 });
 
-Deno.test("pullManagedConfigAtBoot: without a sync service (v3) it still restores and then enumerates pulled workflows", async () => {
+Deno.test("pullManagedConfigAtBoot: without a sync service (v3) it still restores and then enumerates pulled workflows, and invalidates nothing", async () => {
   await withTempDir(async (repoDir) => {
     const lockfilePath = join(
       repoDir,
@@ -1248,7 +1248,7 @@ Deno.test("pullManagedConfigAtBoot: without a sync service (v3) it still restore
         ),
     });
 
-    assertEquals(invalidations, 1);
+    assertEquals(invalidations, 0);
     const workflows = await extensionWorkflowRepo.findAll();
     assertEquals(workflows.map((w) => w.name), ["pkg-c-deploy"]);
   });

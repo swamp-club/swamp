@@ -2585,6 +2585,57 @@ Deno.test("read model: a catalog invalidated outside it is still replayed in ful
   });
 });
 
+Deno.test("read model: a replay after an outside invalidate, stopped part way, resumes from its cursor without a second reset (swamp-club#6306)", async () => {
+  const clean = await cleanResult();
+  await withV3Env(async (env) => {
+    const commits = await appendScenario(env);
+    const first = env.openReadModel();
+    try {
+      assertEquals((await first.catchUp(signal())).applied, commits);
+    } finally {
+      await first.close();
+    }
+    const outside = new CatalogStore(catalogV3Path(env));
+    outside.invalidate();
+    outside.close();
+
+    const control = { pages: 0, at: 3 };
+    const cut = env.openReadModel({
+      pageSize: 1,
+      writeBatch: () => new CrashAtPageBatch(control),
+    });
+    let stoppedAt = -1;
+    try {
+      const logs = await captureLogs(async () => {
+        await assertRejects(
+          () => cut.catchUp(signal()),
+          Error,
+          "injected crash",
+        );
+      });
+      assertEquals(outsideResetWarnings(logs).length, 1);
+      stoppedAt = cut.cursor();
+    } finally {
+      await cut.close();
+    }
+    assert(stoppedAt > 0 && stoppedAt < commits, `stopped at ${stoppedAt}`);
+
+    const resumed = env.openReadModel();
+    try {
+      const logs = await captureLogs(async () => {
+        assertEquals(await resumed.catchUp(signal()), {
+          applied: commits - stoppedAt,
+          cursor: commits,
+        });
+      });
+      assertEquals(outsideResetWarnings(logs), []);
+    } finally {
+      await resumed.close();
+    }
+    assertEquals(await observe(env), clean);
+  });
+});
+
 Deno.test("read model: a first open, a recovery and a pending replay reset without the outside-reset warning (swamp-club#4387)", async () => {
   const clean = await cleanResult();
   await withV3Env(async (env) => {
