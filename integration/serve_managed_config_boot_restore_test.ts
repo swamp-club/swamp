@@ -30,12 +30,14 @@ import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import {
   createPinnedExtensionInstaller,
+  pullManagedConfigAtBoot,
   restorePinnedExtensions,
 } from "../src/cli/managed_config_sync.ts";
 import { enumeratePulledExtensionDirs } from "../src/libswamp/extensions/enumerate_pulled.ts";
 import { type RowRepos, runCli, UNSET_ENV } from "./usecase_sync_fixtures.ts";
 import { withV3RowRepos } from "./usecase_v3_fixtures.ts";
 import { linkSharedSwampDenoCache } from "./test_helpers.ts";
+import { captureLogs } from "./remote_secrets_baseline_harness.ts";
 import {
   buildExtensionArchive,
   registryHandler,
@@ -422,6 +424,52 @@ Deno.test({
 
       assertEquals(tried, [EXTENSION]);
       assert(await exists(extensionRoot(repos.repoB)));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve boot restore: a v3 boot that restores an extension leaves the query catalog valid, so the next start replays nothing (swamp-club#6306)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const archives = new Map([[V1, await buildArchive()]]);
+    await withPulledExtension(archives, async (repos, datastorePath) => {
+      const { lockfilePath, restore } = await bootSecondCheckout(
+        repos,
+        datastorePath,
+      );
+      const open = () =>
+        requireInitializedRepoUnlocked({
+          repoDir: repos.repoB,
+          outputMode: "json",
+        });
+      const { repoContext } = await open();
+      const generation = repoContext.catalogStore.generation();
+      assert(generation > 0, "the read model has taken over the catalog");
+
+      let restored: string[] = [];
+      await pullManagedConfigAtBoot({
+        syncService: undefined,
+        catalogInvalidate: () => repoContext.catalogStore.invalidate(),
+        extensionWorkflowRepo: repoContext.extensionWorkflowRepo,
+        repoDir: repos.repoB,
+        lockfilePath,
+        restoreMissingExtensions: async () => {
+          restored = await restore();
+        },
+      });
+
+      assertEquals(restored, [EXTENSION]);
+      const logs = await captureLogs(async () => {
+        const next = await open();
+        assertEquals(next.repoContext.catalogStore.generation(), generation);
+      });
+      assertEquals(
+        logs.filter((log) => log.text.includes("outside the read model")),
+        [],
+      );
     });
   },
 });

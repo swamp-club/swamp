@@ -29,6 +29,8 @@ import {
 } from "./arch_fitness_helpers.ts";
 
 const PINNED = [
+  // Inside the sync-service branch; the extension restore after it runs on v3.
+  "src/cli/managed_config_sync.ts :: pullManagedConfigAtBoot",
   // v2 sync callbacks and the token GC pull: each needs a sync service, which a v3 serve lacks.
   "src/cli/commands/serve.ts :: serveCommand (x5)",
   // Only when a type-scoped refresh fails, inside a poller that is never built
@@ -72,6 +74,7 @@ const INVALIDATES =
 async function* serveSources(): AsyncGenerator<string> {
   yield* productionSourceFiles(join(SRC_DIR, "serve"));
   yield join(SRC_DIR, "cli", "commands", "serve.ts");
+  yield join(SRC_DIR, "cli", "managed_config_sync.ts");
 }
 
 Deno.test("serve: every catalog invalidate on serve's paths is pinned with why it is safe on v3 (swamp-club#4387)", async () => {
