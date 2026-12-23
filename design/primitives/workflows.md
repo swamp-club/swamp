@@ -105,6 +105,11 @@ globalArgs: ${{ self.item.implementation.globalArgs }}
 
 A whole-field expression is validated after evaluation. If it produces a
 non-record value (null, array, number, string), the step fails with an error.
+`swamp workflow validate` cannot know which keys an `inputs` expression yields,
+so it passes the step's required inputs with the note
+`(inputs resolved at run time, not checked)`. At run time a behavior step fails
+when a required argument is missing. A nested workflow starts without a missing
+required input and fails only if it reads that input.
 
 For `forEach` steps, `self.*` CEL template expressions resolve in the step
 `name`, `inputs` and `globalArgs`, and in every task target field:

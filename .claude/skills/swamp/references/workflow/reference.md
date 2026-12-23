@@ -328,7 +328,12 @@ inputs match required method/workflow arguments.
    input (`${{ inputs.instance }}`) with a literal string default is checked at
    that default. Other dynamic CEL references (`${{ ... }}`) in behavior names
    pass with the note `(target resolved at run time, not checked)`, and those in
-   workflow names are skipped.
+   workflow names are skipped. When a step's whole `inputs` is one expression
+   (`inputs: ${{ inputs.answer }}`), its required inputs pass with the note
+   `(inputs resolved at run time, not checked)`. The run then fails a behavior
+   step that lacks a required argument, but starts a nested workflow without a
+   missing required input, which fails only if it reads that input. Make sure
+   the expression yields every required input.
 9. Expressions in jobs type-check against swamp's CEL — a call to a function
    swamp does not provide, or with arguments no overload accepts
    (`${{ range(1, 9) }}`, `${{ 'a' + 1 }}`), fails validation, since every run

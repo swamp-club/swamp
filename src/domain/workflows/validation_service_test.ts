@@ -1389,7 +1389,7 @@ Deno.test("validateStepInputs: nested workflow with no required inputs passes", 
 
 async function nestedInputResult(
   childInputs: Record<string, unknown> | undefined,
-  inputs: Record<string, unknown>,
+  inputs: Record<string, unknown> | string | undefined,
 ) {
   const child = Workflow.create({
     name: "child",
@@ -1415,7 +1415,11 @@ async function nestedInputResult(
         steps: [
           Step.create({
             name: "step1",
-            task: StepTask.workflow("child", inputs),
+            task: StepTask.fromData({
+              type: "workflow",
+              workflowIdOrName: "child",
+              inputs,
+            }),
           }),
         ],
       }),
@@ -1424,6 +1428,95 @@ async function nestedInputResult(
   const results = await svc.validate(workflow);
   return results.find((r) => r.name.includes("Step inputs"));
 }
+
+const INPUTS_NOT_CHECKED = "(inputs resolved at run time, not checked)";
+
+Deno.test("validateStepInputs: a nested workflow's inputs given as one expression are not checked", async () => {
+  const properties = { decision: { type: "string" } };
+  for (
+    const childInputs of [
+      { properties, required: ["decision"] },
+      { properties, additionalProperties: false },
+    ]
+  ) {
+    const result = await nestedInputResult(childInputs, "${{ inputs.answer }}");
+    assertEquals(result?.passed, true, result?.error);
+    assertEquals(result?.warning, false);
+    assertStringIncludes(result?.name ?? "", INPUTS_NOT_CHECKED);
+  }
+});
+
+Deno.test("validateStepInputs: expression inputs to a nested workflow that declares none pass without the note", async () => {
+  const result = await nestedInputResult(undefined, "${{ inputs.answer }}");
+  assertEquals(result?.passed, true);
+  assertEquals(result?.name.includes(INPUTS_NOT_CHECKED), false);
+});
+
+Deno.test("validateStepInputs: omitted inputs and a literal map holding expressions still fail on a nested workflow's missing input", async () => {
+  const childInputs = {
+    properties: { decision: { type: "string" }, subject: { type: "string" } },
+    required: ["decision", "subject"],
+  };
+  const omitted = await nestedInputResult(childInputs, undefined);
+  assertEquals(omitted?.passed, false);
+  assertEquals(
+    omitted?.error,
+    "Missing required workflow inputs: decision, subject",
+  );
+  const literal = await nestedInputResult(childInputs, {
+    decision: "${{ inputs.answer.decision }}",
+  });
+  assertEquals(literal?.passed, false);
+  assertEquals(literal?.error, "Missing required workflow inputs: subject");
+});
+
+async function behaviorExpressionInputResults(resolution: MethodResolution) {
+  const svc = new DefaultWorkflowValidationService(
+    mockResolver({ "my-model.deploy": resolution }),
+  );
+  return await svc.validate(Workflow.create({
+    name: "test",
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({
+            name: "step1",
+            task: StepTask.fromData({
+              type: "model_method",
+              modelIdOrName: "my-model",
+              methodName: "deploy",
+              inputs: "${{ inputs.answer }}",
+            }),
+          }),
+        ],
+      }),
+    ],
+  }));
+}
+
+Deno.test("validateStepInputs: a behavior step's inputs given as one expression are not checked, and the definition's own problem is still reported", async () => {
+  const results = await behaviorExpressionInputResults({
+    status: "resolved",
+    requiredArgs: ["environment"],
+    literalSensitiveGlobals: ["token"],
+  });
+  const inputs = results.find((r) => r.name.startsWith("Step inputs"));
+  assertEquals(inputs?.passed, true, inputs?.error);
+  assertStringIncludes(inputs?.name ?? "", INPUTS_NOT_CHECKED);
+  const globals = results.find((r) => r.name.startsWith("Global arguments"));
+  assertEquals(globals?.passed, false);
+});
+
+Deno.test("validateStepInputs: a behavior step with expression inputs still fails on an unknown method", async () => {
+  const results = await behaviorExpressionInputResults({
+    status: "method_not_found",
+    modelType: "my-type",
+  });
+  const inputs = results.find((r) => r.name.startsWith("Step inputs"));
+  assertEquals(inputs?.passed, false);
+  assertStringIncludes(inputs?.error ?? "", "Method 'deploy' not found");
+});
 
 const objectArgsChild = {
   properties: {

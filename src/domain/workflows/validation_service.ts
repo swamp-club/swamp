@@ -84,6 +84,8 @@ import {
   storedTextRefusal,
 } from "../expressions/swamp_namespaces.ts";
 
+const INPUTS_NOT_CHECKED = " (inputs resolved at run time, not checked)";
+
 const STORED_DATA_ROOTS = ["data", "model", "file"];
 
 function describeScope(scope: string | undefined): string {
@@ -1567,7 +1569,7 @@ export class DefaultWorkflowValidationService
               job.name,
               step.name,
               taskData.workflowIdOrName,
-              typeof taskData.inputs === "string" ? undefined : taskData.inputs,
+              typeof taskData.inputs === "string" ? "unknown" : taskData.inputs,
             ),
           );
         }
@@ -1720,6 +1722,12 @@ export class DefaultWorkflowValidationService
           !provided.has(arg)
         );
         if (missing.length > 0) {
+          if (inputs === "unknown") {
+            return [
+              ...definitionProblems,
+              WorkflowValidationResult.pass(checkName + INPUTS_NOT_CHECKED),
+            ];
+          }
           return [
             ...definitionProblems,
             WorkflowValidationResult.fail(
@@ -1740,7 +1748,7 @@ export class DefaultWorkflowValidationService
     jobName: string,
     stepName: string,
     workflowIdOrName: string,
-    inputs: Record<string, unknown> | undefined,
+    inputs: StepArgumentRecord | undefined,
   ): Promise<WorkflowValidationResult[]> {
     const checkName =
       `Step inputs for '${stepName}' in job '${jobName}' (workflow: ${workflowIdOrName})`;
@@ -1769,6 +1777,13 @@ export class DefaultWorkflowValidationService
     }
 
     const schema = nested.inputs;
+    if (inputs === "unknown") {
+      return [
+        WorkflowValidationResult.pass(
+          schema ? checkName + INPUTS_NOT_CHECKED : checkName,
+        ),
+      ];
+    }
     const requiredInputs = schema?.required ?? [];
     const inputKeys = new Set(Object.keys(inputs ?? {}));
     const missing = requiredInputs.filter((arg) => !inputKeys.has(arg));
