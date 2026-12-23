@@ -629,6 +629,146 @@ Deno.test({
   },
 });
 
+async function historyStatusOf(
+  repos: RowRepos,
+  runId: string,
+): Promise<string> {
+  const got = await runCliCapturing({
+    args: [
+      "workflow",
+      "history",
+      "get",
+      runId,
+      "--repo-dir",
+      repos.repoA,
+      "--json",
+    ],
+  });
+  assertEquals(got.error, undefined);
+  return JSON.parse(got.stdout.join("\n")).status;
+}
+
+/** runs the command with every commit failing, then reopens the datastore */
+async function failToCommit(repos: RowRepos, args: string[]): Promise<void> {
+  faults.appendFails = true;
+  const failed = await runCliCapturing({
+    args: [...args, "--repo-dir", repos.repoA, "--json"],
+  });
+  faults.appendFails = false;
+  assert(failed.error !== undefined, "the commit did not fail");
+  await closeV3DatastoresAfterFailure(failed.error);
+}
+
+const ENDS_A_SUSPENDED_RUN = [
+  {
+    name: "supersede",
+    ended: "cancelled",
+    args: (workflow: string, _runId: string) => ["workflow", "run", workflow],
+  },
+  {
+    name: "reject",
+    ended: "failed",
+    args: (workflow: string, runId: string) => [
+      "workflow",
+      "reject",
+      workflow,
+      "gate",
+      "--run",
+      runId,
+    ],
+  },
+];
+
+for (const { name, ended, args } of ENDS_A_SUSPENDED_RUN) {
+  Deno.test({
+    name:
+      `v3 output after commit: a ${name} whose commit fails leaves the run and its history suspended, and one that lands ends both (swamp-club#6346)`,
+    ignore: Deno.build.os === "windows",
+    async fn() {
+      await withFaults(async (repos) => {
+        const { workflow, runId } = await suspendAtGate(repos);
+
+        await failToCommit(repos, args(workflow.name, runId));
+        assertEquals(await historyStatusOf(repos, runId), "suspended");
+        assertEquals(rowStatusOf(repos, runId), "suspended");
+
+        await runCli({
+          args: [
+            ...args(workflow.name, runId),
+            "--repo-dir",
+            repos.repoA,
+            "--json",
+          ],
+        });
+        assertEquals(await historyStatusOf(repos, runId), ended);
+        assertEquals(rowStatusOf(repos, runId), ended);
+      });
+    },
+  });
+}
+
+Deno.test({
+  name:
+    "v3 output after commit: a nested run whose parent's cancel fails to commit stays suspended in history, and is cancelled when it lands (swamp-club#6346)",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withFaults(async (repos) => {
+      const child = await seedWorkflow(repos, "unused", [
+        Step.create({ name: "gate", task: StepTask.manualApproval("ok?") }),
+      ]);
+      const parent = await seedWorkflow(repos, "unused", [
+        Step.create({ name: "call", task: StepTask.workflow(child.name) }),
+      ]);
+      const target = ["--repo-dir", repos.repoA, "--json"];
+      await runCli({ args: ["workflow", "run", parent.name, ...target] });
+      const suspendedOf = async (workflow: Workflow) =>
+        (await repos.a.repoContext.workflowRunRepo
+          .findSummariesByStatus(workflow.id, "suspended"))[0].id;
+      const childId = await suspendedOf(child);
+      const cancel = ["workflow", "cancel", "--run", await suspendedOf(parent)];
+
+      await failToCommit(repos, cancel);
+      assertEquals(await historyStatusOf(repos, childId), "suspended");
+      assertEquals(rowStatusOf(repos, childId), "suspended");
+
+      await runCli({ args: [...cancel, ...target] });
+      assertEquals(await historyStatusOf(repos, childId), "cancelled");
+      assertEquals(rowStatusOf(repos, childId), "cancelled");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 output after commit: run doctor --fix reopens a history row an older swamp left cancelled on a suspended run, which then resumes and completes (swamp-club#6346)",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withFaults(async (repos) => {
+      const { workflow, runId } = await suspendAtGate(repos);
+      const target = ["--repo-dir", repos.repoA, "--json"];
+      const tracker = RunTrackerStore.fromSwampDir(swampPath(repos.repoA));
+      try {
+        tracker.complete(runId, "cancelled", "superseded");
+      } finally {
+        tracker.close();
+      }
+
+      await runCli({ args: ["run", "doctor", "--fix", ...target] });
+      assertEquals(rowStatusOf(repos, runId), "suspended");
+
+      await runCli({
+        args: ["workflow", "approve", workflow.name, "gate", "--run", runId]
+          .concat(target),
+      });
+      await runCli({
+        args: ["workflow", "resume", workflow.name, "--run", runId, ...target],
+      });
+      assertEquals(await historyStatusOf(repos, runId), "succeeded");
+      assertEquals(rowStatusOf(repos, runId), "completed");
+    });
+  },
+});
+
 async function seedOrphanedData(repos: RowRepos): Promise<string> {
   const type = registerBigWriter(false);
   const definition = Definition.create({

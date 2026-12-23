@@ -32,6 +32,7 @@ import type {
   WorkflowRunRepository,
 } from "../../domain/workflows/repositories.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
+import { endTrackerRow } from "../../domain/workflows/tracker_status.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import {
   createWorkflowId,
@@ -267,8 +268,7 @@ export async function* workflowCancelSuspended(
         );
         await deps.runRepo.save(workflowId, run);
         if (deps.runTracker) {
-          deps.runTracker.complete(run.id, "cancelled", input.reason);
-          deps.runTracker.closeWithRecord(run.id, "cancelled", input.reason);
+          endTrackerRow(deps.runTracker, run.id, "cancelled", input.reason);
         }
         const nested = await settleNestedRunsOf(deps, deps.cascade, run)
           .catch(() => undefined);

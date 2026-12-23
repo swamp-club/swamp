@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -815,8 +816,15 @@ export async function openCancelWriter<T>(
 async function withRunTracker<T>(
   repoDir: string,
   fn: (runTracker: RunTrackerRepository) => Promise<T>,
+  repoContext?: Parameters<typeof whenRunCommits>[0],
 ): Promise<T> {
-  const runTracker = RunTrackerStore.fromSwampDir(swampPath(repoDir));
+  const runTracker = RunTrackerStore.fromSwampDir(
+    swampPath(repoDir),
+    repoContext === undefined ? {} : {
+      whenRunCommits: (runId, change) =>
+        whenRunCommits(repoContext, runId, change),
+    },
+  );
   try {
     return await fn(runTracker);
   } finally {
@@ -1693,6 +1701,7 @@ export const workflowCancelCommand = withRemoteOptions(
                 foreign,
               };
             },
+            repoContext,
           ),
         (result) => result.cancelled.map((entry) => entry.runId),
       );
@@ -1857,6 +1866,7 @@ export const workflowCancelCommand = withRemoteOptions(
                 : {};
             return { finalRun, nested };
           },
+          repoContext,
         ),
       ({ finalRun }) => finalRun?.status === "cancelled" ? [finalRun.id] : [],
     );

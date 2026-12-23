@@ -77,6 +77,8 @@ export interface CommitLogEngine {
     whenSettled: () => Promise<void>,
     since?: number,
   ): PartitionSettlement | "no-unit";
+  /** CommitLogUnitOfWork.whenRunCommits, asked of the caller's open unit */
+  whenRunCommits?(runId: string, fn: () => void): void;
   openUnitRefusalCount?(): number;
   openUnitKeptFor?(partition: PartitionKey): boolean;
   /**
@@ -521,6 +523,17 @@ export function openUnitSettlement(
     whenSettled,
     since,
   ) ?? "no-unit";
+}
+
+/** at once where nothing defers a commit: a v2 datastore, or no open unit */
+export function whenRunCommits(
+  repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
+  runId: string,
+  fn: () => void,
+): void {
+  const engine = commitLogOf(repoContext);
+  if (engine?.whenRunCommits === undefined) fn();
+  else engine.whenRunCommits(runId, fn);
 }
 
 export function openUnitRefusalCount(

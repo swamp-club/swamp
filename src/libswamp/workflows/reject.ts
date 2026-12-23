@@ -28,6 +28,7 @@ import type {
   WorkflowRunRepository,
 } from "../../domain/workflows/repositories.ts";
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
+import { endTrackerRow } from "../../domain/workflows/tracker_status.ts";
 import {
   resolveSuspendedRun,
   suspendedRunClaimKey,
@@ -370,8 +371,7 @@ async function rejectClaimedRun(
   completeAndSettle(run, settlementWorkflow);
   await deps.runRepo.save(createWorkflowId(workflowId), run);
   if (deps.runTracker) {
-    deps.runTracker.complete(run.id, "failed");
-    deps.runTracker.closeWithRecord(run.id, "failed");
+    endTrackerRow(deps.runTracker, run.id, "failed");
   }
   return {
     run,

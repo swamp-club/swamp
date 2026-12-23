@@ -491,8 +491,8 @@ export async function settleInterruptedWorkflowRows(
   let settled = 0;
   for (const row of runTracker.findAll()) {
     if (
-      row.runKind !== "workflow" ||
-      (row.status !== "interrupted" && row.status !== "suspended")
+      row.runKind !== "workflow" || row.status === "running" ||
+      row.status === "completed"
     ) continue;
     const unsettled = row.status === "interrupted" && !row.settled;
     let record: RunRecord | null;
@@ -507,6 +507,14 @@ export async function settleInterruptedWorkflowRows(
           error: error instanceof Error ? error.message : String(error),
         },
       );
+      continue;
+    }
+    if (row.status === "cancelled" || row.status === "failed") {
+      // the commit that would have ended the run failed after its row changed
+      if (record?.run.status === "suspended") {
+        runTracker.reopenSuspended(row.id);
+        settled++;
+      }
       continue;
     }
     if (record !== null && rowContradictsRecord(row, record.run)) {

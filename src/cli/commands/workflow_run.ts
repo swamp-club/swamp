@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
 import { showNextStepOnce } from "../next_step_hints.ts";
 import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
@@ -483,6 +484,10 @@ export const workflowRunCommand = new Command()
     let shutdownHandle: { dispose(): void } | undefined;
     let currentRunId: string | undefined;
     const executionTrackers = new Set<RunTrackerStore>();
+    const rowsFollowCommits = {
+      whenRunCommits: (runId: string, change: () => void) =>
+        whenRunCommits(repoContext, runId, change),
+    };
     // steps look their definitions up here rather than each walk every
     // definition file; it reads them all once, on the first lookup
     const definitionIndex = new DefinitionIdIndex(repoContext.definitionRepo);
@@ -563,7 +568,10 @@ export const workflowRunCommand = new Command()
                   repoContext,
                 );
 
-                const tracker = RunTrackerStore.fromSwampDir(swampPath(dir));
+                const tracker = RunTrackerStore.fromSwampDir(
+                  swampPath(dir),
+                  rowsFollowCommits,
+                );
                 executionTrackers.add(tracker);
                 const service = new WorkflowExecutionService(
                   wfRepo,
@@ -621,6 +629,7 @@ export const workflowRunCommand = new Command()
                     try {
                       const tracker = RunTrackerStore.fromSwampDir(
                         swampPath(repoDir),
+                        rowsFollowCommits,
                       );
                       try {
                         tracker.closeWithRecord(...row);
@@ -640,6 +649,7 @@ export const workflowRunCommand = new Command()
                 cascade: async (superseded) => {
                   const tracker = RunTrackerStore.fromSwampDir(
                     swampPath(repoDir),
+                    rowsFollowCommits,
                   );
                   try {
                     return await localNestedCascade({

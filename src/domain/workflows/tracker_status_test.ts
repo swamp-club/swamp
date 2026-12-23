@@ -19,7 +19,8 @@
 
 import { assertEquals } from "@std/assert";
 import type { ActiveRunStatus } from "../models/active_run.ts";
-import { trackerStatusForRun } from "./tracker_status.ts";
+import type { ActiveRun } from "../models/active_run.ts";
+import { endTrackerRow, trackerStatusForRun } from "./tracker_status.ts";
 import type { WorkflowRun } from "./workflow_run.ts";
 
 Deno.test("trackerStatusForRun: maps every aggregate status to the tracker vocabulary", () => {
@@ -37,3 +38,30 @@ Deno.test("trackerStatusForRun: maps every aggregate status to the tracker vocab
     assertEquals(trackerStatusForRun(aggregate), expected);
   }
 });
+
+for (const status of ["running", "suspended", "interrupted", null] as const) {
+  Deno.test(
+    `endTrackerRow: ${
+      status === "running" ? "completes" : "closes with its record"
+    } a row that is ${status ?? "missing"}`,
+    () => {
+      const calls: unknown[][] = [];
+      endTrackerRow(
+        {
+          findById: () => status === null ? null : { status } as ActiveRun,
+          complete: (...args) => void calls.push(["complete", ...args]),
+          closeWithRecord: (...args) => void calls.push(["close", ...args]),
+        },
+        "run-1",
+        "cancelled",
+        "stop",
+      );
+      assertEquals(calls, [[
+        status === "running" ? "complete" : "close",
+        "run-1",
+        "cancelled",
+        "stop",
+      ]]);
+    },
+  );
+}

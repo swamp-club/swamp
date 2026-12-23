@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
+import { endTrackerRow } from "../../domain/workflows/tracker_status.ts";
 import {
   cancelAndSettle,
   type EvaluatedWorkflowLookup,
@@ -207,8 +208,9 @@ export function createNestedCascade(deps: NestedCascadeDeps): NestedCascade {
           reason,
         );
         await deps.runRepo.save(workflowId, current);
-        deps.runTracker?.complete(current.id, "cancelled", reason);
-        deps.runTracker?.closeWithRecord(current.id, "cancelled", reason);
+        if (deps.runTracker) {
+          endTrackerRow(deps.runTracker, current.id, "cancelled", reason);
+        }
         return current;
       });
     } finally {

@@ -2825,6 +2825,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           return root?.settlementOf(partitions, whenSettled, since) ??
             "no-unit";
         },
+        whenRunCommits(runId, fn) {
+          const unit = commitLogParentFor(markDirty, currentUnitOfWork()) as
+            | CommitLogUnitOfWork
+            | undefined;
+          if (unit === undefined) fn();
+          else unit.whenRunCommits(runId, fn);
+        },
         openUnitRefusalCount() {
           const root = commitLogRootFor(markDirty, currentUnitOfWork()) as
             | CommitLogUnitOfWork

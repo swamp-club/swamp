@@ -35,10 +35,21 @@ import {
   type Frame,
   sendRequest,
 } from "./serve_request_harness.ts";
-import type { RowRepos } from "./usecase_sync_fixtures.ts";
+import { type RowRepos, runCli } from "./usecase_sync_fixtures.ts";
+import { Step } from "../src/domain/workflows/step.ts";
+import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { closeV3DatastoresAfterFailure } from "../src/cli/v3_teardown.ts";
+import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
+import { swampPath } from "../src/infrastructure/persistence/paths.ts";
+import { whenRunCommits } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
+import { RunTrackerStore } from "../src/infrastructure/persistence/run_tracker_store.ts";
+import { createWorkflowRunId } from "../src/domain/workflows/workflow_id.ts";
+import { cancelSuspendedRunAndPush } from "../src/serve/suspended_run_cancel.ts";
 import {
+  faults,
   registerBigWriter,
   seedModel,
+  seedWorkflow,
   withFaults,
 } from "./v3_commit_fault_helpers.ts";
 
@@ -188,3 +199,64 @@ Deno.test({
     });
   },
 });
+
+for (const commits of [false, true]) {
+  Deno.test({
+    name: `serve v3 outcome after commit: a cancel through serve whose commit ${
+      commits ? "lands ends" : "fails leaves"
+    } the suspended run ${
+      commits ? "in both its record and" : "as it was, in its record and"
+    } run history (swamp-club#6346)`,
+    ignore: Deno.build.os === "windows",
+    async fn() {
+      await withFaults(async (repos) => {
+        const workflow = await seedWorkflow(repos, "unused", [
+          Step.create({ name: "gate", task: StepTask.manualApproval("ok?") }),
+        ]);
+        await runCli({
+          args: ["workflow", "run", workflow.name, "--repo-dir", repos.repoA]
+            .concat("--json"),
+        });
+        const [{ id }] = await repos.a.repoContext.workflowRunRepo
+          .findSummariesByStatus(workflow.id, "suspended");
+        const ctx = v3ServeCtx(repos, new ActiveRunRegistry());
+        const runTracker = RunTrackerStore.fromSwampDir(
+          swampPath(repos.repoA),
+          {
+            whenRunCommits: (runId, change) =>
+              whenRunCommits(ctx.repoContext, runId, change),
+          },
+        );
+        try {
+          faults.appendFails = !commits;
+          const cancel = cancelSuspendedRunAndPush(
+            { ...ctx, runTracker },
+            { runId: id, reason: "stop" },
+            () => true,
+          );
+          if (commits) {
+            assertEquals((await cancel).status, "cancelled");
+          } else {
+            const error = await cancel.then(() => undefined, (e) => e);
+            assert(error !== undefined, "the cancel reported success");
+            await closeV3DatastoresAfterFailure(error);
+          }
+          faults.appendFails = false;
+          const { repoContext } = await requireInitializedRepoUnlocked({
+            repoDir: repos.repoA,
+            outputMode: "json",
+          });
+          const run = await repoContext.workflowRunRepo.findById(
+            workflow.id,
+            createWorkflowRunId(id),
+          );
+          const expected = commits ? "cancelled" : "suspended";
+          assertEquals(run?.status, expected);
+          assertEquals(runTracker.findById(id)?.status, expected);
+        } finally {
+          runTracker.close();
+        }
+      });
+    },
+  });
+}

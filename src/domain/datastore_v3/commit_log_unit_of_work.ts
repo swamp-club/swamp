@@ -115,6 +115,11 @@ export interface CommitLogUnitOfWork extends UnitOfWork {
     whenSettled: () => Promise<void>,
     since?: number,
   ): PartitionSettlement;
+  /**
+   * runs fn once the changes staged for this run's record commit, at once when
+   * none are waiting, and never when they were dropped or may only land later
+   */
+  whenRunCommits(runId: string, fn: () => void): void;
   /** every refusal the root has recorded, acknowledged or not */
   refusalCount(): number;
   /** whether a `whenSettled` of this partition has yet to run */
