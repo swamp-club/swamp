@@ -1051,7 +1051,9 @@ export class ModelInvocationService {
         tags: options.definitionTags && { ...options.definitionTags },
         globalArguments: globalArgs,
       });
-      await definitionRepo.save(modelDef.type, definition);
+      await (definitionRepo.saveCreated
+        ? definitionRepo.saveCreated(modelDef.type, definition)
+        : definitionRepo.save(modelDef.type, definition));
       logger
         .info`Auto-created definition ${options.name} for type ${options.modelType}`;
     }

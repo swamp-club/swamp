@@ -621,6 +621,79 @@ Deno.test("YamlDefinitionRepository.findByNameGlobal finds definition in seconda
   });
 });
 
+Deno.test("YamlDefinitionRepository.saveCreated writes a new definition to the auto-definitions directory, and a later save keeps it there", async () => {
+  await withTempDir(async (dir) => {
+    const primaryDir = join(dir, "models");
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primaryDir,
+      secondaryDir,
+    );
+    const def = createTestDefinition("created-by-a-run");
+    await repo.saveCreated(testType, def);
+
+    const autoPath = join(
+      secondaryDir,
+      testType.toDirectoryPath(),
+      "created-by-a-run.yaml",
+    );
+    const modelsDir = join(primaryDir, testType.toDirectoryPath());
+    await Deno.stat(autoPath);
+    await assertRejects(() => Deno.stat(modelsDir), Deno.errors.NotFound);
+    const found = await repo.findByNameGlobal("created-by-a-run");
+    assertEquals(found?.definition.id, def.id);
+
+    def.setGlobalArgument("key", "changed");
+    await repo.save(testType, def);
+    const reread = parseYaml(await Deno.readTextFile(autoPath)) as {
+      globalArguments: Record<string, unknown>;
+    };
+    assertEquals(reread.globalArguments.key, "changed");
+    await assertRejects(() => Deno.stat(modelsDir), Deno.errors.NotFound);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.saveCreated stores a name that is not filename-safe under its id in the auto-definitions directory", async () => {
+  await withTempDir(async (dir) => {
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      secondaryDir,
+    );
+    const def = createTestDefinition("@acme/item-1");
+    await repo.saveCreated(testType, def);
+
+    await Deno.stat(
+      join(secondaryDir, testType.toDirectoryPath(), `${def.id}.yaml`),
+    );
+    await assertRejects(
+      () => Deno.stat(join(dir, "models")),
+      Deno.errors.NotFound,
+    );
+    const found = await repo.findByNameGlobal("@acme/item-1");
+    assertEquals(found?.definition.id, def.id);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.saveCreated with no auto-definitions directory writes to its own directory", async () => {
+  await withTempDir(async (dir) => {
+    const baseDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(dir, undefined, baseDir, false);
+    const def = createTestDefinition("only-dir");
+    await repo.saveCreated(testType, def);
+
+    await Deno.stat(join(baseDir, testType.toDirectoryPath(), "only-dir.yaml"));
+    assertEquals(
+      (await repo.findByNameGlobal("only-dir"))?.definition.id,
+      def.id,
+    );
+  });
+});
+
 Deno.test("YamlDefinitionRepository.findAllIncludingAutoGlobal lists primary definitions first and marks auto-definitions", async () => {
   await withTempDir(async (dir) => {
     const primaryDir = join(dir, "models");
