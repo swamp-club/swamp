@@ -178,7 +178,7 @@ const DOCUMENTATION_HOST =
 export interface ArgumentSchemas {
   /** Names marked `.meta({ sensitive: true })` anywhere in the extension. */
   sensitive: ReadonlySet<string>;
-  /** Every declared argument and config field name. */
+  /** Argument and config field names whose schema was read. */
   declared: ReadonlySet<string>;
 }
 
@@ -198,7 +198,7 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})/;
  * Checks one text for documentation that mishandles a secret.
  *
  * @param schemas the extension's argument names. A name is a secret when a
- *   schema marks it sensitive, or when no schema declares it and
+ *   schema marks it sensitive, or when no schema that was read declares it and
  *   {@link namesSecretValue} accepts it: a declared name that is not
  *   sensitive (`secretKey`, naming a vault key) is the schema's call.
  */
@@ -239,6 +239,8 @@ interface Segment {
 /** A declared argument or config field. */
 export interface SchemaField {
   name: string;
+  /** Empty when the field's schema could not be read. */
+  type?: string;
   sensitive?: boolean;
 }
 
@@ -259,7 +261,8 @@ export interface SchemaMetadata {
 /**
  * The argument and config field names an extension's schemas declare and
  * mark sensitive, for {@link detectSecretDocs}. Without metadata nothing is
- * declared, so the name heuristic decides every argument.
+ * declared, so the name heuristic decides every argument; it also decides a
+ * field with an empty type, whose missing sensitive mark says nothing.
  */
 export function argumentSchemas(
   metadata: SchemaMetadata | null | undefined,
@@ -279,7 +282,7 @@ export function argumentSchemas(
     ...metadata.datastores.flatMap((d) => d.configFields),
   ];
   for (const field of fields) {
-    declared.add(field.name);
+    if (field.type !== "") declared.add(field.name);
     if (field.sensitive) sensitive.add(field.name);
   }
   return { sensitive, declared };

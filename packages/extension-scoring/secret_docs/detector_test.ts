@@ -20,8 +20,11 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   type ArgumentSchemas,
+  argumentSchemas,
   detectSecretDocs,
   MAX_SCANNED_LINE_LENGTH,
+  type SchemaField,
+  type SchemaMetadata,
 } from "./detector.ts";
 
 const fenced = (...lines: string[]) =>
@@ -117,6 +120,79 @@ Deno.test("detectSecretDocs: a declared argument the schema leaves unmarked is n
     }),
     [],
   );
+});
+
+/** Metadata of one model whose only method takes the given arguments. */
+const methodTaking = (...fields: SchemaField[]): SchemaMetadata => ({
+  models: [{ globalArguments: [], methods: [{ arguments: fields }] }],
+  vaults: [],
+  datastores: [],
+});
+
+Deno.test("argumentSchemas: a field with an empty type is judged by its name, wherever it is listed", () => {
+  const fields: SchemaField[] = [
+    { name: "apiToken", type: "" },
+    { name: "region", type: "" },
+    { name: "secretKey", type: "string" },
+  ];
+  const none: SchemaMetadata = { models: [], vaults: [], datastores: [] };
+  const sources: Record<string, SchemaMetadata> = {
+    "global arguments": {
+      ...none,
+      models: [{ globalArguments: fields, methods: [] }],
+    },
+    "method arguments": methodTaking(...fields),
+    "extension methods": {
+      ...none,
+      extensions: [{ methods: [{ arguments: fields }] }],
+    },
+    "vault config": { ...none, vaults: [{ configFields: fields }] },
+    "datastore config": { ...none, datastores: [{ configFields: fields }] },
+  };
+  const docs = fenced(
+    "--input apiToken=plain-value",
+    "--input region=eu",
+    "--input secretKey=artifactory-token",
+  );
+  for (const [source, metadata] of Object.entries(sources)) {
+    assertEquals(flaggedLines(docs, argumentSchemas(metadata)), [4], source);
+  }
+});
+
+Deno.test("argumentSchemas: a sensitive mark counts whatever the type", () => {
+  for (const type of ["", "string", undefined]) {
+    const schemas = argumentSchemas(
+      methodTaking({ name: "pin", type, sensitive: true }),
+    );
+    assertEquals(flaggedLines(fenced("--input pin=1234"), schemas), [4], type);
+  }
+});
+
+Deno.test("argumentSchemas: a field with a readable type, or no type property, is declared", () => {
+  const docs = fenced("--input secretKey=artifactory-token");
+  for (
+    const field of [
+      { name: "secretKey", type: "string" },
+      { name: "secretKey" },
+    ]
+  ) {
+    const schemas = argumentSchemas(methodTaking(field));
+    assertEquals(flaggedLines(docs, schemas), [], JSON.stringify(field));
+  }
+});
+
+Deno.test("argumentSchemas: a readable type declares the name even when another field of that name has none", () => {
+  const docs = fenced("--input secretKey=artifactory-token");
+  const readable = { name: "secretKey", type: "string" };
+  const unreadable = { name: "secretKey", type: "" };
+  for (
+    const fields of [[readable, unreadable], [unreadable, readable]]
+  ) {
+    assertEquals(
+      flaggedLines(docs, argumentSchemas(methodTaking(...fields))),
+      [],
+    );
+  }
 });
 
 Deno.test("detectSecretDocs: a boolean value for a secret-named flag passes", () => {
