@@ -194,7 +194,7 @@ export const SERVE_WORKSPACE_ROUTES: readonly CommandRoute[] = [
   },
   {
     name: "rm",
-    aliases: [],
+    aliases: ["remove"],
     hidden: false,
     module: "src/cli/commands/serve_workspace_rm.ts",
     needsFullTree: false,

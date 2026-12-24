@@ -21,6 +21,7 @@ import {
   assert,
   assertEquals,
   assertRejects,
+  assertStrictEquals,
   assertStringIncludes,
 } from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
@@ -342,6 +343,18 @@ Deno.test("createServeWorkspaceCommand: holds the six subcommands", async () => 
     ),
     ["create", "list", "get", "suspend", "resume", "rm"],
   );
+});
+
+Deno.test("createServeWorkspaceCommand: remove resolves to the rm command", async () => {
+  const group = await createServeWorkspaceCommand();
+  const rm = group.getCommand("rm");
+  assertEquals(rm?.getName(), "rm");
+  assertStrictEquals(group.getCommand("remove"), rm);
+});
+
+Deno.test("createServeWorkspaceCommand: help lists rm with its remove alias", async () => {
+  const help = stripAnsiCode((await createServeWorkspaceCommand()).getHelp());
+  assertEquals(/^\s*rm, remove\s+<name>/m.test(help), true, help);
 });
 
 Deno.test("serve workspace commands: take --server and rm takes --yes and --force", () => {

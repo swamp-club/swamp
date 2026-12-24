@@ -74,6 +74,7 @@ export async function runServeWorkspaceRm(
 export const serveWorkspaceRmCommand = withRemoteOptions(
   new Command()
     .name("rm")
+    .alias("remove")
     .description(
       "Remove a hosted workspace: the host stops its serve and deletes its folder, with its data and settings",
     )
