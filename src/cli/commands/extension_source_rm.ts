@@ -39,6 +39,7 @@ type AnyOptions = any;
 
 export const extensionSourceRmCommand = new Command()
   .name("rm")
+  .alias("remove")
   .description("Remove a local extension source")
   .example(
     "Remove a source",
