@@ -335,8 +335,8 @@ function StartSession(
       .then(() =>
         Promise.all([
           c.request<StartStatus>("start.status"),
-          // no answer keeps the previous pages, the default; only an explicit
-          // `classic: false` shows the guided flow; SWAMP_CLASSIC_FLOW=1 keeps the previous pages
+          // no answer (an older start) keeps the classic pages, as does
+          // SWAMP_CLASSIC_FLOW=1; only `classic: false` shows the guided flow
           c.request<{ classic?: boolean }>("start.ui").catch(() => null),
         ])
       )

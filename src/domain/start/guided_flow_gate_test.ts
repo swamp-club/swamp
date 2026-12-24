@@ -35,7 +35,6 @@ Deno.test("isGuidedFlowEnabled: on unless SWAMP_CLASSIC_FLOW is exactly 1", () =
     );
   }
   assertEquals(isGuidedFlowEnabled(env({})), true);
-  // the old opt-in no longer decides anything
   assertEquals(
     isGuidedFlowEnabled(env({ SWAMP_EXPERIMENTAL_FLOW: "0" })),
     true,
