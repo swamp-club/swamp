@@ -63,11 +63,20 @@ function transitionTo(
     : undefined;
 }
 
-/** each distinct cycle once, as its states from the smallest, with the shortest time around it */
-function timerCycles(
-  lifecycle: LifecycleDefinition,
-): Array<{ states: string[]; ms: number }> {
-  const edges = new Map<string, Array<{ to: string; ms: number }>>();
+/** a timer moving a behavior from the state it is in to `to` */
+interface TimerMove {
+  in: string;
+  run: string;
+  to: string;
+  ms: number;
+  /** a limit's use: "counts" takes the transition's to, "used_up" its then */
+  limit?: "counts" | "used_up";
+  /** the states that start the limit's count again */
+  resetOn: readonly string[];
+}
+
+function timerMoves(lifecycle: LifecycleDefinition): TimerMove[] {
+  const moves: TimerMove[] = [];
   for (const timer of lifecycle.timers ?? []) {
     const to = transitionTo(lifecycle, timer.run);
     if (to === undefined || to === timer.in) continue;
@@ -77,9 +86,77 @@ function timerCycles(
     } catch {
       continue;
     }
-    const list = edges.get(timer.in) ?? [];
-    list.push({ to, ms });
-    edges.set(timer.in, list);
+    const { limit } = lifecycle.transitions[timer.run];
+    const resetOn = limit?.resetOn ?? [];
+    const move = { in: timer.in, run: timer.run, ms, resetOn };
+    if (limit === undefined) {
+      moves.push({ ...move, to });
+      continue;
+    }
+    moves.push({ ...move, to, limit: "counts" });
+    // the count is always zero in a resetOn state, so then is never taken there
+    if (!resetOn.includes(timer.in)) {
+      moves.push({ ...move, to: limit.then, limit: "used_up" });
+    }
+  }
+  return moves;
+}
+
+function timersLead(
+  moves: readonly TimerMove[],
+  from: string,
+  to: string,
+  avoiding: readonly string[] = [],
+): boolean {
+  if (avoiding.includes(from)) return false;
+  const reached = new Set([from]);
+  // a Set visits what is added while it is walked
+  for (const state of reached) {
+    for (const move of moves) {
+      if (move.in === state && !avoiding.includes(move.to)) {
+        reached.add(move.to);
+      }
+    }
+  }
+  return reached.has(to);
+}
+
+function canRepeat(move: TimerMove, moves: readonly TimerMove[]): boolean {
+  if (!timersLead(moves, move.to, move.in)) return false;
+  if (move.limit === undefined) return true;
+  if (move.limit === "counts") {
+    return move.resetOn.some((state) =>
+      timersLead(moves, move.to, state) && timersLead(moves, state, move.in)
+    );
+  }
+  // the count stays used up all the way round, or the loop can use it up again
+  return timersLead(moves, move.to, move.in, move.resetOn) ||
+    moves.some((other) =>
+      other.limit === "counts" && other.run === move.run &&
+      timersLead(moves, move.to, other.in) &&
+      timersLead(moves, other.to, move.in)
+    );
+}
+
+// drops moves the others cannot repeat until none drops; every endless loop is in the rest
+function endlessTimerMoves(lifecycle: LifecycleDefinition): TimerMove[] {
+  let moves = timerMoves(lifecycle);
+  while (true) {
+    const kept = moves.filter((move) => canRepeat(move, moves));
+    if (kept.length === moves.length) return kept;
+    moves = kept;
+  }
+}
+
+/** each distinct endless cycle once, as its states from the smallest, with the shortest time around it */
+function timerCycles(
+  lifecycle: LifecycleDefinition,
+): Array<{ states: string[]; ms: number }> {
+  const edges = new Map<string, Array<{ to: string; ms: number }>>();
+  for (const move of endlessTimerMoves(lifecycle)) {
+    const list = edges.get(move.in) ?? [];
+    list.push({ to: move.to, ms: move.ms });
+    edges.set(move.in, list);
   }
   const found = new Map<string, { states: string[]; ms: number }>();
   const walk = (

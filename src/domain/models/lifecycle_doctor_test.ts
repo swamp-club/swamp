@@ -183,6 +183,102 @@ Deno.test("lifecycleFindings: a timer cycle is reported once, with the shortest 
   }]);
 });
 
+function limitedTimers(
+  limit: LifecycleTransition["limit"],
+  timers: LifecycleDefinition["timers"] = [
+    { in: "draft", after: "1h", run: "begin" },
+    { in: "work", after: "1h", run: "back" },
+  ],
+): string[] {
+  return lifecycleFindings([{
+    type: "@acme/change",
+    lifecycle: {
+      states: ["draft", "work", "gave_up", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: {
+        begin: { from: ["draft"], to: "work", limit },
+        beginAgain: { from: ["draft"], to: "work" },
+        back: { from: ["work"], to: "draft" },
+        retry: { from: ["gave_up"], to: "draft" },
+        finish: { from: ["gave_up"], to: "done" },
+      },
+      timers,
+    },
+  }]).filter((f) => f.kind === "timer_cycle").map((f) => f.message);
+}
+
+function timerLoop(other: string, time: string): string {
+  return `Timers move a behavior around "draft" -> "${other}" -> "draft" forever, once every ${time} at the soonest.`;
+}
+
+Deno.test("lifecycleFindings: a transition limit ends a timer loop unless the loop resets its count", () => {
+  assertEquals(limitedTimers({ times: 3, then: "gave_up" }), []);
+  assertEquals(
+    limitedTimers({ times: 3, then: "gave_up", resetOn: ["done"] }),
+    [],
+  );
+  assertEquals(
+    limitedTimers({ times: 3, then: "gave_up", resetOn: ["draft"] }),
+    [timerLoop("work", "2h")],
+  );
+});
+
+Deno.test("lifecycleFindings: a timer loop through the state a used-up limit moves to is reported, and the loop the limit ends is not", () => {
+  const timers = [
+    { in: "draft", after: "1h", run: "begin" },
+    { in: "work", after: "1h", run: "back" },
+    { in: "gave_up", after: "4h", run: "retry" },
+  ];
+  assertEquals(
+    limitedTimers({ times: 3, then: "gave_up" }, timers),
+    [timerLoop("gave_up", "5h")],
+  );
+});
+
+Deno.test("lifecycleFindings: timer loops that go on only by resetting each other's limit are each reported", () => {
+  const timers = [
+    { in: "draft", after: "1h", run: "begin" },
+    { in: "work", after: "1h", run: "back" },
+    { in: "gave_up", after: "4h", run: "retry" },
+  ];
+  assertEquals(
+    limitedTimers(
+      { times: 3, then: "gave_up", resetOn: ["gave_up"] },
+      timers,
+    ).sort(),
+    [timerLoop("gave_up", "5h"), timerLoop("work", "2h")],
+  );
+});
+
+Deno.test("lifecycleFindings: a timer loop through a limit's then is not reported when the count cannot be used up again", () => {
+  const timers = [
+    { in: "draft", after: "1h", run: "begin" },
+    { in: "gave_up", after: "4h", run: "retry" },
+  ];
+  assertEquals(
+    limitedTimers({ times: 3, then: "gave_up" }, timers),
+    [timerLoop("gave_up", "5h")],
+  );
+  for (const resetOn of ["draft", "gave_up"]) {
+    assertEquals(
+      limitedTimers({ times: 3, then: "gave_up", resetOn: [resetOn] }, timers),
+      [],
+    );
+  }
+});
+
+Deno.test("lifecycleFindings: the time around a timer loop leaves out a quicker timer its limit ends", () => {
+  assertEquals(
+    limitedTimers({ times: 3, then: "gave_up" }, [
+      { in: "draft", after: "1h", run: "begin" },
+      { in: "draft", after: "9h", run: "beginAgain" },
+      { in: "work", after: "1h", run: "back" },
+    ]),
+    [timerLoop("work", "10h")],
+  );
+});
+
 Deno.test("lifecycleFindings: triggers that move each other's targets back into a state they fire from loop forever across types", () => {
   const two = (
     watched: string,

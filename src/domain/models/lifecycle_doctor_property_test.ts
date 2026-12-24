@@ -338,3 +338,116 @@ Deno.test("lifecycleFindings: a timer on a state a run can enter is never report
     { numRuns: 1000, examples: [[ENTERED_THROUGH_THEN]] },
   );
 });
+
+const arbTimedLifecycle: fc.Arbitrary<LifecycleDefinition> = fc
+  .tuple(
+    arbLimitedLifecycle,
+    fc.uniqueArray(
+      fc.record({ in: arbState, run: fc.constantFrom(...METHODS) }),
+      { minLength: 1, maxLength: 5, selector: (t) => `${t.in} ${t.run}` },
+    ),
+  )
+  .map(([lifecycle, timers]) => ({
+    ...lifecycle,
+    timers: timers.map((timer) => ({ ...timer, after: "1h" })),
+  }))
+  .filter((lifecycle) =>
+    validateLifecycle(lifecycle).every((i) => !i.code.startsWith("timer_"))
+  );
+
+/** every state, with each mix of limits used up that the state can hold */
+function timerStarts(lifecycle: LifecycleDefinition): LifecycleRecord[] {
+  return lifecycle.states.flatMap((state) => {
+    let mixes: Array<Record<string, number>> = [{}];
+    for (const [method, times] of Object.entries(usedUp(lifecycle))) {
+      const { limit } = lifecycle.transitions[method];
+      if (limit?.resetOn?.includes(state)) continue;
+      mixes = mixes.flatMap((mix) => [mix, { ...mix, [method]: times }]);
+    }
+    return mixes.map((mix) => recordAt(state, mix));
+  });
+}
+
+/** through the real gate, any timer of a state may fire; true once a record repeats */
+function timersLoop(lifecycle: LifecycleDefinition): boolean {
+  const keyOf = (record: LifecycleRecord): string =>
+    JSON.stringify([
+      record.state,
+      METHODS.map((method) => record.counts?.[method] ?? 0),
+    ]);
+  const path = new Set<string>();
+  const ended = new Set<string>();
+  const repeatsFrom = (record: LifecycleRecord): boolean => {
+    const key = keyOf(record);
+    if (path.has(key)) return true;
+    if (ended.has(key)) return false;
+    path.add(key);
+    for (const timer of lifecycle.timers ?? []) {
+      if (timer.in !== record.state) continue;
+      const decision = decideTransition({
+        resolved: { lifecycle, owner: OWNER },
+        record,
+        method: timer.run,
+        kind: "action",
+      });
+      if (decision.outcome !== "allowed" || decision.to === undefined) continue;
+      const counts = nextLifecycleCounts(
+        lifecycle,
+        record.counts,
+        timer.run,
+        decision.to,
+        decision.limited === true,
+      );
+      if (repeatsFrom(recordAt(decision.to, counts))) return true;
+    }
+    path.delete(key);
+    ended.add(key);
+    return false;
+  };
+  return timerStarts(lifecycle).some(repeatsFrom);
+}
+
+function timerCycleReported(lifecycle: LifecycleDefinition): boolean {
+  return lifecycleFindings([{ type: TYPES[0], lifecycle }])
+    .some((f) => f.kind === "timer_cycle");
+}
+
+const LIMIT_ENDS_TIMERS: LifecycleDefinition = {
+  states: STATES,
+  initial: "s0",
+  final: [],
+  transitions: {
+    m0: { from: ["s0"], to: "s1", limit: { times: 2, then: "s2" } },
+    m1: { from: ["s1", "s2"], to: "s0" },
+  },
+  timers: [
+    { in: "s0", after: "1h", run: "m0" },
+    { in: "s1", after: "1h", run: "m1" },
+  ],
+};
+
+const TIMERS_THROUGH_THEN: LifecycleDefinition = {
+  ...LIMIT_ENDS_TIMERS,
+  timers: [
+    { in: "s0", after: "1h", run: "m0" },
+    { in: "s2", after: "1h", run: "m1" },
+  ],
+};
+
+Deno.test("lifecycleFindings: every timer loop a run repeats is reported, and without resetOn nothing else is", () => {
+  assertEquals(timersLoop(LIMIT_ENDS_TIMERS), false);
+  assertEquals(timersLoop(TIMERS_THROUGH_THEN), true);
+  fc.assert(
+    fc.property(arbTimedLifecycle, (lifecycle) => {
+      const looping = timersLoop(lifecycle);
+      if (looping) assert(timerCycleReported(lifecycle));
+      const resets = Object.values(lifecycle.transitions)
+        .some(({ limit }) => limit?.resetOn !== undefined);
+      if (!resets) assertEquals(timerCycleReported(lifecycle), looping);
+    }),
+    {
+      numRuns: 1000,
+      examples: [[LIMIT_ENDS_TIMERS], [TIMERS_THROUGH_THEN]],
+    },
+  );
+});
