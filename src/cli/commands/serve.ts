@@ -116,7 +116,11 @@ import { EventLoopLagMonitor } from "../../serve/event_loop_lag.ts";
 import { HeapPressureMonitor } from "../../serve/heap_pressure_monitor.ts";
 import { HeapPressureRestart } from "../../serve/heap_pressure_restart.ts";
 import { restartWindowMs, takeRestartTurn } from "../../serve/restart_turn.ts";
-import { loadedBundleCounts } from "../../domain/extensions/loaded_bundles.ts";
+import { releaseReplacedBundles } from "../../domain/extensions/bundle_module.ts";
+import {
+  bundleReplacements,
+  loadedBundleCounts,
+} from "../../domain/extensions/loaded_bundles.ts";
 import { SAFE_RESTART_EXIT_CODE } from "../../domain/serve/managed_serve.ts";
 import {
   heapSizeLimitBytes,
@@ -2555,6 +2559,7 @@ export const serveCommand = new Command()
       "--cert-file server.crt --key-file server.key --auth-mode token",
   )
   .action(async function (options: AnyOptions) {
+    releaseReplacedBundles();
     if (isServeViaHostEnabled((name) => Deno.env.get(name))) {
       const { runServeAttach } = await import("./serve_attach.ts");
       return await runServeAttach(options, this.getBaseOptions(true));
@@ -7249,6 +7254,7 @@ export const serveCommand = new Command()
       heapSizeLimitBytes,
       liveHeapBytes,
       bundles: loadedBundleCounts,
+      bundleReplacements,
       onLevelChange: (reading) => heapPressureRestart.levelChanged(reading),
       onRestartNeeded: (reading) => {
         heapPressureRestart.restartNeeded(reading).catch((error: unknown) => {

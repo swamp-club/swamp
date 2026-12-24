@@ -74,6 +74,7 @@ const PINNED_DOMAIN_INFRA_EDGES: readonly string[] = [
   "src/domain/expressions/model_resolver.ts -> src/infrastructure/persistence/yaml_output_repository.ts",
   "src/domain/expressions/model_resolver.ts -> src/infrastructure/vaults/vault_refresh.ts",
   "src/domain/extensions/bundle_location.ts -> src/infrastructure/persistence/canonicalize_path.ts",
+  "src/domain/extensions/bundle_module.ts -> src/infrastructure/runtime/process_runtime.ts",
   "src/domain/extensions/datastore_kind_adapter.ts -> src/infrastructure/persistence/extension_catalog_store.ts",
   "src/domain/extensions/datastore_kind_adapter.ts -> src/infrastructure/persistence/paths.ts",
   "src/domain/extensions/extension.ts -> src/infrastructure/persistence/canonicalize_path.ts",

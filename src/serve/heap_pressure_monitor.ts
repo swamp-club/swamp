@@ -57,6 +57,7 @@ export interface HeapPressureMonitorOptions {
   /** forces a full collection; undefined when that is not possible */
   liveHeapBytes: () => number | undefined;
   bundles: () => LoadedBundleCounts;
+  bundleReplacements: () => number;
   onLevelChange: (reading: HeapPressureReading) => void;
   /** called on every tick spent at critical or urgent */
   onRestartNeeded: (reading: HeapPressureReading) => void;
@@ -84,7 +85,7 @@ export class HeapPressureMonitor {
   #stopped = false;
   #level: HeapPressureLevel = "normal";
   #live: { bytes: number; at: string } | null = null;
-  #replacedAtReading = 0;
+  #replacementsAtReading = 0;
   #nextCollectionAt = -Infinity;
 
   constructor(options: HeapPressureMonitorOptions) {
@@ -156,22 +157,27 @@ export class HeapPressureMonitor {
     const limit = oldGenerationLimitBytes(this.#options.heapSizeLimitBytes());
     const raw = classifyHeapPressure(this.#options.heapUsedBytes(), limit);
     if (raw === "normal") return "normal";
-    const { replaced } = this.#options.bundles();
+    // never bundles() before the collection: counting keeps what it counts
+    const replacements = this.#options.bundleReplacements();
     const startedAt = this.#now();
     if (
-      replaced <= this.#replacedAtReading || startedAt < this.#nextCollectionAt
+      replacements <= this.#replacementsAtReading ||
+      startedAt < this.#nextCollectionAt
     ) {
       // live heap never exceeds raw, so a raw reading may lower the level
       return lowerHeapPressure(this.#level, raw);
     }
     const live = this.#options.liveHeapBytes();
-    this.#replacedAtReading = replaced;
+    this.#replacementsAtReading = replacements;
     // garbage may explain a raw reading, so alone it warns and never restarts
     if (live === undefined) return "warning";
     const endedAt = this.#now();
     this.#nextCollectionAt = endedAt +
       (endedAt - startedAt) * COLLECTION_REST_FACTOR;
     this.#live = { bytes: live, at: new Date().toISOString() };
-    return classifyHeapPressure(live, limit);
+    // with every replaced version collected, a restart would free nothing
+    return this.#options.bundles().replaced === 0
+      ? "normal"
+      : classifyHeapPressure(live, limit);
   }
 }

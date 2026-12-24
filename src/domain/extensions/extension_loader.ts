@@ -43,7 +43,7 @@ import {
 } from "./dependency_resolution/extension_project.ts";
 import { computeChecksum } from "../models/checksum.ts";
 import { declaresExport } from "./export_declaration.ts";
-import { recordLoadedBundle } from "./loaded_bundles.ts";
+import { loadBundleModule } from "./bundle_module.ts";
 import {
   type BundleResult,
   collectSeenSources,
@@ -149,14 +149,6 @@ export async function bundleImportUrl(
     `h=${contentHash}`,
   ].filter(Boolean).join("&");
   return `${toFileUrl(bundlePath).href}?${params}`;
-}
-
-async function importBundleUrl(
-  importUrl: string,
-): Promise<Record<string, unknown>> {
-  const module = await import(importUrl);
-  recordLoadedBundle(importUrl);
-  return module;
 }
 
 /** Deno reports a module its own parser refuses as a TypeError, V8 as a SyntaxError */
@@ -2037,7 +2029,7 @@ export class ExtensionLoader {
   ): Promise<Record<string, unknown>> {
     let damage: Error | undefined;
     try {
-      const module = await importBundleUrl(
+      const module = await loadBundleModule(
         await this.bundleImportTargetByPath(paths),
       );
       if (Object.keys(module).length > 0) return module;
@@ -2064,7 +2056,7 @@ export class ExtensionLoader {
     try {
       await this.rebuildBundle(paths);
       // the module cache may hold the damaged copy under the unmarked URL
-      return await importBundleUrl(
+      return await loadBundleModule(
         `${await this.bundleImportTargetByPath(paths)}&rebuilt`,
       );
     } catch (error) {
@@ -3215,7 +3207,7 @@ export class ExtensionLoader {
       sourceFingerprint,
     );
     if (!importUrl.startsWith("data:")) {
-      return await importBundleUrl(importUrl);
+      return await loadBundleModule(importUrl);
     }
     try {
       return await import(importUrl);

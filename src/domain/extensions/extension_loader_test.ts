@@ -38,7 +38,7 @@ import type { ExtensionTypeRow } from "../../infrastructure/persistence/extensio
 import { canonicalizePath } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { bundleNamespace } from "../../infrastructure/persistence/paths.ts";
 import { bundleImportUrl, ExtensionLoader } from "./extension_loader.ts";
-import { loadedBundleCounts } from "./loaded_bundles.ts";
+import { bundleReplacements } from "./loaded_bundles.ts";
 import { ProcessRuntime } from "../../infrastructure/runtime/process_runtime.ts";
 import { webhookKindAdapter } from "./webhook_kind_adapter.ts";
 import type { KindAdapter } from "./kind_adapter.ts";
@@ -132,11 +132,11 @@ Deno.test("importBundleByPath: counts each version it loads, and an unchanged on
       await Deno.writeTextFile(bundlePath, 'export const v = "V1";\n');
       await loader.importBundleByPath(paths);
       await loader.importBundleByPath(paths);
-      assertEquals(loadedBundleCounts(), { loaded: 1, replaced: 0 });
+      assertEquals(bundleReplacements(), 0);
 
       await Deno.writeTextFile(bundlePath, 'export const v = "V2";\n');
       await loader.importBundleByPath(paths);
-      assertEquals(loadedBundleCounts(), { loaded: 2, replaced: 1 });
+      assertEquals(bundleReplacements(), 1);
     });
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
