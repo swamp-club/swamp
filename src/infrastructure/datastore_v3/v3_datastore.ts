@@ -841,6 +841,8 @@ export interface V3Datastore {
   readonly commitWriterInstance: string;
   /** whether a writer left whole versions it had not committed */
   hasFinishedWrites?(instance: string): boolean;
+  /** the behaviors those versions belong to */
+  finishedWritePartitions?(instance: string): PartitionKey[];
   /**
    * run only while this process holds the writer lease. Each behavior's lock is
    * taken first, or a live run could lose the version number it picked; one
@@ -851,6 +853,7 @@ export interface V3Datastore {
     lockOf: (
       partition: PartitionKey,
     ) => Promise<(() => Promise<void>) | undefined>,
+    options?: LandFinishedWritesOptions,
   ): Promise<{ readonly landed: number; readonly deferred: boolean }>;
   forgetFinishedWrites?(instance: string): void;
   /** run only while this process holds the writer lock */
@@ -985,6 +988,12 @@ export interface V3Datastore {
   ): Promise<{ hydrated: number; left: number }>;
   owedCount(): number;
   close(): Promise<void>;
+}
+
+export interface LandFinishedWritesOptions {
+  /** the records stay until forgetFinishedWrites, so a landing is retried */
+  readonly keepRecords?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export function processCommitWriter(): CommitWriter {
@@ -2291,6 +2300,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
 
   const landFinishedName = async (
     finished: FinishedName,
+    signal: AbortSignal | undefined,
   ): Promise<number | "deferred"> => {
     const { partition } = finished.changes;
     const { changes, versions } = await finishedNameChanges(
@@ -2309,7 +2319,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       chunkStore,
       namespace: unitNamespace,
       writer,
-      signal: lifetime.signal,
+      signal: signal === undefined
+        ? lifetime.signal
+        : AbortSignal.any([lifetime.signal, signal]),
       ...(fence === undefined ? {} : { fence }),
     });
     try {
@@ -2462,7 +2474,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       journal.finishedBy(instance, namespace).length > 0,
     forgetFinishedWrites: (instance) =>
       journal.forgetFinishedBy(instance, namespace),
-    async landFinishedWrites(instance, lockOf) {
+    finishedWritePartitions: (instance) => [
+      ...new Map(
+        finishedNames(journal.finishedBy(instance, namespace)).map((
+          { changes: { partition } },
+        ) => [partition.toString(), partition]),
+      ).values(),
+    ],
+    async landFinishedWrites(instance, lockOf, landOptions = {}) {
       const partitions = Map.groupBy(
         finishedNames(journal.finishedBy(instance, namespace)),
         ({ changes }) => changes.partition.toString(),
@@ -2477,11 +2496,17 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         }
         try {
           for (const finished of names) {
-            const outcome = await landFinishedName(finished);
+            landOptions.signal?.throwIfAborted();
+            const outcome = await landFinishedName(
+              finished,
+              landOptions.signal,
+            );
             if (outcome === "deferred") deferred = true;
             else {
               landed += outcome;
-              journal.forgetFinishedBy(instance, namespace, finished.keys);
+              if (landOptions.keepRecords !== true) {
+                journal.forgetFinishedBy(instance, namespace, finished.keys);
+              }
             }
           }
         } finally {

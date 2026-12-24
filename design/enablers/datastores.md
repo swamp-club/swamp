@@ -6966,9 +6966,20 @@ leave every checkout with the same records.
   their metadata. It takes each behavior's own lock first, on a serve member
   the lease at serve, so it neither takes a number a live run has picked nor
   is refused under the dead command's lease. A lock that is held defers the
-  whole marker to a later command. A read-only command does this only on a
-  local filesystem datastore, when the lease is free; elsewhere it leaves the
-  files, which this checkout still reads, for the next writing command.
+  whole marker to a later command. A read-only command does this too, when the
+  lease is free: it never waits for it. On a replicated datastore it makes its
+  copy current under the lease, starts replication, commits, and confirms the
+  replica, all within one sync deadline, and gives the lease back before the
+  command reads (`landFinishedOnReplica`). The recorded versions and the dead
+  writer's marker go only once the replica confirmed, so a read that is cut
+  off, or refused by the storage, leaves both for the next command, which
+  confirms again even when nothing is left to commit. If another checkout
+  writes before that, its restore can drop the unconfirmed commit, as for any
+  writer. The first confirm after such a write carries the whole copy. A
+  read-only command commits nothing on a serve member, where it would commit
+  under its reader's own token, on a node of a serve team, where taking the
+  lease would move the lead, or on a claimed datastore: there the files, which
+  this checkout still reads, wait for the next writing command.
   Everything else an unfinished run left is removed, so the checkouts agree
   without the user doing anything: a delete or rename no commit names is
   undone, and so is an append to a version already committed. A rename undone
@@ -8459,9 +8470,9 @@ lease, and when a commit section takes the lease from a holder that did not
 release it clean (an unclean release, an expiry or a forced release). A
 section that takes a cleanly released lease skips it: a clean release
 means the outbox held no unsettled entry (**One commit section at a
-time**). A read-only command never recovers the outbox: it holds no
-Litestream sidecar, and commits nothing. For each entry, in preparation
-order, run entries of a unit last:
+time**). A read-only command recovers the outbox only when it holds the
+lease to commit a dead writer's finished data versions. For each entry, in
+preparation order, run entries of a unit last:
 
 - it was abandoned: it is dropped quietly, as its unit already reported
   the failure;
@@ -8604,9 +8615,9 @@ commit landed is ever dropped. Each was mutation-checked against removing
 | Changes staged but never flushed | Nothing: they were never prepared | Commits the data versions it finished writing; removes the other files and catalog rows |
 | A run never committed | Nothing | Commits its finished data versions and removes its other leftovers; the run stays as its last landed record shows |
 
-A read-only command's interrupted-writer recovery holds no lease, so it
-cannot recover the outbox, and removes a killed writer's file as
-uncommitted unless it is a finished data version. The next writer's outbox recovery then lands that commit, and
+Unless it commits finished data versions, a read-only command's
+interrupted-writer recovery holds no lease, so it cannot recover the outbox,
+and removes a killed writer's file as uncommitted. The next writer's outbox recovery then lands that commit, and
 the file comes back at the next catch-up: the end state is right, but the
 two recoveries disagree in between (swamp-club#3586).
 
