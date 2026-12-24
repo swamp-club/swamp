@@ -311,14 +311,15 @@ workspace it cannot find, Open is offered only for a workspace the screen still
 lists; a group for one removed since the search reads "No longer registered".
 Nothing on the panel runs a behavior.
 
-## The guided flow (experimental)
+## The guided flow
 
-`SWAMP_EXPERIMENTAL_FLOW=1` turns on a second set of start pages, and only the
-value `1` does (`src/domain/start/experimental_flow_gate.ts`). Without it,
-`swamp start` and the rest of the CLI behave as described above. The same
-variable also turns on the welcome screen for a bare `swamp`, the CLI's
-one-time next-step hints and empty-picker messages, and hides `model` from
-root help; each reads the gate where it is shown.
+The guided flow is the default. `SWAMP_CLASSIC_FLOW=1` brings back the classic
+start pages, and only the value `1` does
+(`src/domain/start/guided_flow_gate.ts`); under it `swamp start` and the rest of
+the CLI behave as described above. The guided flow also shows the welcome
+screen for a bare `swamp`, the CLI's one-time next-step hints and empty-picker
+messages; each reads the gate where it is shown, so the one variable reverts
+them all.
 
 - **Pages.** A workspace picker with search across workspaces; a problem
   screen where you describe a problem, see behaviors you may already have, or
@@ -506,8 +507,8 @@ which the client chooses (`src/domain/start/page_connection.ts`):
   with a loopback Origin, as before. With `--trusted-hosts` a proxy on this
   machine makes every visitor's peer loopback, so no peer counts as local.
 - **remote over HTTPS**: start serves its own certificate (`--cert-file`,
-  `--key-file`, hidden while the flow is experimental), or a trusted proxy
-  name arrives with an `https://` page Origin. The page signs in first.
+  `--key-file`, hidden from help), or a trusted proxy name arrives with an
+  `https://` page Origin. The page signs in first.
 - **remote over plain HTTP**: anything else. No sign-in is asked and no
   terminal is offered: `/start/pty` answers 404 and launches run outside the
   page, as before: a window on this machine behind a proxy, a command to copy

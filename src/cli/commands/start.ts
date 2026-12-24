@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import {
   EmbeddedTerminalLauncher,
   EmbeddedTerminals,
@@ -142,7 +142,7 @@ async function buildDeps(
     ...(terminalLauncher ? { terminalLauncher } : {}),
     // only the new flow reads run summaries and swampify items or pulls
     // the extension, so today's start pages spawn nothing new
-    ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
+    ...(isGuidedFlowEnabled((name) => Deno.env.get(name))
       ? {
         guidedFlow: true,
         workspaceRows: activity.rows,
@@ -274,7 +274,7 @@ async function readStartTls(
   }
   if (!newFlow) {
     throw new UserError(
-      "--cert-file and --key-file are part of the guided flow: set SWAMP_EXPERIMENTAL_FLOW=1.",
+      "--cert-file and --key-file are part of the guided flow: unset SWAMP_CLASSIC_FLOW.",
     );
   }
   const read = async (path: string, flag: string) => {
@@ -471,7 +471,7 @@ export async function runStart(
   const { listenHost, trustedHosts: proxyHosts } = served;
   const networkNames = machineNetworkHosts(listenHost);
   const trustedHosts = proxyHosts.including(networkNames);
-  const newFlow = isExperimentalFlowEnabled((name) => Deno.env.get(name));
+  const newFlow = isGuidedFlowEnabled((name) => Deno.env.get(name));
   const tls = await readStartTls(options, newFlow);
   // A terminal in the page is a shell with the user's credentials: the
   // server hands it only to a page on this machine, or to a browser that

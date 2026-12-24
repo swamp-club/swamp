@@ -17,11 +17,26 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/** only the exact value 1 turns it on, so a stray value never does */
-export const EXPERIMENTAL_FLOW_GATE_VARIABLE = "SWAMP_EXPERIMENTAL_FLOW";
+import { assertEquals } from "@std/assert";
+import {
+  CLASSIC_FLOW_VARIABLE,
+  isGuidedFlowEnabled,
+} from "./guided_flow_gate.ts";
 
-export function isExperimentalFlowEnabled(
-  env: (name: string) => string | undefined,
-): boolean {
-  return env(EXPERIMENTAL_FLOW_GATE_VARIABLE) === "1";
-}
+Deno.test("isGuidedFlowEnabled: on unless SWAMP_CLASSIC_FLOW is exactly 1", () => {
+  assertEquals(CLASSIC_FLOW_VARIABLE, "SWAMP_CLASSIC_FLOW");
+  const env = (vars: Record<string, string>) => (name: string) => vars[name];
+  assertEquals(isGuidedFlowEnabled(env({ SWAMP_CLASSIC_FLOW: "1" })), false);
+  for (const value of ["", "0", "true", "yes", " 1"]) {
+    assertEquals(
+      isGuidedFlowEnabled(env({ SWAMP_CLASSIC_FLOW: value })),
+      true,
+      value,
+    );
+  }
+  assertEquals(isGuidedFlowEnabled(env({})), true);
+  assertEquals(
+    isGuidedFlowEnabled(env({ SWAMP_EXPERIMENTAL_FLOW: "0" })),
+    true,
+  );
+});
