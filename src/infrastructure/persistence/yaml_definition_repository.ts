@@ -28,6 +28,7 @@ import {
 } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
+  commitNowOrStage,
   removeSignalled,
   stageTyped,
   typedStagingActive,
@@ -1477,7 +1478,14 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         );
 
         this.idToActualPath.set(definition.id, targetPath);
-        await this.stageSave(definition, targetPath, content, removed, priors);
+        await this.stageSave(
+          definition,
+          targetPath,
+          content,
+          removed,
+          priors,
+          isNew,
+        );
 
         if (this.eventBus) {
           const event = isNew
@@ -1520,8 +1528,10 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     content: string,
     removed: readonly string[],
     priors: ReadonlyMap<string, PriorFile>,
+    isNew = false,
   ): Promise<void> {
-    const batches = typedStagingActive(this.markDirtyHook)
+    const typed = typedStagingActive(this.markDirtyHook);
+    const batches = typed
       ? definitionSaveBatches({
         kind: "model",
         id: definition.id,
@@ -1533,8 +1543,13 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         tierOf: (path) => this.stagingTierOf(path),
       })
       : [[]];
+    // a run's data can commit before its unit does, and after a kill data whose
+    // id no committed definition holds cannot be reached by name
+    const commitsFirst = typed && isNew &&
+      this.stagingTierOf(targetPath)?.tier === "auto";
     for (const batch of batches) {
-      await stageTyped(this.markDirtyHook, () => batch);
+      if (commitsFirst) await commitNowOrStage(this.markDirtyHook, batch);
+      else await stageTyped(this.markDirtyHook, () => batch);
     }
   }
 

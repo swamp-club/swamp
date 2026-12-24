@@ -28,6 +28,7 @@ import { resourceRootUrl } from "../runtime/resource_root.ts";
 import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { legacyUnitOfWorkTarget } from "./legacy_unit_of_work.ts";
 import {
+  directAppenders,
   typedStagers,
   unitAdmissions,
   unitOfWorkBinding,
@@ -199,6 +200,26 @@ export async function stageTyped(
   unitWrites.signal(bound.unit);
   const changes = await build();
   if (changes.length > 0) await bound.stage(changes);
+}
+
+/**
+ * a failed append is staged as well: the unit's own commit then retries it or
+ * reports it, and a leftover entry is dropped once its partition has moved on
+ */
+export async function commitNowOrStage(
+  markDirty: MarkDirtyHook | undefined,
+  changes: readonly TypedChange[],
+): Promise<void> {
+  const append = markDirty === undefined
+    ? undefined
+    : directAppenders.of(markDirty);
+  try {
+    if (await append?.(changes) === true) return;
+  } catch (error) {
+    logger
+      .debug`A change could not be committed at once, so it commits with its unit: ${error}`;
+  }
+  await stageTyped(markDirty, () => changes);
 }
 
 /**

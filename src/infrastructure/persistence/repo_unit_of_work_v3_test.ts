@@ -24,9 +24,17 @@ import {
   bindCommitLogEngine,
   type CommitLogEngine,
   type CommitLogRootRunOptions,
+  type OpenUnitAppend,
   repoUnitOfWorkFactory,
   runInRootUnitOfWork,
 } from "./repo_unit_of_work.ts";
+import {
+  AutoDefinitionChanges,
+  recordKeyOf,
+} from "../../domain/datastore_v3/repository_changes.ts";
+import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { commitNowOrStage, runInUnitOfWork } from "./unit_of_work_scope.ts";
+import { typedRecordingUnitOfWork } from "./test_helpers/staged_change_helpers.ts";
 import { createRepositoryContext } from "./repository_factory.ts";
 import { unitOfWorkBinding } from "./unit_of_work_binding.ts";
 import { createLegacyUnitOfWork } from "./legacy_unit_of_work.ts";
@@ -175,4 +183,60 @@ Deno.test("createRepositoryContext: a v3 context gets a hook of its own, marked 
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
+});
+
+async function commitNowThrough(
+  append: (() => Promise<OpenUnitAppend>) | undefined,
+): Promise<{ appended: number; staged: number }> {
+  const { markDirty, uow, batches } = typedRecordingUnitOfWork();
+  const appended: (readonly TypedChange[])[] = [];
+  bindCommitLogEngine(markDirty, {
+    ...fakeEngine(),
+    ...(append === undefined ? {} : {
+      appendToOpenUnit: (changes: readonly TypedChange[]) => {
+        appended.push(changes);
+        return append();
+      },
+    }),
+  });
+  const change = new AutoDefinitionChanges(crypto.randomUUID()).write(
+    recordKeyOf(["auto-definitions", "test", "a.yaml"]),
+    new Uint8Array([1]),
+  );
+  await runInUnitOfWork(uow, () => commitNowOrStage(markDirty, [change]));
+  for (const batch of [...appended, ...batches]) assertEquals(batch, [change]);
+  return { appended: appended.length, staged: batches.length };
+}
+
+for (const outcome of ["committed", "queued", "excluded"] as const) {
+  Deno.test(`commitNowOrStage: an append that comes back ${outcome} is never staged as well`, async () => {
+    assertEquals(
+      await commitNowThrough(() => Promise.resolve(outcome)),
+      { appended: 1, staged: 0 },
+    );
+  });
+}
+
+for (const outcome of ["no-unit", "unsupported"] as const) {
+  Deno.test(`commitNowOrStage: an append that comes back ${outcome} is staged`, async () => {
+    assertEquals(
+      await commitNowThrough(() => Promise.resolve(outcome)),
+      { appended: 1, staged: 1 },
+    );
+  });
+}
+
+Deno.test("commitNowOrStage: an append that fails is staged and does not throw", async () => {
+  assertEquals(
+    await commitNowThrough(() => Promise.reject(new Error("unreachable"))),
+    { appended: 1, staged: 1 },
+  );
+});
+
+Deno.test("commitNowOrStage: an engine that takes no direct append gets the change staged", async () => {
+  assertEquals(await commitNowThrough(undefined), { appended: 0, staged: 1 });
+});
+
+Deno.test("commitNowOrStage: a context with no hook does nothing", async () => {
+  await commitNowOrStage(undefined, []);
 });

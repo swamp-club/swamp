@@ -194,7 +194,10 @@ still commit with the run's unit. An append that comes back `queued` (the
 commit outbox, while serve is unreachable) counts as durable, as it does for the
 checkpointer. If the commit fails, the intent is settled and the run fails
 before its body. Every wrapper of the data repository, such as the composite a
-run's ephemeral data uses, forwards `saveNow`.
+run's ephemeral data uses, forwards `saveNow`. A first run by type has already
+committed the definition it created, so the intent is never under an id no
+committed definition holds unless that earlier commit failed
+([datastores.md](./datastores.md), "A new auto-definition commits first").
 
 The gate refuses a mutating run with `lifecycle_transition_lost` when the latest
 intent is unsettled, no record carries its run id, and that run is not still

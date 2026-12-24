@@ -121,3 +121,18 @@ export const typedStagers = {
   openTargetOf: (uow: UnitOfWork): UnitOfWork | undefined =>
     openTargets.get(uow)?.(),
 };
+
+/** resolves false when the changes were not taken and still need staging */
+export type DirectAppender = (
+  changes: readonly TypedChange[],
+) => Promise<boolean>;
+
+const appenders = new WeakMap<MarkDirtyHook, DirectAppender>();
+
+export const directAppenders = {
+  register(markDirty: MarkDirtyHook, append: DirectAppender): void {
+    appenders.set(markDirty, append);
+  },
+  of: (markDirty: MarkDirtyHook): DirectAppender | undefined =>
+    appenders.get(markDirty),
+};

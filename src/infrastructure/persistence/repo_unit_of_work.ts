@@ -45,6 +45,7 @@ import {
   legacyUnitOfWorkSettled,
 } from "./legacy_unit_of_work.ts";
 import type { RepositoryContext } from "./repository_factory.ts";
+import { directAppenders } from "./unit_of_work_binding.ts";
 import { currentUnitOfWork, runInUnitOfWork } from "./unit_of_work_scope.ts";
 
 /**
@@ -150,6 +151,11 @@ export function bindCommitLogEngine(
     throw new Error("a repository context's hook already has a commit log");
   }
   engines.set(markDirty, engine);
+  directAppenders.register(markDirty, async (changes) => {
+    const outcome = await engine.appendToOpenUnit?.(changes);
+    return outcome === "committed" || outcome === "queued" ||
+      outcome === "excluded";
+  });
 }
 
 function commitLogOf(
