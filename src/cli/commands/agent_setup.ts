@@ -274,6 +274,7 @@ export const agentListCommand = new Command()
 
 export const agentRemoveCommand = new Command()
   .name("rm")
+  .alias("remove")
   .description("Remove a custom AI agent tool definition")
   .arguments("<name:string>")
   .action(async function (options: AnyOptions, name: string) {
