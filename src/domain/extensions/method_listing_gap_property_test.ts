@@ -85,7 +85,9 @@ Deno.test("unlistedMethods: flags exactly the keys the listing could not read an
         );
         assertEquals(
           unlistedMethods(source),
-          bare.length + omitted.length === 0 ? null : { bare, omitted },
+          bare.length + omitted.length === 0
+            ? null
+            : { bare, omitted, arguments: [] },
         );
         assertEquals(
           listed,

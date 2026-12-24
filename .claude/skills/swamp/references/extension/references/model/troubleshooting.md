@@ -109,8 +109,18 @@ export const behavior = {
 import { snapshot } from "./_lib/snapshots.ts";
 ```
 
+The warning also names arguments it could not read, per method:
+
+| Message                         | Cause and fix                                                                                   |
+| ------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `no type for x`                 | `x`'s schema is imported or wrapped; write it inline or as a `const` in this file               |
+| `no description for x`          | `.describe()` or `.meta()` takes a variable; use a string literal                               |
+| `nothing from X`                | An imported object or spread; declare it in this file                                           |
+| `may be wrong as well as short` | `pick`, `omit`, `partial` or `merge` is not evaluated; write the resulting object, or accept it |
+| `left out, since the registry…` | More than 30 arguments; fold related ones into an object                                        |
+
 The warning is non-blocking: push lists it but never asks to confirm. If the
-methods must stay shared, accept the finding with
+methods or schemas must stay shared, accept the finding with
 `// swamp-quality-ignore partial-method-listing: <reason>` anywhere in the file.
 
 ### "Content uses collectives that don't match"

@@ -21,6 +21,7 @@ import type { Logger } from "@logtape/logtape";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
   ExtensionContentMetadata,
+  ExtractedArgument,
   ExtractedExtension,
   ExtractedModel,
 } from "../../domain/extensions/extension_content.ts";
@@ -173,13 +174,18 @@ export function renderAcceptedWarnings(logger: Logger, raw: unknown): void {
   }
 }
 
+export function argumentSignature(argument: ExtractedArgument): string {
+  const { name, type, required } = argument;
+  return `${name}${required ? "" : "?"}${type === "" ? "" : `:${type}`}`;
+}
+
 function renderModelDetail(
   logger: ReturnType<typeof getSwampLogger>,
   model: ExtractedModel,
 ): void {
   for (const method of model.methods) {
     const args = method.arguments
-      .map((a) => `${a.name}${a.required ? "" : "?"}:${a.type}`)
+      .map(argumentSignature)
       .join(", ");
     logger.info`    ${method.name}(${args})`;
     if (method.description) {
@@ -194,7 +200,7 @@ function renderExtensionDetail(
 ): void {
   for (const method of ext.methods) {
     const args = method.arguments
-      .map((a) => `${a.name}${a.required ? "" : "?"}:${a.type}`)
+      .map(argumentSignature)
       .join(", ");
     logger.info`    ${method.name}(${args})`;
     if (method.description) {

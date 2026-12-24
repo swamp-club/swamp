@@ -3093,6 +3093,7 @@ Deno.test("readMethodListing: an imported methods value lists nothing and is rep
         methods: [],
         unreadKeys: [],
         unreadSources: [field.includes("METHODS") ? "METHODS" : "methods"],
+        argumentGaps: [],
       }, `${field} with ${stray.length} stray`);
     }
   }
@@ -3134,7 +3135,12 @@ Deno.test("readMethodListing: methods spread in from a definition are read when 
   );
   assertEquals(
     readMethodListing(model('import { definition } from "./_lib/def.ts";')),
-    { methods: [], unreadKeys: [], unreadSources: ["...definition"] },
+    {
+      methods: [],
+      unreadKeys: [],
+      unreadSources: ["...definition"],
+      argumentGaps: [],
+    },
   );
 });
 
@@ -3153,6 +3159,7 @@ Deno.test("readMethodListing: the model's own methods win over a later spread th
       methods: [{ name: "go", description: "Go", arguments: [] }],
       unreadKeys: [],
       unreadSources: [],
+      argumentGaps: [],
     },
   );
 });
@@ -3201,6 +3208,7 @@ Deno.test("readMethodListing: layered spreads in the export body are searched on
     methods: [],
     unreadKeys: [],
     unreadSources: ["...a0"],
+    argumentGaps: [],
   });
 });
 
@@ -3278,4 +3286,229 @@ Deno.test("readMethodListing: methods read from a stray block still report the e
 
   assertEquals(listing?.methods.map((m) => m.name), ["total"]);
   assertEquals(listing?.unreadSources, ["...base"]);
+});
+
+const SCHEMA_CONSTS = [
+  'import { Name, Shared, Args } from "./shared.ts";',
+  'const Loud = z.boolean().describe("Shout");',
+  "const Quiet = Loud;",
+  "const Base = z.object({ a: z.string(), b: z.number() });",
+  "const FIELDS = { a: z.string(), b: z.number() };",
+];
+
+function listingOf(schema: string, consts: string[] = SCHEMA_CONSTS) {
+  const listing = readMethodListing([
+    ...consts,
+    "export const model = {",
+    '  type: "@test/args",',
+    '  version: "2026.12.24.1",',
+    `  methods: { run: { description: "Run", arguments: ${schema} } },`,
+    "};",
+  ].join("\n"));
+  const [gap] = listing!.argumentGaps;
+  return {
+    // name:type, with ? for an optional argument and ! for a sensitive one
+    args: listing!.methods[0].arguments.map((a) =>
+      `${a.name}${a.required ? "" : "?"}:${a.type}${a.sensitive ? "!" : ""}`
+    ),
+    descriptions: listing!.methods[0].arguments.map((a) => a.description),
+    gap: Object.fromEntries(
+      Object.entries(gap ?? {}).filter(([k, v]) =>
+        k !== "method" && v.length > 0
+      ),
+    ),
+  };
+}
+
+Deno.test("readMethodListing: lists every top-level key of an arguments schema", () => {
+  const cases: [string, string[]][] = [
+    ["z.object({ name: z.string() })", ["name:string"]],
+    ["z.object({ when: z.iso.datetime().optional() })", ["when?:iso.datetime"]],
+    ["z.object({ name: Name, loud: z.boolean() })", ["name:", "loud:boolean"]],
+    ["z.object({ who: Name.optional() })", ["who?:"]],
+    ["z.object({ v: Loud.optional() })", ["v?:boolean"]],
+    ["z.object({ v: Quiet })", ["v:boolean"]],
+    ["z.object({ Loud, n: z.number() })", ["Loud:boolean", "n:number"]],
+    ["z.object({ v: Base.shape.a })", ["v:"]],
+    ["z.object({ v: Loud.unwrap() })", ["v:"]],
+    [
+      "z.object({ ...Base.shape, c: z.date() })",
+      ["a:string", "b:number", "c:date"],
+    ],
+    ["z.object({ ...FIELDS })", ["a:string", "b:number"]],
+    ["z.object(FIELDS)", ["a:string", "b:number"]],
+    ["z.strictObject({ a: z.string() })", ["a:string"]],
+    ["z.looseObject({ a: z.string() })", ["a:string"]],
+    ["Base", ["a:string", "b:number"]],
+    ["Base.extend({ c: z.date() })", ["a:string", "b:number", "c:date"]],
+    [
+      "z.object({ a: z.string() }).extend({ b: z.date() }).strict()",
+      ["a:string", "b:date"],
+    ],
+    ["z.object({ a: z.string(), a: z.number() })", ["a:number"]],
+    ["z.object({ 0: z.string(), 1: Loud })", ["0:string", "1:boolean"]],
+    ["z.object({ wrap: wrapper({ inner: z.string() }) })", ["wrap:"]],
+    ["z.object({ /* old: z.string(), */ a: z.string() })", ["a:string"]],
+    [
+      'z.object({ a: z.string().describe("x) y").optional(), b: z.date() })',
+      ["a?:string", "b:date"],
+    ],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(listingOf(schema).args, expected, schema);
+  }
+});
+
+Deno.test("readMethodListing: an argument keeps the description its schema or its own chain sets", () => {
+  assertEquals(
+    listingOf(
+      'z.object({ a: Loud, b: Loud.describe("Mine"), c: Name.describe("Who") })',
+    ).descriptions,
+    ["Shout", "Mine", "Who"],
+  );
+  assertEquals(
+    listingOf(
+      'z.object({ a: Loud.optional().meta({ description: "Meta" }), b: Loud.describe(TEXT) })',
+    ),
+    {
+      args: ["a?:boolean", "b:boolean"],
+      descriptions: ["Meta", ""],
+      gap: { undescribed: ["b"] },
+    },
+  );
+});
+
+Deno.test("readMethodListing: reports what it could not read of a method's arguments, and nothing else", () => {
+  const cases: [string, Record<string, string[]>][] = [
+    ["z.object({ a: z.string(), b: Loud, ...Base.shape })", {}],
+    ["z.object({ a: Name, b: z.string() })", { untyped: ["a"] }],
+    [
+      'z.object({ a: z.string().describe(TEXT), b: z.string().describe("") })',
+      { undescribed: ["a"] },
+    ],
+    [
+      "z.object({ a: z.string().meta(META), b: z.string().meta({ id: 1 }) })",
+      { undescribed: ["a"] },
+    ],
+    ["Args", { unread: ["Args"] }],
+    ["z.object({ ...Shared.shape })", { unread: ["...Shared.shape"] }],
+    ["Base.extend(Args)", { unread: [".extend(Args)"] }],
+    ["z.object({ [KEY]: z.string() })", { unread: ["[KEY]"] }],
+    ["Base.pick({ a: true })", { approximate: ["pick"] }],
+    ["Base.partial().omit({ a: true })", { approximate: ["partial", "omit"] }],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(listingOf(schema).gap, expected, schema);
+  }
+});
+
+Deno.test("readMethodListing: a newly read secret-named argument has no type, no sensitive mark and no warning", () => {
+  const secret = [
+    ...SCHEMA_CONSTS,
+    "const Token = z.string().meta({ sensitive: true });",
+  ];
+  assertEquals(
+    listingOf("z.object({ apiToken: Token, pin: Token })", secret),
+    { args: ["apiToken:", "pin:string"], descriptions: ["", ""], gap: {} },
+  );
+  assertEquals(
+    listingOf(
+      "z.strictObject({ apiToken: z.string().meta({ sensitive: true }) })",
+    ).args,
+    ["apiToken:"],
+  );
+});
+
+Deno.test("readMethodListing: an inline argument keeps its type and sensitive mark", () => {
+  assertEquals(
+    listingOf(
+      "z.object({ apiToken: z.string(), pin: z.string().meta({ sensitive: true }) })",
+    ).args,
+    ["apiToken:string", "pin:string!"],
+  );
+});
+
+Deno.test("readMethodListing: a field nested in a wrapper call stays listed only when the secret check reads it", () => {
+  assertEquals(
+    listingOf(
+      "z.object({ wrap: wrapper({ apiToken: z.string(), pin: z.string().meta({ sensitive: true }), size: z.number() }) })",
+    ).args,
+    ["wrap:", "apiToken:string", "pin:string!"],
+  );
+});
+
+Deno.test("readMethodListing: newly read arguments never take a method past the registry's limit", () => {
+  const inline = Array.from({ length: 29 }, (_, i) => `f${i}: z.string()`);
+  const read = listingOf(
+    `z.object({ x: Loud, y: Loud, ${inline.join(", ")} })`,
+  );
+  assertEquals(read.args.length, 30);
+  assertEquals(read.gap, { overLimit: ["y"] });
+
+  const over = Array.from({ length: 31 }, (_, i) => `f${i}: z.string()`);
+  assertEquals(listingOf(`z.object({ ${over.join(", ")} })`).args.length, 31);
+});
+
+Deno.test("readMethodListing: schemas that refer to themselves or repeat a spread end", () => {
+  const consts = [
+    "const A = z.object({ ...B.shape, a: z.string() });",
+    "const B = z.object({ ...A.shape, b: z.string() });",
+    "const X = Y;",
+    "const Y = X;",
+    "const S0 = z.object({ s: z.string() });",
+    ...Array.from(
+      { length: 7 },
+      (_, i) =>
+        `const S${i + 1} = z.object({ ${
+          `...S${i}.shape, `.repeat(20)
+        }k${i}: X });`,
+    ),
+  ];
+  assertEquals(listingOf("A", consts).args, ["a:string", "b:string"]);
+  assertEquals(listingOf("X", consts).gap, { unread: ["X"] });
+  assertEquals(listingOf("S7", consts).args.length, 8);
+});
+
+Deno.test("readMethodListing: reports unread global arguments without a method name", () => {
+  const listing = readMethodListing([
+    'import { Name } from "./shared.ts";',
+    "export const model = {",
+    '  type: "@test/globals",',
+    '  version: "2026.12.24.1",',
+    "  globalArguments: z.object({ region: z.string(), name: Name }),",
+    "  methods: {},",
+    "};",
+  ].join("\n"));
+  assertEquals(listing!.argumentGaps, [{
+    untyped: ["name"],
+    undescribed: [],
+    unread: [],
+    approximate: [],
+    overLimit: [],
+  }]);
+});
+
+Deno.test("extractVaultFromSource and extractDatastoreFromSource: list a config field read from a same-file const", () => {
+  const source = (kind: string) =>
+    [
+      'const Region = z.string().describe("Region");',
+      `export const ${kind} = {`,
+      `  type: "@test/${kind}",`,
+      "  configSchema: z.object({ region: Region.optional(), apiToken: Region }),",
+      "  createProvider: () => {},",
+      "};",
+    ].join("\n");
+  const expected = [
+    { name: "region", type: "string", description: "Region", required: false },
+    { name: "apiToken", type: "", description: "Region", required: true },
+  ];
+  assertEquals(
+    extractVaultFromSource(source("vault"), "/v/a.ts", "/v")!.configFields,
+    expected,
+  );
+  assertEquals(
+    extractDatastoreFromSource(source("datastore"), "/d/a.ts", "/d")!
+      .configFields,
+    expected,
+  );
 });

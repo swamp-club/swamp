@@ -2195,12 +2195,28 @@ rule-wide or file-wide acceptance of a site-scoped rule is not expressible.
   resolve adds nothing, and a repeated key keeps
   its first position and last definition. `unlistedMethods` reads the same
   listing (`readMethodListing`) and `runQualityFindings` reports one
-  file-scoped `partial-method-listing` warning per entry point that has either.
+  file-scoped `partial-method-listing` warning per entry point that has any of
+  these, or an argument it could not read in full.
   It is acceptable with a file comment, since a method shared across files can
   only be listed by name, and advisory in push (`advisoryInPush` in the rule
   catalog, read by `gatesPush`): shown as non-blocking, never counted toward the
   confirmation prompt. A longer listing can still newly cross a
   `registry-listing-limit`, which does gate.
+- **Argument listings** (`SchemaReader` and `listSchemaArguments` in
+  `src/domain/extensions/extension_content_extractor.ts`): method arguments,
+  global arguments and vault and datastore config fields list every top-level
+  key of the schema. The reader follows same-file consts, `.shape` spreads and
+  literal `extend` calls. An argument whose schema is out of reach is listed by
+  name with an empty type; an unreadable object or spread adds nothing; `pick`,
+  `omit`, `partial` and `merge` keep the base's list and are reported, since
+  their effect is not read. Listing more never moves a score, although
+  `secret-safe-docs` reads types and sensitive marks from the listing. An
+  argument that only this reader finds, and not the older pattern for fields
+  written inline in a `z.object`, carries no sensitive mark, and no type when
+  `namesSecretValue` accepts its name. A field found inside another field's
+  schema is dropped unless that check reads it. Newly found arguments stop at
+  the registry's limit, past which the whole listing is discarded. Config
+  fields get no warning (swamp-club#6401).
 - **Registry listing limits** (`registryListingLimitBreaches` in
   `src/domain/extensions/registry_listing_limits.ts`): the registry rejects the
   whole content metadata on the first list over one of its limits and falls

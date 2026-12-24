@@ -28,6 +28,7 @@ import type {
 import { UserError } from "../../domain/errors.ts";
 import type { Logger } from "@logtape/logtape";
 import {
+  argumentSignature,
   createExtensionInfoRenderer,
   renderAcceptedWarnings,
 } from "./extension_info.ts";
@@ -193,6 +194,19 @@ Deno.test("LogExtensionInfoRenderer: verbose renders method detail without error
     },
   ];
   await consumeStream(toStream(events), renderer.handlers());
+});
+
+Deno.test("argumentSignature: an argument without a type is its name alone", () => {
+  const argument = { name: "who", description: "", required: true };
+  assertEquals(
+    argumentSignature({ ...argument, type: "string" }),
+    "who:string",
+  );
+  assertEquals(argumentSignature({ ...argument, type: "" }), "who");
+  assertEquals(
+    argumentSignature({ ...argument, type: "", required: false }),
+    "who?",
+  );
 });
 
 Deno.test("JsonExtensionInfoRenderer: includes content metadata in JSON output", async () => {

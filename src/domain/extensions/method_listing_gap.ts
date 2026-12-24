@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { readMethodListing } from "./extension_content_extractor.ts";
+import {
+  type ArgumentGap,
+  readMethodListing,
+} from "./extension_content_extractor.ts";
 
 /**
  * bare: listed by name only, without description or arguments; omitted: spreads
@@ -26,6 +29,8 @@ import { readMethodListing } from "./extension_content_extractor.ts";
 export interface MethodListingGap {
   bare: string[];
   omitted: string[];
+  /** what push could not read of the global arguments and of read methods' arguments */
+  arguments: ArgumentGap[];
 }
 
 /** built on the catalog's own listing, so it flags exactly what that listing could not read */
@@ -33,9 +38,14 @@ export function unlistedMethods(content: string): MethodListingGap | null {
   const listing = readMethodListing(content);
   if (
     !listing ||
-    (listing.unreadKeys.length === 0 && listing.unreadSources.length === 0)
+    (listing.unreadKeys.length === 0 && listing.unreadSources.length === 0 &&
+      listing.argumentGaps.length === 0)
   ) {
     return null;
   }
-  return { bare: listing.unreadKeys, omitted: listing.unreadSources };
+  return {
+    bare: listing.unreadKeys,
+    omitted: listing.unreadSources,
+    arguments: listing.argumentGaps,
+  };
 }
