@@ -36,6 +36,8 @@ export interface HeldServeLease {
    * process; a commit serve refuses under it is sent again under no lease
    */
   readonly unconfirmed?: true;
+  /** until the lease lapses here unless renewed; undefined when nothing ends it */
+  readonly remainingMs?: () => number | undefined;
 }
 
 const held = new Map<string, HeldServeLease>();
@@ -142,6 +144,20 @@ export function heldServeLeaseOf(
 ): HeldServeLease | undefined {
   const lockKey = leaseLockKeyOfPartition(partition);
   return lockKey === undefined ? undefined : held.get(keyOf(root, lockKey));
+}
+
+/** the least time left on any lease held for `root`; undefined when none ends */
+export function shortestServeLeaseLeftMs(root: string): number | undefined {
+  const prefix = keyOf(root, "");
+  let shortest: number | undefined;
+  for (const [key, lease] of held) {
+    if (!key.startsWith(prefix)) continue;
+    const left = lease.remainingMs?.();
+    if (left !== undefined && (shortest === undefined || left < shortest)) {
+      shortest = left;
+    }
+  }
+  return shortest;
 }
 
 interface ReleasableLease {

@@ -20,6 +20,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { ServeNotLeaderError } from "../../domain/datastore_v3/serve_leader.ts";
 import { join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import { Commit } from "../../domain/datastore_v3/commit.ts";
@@ -52,6 +53,7 @@ import { ServeCatchUp } from "./serve_catch_up.ts";
 import {
   clearServeUnreachableLatches,
   latchServeUnreachable,
+  noteServeAnswered,
   serveUnreachableLatched,
 } from "./serve_datastore_client.ts";
 import {
@@ -127,6 +129,7 @@ async function withCheckout(
   dropUnconfirmedLease?: (partition: PartitionKey, leaseId: string) => void,
   // most tests pin how a send ends once its ride-out is spent
   takeoverRideOut: ServeCommitSinkOptions["takeoverRideOut"] = { budgetMs: 0 },
+  leaseLeftMs?: () => number,
 ) {
   const dir = await Deno.makeTempDir({ prefix: "swamp-serve-sink-" });
   const store = SqliteCommitStore.open(join(dir, "commits.db"), {
@@ -158,6 +161,7 @@ async function withCheckout(
     ...(leaseOf === undefined ? {} : { leaseOf }),
     ...(dropUnconfirmedLease === undefined ? {} : { dropUnconfirmedLease }),
     takeoverRideOut,
+    ...(leaseLeftMs === undefined ? {} : { leaseLeftMs }),
   });
   try {
     await fn({ store, state, outbox, serve, catchUp, cache, sink });
@@ -1858,6 +1862,7 @@ Deno.test("createServeCommitSink: a commit a follower forwarded before losing it
 Deno.test("createServeCommitSink: a commit whose reply serve never gave is not ridden out: the command ends at once, as a stalled serve's does", async () => {
   const clock = rideOutClock();
   await withRideOut(async ({ serve, sink }) => {
+    noteServeAnswered(serve.baseUrl);
     const commit = modelCommit(1, [await savePut("a", 1)]);
     serve.postFaults.push({ kind: "maybe" });
     const error = await assertRejects(
@@ -1905,7 +1910,7 @@ Deno.test("createServeCommitSink: a ride-out that outlasts its budget fails as t
   }, ranFirst.rideOut);
 });
 
-Deno.test("createServeCommitSink: a commit serve never received is not ridden out: it fails at once for the offline and outbox path", async () => {
+Deno.test("createServeCommitSink: a commit refused a connection by a serve that never answered the command fails at once for the offline and outbox path", async () => {
   const clock = rideOutClock();
   await withRideOut(async ({ serve, sink }) => {
     const commit = modelCommit(1, [await savePut("a", 1)]);
@@ -2078,4 +2083,441 @@ Deno.test("createServeCommitSink: a batch commit refused before serve took it du
       1,
     );
   }, clock.rideOut);
+});
+
+/** serve has answered the command, then refuses connections while `down` */
+function refusing(serve: FakeServe) {
+  noteServeAnswered(serve.baseUrl);
+  const state = { down: true, tries: 0 };
+  const refused = () =>
+    new ServeUnreachableError(
+      serve.baseUrl,
+      "never",
+      new Error("tcp connect error"),
+    );
+  const post = serve.postCommit.bind(serve);
+  serve.postCommit = (...args) => {
+    state.tries++;
+    return state.down ? Promise.reject(refused()) : post(...args);
+  };
+  const batch = serve.postCommits.bind(serve);
+  serve.postCommits = (...args) =>
+    state.down ? Promise.reject(refused()) : batch(...args);
+  const has = serve.hasChunks.bind(serve);
+  serve.hasChunks = (...args) =>
+    state.down ? Promise.reject(refused()) : has(...args);
+  return state;
+}
+
+Deno.test("createServeCommitSink: a commit refused a connection once serve has answered is sent again each second, and lands once under its txnId when serve is back (swamp-club#6230)", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    noteServeAnswered(serve.baseUrl);
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "never" }, { kind: "never" }, {
+      kind: "never",
+    });
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+    assertEquals(clock.waits, [1_000, 1_000, 1_000]);
+    assertEquals(
+      new Set(serve.posted.map((post) => post.envelope.txnId)).size,
+      1,
+    );
+    assertEquals(serve.head(MODEL), 1);
+    assertEquals(serveUnreachableLatched(serve.baseUrl), false);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a serve that stays down ends the wait after 15 s as never sent, latches only then, and a later commit fails at once", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    const state = refusing(serve);
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    const latchedAtTry: boolean[] = [];
+    const post = serve.postCommit.bind(serve);
+    serve.postCommit = (...args) => {
+      latchedAtTry.push(serveUnreachableLatched(serve.baseUrl));
+      return post(...args);
+    };
+    const error = await assertRejects(
+      () => sink.append(commit),
+      ServeUnreachableError,
+    );
+    assertEquals(error.sent, "never");
+    assertEquals(clock.waits.reduce((a, b) => a + b, 0), 15_000);
+    assertEquals(latchedAtTry.includes(true), false);
+    assertEquals(serveUnreachableLatched(serve.baseUrl), true);
+    const tries = state.tries;
+    await assertRejects(() => sink.append(commit), ServeUnreachableError);
+    assertEquals(state.tries, tries + 1);
+    assertEquals(clock.waits.length, 15);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: an answer from serve starts the 15 s again, and the takeover budget bounds the whole send", async () => {
+  const clock = rideOutClock(30_000);
+  await withRideOut(async ({ serve, sink }) => {
+    noteServeAnswered(serve.baseUrl);
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    for (let round = 0; round < 6; round++) {
+      for (let i = 0; i < 10; i++) serve.postFaults.push({ kind: "never" });
+      serve.postFaults.push({ kind: "not-leader", inFlight: false });
+    }
+    await assertRejects(() => sink.append(commit));
+    assertEquals(clock.waits.reduce((a, b) => a + b, 0), 30_000);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: the wait ends 500 ms before the shortest lease the command holds lapses, whichever partition is saved, and a renewal extends it", async () => {
+  for (const renewedAt of [undefined, 3_000]) {
+    for (const leased of [true, false]) {
+      const clock = rideOutClock();
+      clearServeUnreachableLatches();
+      let lapsesAt = 6_000;
+      try {
+        await withCheckout(
+          async ({ serve, sink }) => {
+            refusing(serve);
+            const commit = modelCommit(1, [await savePut("a", 1)]);
+            await assertRejects(
+              () => sink.append(commit),
+              ServeUnreachableError,
+            );
+          },
+          () =>
+            leased ? { leaseId: "lease-1", fence: 1, floor: [] } : undefined,
+          undefined,
+          clock.rideOut,
+          () => {
+            const now = clock.rideOut.now();
+            if (renewedAt !== undefined && now >= renewedAt) lapsesAt = 10_000;
+            return lapsesAt - now;
+          },
+        );
+      } finally {
+        clearServeUnreachableLatches();
+      }
+      assertEquals(
+        clock.waits.reduce((a, b) => a + b, 0),
+        renewedAt === undefined ? 5_500 : 9_500,
+      );
+    }
+  }
+});
+
+Deno.test("createServeCommitSink: a commit whose lease has under 500 ms left is not waited for", async () => {
+  const clock = rideOutClock();
+  clearServeUnreachableLatches();
+  try {
+    await withCheckout(
+      async ({ serve, sink }) => {
+        const state = refusing(serve);
+        const commit = modelCommit(1, [await savePut("a", 1)]);
+        await assertRejects(() => sink.append(commit), ServeUnreachableError);
+        assertEquals(state.tries, 1);
+      },
+      undefined,
+      undefined,
+      clock.rideOut,
+      () => 400,
+    );
+  } finally {
+    clearServeUnreachableLatches();
+  }
+  assertEquals(clock.waits, []);
+});
+
+for (const batched of [true, false]) {
+  const route = batched ? "a releasing batch" : "a commit alone";
+  Deno.test(`createServeCommitSink: a unit with chunked content sent as ${route} lands once when serve is back, and ends as unreachable with no outbox entry when it is not (swamp-club#6230)`, async () => {
+    for (const back of [true, false]) {
+      const clock = rideOutClock();
+      await withRideOut(async ({ serve, cache, sink, outbox }) => {
+        serve.takesBatches = batched;
+        const state = refusing(serve);
+        const uow = createCommitLogUnitOfWork(
+          contextHook(),
+          unitOptions(sink, cache),
+        );
+        await uow.stageOp(blobChange("a"));
+        await uow.stageOp({ partition: runPartition(), op: await runPut("r") });
+        const has = serve.hasChunks.bind(serve);
+        let asked = 0;
+        serve.hasChunks = (...args) => {
+          if (back && ++asked === 4) state.down = false;
+          return has(...args);
+        };
+        if (back) {
+          await uow.commit();
+          assertEquals(serve.head(MODEL), 1);
+          assertEquals(serve.head(runPartition()), 1);
+        } else {
+          const error = await assertRejects(
+            () => uow.commit(),
+            ServeUnreachableError,
+          );
+          assertEquals(error.sent, "never");
+          assertEquals(serve.head(MODEL), 0);
+        }
+        assertEquals(await outbox.hasEntries(), false);
+      }, clock.rideOut);
+    }
+  });
+}
+
+Deno.test("createServeCommitSink: a chunk check refused a connection after a send that may have run leaves the commit's outcome unknown", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, cache, sink }) => {
+    noteServeAnswered(serve.baseUrl);
+    const { commit } = await chunkedCommit(cache, 2);
+    serve.postFaults.push({ kind: "not-leader", inFlight: true });
+    const has = serve.hasChunks.bind(serve);
+    let asked = 0;
+    serve.hasChunks = (hashes, signal) =>
+      ++asked === 1 ? has(hashes, signal) : Promise.reject(
+        new ServeUnreachableError(
+          serve.baseUrl,
+          "never",
+          new Error("tcp connect error"),
+        ),
+      );
+    resetCommandLandedForTesting();
+    await assertRejects(() => sink.append(commit), ServeUnreachableError);
+    assert(commandMayHaveLanded(), "the first send may have run");
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a refused connection's notice names the time really left", async () => {
+  const clock = rideOutClock();
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["datastore", "v3", "serve"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await withRideOut(async ({ serve, sink }) => {
+      refusing(serve);
+      const commit = modelCommit(1, [await savePut("a", 1)]);
+      await assertRejects(() => sink.append(commit), ServeUnreachableError);
+    }, clock.rideOut);
+  } finally {
+    await reset();
+  }
+  const notices = records.map((r) => r.message.map(String).join(""))
+    .filter((message) => message.includes("has not taken"));
+  assertEquals(notices.length, 1);
+  assert(notices[0].includes("up to 10s more"), notices[0]);
+  assert(!notices[0].includes("Run the command again"), notices[0]);
+});
+
+Deno.test("createServeCommitSink: a send that gives up lets another try in flight be refused before it latches serve unreachable, so neither may have landed", async () => {
+  clearServeUnreachableLatches();
+  resetCommandLandedForTesting();
+  let at = 0;
+  let expired = false;
+  try {
+    await withCheckout(
+      async ({ serve, sink }) => {
+        noteServeAnswered(serve.baseUrl);
+        const refused = () =>
+          new ServeUnreachableError(
+            serve.baseUrl,
+            "never",
+            new Error("tcp connect error"),
+          );
+        const slow = await commitToModel(crypto.randomUUID(), 1);
+        const quick = await commitToModel(crypto.randomUUID(), 1);
+        const slowRetry = Promise.withResolvers<void>();
+        const letGo = Promise.withResolvers<void>();
+        let slowTries = 0;
+        let latchedWhileInFlight: boolean | undefined;
+        serve.postCommit = async (partition) => {
+          if (partition.equals(slow.partition) && ++slowTries === 2) {
+            slowRetry.resolve();
+            await letGo.promise;
+            latchedWhileInFlight = serveUnreachableLatched(serve.baseUrl);
+          }
+          throw refused();
+        };
+        const upstream = (sink as ServeCommitSink).upstream;
+        const first = assertRejects(
+          () => upstream.append(slow),
+          ServeUnreachableError,
+        );
+        await slowRetry.promise;
+        expired = true;
+        const second = assertRejects(
+          () => upstream.append(quick),
+          ServeUnreachableError,
+        );
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        assertEquals(serveUnreachableLatched(serve.baseUrl), false);
+        letGo.resolve();
+        assertEquals((await first).sent, "never");
+        assertEquals((await second).sent, "never");
+        assertEquals(latchedWhileInFlight, false);
+        assertEquals(slowTries, 2, "a send told to give up tries no more");
+        assertEquals(serveUnreachableLatched(serve.baseUrl), true);
+        assertEquals(commandMayHaveLanded(), false);
+      },
+      undefined,
+      undefined,
+      {
+        now: () => at,
+        // the hold itself never times out here: only the try in flight ends it
+        delay: (ms, signal) => {
+          at += ms;
+          return expired
+            ? new Promise((_, reject) =>
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              })
+            )
+            : Promise.resolve();
+        },
+      },
+      () => expired ? 400 : 10_000,
+    );
+  } finally {
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("createServeCommitSink: a send that gives up latches after its hold though another try is still in flight", async () => {
+  clearServeUnreachableLatches();
+  let expired = false;
+  const holds: number[] = [];
+  try {
+    await withCheckout(
+      async ({ serve, sink }) => {
+        noteServeAnswered(serve.baseUrl);
+        const slow = await commitToModel(crypto.randomUUID(), 1);
+        const quick = await commitToModel(crypto.randomUUID(), 1);
+        const slowRetry = Promise.withResolvers<void>();
+        const letGo = Promise.withResolvers<void>();
+        let slowTries = 0;
+        serve.postCommit = async (partition) => {
+          if (partition.equals(slow.partition) && ++slowTries === 2) {
+            slowRetry.resolve();
+            await letGo.promise;
+          }
+          throw new ServeUnreachableError(
+            serve.baseUrl,
+            "never",
+            new Error("tcp connect error"),
+          );
+        };
+        const upstream = (sink as ServeCommitSink).upstream;
+        const first = assertRejects(() => upstream.append(slow));
+        await slowRetry.promise;
+        expired = true;
+        await assertRejects(() => upstream.append(quick));
+        assertEquals(serveUnreachableLatched(serve.baseUrl), true);
+        assertEquals(holds, [300]);
+        letGo.resolve();
+        await first;
+      },
+      undefined,
+      undefined,
+      {
+        now: () => 0,
+        delay: (ms) => {
+          if (expired) holds.push(ms);
+          return Promise.resolve();
+        },
+      },
+      () => expired ? 400 : 10_000,
+    );
+  } finally {
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("createServeCommitSink: a chunk check serve answers starts the 15 s again", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, cache, sink }) => {
+    noteServeAnswered(serve.baseUrl);
+    const { commit } = await chunkedCommit(cache, 2);
+    for (let i = 0; i < 20; i++) serve.postFaults.push({ kind: "never" });
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+    assertEquals(clock.waits.length, 20);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a waiting send whose wait ends while another holds the latch back gives up without trying again", async () => {
+  clearServeUnreachableLatches();
+  resetCommandLandedForTesting();
+  let expired = false;
+  const waiterWake = Promise.withResolvers<void>();
+  let waits = 0;
+  try {
+    await withCheckout(
+      async ({ serve, sink }) => {
+        noteServeAnswered(serve.baseUrl);
+        const waiter = await commitToModel(crypto.randomUUID(), 1);
+        const slow = await commitToModel(crypto.randomUUID(), 1);
+        const quick = await commitToModel(crypto.randomUUID(), 1);
+        const slowRetry = Promise.withResolvers<void>();
+        const letGo = Promise.withResolvers<void>();
+        const tries = new Map<string, number>();
+        serve.postCommit = async (partition) => {
+          const key = partition.toString();
+          const count = (tries.get(key) ?? 0) + 1;
+          tries.set(key, count);
+          if (partition.equals(slow.partition) && count === 2) {
+            slowRetry.resolve();
+            await letGo.promise;
+          }
+          throw new ServeUnreachableError(
+            serve.baseUrl,
+            "never",
+            new Error("tcp connect error"),
+          );
+        };
+        const upstream = (sink as ServeCommitSink).upstream;
+        const waiting = assertRejects(
+          () => upstream.append(waiter),
+          ServeUnreachableError,
+        );
+        await waitFor(() => waits === 1, "the first send to wait");
+        const slowSend = assertRejects(() => upstream.append(slow));
+        await slowRetry.promise;
+        expired = true;
+        const quickSend = assertRejects(() => upstream.append(quick));
+        await waitFor(() => waits === 3, "the hold to start");
+        waiterWake.resolve();
+        await waitFor(() => waits === 4, "the woken send to give up");
+        assertEquals(tries.get(waiter.partition.toString()), 1);
+        letGo.resolve();
+        assertEquals((await waiting).sent, "never");
+        await Promise.all([slowSend, quickSend]);
+      },
+      undefined,
+      undefined,
+      {
+        now: () => 0,
+        delay: (_ms, signal) => {
+          waits++;
+          if (waits === 1) return waiterWake.promise;
+          if (!expired) return Promise.resolve();
+          return new Promise((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            })
+          );
+        },
+      },
+      () => expired ? 400 : 10_000,
+    );
+  } finally {
+    clearServeUnreachableLatches();
+  }
 });

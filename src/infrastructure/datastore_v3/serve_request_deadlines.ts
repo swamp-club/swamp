@@ -38,6 +38,12 @@ export const SERVE_READ_REFUSAL_BUDGET_MS = 15_000;
 export const SERVE_TAKEOVER_RIDE_OUT_MS = 60_000;
 
 /**
+ * how long a command's save is sent again while serve refuses connections, as
+ * a single serve restarting does; the command's leases may end it sooner
+ */
+export const SERVE_UNREACHABLE_RIDE_OUT_MS = 15_000;
+
+/**
  * the first-byte deadline for a request serve answers at once and that is
  * safe to send again, so a node that accepts the connection and never
  * answers is left quickly

@@ -181,6 +181,7 @@ import {
   dropUnconfirmedServeLease,
   heldServeLeaseOf,
   raiseServeLeaseFloor,
+  shortestServeLeaseLeftMs,
 } from "./serve_lease_registry.ts";
 import { raiseExplicitLeaseFloor } from "./explicit_model_leases.ts";
 import { syncDirectory } from "../persistence/sync_directory.ts";
@@ -1493,6 +1494,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       sweepBatch: () => sweepBatchAt(outbox.path),
       signal: () => lifetime.signal,
       leaseOf: (partition) => heldServeLeaseOf(serve!.root, partition),
+      leaseLeftMs: () => shortestServeLeaseLeftMs(serve!.root),
       dropUnconfirmedLease: (partition, leaseId) =>
         dropUnconfirmedServeLease(serve!.root, partition, leaseId),
       // offline, commits queue where the rules allow: the backstop for any

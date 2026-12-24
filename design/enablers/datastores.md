@@ -10014,7 +10014,9 @@ which behaves as above.
     - The member sends a failed renewal again after 500 ms instead of at the
       next interval, up to its unchanged local deadline, about 9 s after its
       last granted renewal with a 10 s lease. A restart or takeover longer
-      than that still cancels the run. It sends a failed release again for
+      than that still cancels the run. A method that ends while a single
+      serve is down saves once serve is back (see **A save refused a
+      connection**). It sends a failed release again for
       up to 5 s, shared by all of a command's locks, and drops its record of
       the lease only once serve confirms, so the checkout's next command
       frees one left behind.
@@ -10453,9 +10455,26 @@ the next tick, on the lease's own HTTP connection) are unchanged, so one
 stalled renewal never ends a run. Once a commit or a lease left unrenewed
 shows serve unreachable, the rest of the command fails at once instead of
 waiting out a request timeout per call, requests in flight included
-(`latchServeUnreachable`; a read never sets it). The teardown is then
+(`latchServeUnreachable`; a read never sets it). A commit refused a connection
+shows that only once its wait below has ended. The teardown is then
 bounded and releases the writer straight away, leaving kept entries for the
 next command.
+
+**A save refused a connection is sent again for a short time**
+(swamp-club#6230). A single serve that restarts refuses connections for a few
+seconds, and a method that ended meanwhile has done its work. A connection
+never made (`ServeUnreachableError` with `sent: "never"`) changed nothing at
+serve, so the commit goes again each second under the same txnId, until
+`SERVE_UNREACHABLE_RIDE_OUT_MS` (15 s) after the first refusal in a row or
+500 ms before the first lease the command holds lapses, whichever is first; the
+60 s takeover ride-out bounds the whole send. Then it fails as unreachable
+(exit 75), with no outbox entry left. A commit that may have reached serve
+(`sent: "maybe"`) is never sent again in that command. The wait needs serve to
+have answered the command before, so one that starts with serve down fails or
+goes offline at once. The latch aborts requests still connecting, which then
+count as maybe sent, so a send that gives up first waits up to 1 s for the other
+re-sends in flight to be refused too. A proxy that answers for a serve that is
+down (a 502) is an answer, not a refused connection, and is not waited out.
 
 **A lock request that got no reply is cancelled** (swamp-club#4559). Every
 `POST locks` names a fresh `requestId`. A request that may have reached serve
@@ -11475,7 +11494,7 @@ duplicate) lands it, and one serve refuses after looking its txnId up
 (`stale_seq`, a `409` refusing the commit as it stands, a `403`) fails it as
 that refusal. Any other answer, such as `serve_not_leader` from a node that
 lost the lead before taking the re-send, or a re-send that never reaches
-serve, ends the command may-land (exit 1, outbox entry kept), never as
+serve, once its wait has ended, ends the command may-land (exit 1, outbox entry kept), never as
 nothing changed and never as landed from the copy, which a catch-up may have
 brought the commit into (swamp-club#5160).
 

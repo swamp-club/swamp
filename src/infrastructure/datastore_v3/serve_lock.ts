@@ -785,6 +785,10 @@ export class ServeLock implements DistributedLock {
         leaseId: lease.leaseId,
         fence: lease.fence,
         floor: lease.floor ?? [],
+        remainingMs: () =>
+          this.#deadlineAt === undefined
+            ? undefined
+            : this.#deadlineAt - this.#monotonic(),
       });
     }
     // only the command's own lease; an adopted explicit one outlives it

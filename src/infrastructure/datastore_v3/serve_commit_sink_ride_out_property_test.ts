@@ -27,7 +27,10 @@ import {
   savePut,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { ServeCatchUp } from "./serve_catch_up.ts";
-import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
+import {
+  clearServeUnreachableLatches,
+  noteServeAnswered,
+} from "./serve_datastore_client.ts";
 import { createServeCommitSink } from "./serve_commit_sink.ts";
 import {
   CachedServeStorage,
@@ -57,14 +60,18 @@ const NO_SYNC = {
 };
 
 /** the failures a serve takeover gives a send, some after it landed */
+const NEVER: PostFault = { kind: "never" };
+
 const takeoverFault: fc.Arbitrary<PostFault> = fc.constantFrom<PostFault>(
   { kind: "maybe" },
+  NEVER,
   { kind: "not-leader", inFlight: false },
   { kind: "not-leader", inFlight: true },
   { kind: "may-land" },
 );
 
 Deno.test("createServeCommitSink: under any takeover's failures and budget, a commit is applied at most once, succeeds only once applied, and never fails as unchanged once applied", async () => {
+  let landedAfterRefusal = 0;
   await fc.assert(
     fc.asyncProperty(
       fc.array(takeoverFault, { maxLength: 10 }),
@@ -79,6 +86,7 @@ Deno.test("createServeCommitSink: under any takeover's failures and budget, a co
         const state = ServeUpstreamState.open(join(dir, "serve_upstream.db"));
         const outbox = new SqliteCommitOutbox(join(dir, "outbox.db"));
         const serve = new FakeServe();
+        noteServeAnswered(serve.baseUrl);
         const lifetime = new AbortController();
         let at = 0;
         try {
@@ -115,6 +123,7 @@ Deno.test("createServeCommitSink: under any takeover's failures and budget, a co
           let landedSeq: number | undefined;
           try {
             landedSeq = (await sink.append(commit)).seq;
+            if (faults.includes(NEVER)) landedAfterRefusal++;
           } catch (error) {
             failure = error;
           }
@@ -147,6 +156,7 @@ Deno.test("createServeCommitSink: under any takeover's failures and budget, a co
         }
       },
     ),
-    { numRuns: 80 },
+    { numRuns: 120 },
   );
+  assert(landedAfterRefusal > 0, "some runs waited out a refused connection");
 });
