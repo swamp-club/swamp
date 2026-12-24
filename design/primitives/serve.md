@@ -2489,11 +2489,12 @@ instance drains, and while a single instance starts. Set the grace above the
 load balancer's health-check interval times its failure threshold, or keep a
 `preStop` sleep that covers it.
 
-**Heap pressure.** Every extension version serve has imported stays in memory
-until the process exits (see Known Limitations under
-[Hot-Reload](../enablers/remote-execution.md#hot-reload-for-pulled-extension-bundles)),
-so a serve whose extensions change often would end in a V8 out-of-memory abort,
-with no drain (swamp-club#6383). `HeapPressureMonitor`
+**Heap pressure.** An extension version a reload replaced is freed once nothing
+uses it (see
+[Replaced bundle versions](../enablers/remote-execution.md#replaced-bundle-versions)).
+An extension that keeps its own old versions, such as one that leaves a timer
+running, still fills the heap, and serve would end in a V8 out-of-memory abort
+with no drain (swamp-club#6383). As the safety net, `HeapPressureMonitor`
 (`src/serve/heap_pressure_monitor.ts`) checks every 5 s once serve is ready and
 judges the live heap against the old generation's limit, V8's `heap_size_limit`
 less 96 MiB for the young generation (`src/serve/heap_pressure.ts`):
@@ -2509,10 +2510,10 @@ read after a forced collection (`src/infrastructure/runtime/live_heap.ts`),
 which blocks serve for up to about 350 ms per GB. One is forced only when the
 heap in use is past 75% and a bundle was replaced since the last one, and the
 next waits 20 times as long as the last took. A serve that never replaces a
-bundle therefore never pays for one, and never reads as under pressure,
-whatever else fills its heap: a restart would not help it. Once one was
-replaced, the live heap counts everything in it, what runs hold in memory
-included.
+bundle therefore never pays for one. If that collection freed every replaced
+version, serve is not under pressure whatever else fills its heap: a restart
+would not help it. With one still in memory, the live heap counts everything in
+it, what runs hold in memory included.
 
 The restart is the shutdown SIGTERM starts, with the same drain and handover, then
 exit code 75 (`SAFE_RESTART_EXIT_CODE`), as when a leader loses the lead. In a
@@ -2526,7 +2527,8 @@ restarts them together, still with a drain.
 
 Admin health shows the reading as `memory` (`pressure`, `liveHeapBytes` and
 when it was read, `heapUsedBytes`, `heapLimitBytes`, `rssBytes`,
-`loadedBundleVersions`, `replacedBundleVersions`) and as a `heap` component,
+`loadedBundleVersions` and `replacedBundleVersions`, which count versions still
+in memory) and as a `heap` component,
 unhealthy from `warning` on, so health reads degraded and the
 `health.transition` audit event fires. `/ready` and `/health` do not change.
 
@@ -2804,7 +2806,8 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   Bundle import URLs are content-addressed (`?fp=…&h=<sha256 of bundle>`,
   `bundleImportUrl` in `src/domain/extensions/extension_loader.ts`): an
   unchanged bundle reuses its cached module, a changed one loads as a new
-  module, and in-flight runs keep the old one. It also re-reads `triggers.*`
+  module, and in-flight runs keep the old one, which is freed when they end. It
+  also re-reads `triggers.*`
   overrides and `webhooks` from the config file serve was started with (the
   resolved `--config` path, carried as `ConnectionContext.serveConfigPath`, or
   `.swamp/serve.yaml`). Webhook route changes (added, removed or modified

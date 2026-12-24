@@ -939,18 +939,21 @@ worker capacity:
 
 ## Heap Pressure
 
-Every extension version serve loads stays in memory until it restarts, and one
-edit to a file many extensions import loads a new version of each. A serve whose
-extensions change often therefore runs out of heap and crashes without a drain.
+Serve frees an extension version a reload replaced once no run uses it. An
+extension can still keep its own old versions, for example with a `setInterval`
+at the top level that is never cleared. A serve that reloads one often then runs
+out of heap and crashes without a drain.
 
 - Serve logs a warning from 75% of the heap limit. Admin health
   (`/api/v1/health`) turns `degraded` with an unhealthy `heap` component, and
   its `memory` block gives `liveHeapBytes`, `heapLimitBytes` and
   `replacedBundleVersions` to alert on. `/ready` does not change.
-- Restart serve to free the memory, or set `--restart-on-heap-pressure`
-  (`SWAMP_RESTART_ON_HEAP_PRESSURE`, `restart-on-heap-pressure: true` in YAML;
-  reloadable). At 85% serve then drains, hands its runs over and exits 75; nodes
-  of a team take turns.
+- Look for an extension that starts a timer or listener as it loads, and start
+  it in the method that needs it instead, clearing it there.
+- To free the memory meanwhile, restart serve, or set
+  `--restart-on-heap-pressure` (`SWAMP_RESTART_ON_HEAP_PRESSURE`,
+  `restart-on-heap-pressure: true` in YAML; reloadable). At 85% serve then
+  drains, hands its runs over and exits 75; nodes of a team take turns.
 - Set it only where a supervisor restarts serve (`swamp serve daemon`, systemd,
   Kubernetes). Anywhere else serve stays stopped.
 - The heap limit has no setting. In a container it is about half the memory

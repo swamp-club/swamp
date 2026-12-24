@@ -19,6 +19,13 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  bundleReplacements,
+  loadedBundleCounts,
+  recordLoadedBundle,
+} from "../domain/extensions/loaded_bundles.ts";
+import { liveHeapBytes } from "../infrastructure/runtime/live_heap.ts";
+import { ProcessRuntime } from "../infrastructure/runtime/process_runtime.ts";
+import {
   HeapPressureMonitor,
   type HeapPressureReading,
 } from "./heap_pressure_monitor.ts";
@@ -38,6 +45,7 @@ function harness(
     collections: 0,
     unrefed: 0,
     failRaw: false,
+    freed: false,
   };
   const changes: HeapPressureReading[] = [];
   const restarts: HeapPressureReading[] = [];
@@ -53,7 +61,11 @@ function harness(
       clock += state.pauseMs;
       return state.live === undefined ? undefined : state.live * MIB;
     },
-    bundles: () => ({ loaded: state.replaced + 1, replaced: state.replaced }),
+    bundles: () => ({
+      loaded: state.replaced + 1,
+      replaced: state.freed ? 0 : state.replaced,
+    }),
+    bundleReplacements: () => state.replaced,
     onLevelChange: (reading) => changes.push(reading),
     onRestartNeeded: (reading) => restarts.push(reading),
     onError: (error) => errors.push(error),
@@ -160,6 +172,15 @@ Deno.test("HeapPressureMonitor: freed memory lowers the level and ends the resta
   assertEquals(h.state.collections, 1);
 });
 
+Deno.test("HeapPressureMonitor: a full heap whose replaced versions were all freed is not pressure", () => {
+  const h = harness({ raw: 950, live: 950, replaced: 3 });
+  h.state.freed = true;
+  h.tick(5);
+  assertEquals(h.state.collections, 1);
+  assertEquals(h.changes, []);
+  assertEquals(h.restarts, []);
+});
+
 Deno.test("HeapPressureMonitor: with no way to collect, a raw reading only warns", () => {
   const h = harness({ raw: 990, live: undefined, replaced: 1 });
   h.tick(5);
@@ -199,5 +220,37 @@ Deno.test("HeapPressureMonitor: a reading names the live heap, the limit and the
     heapLimitBytes: 1000 * MIB,
     loadedBundleVersions: 5,
     replacedBundleVersions: 4,
+  });
+});
+
+Deno.test("HeapPressureMonitor: its own reading does not keep the versions its collection is to free", async () => {
+  await new ProcessRuntime(crypto.randomUUID()).run(async () => {
+    for (let v = 0; v < 5; v++) {
+      recordLoadedBundle(`file:///ext.js?h=${v}`, { v });
+    }
+    // recording holds each version until this turn ends
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const pending: (() => void)[] = [];
+    const levels: string[] = [];
+    let forced = 0;
+    const monitor = new HeapPressureMonitor({
+      heapUsedBytes: () => 950 * MIB,
+      heapSizeLimitBytes: () => 1096 * MIB,
+      liveHeapBytes: () => {
+        forced++;
+        return liveHeapBytes() === undefined ? undefined : 950 * MIB;
+      },
+      bundles: loadedBundleCounts,
+      bundleReplacements,
+      onLevelChange: (reading) => levels.push(reading.level),
+      onRestartNeeded: (reading) => levels.push(`restart ${reading.level}`),
+      onError: (error) => levels.push(`${error}`),
+      setTimeout: (fn) => pending.push(fn),
+      clearTimeout: () => {},
+      unrefTimer: () => {},
+    });
+    monitor.start();
+    pending.shift()!();
+    assertEquals([forced, levels], [1, []]);
   });
 });

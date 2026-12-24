@@ -19,26 +19,59 @@
 
 import { processRuntimeSlot } from "../../infrastructure/runtime/process_runtime.ts";
 
-const loadedUrls = processRuntimeSlot(() => new Map<string, Set<string>>());
+interface BundleVersions {
+  readonly alive: Map<string, WeakRef<object>>;
+  latest: string;
+}
+
+const bundles = processRuntimeSlot(() => ({
+  byFile: new Map<string, BundleVersions>(),
+  replacements: 0,
+}));
 
 export interface LoadedBundleCounts {
-  /** every bundle version imported, all still in memory */
+  /** bundle versions still in memory */
   readonly loaded: number;
-  /** versions a later one replaced, which only a restart frees */
+  /** versions still in memory though a later one replaced them */
   readonly replaced: number;
 }
 
 /** takes a bundleImportUrl result; a data: URL names no bundle and is not counted */
-export function recordLoadedBundle(importUrl: string): void {
+export function recordLoadedBundle(importUrl: string, module: object): void {
   if (importUrl.startsWith("data:")) return;
-  const [bundle] = importUrl.split("?", 1);
-  const versions = loadedUrls().get(bundle);
-  if (versions) versions.add(importUrl);
-  else loadedUrls().set(bundle, new Set([importUrl]));
+  const state = bundles();
+  const [file] = importUrl.split("?", 1);
+  const versions = state.byFile.get(file);
+  if (!versions) {
+    state.byFile.set(file, {
+      alive: new Map([[importUrl, new WeakRef(module)]]),
+      latest: importUrl,
+    });
+    return;
+  }
+  if (versions.latest !== importUrl) state.replacements++;
+  versions.latest = importUrl;
+  versions.alive.set(importUrl, new WeakRef(module));
 }
 
+/** holds every version it counts until the caller's turn ends, as WeakRef.deref does */
 export function loadedBundleCounts(): LoadedBundleCounts {
   let loaded = 0;
-  for (const versions of loadedUrls().values()) loaded += versions.size;
-  return { loaded, replaced: loaded - loadedUrls().size };
+  let replaced = 0;
+  for (const { alive, latest } of bundles().byFile.values()) {
+    for (const [url, ref] of alive) {
+      if (ref.deref() === undefined) {
+        alive.delete(url);
+        continue;
+      }
+      loaded++;
+      if (url !== latest) replaced++;
+    }
+  }
+  return { loaded, replaced };
+}
+
+/** how often a version was replaced since the process started */
+export function bundleReplacements(): number {
+  return bundles().replacements;
 }

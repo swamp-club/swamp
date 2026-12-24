@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
+  bundleReplacements,
   loadedBundleCounts,
   recordLoadedBundle,
 } from "../src/domain/extensions/loaded_bundles.ts";
@@ -52,8 +53,9 @@ function startNode(
   const host = startProcessHost<{ kind: "health" }, NodeMessage>(
     instanceId,
     (post, signal) => {
-      recordLoadedBundle("file:///ext/a.js?h=1");
-      recordLoadedBundle("file:///ext/a.js?h=2");
+      const versions = [{}, {}];
+      recordLoadedBundle("file:///ext/a.js?h=1", versions[0]);
+      recordLoadedBundle("file:///ext/a.js?h=2", versions[1]);
       const store = new FileSystemControlPlaneStore(datastore);
       let restarted = false;
       const restart = new HeapPressureRestart({
@@ -79,6 +81,7 @@ function startNode(
         heapSizeLimitBytes: () => 1096 * MIB,
         liveHeapBytes: () => liveMiB * MIB,
         bundles: loadedBundleCounts,
+        bundleReplacements,
         onLevelChange: (reading) => restart.levelChanged(reading),
         onRestartNeeded: (reading) => {
           restart.restartNeeded(reading).catch(() => {});
@@ -105,6 +108,8 @@ function startNode(
       monitor.start();
       return async () => {
         const { components, memory } = await collector.collect();
+        // still referenced here, as a version something holds would be
+        assertEquals(versions.length, 2);
         post({
           kind: "health",
           heapHealthy: components[0].healthy,

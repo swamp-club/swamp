@@ -51,10 +51,10 @@ export class HeapPressureRestart {
       logger.info`Heap use is back to normal: ${used} MB of ${limit} MB`;
     } else if (this.#deps.enabled()) {
       logger
-        .warn`Extension reloads are filling the heap: ${used} MB of ${limit} MB in use, replaced bundle versions still loaded: ${replaced}. Serve drains and exits for its supervisor to restart it before the heap is full`;
+        .warn`Extension reloads are filling the heap: ${used} MB of ${limit} MB in use, replaced bundle versions still loaded: ${replaced}. An extension may keep its old versions, for example with a timer it starts as it loads. Serve drains and exits for its supervisor to restart it before the heap is full`;
     } else {
       logger
-        .warn`Extension reloads are filling the heap: ${used} MB of ${limit} MB in use, replaced bundle versions still loaded: ${replaced}. Serve crashes when the heap is full. Restart it to free them, or set restart-on-heap-pressure where a supervisor starts serve again`;
+        .warn`Extension reloads are filling the heap: ${used} MB of ${limit} MB in use, replaced bundle versions still loaded: ${replaced}. An extension may keep its old versions, for example with a timer it starts as it loads. Serve crashes when the heap is full. Restart it to free them, or set restart-on-heap-pressure where a supervisor starts serve again`;
     }
   }
 

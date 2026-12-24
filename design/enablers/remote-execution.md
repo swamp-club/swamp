@@ -2740,22 +2740,45 @@ Serve execution paths resolve types through
 `src/cli/commands/serve.ts`) before `get()`. Concurrent callers share one load
 promise via `typeLoadPromises` and wait rather than fail.
 
+### Replaced bundle versions
+
+A bundle carries its own copy of what it imports, so one edit to a shared file
+loads a new version of every extension that imports it. `import()` keeps each
+version for the life of the process, which filled serve's heap
+(swamp-club#6385). Serve therefore calls `releaseReplacedBundles()` as it
+starts, and `loadBundleModule` (`src/domain/extensions/bundle_module.ts`) then
+evaluates a bundle as a `node:vm` `SourceTextModule`. That is the same realm,
+with the same permissions, Zod instance and module semantics, but the module is
+an ordinary object that is garbage collected once nothing refers to it.
+
+- URLs stay content-addressed: one URL is one module, an unchanged bundle is
+  never evaluated again, and only the latest version of a bundle is held.
+- A run in flight holds the version it started with and finishes on it. So does
+  an instance built from a version, such as an open datastore or vault
+  provider, until it is replaced.
+- Freed means at V8's next major collection, so heap in use climbs between
+  collections and falls back.
+- Dynamic imports use `vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER`. A function
+  there keeps every module that has it in memory;
+  `integration/bundle_module_rules_test.ts` refuses one.
+- The CLI and remote workers load each version once and keep `import()`. The
+  tests in `bundle_module_test.ts` hold both loaders to one contract. Two
+  differences remain: serve evaluates a bundle again after a load that failed,
+  where `import()` repeats the failure, and it copies a builtin's exports when
+  the bundle loads.
+- `integration/extension_version_release_test.ts` fails if a Deno upgrade, or a
+  registry, starts keeping old versions of any extension kind.
+
 ### Known Limitations
 
 - **SIGHUP carries no payload**: a single extension cannot be targeted; all
   pulled extensions are reloaded, at a cost proportional to their number.
 - **Windows**: SIGHUP is not available. `--hot-reload` fails with a clear
   message on Windows.
-- **V8 module cache**: import URLs are content-addressed
-  (`?fp=<source_fingerprint>&h=<sha256 of bundle>`). V8 never evicts an ES
-  module, so each bundle version loaded stays in memory for the life
-  of the process. Heap grows once per changed bundle, not per reload;
-  reloading unchanged extensions costs no heap (swamp-club#2340). A bundle
-  carries its own copy of what it imports, so one edit to a shared file loads a
-  new version of every extension that imports it. Serve watches for the heap
-  filling up this way and can restart itself first: see "Heap pressure" in
-  [serve](../primitives/serve.md) (swamp-club#6383). Freeing old versions
-  without a restart is swamp-club#6385.
+- **An extension can keep its own old version**: a replaced version is freed
+  once nothing uses it (see
+  [Replaced bundle versions](#replaced-bundle-versions)), so one that leaves a
+  timer running, or puts something on `globalThis`, stays in memory.
 
 ## Refresh of Edited Local Models
 
