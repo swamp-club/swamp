@@ -48,6 +48,7 @@ export function serveConfigRows(payload: unknown): ServeConfigRow[] | null {
     flag("Dashboard", enabledField(config.dashboard)),
     flag("Remote Only", config.remoteOnly),
     flag("Auto Resume", config.autoResume),
+    flag("Restart On Heap Pressure", config.restartOnHeapPressure),
     flag("Hot Reload", config.hotReload),
     flag("Reuse Port", config.reusePort),
     flag("Trust Proxy", config.trustProxy),

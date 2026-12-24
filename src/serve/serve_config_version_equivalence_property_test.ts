@@ -179,6 +179,7 @@ const settingsArb = fc.record({
   "max-concurrent-runs": fc.integer({ min: 1, max: 500 }),
   "max-run-duration": fc.constantFrom("1h", "30m", "6h"),
   "auto-resume": fc.boolean(),
+  "restart-on-heap-pressure": fc.boolean(),
   auth: fc.record({
     mode: fc.constantFrom("none", "token"),
     admins: fc.array(fc.constantFrom("alice", "bob"), { maxLength: 2 }),

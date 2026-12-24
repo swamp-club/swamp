@@ -43,6 +43,8 @@ export const CONTROL_PLANE_NOT_CARRIED_PREFIXES: readonly string[] = [
   // a bridged v3 replica's identity and file records: the replica stays with
   // the datastore whose storage() holds its bytes
   "replica/",
+  // whose turn it was to restart, which means nothing to another home
+  "restart-turns/",
 ];
 
 /** written by serve's import into the checkout it moved; the checkout's own */

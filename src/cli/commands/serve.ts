@@ -113,6 +113,16 @@ import { FilesystemAppCatalog } from "../../infrastructure/persistence/filesyste
 import { resolveMountedSourceRoots } from "../../infrastructure/persistence/swamp_sources_repository.ts";
 import { RunIndexWarmup } from "../../serve/run_index_warmup.ts";
 import { EventLoopLagMonitor } from "../../serve/event_loop_lag.ts";
+import { HeapPressureMonitor } from "../../serve/heap_pressure_monitor.ts";
+import { HeapPressureRestart } from "../../serve/heap_pressure_restart.ts";
+import { restartWindowMs, takeRestartTurn } from "../../serve/restart_turn.ts";
+import { loadedBundleCounts } from "../../domain/extensions/loaded_bundles.ts";
+import { SAFE_RESTART_EXIT_CODE } from "../../domain/serve/managed_serve.ts";
+import {
+  heapSizeLimitBytes,
+  heapUsedBytes,
+  liveHeapBytes,
+} from "../../infrastructure/runtime/live_heap.ts";
 import { RUN_INDEX_CACHE_MAX_RUNS } from "../../infrastructure/persistence/run_index_cache.ts";
 import { listWorkflows } from "../../domain/workflows/workflow_listing.ts";
 import {
@@ -2499,6 +2509,12 @@ export const serveCommand = new Command()
       "Applies to workflows that declare no inputs; a workflow with inputs " +
       "must set autoResume: true itself, and autoResume: false opts out " +
       "(env: SWAMP_AUTO_RESUME)",
+  )
+  .option(
+    "--restart-on-heap-pressure",
+    "Drain and exit 75 once replaced extension versions nearly fill the heap, for a supervisor to start serve again; " +
+      "without a supervisor serve stays stopped. Nodes sharing a datastore restart one at a time. " +
+      "Off by default: serve only warns (env: SWAMP_RESTART_ON_HEAP_PRESSURE)",
   )
   .example(
     "Enable TLS",
@@ -7213,6 +7229,41 @@ export const serveCommand = new Command()
       },
     });
 
+    const heapPressureRestart = new HeapPressureRestart({
+      enabled: () =>
+        (connectionCtx.serveOptions ?? merged).restartOnHeapPressure,
+      shuttingDown: () => shuttingDown,
+      takeTurn: () =>
+        takeRestartTurn({
+          store: controlPlaneStore,
+          instanceId,
+          windowMs: restartWindowMs(shutdownDrainTimeoutMs),
+        }),
+      restart: async () => {
+        Deno.exitCode = SAFE_RESTART_EXIT_CODE;
+        await startShutdown();
+      },
+    });
+    const heapPressure = new HeapPressureMonitor({
+      heapUsedBytes,
+      heapSizeLimitBytes,
+      liveHeapBytes,
+      bundles: loadedBundleCounts,
+      onLevelChange: (reading) => heapPressureRestart.levelChanged(reading),
+      onRestartNeeded: (reading) => {
+        heapPressureRestart.restartNeeded(reading).catch((error: unknown) => {
+          logger.error("Shutdown error: {error}", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      },
+      onError: (error) => {
+        logger.debug("Heap pressure check failed: {error}", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
+
     const healthCollector = new HealthCollector({
       instanceId,
       deploymentMode: deploymentMode.mode,
@@ -7240,6 +7291,7 @@ export const serveCommand = new Command()
         };
       },
       webhookSkippedRoutesProvider: () => webhookRouteApplier.status().skipped,
+      heapProvider: () => heapPressure.reading(),
       remoteOnly: merged.remoteOnly,
       // a follower relays each worker to its leader's pool
       workerRequirement: () =>
@@ -7627,6 +7679,7 @@ export const serveCommand = new Command()
           warnMcpOAuthClients(merged);
         },
         autoResume: appliedByOverlay,
+        restartOnHeapPressure: appliedByOverlay,
         wsIdleTimeout: ({ startup }) => {
           if (startup.wsIdleTimeoutSeconds === undefined) {
             delete wsUpgradeOpts.idleTimeout;
@@ -9550,6 +9603,7 @@ export const serveCommand = new Command()
       // load
       runShutdownStep("run index warm-up stop", () => runIndexWarmup.stop());
       runShutdownStep("event loop lag", () => eventLoopLag.stop());
+      runShutdownStep("heap pressure", () => heapPressure.stop());
       runShutdownStep("stopping line", () => {
         if (isJson) {
           writeServeJsonLine(JSON.stringify({ status: "stopping" }));
@@ -11243,6 +11297,7 @@ export const serveCommand = new Command()
 
     runIndexWarmup.start();
     eventLoopLag.start();
+    heapPressure.start();
 
     await server?.finished;
     // a failed shutdown exits the process, so it never returns here

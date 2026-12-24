@@ -2750,7 +2750,12 @@ promise via `typeLoadPromises` and wait rather than fail.
   (`?fp=<source_fingerprint>&h=<sha256 of bundle>`). V8 never evicts an ES
   module, so each bundle version loaded stays in memory for the life
   of the process. Heap grows once per changed bundle, not per reload;
-  reloading unchanged extensions costs no heap (swamp-club#2340).
+  reloading unchanged extensions costs no heap (swamp-club#2340). A bundle
+  carries its own copy of what it imports, so one edit to a shared file loads a
+  new version of every extension that imports it. Serve watches for the heap
+  filling up this way and can restart itself first: see "Heap pressure" in
+  [serve](../primitives/serve.md) (swamp-club#6383). Freeing old versions
+  without a restart is swamp-club#6385.
 
 ## Refresh of Edited Local Models
 

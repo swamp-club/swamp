@@ -35,3 +35,7 @@ Deno.test("isCarriedControlKey: a serve's ordinary records are carried", () => {
   assertEquals(isCarriedControlKey("token-secrets.json"), true);
   assertEquals(isCarriedControlKey("replicas.json"), true);
 });
+
+Deno.test("isCarriedControlKey: whose turn it was to restart stays behind", () => {
+  assertEquals(isCarriedControlKey("restart-turns/5949720"), false);
+});

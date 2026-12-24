@@ -238,6 +238,10 @@ export const SETTING_CATALOGUE = {
   mcp: applied("mcp", "mcp"),
   mcpOAuth: applied("mcp-oauth"),
   autoResume: applied("auto-resume", "auto-resume"),
+  restartOnHeapPressure: applied(
+    "restart-on-heap-pressure",
+    "restart-on-heap-pressure",
+  ),
   wsIdleTimeout: applied("ws-idle-timeout", "ws-idle-timeout"),
   maxSignalWaitTimeout: applied(
     "max-signal-wait-timeout",

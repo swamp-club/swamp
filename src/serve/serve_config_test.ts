@@ -2389,6 +2389,39 @@ Deno.test("mergeServeOptions: auto-resume from config when no CLI or env", () =>
   assertEquals(merged.autoResume, true);
 });
 
+Deno.test("mergeServeOptions: restart-on-heap-pressure is off unless a flag, env var or serve.yaml sets it", () => {
+  const none = () => undefined;
+  const env = (value: string) => (name: string) =>
+    name === "SWAMP_RESTART_ON_HEAP_PRESSURE" ? value : undefined;
+  const file = { "restart-on-heap-pressure": true };
+  const merge = (...args: Parameters<typeof mergeServeOptions>) =>
+    mergeServeOptions(...args).restartOnHeapPressure;
+  assertEquals(merge(null, {}, new Set(), none), false);
+  assertEquals(merge(file, {}, new Set(), none), true);
+  assertEquals(merge(null, {}, new Set(), env("true")), true);
+  assertEquals(merge(file, {}, new Set(), env("false")), false);
+  assertEquals(
+    merge(
+      null,
+      { restartOnHeapPressure: true },
+      new Set(["restart-on-heap-pressure"]),
+      env("false"),
+    ),
+    true,
+  );
+});
+
+Deno.test("loadServeConfig: non-boolean restart-on-heap-pressure produces error", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { "restart-on-heap-pressure": "yes" });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid restart-on-heap-pressure",
+    );
+  });
+});
+
 Deno.test("mergeServeOptions: mcp defaults to off", () => {
   const merged = mergeServeOptions(
     null,

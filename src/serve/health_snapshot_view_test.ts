@@ -573,3 +573,23 @@ Deno.test("healthSnapshotFor: skipped optional webhook routes are deployment det
   const view = await healthSnapshotFor(full, reader(false), RESOLVER);
   assertEquals("webhookSkippedRoutes" in view, false);
 });
+
+Deno.test("healthSnapshotFor: memory is deployment detail only an admin sees", async () => {
+  const memory = {
+    pressure: "warning" as const,
+    liveHeapBytes: 760,
+    liveHeapReadAt: "2026-01-01T00:00:00.000Z",
+    heapUsedBytes: 800,
+    heapLimitBytes: 1000,
+    rssBytes: 1200,
+    loadedBundleVersions: 5,
+    replacedBundleVersions: 4,
+  };
+  const full = { ...snapshot(), memory };
+  assertEquals(
+    (await healthSnapshotFor(full, reader(true), RESOLVER)).memory,
+    memory,
+  );
+  const view = await healthSnapshotFor(full, reader(false), RESOLVER);
+  assertEquals("memory" in view, false);
+});

@@ -38,6 +38,8 @@ import type { ExtensionTypeRow } from "../../infrastructure/persistence/extensio
 import { canonicalizePath } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { bundleNamespace } from "../../infrastructure/persistence/paths.ts";
 import { bundleImportUrl, ExtensionLoader } from "./extension_loader.ts";
+import { loadedBundleCounts } from "./loaded_bundles.ts";
+import { ProcessRuntime } from "../../infrastructure/runtime/process_runtime.ts";
 import { webhookKindAdapter } from "./webhook_kind_adapter.ts";
 import type { KindAdapter } from "./kind_adapter.ts";
 import {
@@ -111,6 +113,31 @@ Deno.test("importBundleByPath: unchanged bundle reuses the cached module", async
     const second = await loader.importBundleByPath(paths);
 
     assertStrictEquals(second, first);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("importBundleByPath: counts each version it loads, and an unchanged one once", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp_import_count_" });
+  try {
+    const bundlePath = join(dir, "count.js");
+    const loader = new ExtensionLoader(
+      stubDenoRuntime,
+      makeStubAdapter(new Set()),
+      dir,
+    );
+    const paths = { bundlePath, sourcePath: join(dir, "count.ts") };
+    await new ProcessRuntime("bundle-count").run(async () => {
+      await Deno.writeTextFile(bundlePath, 'export const v = "V1";\n');
+      await loader.importBundleByPath(paths);
+      await loader.importBundleByPath(paths);
+      assertEquals(loadedBundleCounts(), { loaded: 1, replaced: 0 });
+
+      await Deno.writeTextFile(bundlePath, 'export const v = "V2";\n');
+      await loader.importBundleByPath(paths);
+      assertEquals(loadedBundleCounts(), { loaded: 2, replaced: 1 });
+    });
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
