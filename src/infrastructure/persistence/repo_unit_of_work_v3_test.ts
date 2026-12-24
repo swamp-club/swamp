@@ -24,7 +24,6 @@ import {
   bindCommitLogEngine,
   type CommitLogEngine,
   type CommitLogRootRunOptions,
-  commitNowOrStage,
   type OpenUnitAppend,
   repoUnitOfWorkFactory,
   runInRootUnitOfWork,
@@ -34,7 +33,7 @@ import {
   recordKeyOf,
 } from "../../domain/datastore_v3/repository_changes.ts";
 import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
-import { runInUnitOfWork } from "./unit_of_work_scope.ts";
+import { commitNowOrStage, runInUnitOfWork } from "./unit_of_work_scope.ts";
 import { typedRecordingUnitOfWork } from "./test_helpers/staged_change_helpers.ts";
 import { createRepositoryContext } from "./repository_factory.ts";
 import { unitOfWorkBinding } from "./unit_of_work_binding.ts";

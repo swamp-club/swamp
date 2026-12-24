@@ -27,8 +27,8 @@ import {
   SEPARATOR,
 } from "@std/path";
 import { getLogger } from "@logtape/logtape";
-import { commitNowOrStage } from "./repo_unit_of_work.ts";
 import {
+  commitNowOrStage,
   removeSignalled,
   stageTyped,
   typedStagingActive,

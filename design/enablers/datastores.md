@@ -6977,9 +6977,9 @@ leave every checkout with the same records.
   no other name with it. Their definition needs nothing here: a new
   auto-definition committed before them. It leaves out a version at or below
   the committed high-water mark (it was committed at a checkpoint, and may
-  have been deleted
-  since, or its number was taken) and one whose files are gone or do not match
-  their metadata. It takes each behavior's own lock first, on a serve member
+  have been deleted since, or its number was taken) and one whose files are
+  gone or do not match their metadata. It takes each behavior's own lock
+  first, on a serve member
   the lease at serve, so it neither takes a number a live run has picked nor
   is refused under the dead command's lease. A lock that is held defers the
   whole marker to a later command. A read-only command does this only on a

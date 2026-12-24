@@ -45,11 +45,8 @@ import {
   legacyUnitOfWorkSettled,
 } from "./legacy_unit_of_work.ts";
 import type { RepositoryContext } from "./repository_factory.ts";
-import {
-  currentUnitOfWork,
-  runInUnitOfWork,
-  stageTyped,
-} from "./unit_of_work_scope.ts";
+import { directAppenders } from "./unit_of_work_binding.ts";
+import { currentUnitOfWork, runInUnitOfWork } from "./unit_of_work_scope.ts";
 
 /**
  * this module only calls the v3 engine, so persistence never imports it; absent
@@ -154,6 +151,11 @@ export function bindCommitLogEngine(
     throw new Error("a repository context's hook already has a commit log");
   }
   engines.set(markDirty, engine);
+  directAppenders.register(markDirty, async (changes) => {
+    const outcome = await engine.appendToOpenUnit?.(changes);
+    return outcome === "committed" || outcome === "queued" ||
+      outcome === "excluded";
+  });
 }
 
 function commitLogOf(
@@ -465,28 +467,6 @@ export function directAppendThrough(
 ): DirectAppend | undefined {
   if (!commitsThroughCommitLog({ markDirty })) return undefined;
   return (changes) => appendToOpenUnitOfWork({ markDirty }, changes);
-}
-
-/**
- * a failed append is staged too: the unit's own commit then retries it or
- * reports it, and the same bytes landing twice leave the same record
- */
-export async function commitNowOrStage(
-  markDirty: MarkDirtyHook | undefined,
-  changes: readonly TypedChange[],
-): Promise<void> {
-  let outcome: OpenUnitAppend | undefined;
-  try {
-    outcome = await directAppendThrough(markDirty)?.(changes);
-  } catch (error) {
-    logger
-      .debug`A change could not be committed at once, so it commits with its unit: ${error}`;
-  }
-  if (
-    outcome === undefined || outcome === "no-unit" || outcome === "unsupported"
-  ) {
-    await stageTyped(markDirty, () => changes);
-  }
 }
 
 export async function appendToOpenUnitOfWork(
