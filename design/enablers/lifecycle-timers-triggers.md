@@ -317,10 +317,15 @@ timer always leaves its state. Cycles through several states remain possible:
 it instead of refusing it:
 
 - The one-minute minimum `after` bounds how often any timer can fire.
-- `doctor extensions` reports every cycle made only of timer edges, with the
-  shortest time around it. The check walks the timer graph the way
-  `TopologicalSortService` finds job cycles in a workflow
-  (`src/domain/workflows/topological_sort_service.ts`).
+- `doctor extensions` reports every endless cycle made only of timer edges, with
+  the shortest time around it (`timerCycles`,
+  `src/domain/models/lifecycle_doctor.ts`). A timer's edge goes to its
+  transition's `to`, and to its `limit`'s `then`. A loop a limit ends is not
+  reported, unless it enters a `resetOn` state; a loop through a limit's `then`
+  is. The check judges the graph and does not count `times`, so it can report a
+  loop that stops: one with a `resetOn` whose limit is used up before the reset,
+  or one through a `then` that no run can reach. It misses a loop that needs a
+  trigger or a person, such as one where only they reset the count.
 
 Triggers can loop across types: a transition of A triggers B, whose transition
 triggers A. Load cannot see every type at once, so a run carries a trigger
@@ -387,8 +392,8 @@ triggers fire in, so it can report a loop that stops. It follows only `run`
 triggers on a transition, so it misses a loop that needs a timer, a schedule, a
 signal or a person. The chain limits do not stop a loop through a timer either,
 because a timer's run starts a new chain; the one-minute minimum `after` only
-slows it. Loops within one type are left to load, which does not yet refuse one
-through a limit's `then`.
+slows it. Loops within one type are left to load, which refuses them, one
+through a limit's `then` included.
 
 ## Triggers
 
@@ -538,8 +543,8 @@ changes only if remote transitions are supported first
   next timer and when it fires. The due time is computed from the record, so it
   shows outside serve too, with a note that only serve fires it.
 - `type describe` adds `timers` and `triggers` to the lifecycle graph.
-- `doctor extensions` reports timer cycles with the shortest time around each,
-  trigger cycles across the types it has loaded, and timers no transition can
+- `doctor extensions` reports endless timer cycles with the shortest time around
+  each, trigger cycles across the types it has loaded, and timers no transition can
   arm. The commonest is a timer on the initial state that no transition returns
   to: it arms only after `behavior lifecycle set`. A state a transition limit's
   `then` can enter counts as entered; a `then` whose `resetOn` holds every state
