@@ -129,6 +129,7 @@ without it the default file is optional.
 | `--reuse-port` | `SWAMP_REUSE_PORT` | `false` | Listens with `SO_REUSEPORT` and opens the port only once startup completes, so a new process can start beside the old one. Only Linux lets two processes share the port: elsewhere serve warns at startup, and a second serve beside the first fails before startup does any work. On Linux both processes must run as the same user, or the second fails the same way. Set at startup, not on reload (see Rolling restart) |
 | `--dashboard` | `SWAMP_DASHBOARD` | `false` | Serves `/dashboard/*` when the build embeds the SPA |
 | `--auto-resume` | `SWAMP_AUTO_RESUME` | `false` | Resumes a run once every approval gate is decided and every wait for a signal is settled |
+| `--restart-on-heap-pressure` | `SWAMP_RESTART_ON_HEAP_PRESSURE` | `false` | Drains and exits 75 once replaced extension versions nearly fill the heap, so a supervisor starts serve again; without a supervisor it stays stopped. Off, serve only warns (see Heap pressure) |
 | `--detach-runs` | — | `false` | Deprecated, no effect: runs are always detached |
 
 Table notes:
@@ -2487,6 +2488,51 @@ senders that do not retry on 503 lose deliveries that arrive while the
 instance drains, and while a single instance starts. Set the grace above the
 load balancer's health-check interval times its failure threshold, or keep a
 `preStop` sleep that covers it.
+
+**Heap pressure.** Every extension version serve has imported stays in memory
+until the process exits (see Known Limitations under
+[Hot-Reload](../enablers/remote-execution.md#hot-reload-for-pulled-extension-bundles)),
+so a serve whose extensions change often would end in a V8 out-of-memory abort,
+with no drain (swamp-club#6383). `HeapPressureMonitor`
+(`src/serve/heap_pressure_monitor.ts`) checks every 5 s once serve is ready and
+judges the live heap against the old generation's limit, V8's `heap_size_limit`
+less 96 MiB for the young generation (`src/serve/heap_pressure.ts`):
+
+| Level | From | What serve does |
+| --- | --- | --- |
+| `warning` | 75% | Logs one warning |
+| `critical` | 85% | With `--restart-on-heap-pressure`, waits for its turn, then restarts |
+| `urgent` | 92% | With `--restart-on-heap-pressure`, restarts without a turn |
+
+The heap in use counts garbage V8 has not collected yet, so the live heap is
+read after a forced collection (`src/infrastructure/runtime/live_heap.ts`),
+which blocks serve for up to about 350 ms per GB. One is forced only when the
+heap in use is past 75% and a bundle was replaced since the last one, and the
+next waits 20 times as long as the last took. A serve that never replaces a
+bundle therefore never pays for one, and never reads as under pressure,
+whatever else fills its heap: a restart would not help it. Once one was
+replaced, the live heap counts everything in it, what runs hold in memory
+included.
+
+The restart is the shutdown SIGTERM starts, with the same drain and handover, then
+exit code 75 (`SAFE_RESTART_EXIT_CODE`), as when a leader loses the lead. In a
+team, upgrade every node before adding the key to a version 2 `serve.yaml`. A
+shutdown already under way is never turned into a restart. Nodes sharing a
+control plane load the same changes and fill up together, so they take turns:
+one claim per time window under `restart-turns/` (`src/serve/restart_turn.ts`),
+a window being the drain timeout plus 3 minutes and at least 5. A burst of
+reloads that takes several nodes from critical to urgent inside one window
+restarts them together, still with a drain.
+
+Admin health shows the reading as `memory` (`pressure`, `liveHeapBytes` and
+when it was read, `heapUsedBytes`, `heapLimitBytes`, `rssBytes`,
+`loadedBundleVersions`, `replacedBundleVersions`) and as a `heap` component,
+unhealthy from `warning` on, so health reads degraded and the
+`health.transition` audit event fires. `/ready` and `/health` do not change.
+
+The heap limit itself cannot be set: a compiled binary ignores
+`DENO_V8_FLAGS` and `NODE_OPTIONS`. In a container V8 takes about half the
+memory limit, so raising that limit raises it.
 
 An overlapping restart needs no load balancer on Linux: start the new process
 with `--reuse-port` beside the old one, wait for its `/ready`, then stop the

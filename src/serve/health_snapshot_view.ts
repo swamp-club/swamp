@@ -202,12 +202,13 @@ export async function healthSnapshotFor(
     keep(snapshot.webhooks, (webhook) => reads("workflow", webhook.workflow)),
   ]);
 
-  // Retention and route files describe the deployment, like components:
+  // Retention, route files and memory describe the deployment, like components:
   // admins only.
   const {
     retention: _retention,
     webhookRouteFiles: _webhookRouteFiles,
     webhookSkippedRoutes: _webhookSkippedRoutes,
+    memory: _memory,
     ...shared
   } = snapshot;
   return {

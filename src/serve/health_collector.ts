@@ -26,6 +26,10 @@ import type {
   ComponentHealth,
   ComponentHealthChecker,
 } from "./component_health_checker.ts";
+import {
+  heapInUseBytes,
+  type HeapPressureReading,
+} from "./heap_pressure_monitor.ts";
 import type { WorkerSnapshot } from "./worker_gateway.ts";
 import {
   assessWorkerReadiness,
@@ -167,6 +171,33 @@ export interface HealthSnapshot {
   readonly webhookRouteFiles?: HealthSnapshotWebhookRouteFiles;
   /** optional serve.yaml webhook routes that did not load */
   readonly webhookSkippedRoutes?: readonly HealthSnapshotSkippedWebhookRoute[];
+  readonly memory?: HealthSnapshotMemory;
+}
+
+/** the heap limit is what replaced extension versions can fill: admins only */
+export interface HealthSnapshotMemory
+  extends Omit<HeapPressureReading, "level"> {
+  readonly pressure: HeapPressureReading["level"];
+  readonly rssBytes: number;
+}
+
+const MB = 1_000_000;
+
+function heapComponent(reading: HeapPressureReading): ComponentHealth {
+  return {
+    name: "heap",
+    healthy: reading.level === "normal",
+    message: `${Math.round(heapInUseBytes(reading) / MB)} MB of ${
+      Math.round(reading.heapLimitBytes / MB)
+    } MB in use, replaced extension bundle versions still loaded: ${reading.replacedBundleVersions}`,
+    latencyMs: 0,
+  };
+}
+
+function memoryOf(
+  { level, ...reading }: HeapPressureReading,
+): HealthSnapshotMemory {
+  return { ...reading, pressure: level, rssBytes: Deno.memoryUsage().rss };
 }
 
 export interface ScheduleProvider {
@@ -233,6 +264,7 @@ export interface HealthCollectorDeps {
   readonly webhookSkippedRoutesProvider?:
     | (() => readonly HealthSnapshotSkippedWebhookRoute[])
     | null;
+  readonly heapProvider?: () => HeapPressureReading;
   /**
    * How long, in milliseconds, one collected snapshot is served to every
    * caller before the next call collects again. Defaults to 0: every call
@@ -360,9 +392,12 @@ export class HealthCollector {
     const readiness = requirement === undefined
       ? undefined
       : assessWorkerReadiness(workers, requirement);
-    const components = readiness === undefined
-      ? checked
-      : [...checked, workersComponent(readiness)];
+    const heap = this.#deps.heapProvider?.();
+    const components = [
+      ...checked,
+      ...(readiness === undefined ? [] : [workersComponent(readiness)]),
+      ...(heap === undefined ? [] : [heapComponent(heap)]),
+    ];
 
     // Retention is context, never a health verdict: a failed read leaves it
     // out rather than failing the snapshot.
@@ -409,6 +444,7 @@ export class HealthCollector {
       ...(this.#deps.webhookSkippedRoutesProvider
         ? { webhookSkippedRoutes: this.#deps.webhookSkippedRoutesProvider() }
         : {}),
+      ...(heap === undefined ? {} : { memory: memoryOf(heap) }),
     };
   }
 }

@@ -400,6 +400,12 @@ const daemonEnableCommand = new Command()
       "must set autoResume: true itself, and autoResume: false opts out " +
       "(env: SWAMP_AUTO_RESUME)",
   )
+  .option(
+    "--restart-on-heap-pressure",
+    "Drain and exit 75 once replaced extension versions nearly fill the heap, for a supervisor to start serve again; " +
+      "without a supervisor serve stays stopped. Nodes sharing a datastore restart one at a time. " +
+      "Off by default: serve only warns (env: SWAMP_RESTART_ON_HEAP_PRESSURE)",
+  )
   .example("Enable daemon", "swamp serve daemon enable")
   .example(
     "Enable with custom port",

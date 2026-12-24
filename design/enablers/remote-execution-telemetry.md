@@ -12,7 +12,9 @@ same observations: see [serve phase telemetry](./serve-phase-telemetry.md).
 
 The requester approved live waiting-state diagnosis on lab #3786; the scope
 update is recorded in ripple `4094b0df-2445-4ee4-8ed6-d0d888cf8f4b`.
-CPU, heap/GC, disk/OS pressure and exporter backlog remain a separate follow-up.
+CPU, GC, disk/OS pressure and exporter backlog remain a separate follow-up;
+heap use is in admin health, not in these metrics (see "Heap pressure" in
+[serve](../primitives/serve.md)).
 
 `run_progress.ts` keeps process-local run, method and per-admitted-step diagnostic state without
 requiring a recording span. The admin-authorized `run.doctor` response joins

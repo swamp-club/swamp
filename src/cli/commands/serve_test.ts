@@ -1290,6 +1290,11 @@ Deno.test("collectServeExtraArgs: forwards --auto-resume", () => {
   assertEquals(args, ["--auto-resume"]);
 });
 
+Deno.test("collectServeExtraArgs: forwards --restart-on-heap-pressure", () => {
+  const args = collectServeExtraArgs({ restartOnHeapPressure: true });
+  assertEquals(args, ["--restart-on-heap-pressure"]);
+});
+
 Deno.test("collectServeExtraArgs: forwards --approve-requires-explicit-grant", () => {
   const args = collectServeExtraArgs({ approveRequiresExplicitGrant: true });
   assertEquals(args, ["--approve-requires-explicit-grant"]);

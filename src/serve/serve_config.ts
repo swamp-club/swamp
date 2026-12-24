@@ -216,6 +216,7 @@ export interface ServeConfigFile {
   "reuse-port"?: boolean;
   dashboard?: boolean;
   "auto-resume"?: boolean;
+  "restart-on-heap-pressure"?: boolean;
   audit?: {
     stores?: AuditStoreConfigEntry[];
     "batch-size"?: number;
@@ -364,6 +365,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "reuse-port",
   "dashboard",
   "auto-resume",
+  "restart-on-heap-pressure",
   "audit",
   "token-secrets",
 ]);
@@ -1041,6 +1043,18 @@ function validateConfigValues(
     );
   }
 
+  if (
+    raw["restart-on-heap-pressure"] !== undefined &&
+    typeof raw["restart-on-heap-pressure"] !== "boolean"
+  ) {
+    throw configError(
+      path,
+      `Invalid restart-on-heap-pressure in ${path}: expected boolean, got ${typeof raw[
+        "restart-on-heap-pressure"
+      ]}`,
+    );
+  }
+
   const stringFields: [string, unknown][] = [
     ["grants-file", raw["grants-file"]],
     ["address", raw["address"]],
@@ -1652,6 +1666,7 @@ export interface MergedServeOptions {
   reusePort: boolean;
   dashboard: boolean;
   autoResume: boolean;
+  restartOnHeapPressure: boolean;
   /** set only by a version 2 file */
   federation?: FederationConfig;
 }
@@ -2198,6 +2213,13 @@ export function mergeServeOptions(
     false,
   );
 
+  const restartOnHeapPressure = resolveBoolean(
+    "restart-on-heap-pressure",
+    cliOptions.restartOnHeapPressure as boolean,
+    config?.["restart-on-heap-pressure"],
+    false,
+  );
+
   const keepOauthClientInVault = resolveBoolean(
     "keep-oauth-client-in-vault",
     cliOptions.keepOauthClientInVault as boolean,
@@ -2333,6 +2355,7 @@ export function mergeServeOptions(
     reusePort,
     dashboard,
     autoResume,
+    restartOnHeapPressure,
     ...(federation !== undefined ? { federation } : {}),
   };
 }

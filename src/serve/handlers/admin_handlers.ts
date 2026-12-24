@@ -3683,6 +3683,7 @@ export function redactServeOptions(
     remoteOnly: opts.remoteOnly,
     reusePort: opts.reusePort,
     autoResume: opts.autoResume,
+    restartOnHeapPressure: opts.restartOnHeapPressure,
     trustProxy: opts.trustProxy,
     trustedProxyHops: opts.trustedProxyHops,
     verifyOnEnroll: opts.verifyOnEnroll,

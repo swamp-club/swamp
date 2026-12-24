@@ -62,6 +62,7 @@ export const SERVE_ENV_MAP: Readonly<Record<string, string>> = {
   reusePort: "SWAMP_REUSE_PORT",
   dashboard: "SWAMP_DASHBOARD",
   autoResume: "SWAMP_AUTO_RESUME",
+  restartOnHeapPressure: "SWAMP_RESTART_ON_HEAP_PRESSURE",
   approveRequiresExplicitGrant: "SWAMP_APPROVE_REQUIRES_EXPLICIT_GRANT",
   keepOauthClientInVault: "SWAMP_KEEP_OAUTH_CLIENT_IN_VAULT",
   signalRequiresExplicitGrant: "SWAMP_SIGNAL_REQUIRES_EXPLICIT_GRANT",

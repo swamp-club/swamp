@@ -385,6 +385,9 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   if (options.autoResume) {
     args.push("--auto-resume");
   }
+  if (options.restartOnHeapPressure) {
+    args.push("--restart-on-heap-pressure");
+  }
   return args;
 }
 

@@ -240,6 +240,7 @@ export const SERVE_CONFIG_KEYS = [
   "Dashboard",
   "Remote Only",
   "Auto Resume",
+  "Restart On Heap Pressure",
   "Hot Reload",
   "Reuse Port",
   "Trust Proxy",

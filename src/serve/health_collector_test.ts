@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertGreater, assertRejects } from "@std/assert";
+import {
+  assertEquals,
+  assertGreater,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import {
   classifyHealthStatus,
   HealthCollector,
@@ -775,4 +780,45 @@ Deno.test("HealthCollector: reads min-workers on every collect, so a reload is s
   );
   minWorkers = undefined;
   assertEquals((await collector.collect()).components, []);
+});
+
+Deno.test("HealthCollector: heap pressure is a component and an admin memory block", async () => {
+  const heap = {
+    level: "normal" as "normal" | "warning",
+    liveHeapBytes: 760_000_000,
+    liveHeapReadAt: "2026-01-01T00:00:00.000Z",
+    heapUsedBytes: 800_000_000,
+    heapLimitBytes: 1_000_000_000,
+    loadedBundleVersions: 5,
+    replacedBundleVersions: 4,
+  };
+  const collector = new HealthCollector(makeDeps({ heapProvider: () => heap }));
+  assertEquals((await collector.collect()).components[0].healthy, true);
+
+  heap.level = "warning";
+  const { components, memory } = await collector.collect();
+  assertEquals(components, [{
+    name: "heap",
+    healthy: false,
+    message:
+      "760 MB of 1000 MB in use, replaced extension bundle versions still loaded: 4",
+    latencyMs: 0,
+  }]);
+  heap.heapUsedBytes = 400_000_000;
+  assertStringIncludes(
+    (await collector.collect()).components[0].message,
+    "400 MB of 1000 MB",
+  );
+  heap.heapUsedBytes = 800_000_000;
+
+  const { level: _, ...reading } = heap;
+  assertGreater(memory!.rssBytes, 0);
+  assertEquals(memory, {
+    ...reading,
+    pressure: "warning",
+    rssBytes: memory!.rssBytes,
+  });
+
+  const without = await new HealthCollector(makeDeps()).collect();
+  assertEquals("memory" in without, false);
 });
