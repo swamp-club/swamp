@@ -303,5 +303,25 @@
   {
     "query": "Set up TLS and OAuth sign-in for swamp serve on a shared server",
     "expected_guide": "serve"
+  },
+  {
+    "query": "Help me build a software factory where an agent implements issues and checkers verify them",
+    "expected_guide": "factory"
+  },
+  {
+    "query": "Which @swamp/factory extensions do I pull for a lights-off alert triage pipeline?",
+    "expected_guide": "factory"
+  },
+  {
+    "query": "My factory item is stuck in needs_attention after a stage failed, how do I resume it?",
+    "expected_guide": "factory"
+  },
+  {
+    "query": "How should rules decide first and an AI decide the rest in my factory's decision ledger?",
+    "expected_guide": "factory"
+  },
+  {
+    "query": "Search the registry for a software factory extension I can use to automate issues into PRs",
+    "expected_guide": "factory"
   }
 ]

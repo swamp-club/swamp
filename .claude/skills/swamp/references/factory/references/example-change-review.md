@@ -1,0 +1,921 @@
+# Example: change review, complete
+
+A working factory, built and run end to end on the published kit: requests are
+checked by a command and an AI lens, small clean ones pass by rules, and the
+rest wait for a person, who approves or rejects. A failed check stops the item
+in `needs_attention` until it is fixed and resumed. Replace `change` with your
+factory's prefix and `/srv/change-review` with your repository's path.
+
+## Contents
+
+- Files
+- The process
+- Stage methods
+- Opening a request
+- The checking stage
+- The deciding stage
+- A person's answer
+- Resuming after a fix
+- A runner without a paid model
+- The watcher
+- Serve, sign-in and grants
+- Running it
+- Checking the process
+
+## Files
+
+```text
+extensions/models/change_process.ts   the lifecycle on @swamp/factory/item
+extensions/models/change_stages.ts    the stage methods
+extensions/models/fake_runner.ts      optional: a lens runner with no model
+workflows/                            one file per workflow below
+requests/<item>.yaml                  the thing under review
+watch.ts                              the watcher
+```
+
+Create each workflow with `swamp workflow create <name>` and replace its body
+with the one below, keeping the `id` swamp gave it.
+
+## The process
+
+Each answer of the one question `review` has a gate; a person's `approved` or
+`rejected` replaces the rules' `needed` through `override`.
+
+```ts
+const states = [
+  "new",
+  "checking",
+  "deciding",
+  "approving",
+  "needs_attention",
+  "done",
+  "rejected",
+];
+export const workingStates = ["checking", "deciding"];
+const housekeeping = Object.fromEntries(
+  ["note", "link", "set_field", "advance"].map((m) => [m, { from: states }]),
+);
+const F = 'self.data["note-findings-request"]',
+  E = 'self.data["note-evidence-request"]',
+  D = 'self.data["note-decision-request"]';
+const there = (
+  n: string,
+) => [
+  `${n} != null`,
+  `${n}.attributes.current`,
+  `"summary" in ${n}.attributes`,
+];
+const clean = [
+  ...there(F),
+  `${F}.attributes.summary.blocking == 0`,
+  `${F}.attributes.summary.missingVerifiers == 0`,
+  `${F}.attributes.summary.errored == 0`,
+  ...there(E),
+  `size(${E}.attributes.summary.missing) == 0`,
+];
+const decided = (
+  q: string,
+  a: string,
+) => [
+  ...clean,
+  ...there(D),
+  `"${q}" in ${D}.attributes.summary.outcomes`,
+  `${D}.attributes.summary.outcomes["${q}"] == "${a}"`,
+];
+const gate = (parts: string[], message: string) => ({
+  when: "${{ " + parts.join(" && ") + " }}",
+  message,
+});
+const stage = (state: string) => ({
+  on: { transition: { to: state } },
+  signal: {
+    workflow: `change-${state}`,
+    key: "stage",
+    scope: "${{ self.name }}",
+    payload: { item: "${{ self.name }}" },
+  },
+});
+export const extension = {
+  type: "@swamp/factory/item",
+  select: { name: "change-*" },
+  lifecycle: {
+    states,
+    final: ["done", "rejected"],
+    transitions: {
+      ...housekeeping,
+      open: { from: ["new"], to: "checking" },
+      change_checked: {
+        from: ["checking"],
+        to: "deciding",
+        requires: gate(clean, "The request needs clean checks."),
+      },
+      change_pass: {
+        from: ["deciding"],
+        to: "done",
+        requires: gate(
+          decided("review", "not_needed"),
+          "The rules have not said that no review is needed.",
+        ),
+      },
+      change_ask: {
+        from: ["deciding"],
+        to: "approving",
+        requires: gate(
+          decided("review", "needed"),
+          "The rules have not asked for a review.",
+        ),
+      },
+      change_approve: {
+        from: ["approving"],
+        to: "done",
+        requires: gate(
+          decided("review", "approved"),
+          "Nobody has approved it.",
+        ),
+      },
+      change_reject: {
+        from: ["approving"],
+        to: "rejected",
+        requires: gate(
+          decided("review", "rejected"),
+          "Nobody has rejected it.",
+        ),
+      },
+      change_stalled: {
+        from: workingStates,
+        to: "needs_attention",
+        requires: {
+          when: '${{ !("state" in args) || args.state == lifecycle.state }}',
+        },
+      },
+      change_resume: { from: ["needs_attention"], to: "checking" },
+    },
+    timers: workingStates.map((state) => ({
+      in: state,
+      after: "2h",
+      run: "change_stalled",
+    })),
+    triggers: workingStates.map(stage),
+  },
+};
+```
+
+## Stage methods
+
+One method per transition, named `<prefix>_<transition>`. The lifecycle's gate
+does the checking; the method only refuses an item with no process.
+
+```ts
+import { z } from "npm:zod@4.6.7";
+interface StageContext {
+  definition: { name: string };
+  lifecycle?: { state: string };
+}
+const stage = (description: string) => ({
+  description,
+  arguments: z.object({ state: z.string().optional() }),
+  execute: (_args: unknown, context: StageContext) => {
+    if (!context.lifecycle) {
+      throw new Error(`No process applies to "${context.definition.name}"`);
+    }
+    return Promise.resolve({ dataHandles: [] });
+  },
+});
+export const extension = {
+  type: "@swamp/factory/item",
+  methods: [{
+    change_checked: stage("The checks are clean"),
+    change_pass: stage("No review is needed"),
+    change_ask: stage("A person must review it"),
+    change_approve: stage("A person approved it"),
+    change_reject: stage("A person rejected it"),
+    change_stalled: stage("A stage failed or went quiet"),
+    change_resume: stage("A person looked at it"),
+  }],
+};
+```
+
+## Opening a request
+
+The item's `digest` field is the SHA-256 of `requests/<item>.yaml`: it names the
+version under review. `open` starts the checking stage at once.
+
+```yaml
+name: change-request
+version: 1
+inputs:
+  type: object
+  properties:
+    item: { type: string }
+    title: { type: string }
+    lines: { type: integer }
+    digest: { type: string }
+  required: [item, title, lines, digest]
+jobs:
+  - name: open
+    steps:
+      - name: open
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/item",
+          "behaviorName": "${{ inputs.item }}",
+          "methodName": "open",
+          "inputs": {
+            "title": "${{ inputs.title }}",
+            "fields": {
+              "lines": "${{ inputs.lines }}",
+              "digest": "${{ inputs.digest }}",
+            },
+          },
+        }
+```
+
+```sh
+d=$(shasum -a 256 requests/change-1.yaml | cut -d' ' -f1)
+swamp workflow run change-request --input item=change-1 \
+  --input title="Raise billing retries" --input lines=3 --input digest=$d
+```
+
+## The checking stage
+
+Started by the lifecycle's signal on entering `checking`. The trigger has no
+`inputs`: swamp fills the scope input (`item`) from the signal. Every step's
+`guard` skips it once the item has left the state, so a run repeated after a
+crash does nothing twice. The `version` step makes the subject from the item's
+`digest` with `advance`; `verify` checks that subject. A run that fails reports
+itself through the `failed` job.
+
+```yaml
+name: change-checking
+version: 1
+inputs:
+  type: object
+  properties:
+    item: { type: string }
+  required: [item]
+trigger:
+  signal:
+    key: stage
+    scope: item
+jobs:
+  - name: stage
+    steps:
+      - name: open-findings
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/findings",
+          "behaviorName": "${{ inputs.item }}-findings",
+          "methodName": "open",
+          "inputs": {
+            "settings": {
+              "requiredVerifiers": {
+                "request": [
+                  {
+                    "name": "words",
+                    "type": "@swamp/factory/checker-command",
+                    "checker": "words",
+                  },
+                  {
+                    "name": "risk",
+                    "type": "@swamp/factory/checker-lens",
+                    "checker": "risk",
+                  },
+                ],
+              },
+            },
+          },
+        }
+      - name: open-evidence
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/evidence",
+          "behaviorName": "${{ inputs.item }}-evidence",
+          "methodName": "open",
+          "inputs": {
+            "settings": {
+              "requiredEvidence": {
+                "request": [
+                  {
+                    "kind": "check_run",
+                    "name": "words",
+                    "type": "@swamp/factory/checker-command",
+                    "checker": "words",
+                  },
+                ],
+              },
+            },
+          },
+        }
+      - name: open-decision
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/decision",
+          "behaviorName": "${{ inputs.item }}-decision",
+          "methodName": "open",
+          "inputs": {
+            "settings": {
+              "questions": {
+                "request": {
+                  "review": {
+                    "outcomes": [
+                      "not_needed",
+                      "needed",
+                      "approved",
+                      "rejected",
+                    ],
+                    "deciders": [
+                      {
+                        "type": "@swamp/factory/decider-rules",
+                        "name": "rules",
+                      },
+                    ],
+                  },
+                },
+              },
+              "overrideWhen": "outcome in [\"approved\", \"rejected\"] && actor.initiatedBy in [\"user:ann\"]",
+            },
+          },
+        }
+      - name: open-words
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/checker-command",
+          "behaviorName": "${{ inputs.item }}-words",
+          "methodName": "open",
+          "globalArgs": {
+            "verifier": "words",
+            "command": [
+              "sh",
+              "-c",
+              "if grep -Hn FORBIDDEN requests/${{ inputs.item }}.yaml; then exit 1; fi",
+            ],
+            "workingDir": "/srv/change-review",
+            "expectedFiles": { "request": "requests/${{ inputs.item }}.yaml" },
+          },
+        }
+      - name: open-risk
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/checker-lens",
+          "behaviorName": "${{ inputs.item }}-risk",
+          "methodName": "open",
+          "globalArgs": {
+            "verifier": "risk",
+            "runner": { "type": "@local/fake-runner", "settings": {} },
+            "model": "none",
+            "prompt": "Would this change be hard to undo?",
+            "files": ["requests/${{ inputs.item }}.yaml"],
+            "workingDir": "/srv/change-review",
+            "expectedFiles": { "request": "requests/${{ inputs.item }}.yaml" },
+          },
+        }
+      - name: item
+        dependsOn: [
+          { step: open-findings, condition: { type: succeeded } },
+          { step: open-evidence, condition: { type: succeeded } },
+          { step: open-decision, condition: { type: succeeded } },
+          { step: open-words, condition: { type: succeeded } },
+          { step: open-risk, condition: { type: succeeded } },
+        ]
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "show",
+          "inputs": {},
+        }
+      - name: version
+        dependsOn: [{ step: item, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "advance",
+          "inputs": {
+            "kind": "request",
+            "digest": "${{ steps.item.outputs.fields.digest }}",
+          },
+        }
+      - name: verify
+        dependsOn: [{ step: version, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "workflow",
+          "workflowIdOrName": "@swamp/factory/verify",
+          "inputs": {
+            "item": "${{ inputs.item }}",
+            "kind": "request",
+            "checkers": ["${{ inputs.item }}-words", "${{ inputs.item }}-risk"],
+          },
+        }
+      - name: checked
+        dependsOn: [{ step: verify, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' || steps.verify.outputs.result.result != 'pass' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_checked",
+          "inputs": {},
+        }
+      - name: not-clean
+        dependsOn: [{ step: verify, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' || steps.verify.outputs.result.result == 'pass' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_stalled",
+          "inputs": { "state": "checking" },
+        }
+  - name: failed
+    dependsOn: [{ job: stage, condition: { type: failed } }]
+    steps:
+      - name: stalled
+        guard: ${{ data.lifecycleState(inputs.item) != 'checking' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_stalled",
+          "inputs": { "state": "checking" },
+        }
+```
+
+## The deciding stage
+
+The rules answer `not_needed` for a small, clean request and `needed` for the
+rest. The stage reads the answer from its own step's outputs.
+
+```yaml
+name: change-deciding
+version: 1
+inputs:
+  type: object
+  properties:
+    item: { type: string }
+  required: [item]
+trigger:
+  signal:
+    key: stage
+    scope: item
+jobs:
+  - name: stage
+    steps:
+      - name: open-decision
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/decision",
+          "behaviorName": "${{ inputs.item }}-decision",
+          "methodName": "open",
+          "inputs": {
+            "settings": {
+              "questions": {
+                "request": {
+                  "review": {
+                    "outcomes": [
+                      "not_needed",
+                      "needed",
+                      "approved",
+                      "rejected",
+                    ],
+                    "deciders": [
+                      {
+                        "type": "@swamp/factory/decider-rules",
+                        "name": "rules",
+                      },
+                    ],
+                  },
+                },
+              },
+              "overrideWhen": "outcome in [\"approved\", \"rejected\"] && actor.initiatedBy in [\"user:ann\"]",
+            },
+          },
+        }
+      - name: open-rules
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        task: {
+          "type": "behavior",
+          "behaviorType": "@swamp/factory/decider-rules",
+          "behaviorName": "${{ inputs.item }}-rules",
+          "methodName": "open",
+          "globalArgs": {
+            "questions": {
+              "review": [
+                {
+                  "name": "small",
+                  "outcome": "not_needed",
+                  "when": {
+                    "lines": {
+                      "check": "item.fields.lines <= 10",
+                      "value": "item.fields.lines",
+                    },
+                    "clean": {
+                      "check": "notes.findings.blocking == 0",
+                      "value": "notes.findings.blocking",
+                    },
+                  },
+                },
+                { "name": "everything_else", "outcome": "needed" },
+              ],
+            },
+          },
+        }
+      - name: now
+        dependsOn: [
+          { step: open-decision, condition: { type: succeeded } },
+          { step: open-rules, condition: { type: succeeded } },
+        ]
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "summary",
+          "inputs": {},
+        }
+      - name: ask
+        dependsOn: [{ step: now, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}-rules",
+          "methodName": "decide",
+          "inputs": {
+            "question": "review",
+            "subject": "${{ steps.now.outputs.subjects.request }}",
+          },
+        }
+      - name: read
+        dependsOn: [{ step: ask, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}-decision",
+          "methodName": "outcome",
+          "inputs": {
+            "question": "review",
+            "subject": "${{ steps.now.outputs.subjects.request }}",
+          },
+        }
+      - name: pass
+        dependsOn: [{ step: read, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' || steps.read.outputs.outcome != 'not_needed' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_pass",
+          "inputs": {},
+        }
+      - name: review
+        dependsOn: [{ step: read, condition: { type: succeeded } }]
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' || steps.read.outputs.outcome != 'needed' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_ask",
+          "inputs": {},
+        }
+  - name: failed
+    dependsOn: [{ job: stage, condition: { type: failed } }]
+    steps:
+      - name: stalled
+        guard: ${{ data.lifecycleState(inputs.item) != 'deciding' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_stalled",
+          "inputs": { "state": "deciding" },
+        }
+```
+
+## A person's answer
+
+A person runs this through serve; `overrideWhen` admits only `user:ann`, so it
+must be signed in. The `now` and `override` steps never skip, since a person's
+answer is not safe to repeat by guessing.
+
+```yaml
+name: change-answer
+version: 1
+inputs:
+  type: object
+  properties:
+    item: { type: string }
+    answer: { type: string, enum: [approved, rejected] }
+    reason: { type: string }
+  required: [item, answer, reason]
+jobs:
+  - name: answer
+    steps:
+      - name: now
+        guard: ${{ false }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "summary",
+          "inputs": {},
+        }
+      - name: override
+        dependsOn: [{ step: now, condition: { type: succeeded } }]
+        guard: ${{ false }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}-decision",
+          "methodName": "override",
+          "inputs": {
+            "question": "review",
+            "outcome": "${{ inputs.answer }}",
+            "reason": "${{ inputs.reason }}",
+            "subject": "${{ steps.now.outputs.subjects.request }}",
+          },
+        }
+      - name: approve
+        dependsOn: [{ step: override, condition: { type: succeeded } }]
+        guard: ${{ inputs.answer != 'approved' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_approve",
+          "inputs": {},
+        }
+      - name: reject
+        dependsOn: [{ step: override, condition: { type: succeeded } }]
+        guard: ${{ inputs.answer != 'rejected' }}
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_reject",
+          "inputs": {},
+        }
+```
+
+## Resuming after a fix
+
+After `needs_attention`, the person fixes the request and gives its new digest;
+the item goes back to `checking` and is checked again.
+
+```yaml
+name: change-again
+version: 1
+inputs:
+  type: object
+  properties:
+    item: { type: string }
+    digest: { type: string }
+  required: [item, digest]
+jobs:
+  - name: again
+    steps:
+      - name: digest
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "set_field",
+          "inputs": { "name": "digest", "value": "${{ inputs.digest }}" },
+        }
+      - name: resume
+        dependsOn: [{ step: digest, condition: { type: succeeded } }]
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "change_resume",
+          "inputs": {},
+        }
+```
+
+## A runner without a paid model
+
+`checker-lens` calls a runner's `run` method with `prompt`, `readOnly`,
+`persistSession`, `workingDir`, `outputSchema` and `model`, and reads the
+`runResult` record it writes: `output` is JSON text with `verdict` (`pass`,
+`fail` or `error`), `reason` and `findings`, and `exitCode` is 0. This stand-in
+always passes; use `@swamp/agent-runner` for a real review.
+
+```ts
+// A stand-in for @swamp/agent-runner: no model. It keeps what it was asked, to see what a lens sends.
+import { z } from "npm:zod@4.6.7";
+export const model = {
+  type: "@local/fake-runner",
+  version: "2026.12.24.1",
+  globalArguments: z.object({}),
+  resources: {
+    runResult: {
+      description: "The answer",
+      schema: z.record(z.string(), z.unknown()),
+      lifetime: "infinite" as const,
+      garbageCollection: 10,
+    },
+  },
+  methods: {
+    run: {
+      description: "Answer a review",
+      arguments: z.object({
+        prompt: z.string(),
+        readOnly: z.boolean(),
+        persistSession: z.boolean(),
+        workingDir: z.string(),
+        outputSchema: z.record(z.string(), z.unknown()),
+        model: z.string(),
+      }),
+      execute: async (
+        args: Record<string, unknown>,
+        context: {
+          writeResource: (s: string, n: string, d: unknown) => Promise<unknown>;
+        },
+      ) => (await new Promise((r) => setTimeout(r, 8000)), {
+        dataHandles: [
+          await context.writeResource(
+            "runResult",
+            `run-${crypto.randomUUID()}`,
+            {
+              output: JSON.stringify({
+                verdict: "pass",
+                reason: null,
+                findings: [],
+              }),
+              exitCode: 0,
+              asked: args,
+            },
+          ),
+        ],
+      }),
+    },
+  },
+};
+```
+
+## The watcher
+
+A scheduled workflow runs it every minute here (every 5 in production). It
+resends a lost start once, tells a person about everything else, and stops when
+it can't read runs. It signs in as its own user, which needs `signal` on the
+stage workflows. Its `WATCH_AFTER` is seconds; keep it over 20 minutes in
+production, since serve resends lost signals for 15.
+
+```yaml
+id: 5f2c0a51-3a4d-4c1e-9a55-0c4d1f7b9e01
+name: change-watch
+version: 1
+trigger:
+  schedule: "* * * * *"
+jobs:
+  - name: watch
+    steps:
+      - name: watch
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: change-watcher
+          methodName: execute
+          inputs:
+            run: WATCH_AFTER=75 WATCH_SERVE=ws://127.0.0.1:19291 SWAMP_SERVER_TOKEN=$(cat .tokens/watcher) deno run -A watch.ts
+            workingDir: /srv/change-review
+```
+
+```ts
+// The watcher, by the guide's rules. It resends a lost start once, tells a person about the rest, and stops when it cannot read the runs.
+const AFTER = Number(Deno.env.get("WATCH_AFTER") ?? 1200),
+  WORKING = ["checking", "deciding"],
+  SERVE = Deno.env.get("WATCH_SERVE")!;
+async function swamp(...args: string[]) {
+  const o = await new Deno.Command("swamp", {
+      args: [...args, "--json"],
+      stdin: "null",
+    }).output(),
+    text = new TextDecoder().decode(o.stdout);
+  if (!o.success) {
+    throw new Error(
+      `swamp ${args[0]} ${args[1]}: ${
+        (text + new TextDecoder().decode(o.stderr)).slice(-300)
+      }`,
+    );
+  }
+  return JSON.parse(text.slice(text.indexOf("{")));
+}
+const tell = (item: string, why: string) =>
+  Deno.writeTextFile(
+    "alerts.log",
+    `${new Date().toISOString()} ${item}: ${why}\n`,
+    { append: true },
+  );
+const sent = JSON.parse(
+  await Deno.readTextFile("watch.json").catch(() => "{}"),
+);
+let runs, items;
+try {
+  items = (await swamp(
+    "data",
+    "query",
+    'modelType == "@swamp/factory/item" && name == "_lifecycle"',
+  )).results;
+  runs = (await swamp("workflow", "history", "search", "change-")).results;
+  if (!Array.isArray(runs) || !Array.isArray(items)) {
+    throw new Error("no list of runs or items");
+  }
+} catch (error) {
+  await tell("all", `the watcher cannot read: ${(error as Error).message}`);
+  Deno.exit(1);
+}
+for (const { modelName: item, content: c } of items) {
+  if (c.pendingTransition) {
+    await tell(item, "a transition was lost; swamp behavior lifecycle set");
+    continue;
+  }
+  if (
+    !WORKING.includes(c.state) ||
+    Date.now() - Date.parse(c.transitionedAt) < AFTER * 1000
+  ) continue;
+  const mine = runs.filter((
+    r: { workflowName: string; startedAt: string; inputs?: { item?: string } },
+  ) =>
+    r.workflowName === `change-${c.state}` && r.inputs?.item === item &&
+    r.startedAt >= c.transitionedAt
+  );
+  if (
+    mine.some((r: { status: string }) =>
+      ["running", "pending", "suspended"].includes(r.status)
+    )
+  ) continue;
+  const key = `${item} ${c.state} ${c.transitionedAt}`;
+  if (mine.some((r: { status: string }) => r.status === "failed")) {
+    if (!sent[key]) await tell(item, `${c.state} failed and left it there`);
+    sent[key] = "told";
+    continue;
+  }
+  if (sent[key] === "sent") {
+    await tell(item, `still in ${c.state} after a second start`);
+    sent[key] = "told";
+    continue;
+  }
+  if (sent[key]) continue;
+  await swamp(
+    "workflow",
+    "signal",
+    "--workflow",
+    `change-${c.state}`,
+    "--key",
+    "stage",
+    "--scope",
+    item,
+    "--payload",
+    JSON.stringify({ item }),
+    "--server",
+    SERVE,
+    "--idempotency-key",
+    `watch-${item}-${c.state}-${Date.parse(c.transitionedAt)}`,
+  );
+  sent[key] = "sent";
+  console.log(`${item}: started ${c.state} again`);
+}
+await Deno.writeTextFile("watch.json", JSON.stringify(sent));
+```
+
+## Serve, sign-in and grants
+
+`overrideWhen` reads `actor.initiatedBy`, which is a signed-in user only through
+serve with tokens; locally you are your OS user and are refused. To make tokens
+and grants, see [../../serve/guide.md](../../serve/guide.md).
+
+```sh
+swamp serve --port 19291 --auth-mode token --admins user:ops
+```
+
+- `service:lifecycle-trigger` needs `signal` on `workflow:change-*`, or no stage
+  starts.
+- The watcher's user needs `signal` on `workflow:change-*`.
+- People who answer need `run` on `workflow:change-answer` and
+  `workflow:change-again`.
+
+## Running it
+
+- By hand, without serve: open a request, then run each stage yourself, as
+  `swamp workflow run change-checking --input item=change-1` and then
+  `change-deciding`. Watch the moves with
+  `swamp behavior lifecycle history change-1`.
+- Under serve: open the request through serve and the stages start themselves.
+  Then kill serve during a check, restart it, and see the run go on.
+
+## Checking the process
+
+`assertProcessConformance` (`process@1`) is not in a published extension yet.
+Copy `factory/_shared/testing/process_conformance.ts` and
+`factory/_shared/lib/{lifecycle,context,errors}.ts` from
+https://github.com/swamp-club/swamp-extensions, keeping the folders, and add
+`@std/assert`:
+
+```ts
+import { assertProcessConformance } from "./_shared/testing/process_conformance.ts";
+import {
+  extension,
+  workingStates,
+} from "./extensions/models/change_process.ts";
+
+Deno.test("process@1", () =>
+  assertProcessConformance(
+    { lifecycle: extension.lifecycle, workingStates },
+    "change",
+  ));
+```

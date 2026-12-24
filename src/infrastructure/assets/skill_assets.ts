@@ -435,6 +435,36 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     relativePath: "swamp-getting-started/references/tracks.md",
     name: "swamp-getting-started",
   },
+  { relativePath: "swamp/references/factory/guide.md", name: "swamp" },
+  {
+    relativePath: "swamp/references/factory/references/catalog.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/operations.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/process-and-stages.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/recipes.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/rules.md",
+    name: "swamp",
+  },
+  {
+    relativePath:
+      "swamp/references/factory/references/example-change-review.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/factory/references/view-app.md",
+    name: "swamp",
+  },
 ];
 
 export class SkillAssets {
