@@ -2609,7 +2609,8 @@ acceptable on its own (see Declared acceptances):
   shapes only), the describe strings of every non-test code module, and the
   manifest's parsed `description`, reported on its `description:` line. A
   secret argument is one a schema (`extensions:` methods included) marks
-  sensitive, or an undeclared name that reads as a secret. Linear-time
+  sensitive, or a name that reads as a secret and is undeclared or listed only
+  with an empty type (its schema could not be read). Linear-time
   patterns, a line-length cap and file caps (1 MiB, 10,000 files; unread
   documentation fails the factor and cannot be accepted), since the registry
   runs the same check on archives it did not author. An unaccepted finding
