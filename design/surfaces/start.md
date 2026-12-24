@@ -314,11 +314,12 @@ Nothing on the panel runs a behavior.
 ## The guided flow
 
 The guided flow is the default. `SWAMP_CLASSIC_FLOW=1` brings back the classic
-start pages, and only the value `1` does (`src/domain/start/guided_flow_gate.ts`);
-under it `swamp start` and the rest of the CLI behave as described above. The
-guided flow also shows the welcome screen for a bare `swamp`, the CLI's
-one-time next-step hints and empty-picker messages; each reads the gate where
-it is shown, so the one variable reverts them all.
+start pages, and only the value `1` does
+(`src/domain/start/guided_flow_gate.ts`); under it `swamp start` and the rest of
+the CLI behave as described above. The guided flow also shows the welcome
+screen for a bare `swamp`, the CLI's one-time next-step hints and empty-picker
+messages; each reads the gate where it is shown, so the one variable reverts
+them all.
 
 - **Pages.** A workspace picker with search across workspaces; a problem
   screen where you describe a problem, see behaviors you may already have, or
@@ -506,8 +507,8 @@ which the client chooses (`src/domain/start/page_connection.ts`):
   with a loopback Origin, as before. With `--trusted-hosts` a proxy on this
   machine makes every visitor's peer loopback, so no peer counts as local.
 - **remote over HTTPS**: start serves its own certificate (`--cert-file`,
-  `--key-file`, hidden from help), or a trusted proxy
-  name arrives with an `https://` page Origin. The page signs in first.
+  `--key-file`, hidden from help), or a trusted proxy name arrives with an
+  `https://` page Origin. The page signs in first.
 - **remote over plain HTTP**: anything else. No sign-in is asked and no
   terminal is offered: `/start/pty` answers 404 and launches run outside the
   page, as before: a window on this machine behind a proxy, a command to copy
