@@ -149,6 +149,8 @@ const serveClientState = processRuntimeSlot<{
    * instead of waiting out a request timeout per call; requests in flight end too
    */
   readonly unreachableLatches: Map<string, AbortController>;
+  /** the serves that answered this command, whatever they said */
+  readonly answered: Set<string>;
   /** what serve last said of run initiators, per serve and token, process-wide */
   readonly heardInitiators: Map<string, ServeInitiatorMode>;
   /** the features serve last named, per serve and token, process-wide */
@@ -157,6 +159,7 @@ const serveClientState = processRuntimeSlot<{
   refusalStreaks: new Map(),
   releaseRetryUntil: new Map(),
   unreachableLatches: new Map(),
+  answered: new Set(),
   heardInitiators: new Map(),
   heardFeatures: new Map(),
 }));
@@ -233,6 +236,18 @@ export function serveUnreachableLatched(baseUrl: string): boolean {
     true;
 }
 
+export function noteServeAnswered(
+  baseUrl: string,
+  state = serveClientState(),
+): void {
+  state.answered.add(baseUrl);
+}
+
+/** false for a command that has only ever found this serve down */
+export function serveAnsweredCommand(baseUrl: string): boolean {
+  return serveClientState().answered.has(baseUrl);
+}
+
 /**
  * when a command stops retrying releases at this serve: one limit for all its
  * locks, set by the first that fails and lifted by the next that serve answers
@@ -256,6 +271,7 @@ export function noteServeReleaseAnswered(baseUrl: string): void {
 export function clearServeUnreachableLatches(): void {
   const state = serveClientState();
   state.unreachableLatches.clear();
+  state.answered.clear();
   state.releaseRetryUntil.clear();
   state.refusalStreaks.clear();
 }
@@ -2159,6 +2175,7 @@ export class ServeDatastoreClient {
         } finally {
           clearTimeout(responseTimer);
         }
+        noteServeAnswered(this.baseUrl, this.#shared);
         // serve's clock, which judges a lease's expiry and corrects an offline
         // write's time while serve is unreachable; read before the 429 retry on
         // purpose: a throttled reply's Date is valid

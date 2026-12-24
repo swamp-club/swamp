@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
@@ -45,7 +45,11 @@ import {
   CachedServeStorage,
   ServeChunkStorage,
 } from "../src/infrastructure/datastore_v3/serve_datastore_storage.ts";
-import { heldServeLeaseOf } from "../src/infrastructure/datastore_v3/serve_lease_registry.ts";
+import {
+  heldServeLeaseOf,
+  shortestServeLeaseLeftMs,
+} from "../src/infrastructure/datastore_v3/serve_lease_registry.ts";
+import { ServeUnreachableError } from "../src/infrastructure/datastore_v3/serve_upstream_errors.ts";
 import { ServeLock } from "../src/infrastructure/datastore_v3/serve_lock.ts";
 import { removeTempDir } from "../src/infrastructure/datastore_v3/serve_upstream_test_helpers.ts";
 import { ServeUpstreamState } from "../src/infrastructure/datastore_v3/serve_upstream_state.ts";
@@ -182,6 +186,14 @@ interface Member {
   readonly refused: string[];
 }
 
+/** a port nothing listens on, so a connection to it is really refused */
+function closedPort(): number {
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const { port } = listener.addr;
+  listener.close();
+  return port;
+}
+
 async function withMember(
   team: Team,
   server: Server,
@@ -191,13 +203,14 @@ async function withMember(
   const refused: string[] = [];
   const lost: Error[] = [];
   const forgotten: string[] = [];
+  const closed = closedPort();
   const client = new ServeDatastoreClient({
     baseUrl: new URL(server.url).origin,
     token: "alice-token",
     fetch: (input, init) => {
       if (team.up) return fetch(input, init);
       refused.push(init?.method ?? "GET");
-      return Promise.reject(new TypeError("connection refused"));
+      return fetch(`http://127.0.0.1:${closed}/`);
     },
   });
   const lock = new ServeLock({
@@ -256,6 +269,7 @@ async function commitUnderLease(member: Member): Promise<void> {
       outbox,
       signal: () => lifetime.signal,
       leaseOf: (partition) => heldServeLeaseOf(dir, partition),
+      leaseLeftMs: () => shortestServeLeaseLeftMs(dir),
     });
     const uow = createCommitLogUnitOfWork(
       contextHook(),
@@ -344,6 +358,46 @@ for (
     },
   );
 }
+
+handoverTest(
+  "a save made while a single serve restarts waits for it and lands once under the same lease (swamp-club#6230)",
+  async (team, server) => {
+    await withMember(team, server, async (member) => {
+      await member.lock.acquire();
+      const before = member.lock.lease;
+      await team.stop();
+      const saving = commitUnderLease(member);
+      await waitFor(
+        () => member.refused.filter((method) => method === "POST").length >= 2,
+        "saves the gap refused",
+      );
+      await team.lead("a", false);
+      await saving;
+      assertEquals(member.lost, []);
+      assertEquals(member.lock.lease?.leaseId, before?.leaseId);
+      await member.lock.release();
+      assertEquals(team.leader.size, 0);
+    });
+  },
+);
+
+handoverTest(
+  "a save whose serve stays down past its lease ends as unreachable, before the lease lapses",
+  async (team, server) => {
+    await withMember(team, server, async (member) => {
+      await member.lock.acquire();
+      await team.stop();
+      const error = await assertRejects(
+        () => commitUnderLease(member),
+        ServeUnreachableError,
+      );
+      assertEquals(error.sent, "never");
+      assertEquals(error.code, "datastore_v3_serve_unreachable");
+      assertEquals(member.lost, []);
+      assert(member.refused.filter((method) => method === "POST").length >= 2);
+    });
+  },
+);
 
 handoverTest(
   "a release sent while no node leads reaches the next leader, so the lock is free there",

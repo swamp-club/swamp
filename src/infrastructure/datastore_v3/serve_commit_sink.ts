@@ -65,10 +65,14 @@ import {
   type CommitChunk,
   type CommitReply,
   MAX_BATCH_COMMITS,
+  serveAnsweredCommand,
   type ServeDatastoreClient,
   serveUnreachableLatched,
 } from "./serve_datastore_client.ts";
-import { SERVE_TAKEOVER_RIDE_OUT_MS } from "./serve_request_deadlines.ts";
+import {
+  SERVE_TAKEOVER_RIDE_OUT_MS,
+  SERVE_UNREACHABLE_RIDE_OUT_MS,
+} from "./serve_request_deadlines.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 
 import {
@@ -123,6 +127,13 @@ const MAX_RIDE_OUT_WAIT_MS = 8_000;
 /** a ride-out this long tells the user why the command is waiting */
 export const RIDE_OUT_NOTICE_MS = 5_000;
 
+const REFUSED_CONNECTION_WAIT_MS = 1_000;
+/** a wait stops this long before a lease lapses, which would cancel the command */
+const LEASE_LAPSE_MARGIN_MS = 500;
+/** how long a send that gives up waits for the others' tries before latching */
+const LATCH_HOLD_MS = 1_000;
+const LATCH_HOLD_LAPSE_MARGIN_MS = 100;
+
 const rideOutState = processRuntimeSlot<{
   budgetMsForTesting: number | undefined;
 }>(() => ({ budgetMsForTesting: undefined }));
@@ -139,11 +150,15 @@ export function setServeTakeoverRideOutForTesting(
  * go again: serve answers a txnId it already landed with that commit's seq
  */
 export function ridesTakeover(error: unknown): boolean {
-  // a send serve never answered ends the command, never sent again blind
   if (error instanceof ServeUnreachableError) return false;
   return error instanceof ServeNotLeaderError ||
     error instanceof ServeFollowerBehindError ||
     error instanceof ServeCommitMayLandError;
+}
+
+/** no connection was made, so serve changed nothing and the send may go again */
+function neverConnected(error: unknown): error is ServeUnreachableError {
+  return error instanceof ServeUnreachableError && error.sent === "never";
 }
 
 function abortableWait(ms: number, signal: AbortSignal): Promise<void> {
@@ -211,6 +226,8 @@ export interface ServeCommitSinkOptions {
    * high-water marks
    */
   readonly leaseOf?: (partition: PartitionKey) => HeldServeLease | undefined;
+  /** the least time left on any lease the command holds */
+  readonly leaseLeftMs?: () => number | undefined;
   readonly dropUnconfirmedLease?: (
     partition: PartitionKey,
     leaseId: string,
@@ -526,19 +543,78 @@ export function createServeCommitSink(
   const rideOutBudgetMs = (): number =>
     options.takeoverRideOut?.budgetMs ?? rideOutState().budgetMsForTesting ??
       SERVE_TAKEOVER_RIDE_OUT_MS;
-  /** a takeover-shaped failure that a send may still ride out */
+  const leaseLeftMs = (): number => options.leaseLeftMs?.() ?? Infinity;
+  const refusedLeftMs = (refusedForMs: number): number =>
+    Math.min(
+      SERVE_UNREACHABLE_RIDE_OUT_MS - refusedForMs,
+      leaseLeftMs() - LEASE_LAPSE_MARGIN_MS,
+    );
+  // sends that gave up and are about to latch serve unreachable
+  let latching = 0;
+  /**
+   * a failure that a send may still ride out: a takeover's, or a refused
+   * connection once serve has answered the command
+   */
   const mayRideOut = (error: unknown, signal: AbortSignal): boolean =>
-    rideOutBudgetMs() > 0 && ridesTakeover(error) && !signal.aborted &&
-    sendsStopped === undefined && !serveUnreachableLatched(client.baseUrl);
+    rideOutBudgetMs() > 0 && !signal.aborted &&
+    sendsStopped === undefined && !serveUnreachableLatched(client.baseUrl) &&
+    (ridesTakeover(error) ||
+      (neverConnected(error) && latching === 0 &&
+        serveAnsweredCommand(client.baseUrl) && refusedLeftMs(0) > 0));
   const rideOutDelay = options.takeoverRideOut?.delay ?? abortableWait;
 
+  // tries in flight that follow a refused connection
+  const retriesInFlight = new Set<Promise<void>>();
+  const trackRetry = async <T>(send: () => Promise<T>): Promise<T> => {
+    const settled = Promise.withResolvers<void>();
+    retriesInFlight.add(settled.promise);
+    try {
+      return await send();
+    } finally {
+      retriesInFlight.delete(settled.promise);
+      settled.resolve();
+    }
+  };
+
   /**
-   * one send's ride-out: each takeover-shaped failure waits, then the same
+   * the latch aborts requests still connecting, which then count as maybe sent,
+   * so a send that gives up lets the other tries in flight be refused first
+   */
+  const latchUnreachable = async (
+    error: ServeUnreachableError,
+  ): Promise<void> => {
+    if (
+      neverConnected(error) && retriesInFlight.size > 0 &&
+      !serveUnreachableLatched(client.baseUrl)
+    ) {
+      const holdMs = Math.max(
+        0,
+        Math.min(LATCH_HOLD_MS, leaseLeftMs() - LATCH_HOLD_LAPSE_MARGIN_MS),
+      );
+      const held = new AbortController();
+      latching++;
+      try {
+        await Promise.race([
+          Promise.all(retriesInFlight),
+          rideOutDelay(holdMs, held.signal).catch(() => {}),
+        ]);
+      } finally {
+        latching--;
+        held.abort();
+      }
+    }
+    latchServeUnreachable(client.baseUrl, error);
+  };
+
+  /**
+   * one send's ride-out: each failure it may ride out waits, then the same
    * envelope goes again, until the budget runs out, the command is cancelled,
    * or another send of the command found serve unreachable
    */
   const rideOut = (signal: AbortSignal) => {
     let startedAt: number | undefined;
+    // the first refused connection since serve last answered this send
+    let refusedSince: number | undefined;
     let wait = FIRST_RIDE_OUT_WAIT_MS;
     let mayHaveRunBefore: { readonly error: unknown } | undefined;
     let told = false;
@@ -548,11 +624,24 @@ export function createServeCommitSink(
         mayHaveRunBefore !== undefined && !mayHaveRun(last)
           ? mayHaveRunBefore.error
           : undefined,
+      answered(): void {
+        refusedSince = undefined;
+      },
+      send: <T>(send: () => Promise<T>): Promise<T> =>
+        refusedSince === undefined ? send() : trackRetry(send),
       async again(error: unknown): Promise<boolean> {
         if (!mayRideOut(error, signal)) return false;
-        startedAt ??= rideOutNow();
-        const waited = rideOutNow() - startedAt;
-        const left = rideOutBudgetMs() - waited;
+        const now = rideOutNow();
+        startedAt ??= now;
+        const waited = now - startedAt;
+        let left = rideOutBudgetMs() - waited;
+        const refused = neverConnected(error);
+        if (refused) {
+          refusedSince ??= now;
+          left = Math.min(left, refusedLeftMs(now - refusedSince));
+        } else {
+          refusedSince = undefined;
+        }
         if (left <= 0) return false;
         if (!told && waited >= RIDE_OUT_NOTICE_MS) {
           told = true;
@@ -560,15 +649,23 @@ export function createServeCommitSink(
             .warn`Serve has not taken this command's change for ${
             Math.round(waited / 1000)
           }s (${
-            error instanceof Error ? error.message : String(error)
+            refused
+              ? error.reasonWithoutOutcome
+              : error instanceof Error
+              ? error.message
+              : String(error)
           }); sending it again for up to ${Math.round(left / 1000)}s more`;
         }
         if (mayHaveRun(error)) mayHaveRunBefore ??= { error };
         try {
-          await rideOutDelay(Math.min(wait, left), signal);
+          await rideOutDelay(
+            Math.min(refused ? REFUSED_CONNECTION_WAIT_MS : wait, left),
+            signal,
+          );
         } catch {
           return false;
         }
+        if (refused) return latching === 0;
         wait = Math.min(wait * 2, MAX_RIDE_OUT_WAIT_MS);
         return true;
       },
@@ -587,7 +684,7 @@ export function createServeCommitSink(
           return await forwardIn(commit, leaseId);
         } catch (error) {
           if (error instanceof ServeUnreachableError) {
-            latchServeUnreachable(client.baseUrl, error);
+            await latchUnreachable(error);
           }
           if (mayHaveRun(error)) noteMayHaveRun(commit, error);
           settleMayLand(commit, error);
@@ -781,23 +878,28 @@ export function createServeCommitSink(
         }
       }
     };
+    const failedWith = async (error: unknown): Promise<unknown> => {
+      // noted first: a commit that may have run is never counted never sent
+      const ranBefore = ride.mayHaveRunBefore(error);
+      if (ranBefore !== undefined) noteMayHaveRun(commit, ranBefore);
+      return await refusedWith(commit, error, signal);
+    };
     let reply: CommitReply;
     for (let first = true;; first = false) {
       try {
-        await carry(first);
+        await ride.send(() => carry(first));
+        if (refs.length > 0) ride.answered();
       } catch (error) {
         if (await ride.again(error)) continue;
-        throw error;
+        throw await failedWith(error);
       }
       try {
-        reply = await postMayLand();
+        reply = await ride.send(postMayLand);
         break;
       } catch (error) {
         if (await ride.again(error)) continue;
-        const ranBefore = ride.mayHaveRunBefore(error);
-        if (ranBefore !== undefined) noteMayHaveRun(commit, ranBefore);
         noteCarriedFailure(commit, chunks.length, error);
-        throw await refusedWith(commit, error, signal);
+        throw await failedWith(error);
       }
     }
     return await landedWith(commit, leaseId, reply, signal);
@@ -979,7 +1081,7 @@ export function createServeCommitSink(
         return;
       }
       if (error instanceof ServeUnreachableError) {
-        latchServeUnreachable(client.baseUrl, error);
+        await latchUnreachable(error);
       }
       for (const [index, entry] of waiting.entries()) {
         noteCarriedFailure(

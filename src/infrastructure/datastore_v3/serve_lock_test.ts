@@ -424,7 +424,8 @@ Deno.test("ServeLock: a fenced lease is registered once acquire succeeds, and re
   });
   await subject.acquire();
   assertEquals(seenDuringCatchUp, undefined);
-  assertEquals(heldServeLeaseOf(ROOT, PARTITION), {
+  const { remainingMs: _, ...held } = heldServeLeaseOf(ROOT, PARTITION)!;
+  assertEquals(held, {
     leaseId: "lease-1",
     fence: 4,
     floor: [{ name: "vpc", highWater: 9 }],
@@ -887,7 +888,8 @@ Deno.test("ServeLock: a recorded explicit lease is adopted, renewed for its hold
   });
   await subject.acquire();
   assertEquals(serve.calls, [`renew ${explicit.leaseId}`]);
-  assertEquals(heldServeLeaseOf(ROOT, PARTITION), {
+  const { remainingMs: _, ...held } = heldServeLeaseOf(ROOT, PARTITION)!;
+  assertEquals(held, {
     leaseId: explicit.leaseId,
     fence: 9,
     floor: explicit.floor,

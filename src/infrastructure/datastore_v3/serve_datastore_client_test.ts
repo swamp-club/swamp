@@ -80,6 +80,7 @@ import {
   SERVE_LEASE_REPLY_MAX_BYTES,
   SERVE_PAGE_MAX_BYTES,
   SERVE_REPLY_MAX_BYTES,
+  serveAnsweredCommand,
   ServeDatastoreClient,
   type ServeDatastoreClientOptions,
   serveRequestDeadlineMs,
@@ -3237,5 +3238,31 @@ Deno.test("ServeDatastoreClient.partitionCommits: asks for a bounded page only w
       () => client.partitionCommits(partition, 2, signal(), 10, 0, true),
       ServeUpstreamError,
     );
+  }
+});
+
+Deno.test("ServeDatastoreClient: serve has answered the command once any reply arrives, a refusal included, and not after a refused connection or the command's end", async () => {
+  clearServeUnreachableLatches();
+  try {
+    const down = clientWith(() =>
+      Promise.reject(
+        new TypeError("fetch failed", {
+          cause: new Error("client error (Connect): tcp connect error"),
+        }),
+      )
+    );
+    await assertRejects(() => down.client.changes(0, signal()));
+    assertEquals(serveAnsweredCommand(down.client.baseUrl), false);
+
+    const refusing = clientWith(() =>
+      Response.json({ error: "no" }, { status: 403 })
+    );
+    await assertRejects(() => refusing.client.changes(0, signal()));
+    assertEquals(serveAnsweredCommand(refusing.client.baseUrl), true);
+
+    clearServeUnreachableLatches();
+    assertEquals(serveAnsweredCommand(refusing.client.baseUrl), false);
+  } finally {
+    clearServeUnreachableLatches();
   }
 });

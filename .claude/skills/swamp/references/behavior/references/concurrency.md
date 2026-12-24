@@ -105,8 +105,9 @@ another caller's explicit lease outlasts the wait, a command that needs the
 behavior is refused at once (exit 75), naming the holder and when the lease
 ends; a run's renewing lease is waited for. A planned serve restart or leader
 takeover shorter than the lease (about 9 s in team mode) cancels no run; a serve
-crash or a longer gap does, unless the behavior is held by an explicit lease. An
-admin ends an abandoned one with
+crash or a longer gap does, unless the behavior is held by an explicit lease. A
+method that ends during a planned restart waits to save its result. An admin
+ends an abandoned one with
 `swamp datastore lock release --force --behavior <name>` (or `type/id`).
 
 ### Working offline

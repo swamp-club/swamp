@@ -31,7 +31,7 @@ import {
 import { waitFor } from "@swamp-club/swamp-testing";
 import { copy, walk } from "@std/fs";
 import { createHash } from "node:crypto";
-import { dirname, join, SEPARATOR } from "@std/path";
+import { dirname, join, relative, SEPARATOR } from "@std/path";
 import { localProcess } from "../src/infrastructure/datastore_v3/process_identity.ts";
 import {
   acquireModelLocks,
@@ -58,6 +58,7 @@ import { serveUpstreamAt } from "../src/infrastructure/datastore_v3/serve_upstre
 import { offlineEntriesUnderCheckoutLease } from "../src/infrastructure/datastore_v3/offline_lease_entries.ts";
 import { resetServeLeasesForTesting } from "../src/infrastructure/datastore_v3/serve_lease_registry.ts";
 import { resetLeaseRenewalsForTesting } from "../src/infrastructure/datastore_v3/serve_upstream_binding.ts";
+import { setServeTakeoverRideOutForTesting } from "../src/infrastructure/datastore_v3/serve_commit_sink.ts";
 import {
   resetServeOfflineForTesting,
   type ServeOfflineNotice,
@@ -101,6 +102,7 @@ import { DatabaseSync } from "node:sqlite";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import type { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
 import { listWriterMarkerFiles } from "../src/infrastructure/datastore_v3/interrupted_writer_recovery.ts";
+import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
 import { endWriterInstanceForTesting } from "../src/infrastructure/datastore_v3/writer_instance.ts";
 
 const GONE_PID = 99_999_999;
@@ -527,12 +529,14 @@ Deno.test({
         await takeLease(scratch, serve, alice, env);
 
         resetCommandLandedForTesting();
+        // the wait for serve to come back is not what this pins
+        setServeTakeoverRideOutForTesting(0);
         const cut = await assertRejects(() =>
           command(scratch, alice, env, async (ctx) => {
             await proxy.down();
             return await saveOut(ctx, serve, "cut");
           })
-        );
+        ).finally(() => setServeTakeoverRideOutForTesting(undefined));
         assertEquals(commandLanded(), false);
         assertEquals(exitCodeForError(cut, { commandLanded: false }), 75);
         assertEquals(await servedVersions(serve), [1]);
@@ -3995,5 +3999,99 @@ Deno.test({
         assertEquals(flagged(), true);
       },
     );
+  },
+});
+
+async function copyTree(from: string, to: string): Promise<void> {
+  await Deno.mkdir(to, { recursive: true });
+  for await (const entry of Deno.readDir(from)) {
+    const [source, target] = [join(from, entry.name), join(to, entry.name)];
+    if (entry.isDirectory) await copyTree(source, target);
+    else if (entry.isFile) await Deno.copyFile(source, target);
+  }
+}
+
+Deno.test({
+  name:
+    "serve offline: a command that starts with serve down does not wait to land what a killed command finished under an explicit lease (swamp-club#6230)",
+  // the checkout is swapped while SQLite may still map the old one
+  ignore: Deno.build.os === "windows",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        // the checkout as a kill after the save would leave it
+        const killed = `${alice.repoDir}-killed`;
+        await inOtherProcess(() =>
+          assertRejects(() =>
+            command(scratch, alice, env, async (ctx) => {
+              await saveOut(ctx, serve, "finished");
+              await copyTree(alice.repoDir, killed);
+              // its writer lease ended, so the next command need not wait it out
+              const root = (await v3LocationOf(
+                await resolveDatastoreForRepo(alice.repoDir),
+              )).path;
+              const copied = join(
+                killed,
+                relative(
+                  await Deno.realPath(alice.repoDir),
+                  await Deno.realPath(root),
+                ),
+              );
+              const lease = await plantV3WriterLease(copied, { pid: GONE_PID });
+              await lease.release();
+              throw new Error("killed");
+            })
+          )
+        );
+        await Deno.remove(alice.repoDir, { recursive: true });
+        await Deno.rename(killed, alice.repoDir);
+        for (
+          const { path, file } of await listWriterMarkerFiles(alice.repoDir)
+        ) {
+          if (file.kind !== "marker") continue;
+          await Deno.writeTextFile(
+            path,
+            JSON.stringify({
+              ...file.marker,
+              pid: GONE_PID,
+              ...(file.marker.process === undefined ? {} : {
+                process: { ...file.marker.process, startTime: "gone:0" },
+              }),
+            }),
+          );
+        }
+
+        const sends: string[] = [];
+        const before = globalThis.fetch;
+        globalThis.fetch = (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          if (init?.method === "POST" && url.pathname.endsWith("/commits")) {
+            sends.push(url.pathname);
+          }
+          return before(input, init);
+        };
+        try {
+          await proxy.down();
+          await command(scratch, alice, env, () => Promise.resolve())
+            .catch(() => {});
+          assertEquals(sends.length, 1, "sent once, never waited for");
+        } finally {
+          globalThis.fetch = before;
+          proxy.up();
+        }
+      });
+    });
   },
 });
