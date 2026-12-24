@@ -8225,6 +8225,27 @@ process's start time (`/proc/<pid>/stat` field 22 on Linux, `kern.proc`'s
   record unknown, which would let outbox recovery land a live writer's
   entry.
 
+*Known gap (swamp-club#6395).* A killed command's work is not recovered when
+the machine was renamed or restarted before the next command in that checkout.
+Its marker then names another hostname or boot, so it is unknown, and recovery
+leaves an unknown writer alone when it held the lease only to commit, as every
+ordinary command does. A Mac with no `HostName` set takes its name from the
+network, so changing network is enough. No later command looks again.
+
+Nothing is lost: that checkout still reads the versions the command finished.
+Other checkouts of the datastore do not see them until the same data name is
+written again, and then see only the new version. With one checkout there is
+nothing to notice.
+
+It is left as it is because it needs a kill, a rename or restart, and a second
+checkout together, no user has reported it, and judging a live writer gone
+would undo that writer's uncommitted work. A fix would judge a marker by
+`sameKernel` for a rename, as a sidecar's own file is, and for a restart would
+also record an id of the machine that outlives a boot. Cloned Linux machines
+can share such an id. Tests whose child is killed and then judged by the test
+process use `onThisHost()` (`integration/killed_writer_host.ts`), so a
+rename during the run does not fail them.
+
 Probes never signal beyond `isProcessGone`'s SIGURG: `isProcessDead`, whose
 SIGCONT resumed a stopped process (a Ctrl-Z'd writer probed by `lock
 status`), is gone, and every lock and tracker probe uses `isProcessGone`.

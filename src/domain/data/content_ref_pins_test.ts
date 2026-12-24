@@ -37,6 +37,7 @@ import { ContentRefError, resolveLog } from "./log_content_ref.ts";
 import { ModelType } from "../models/model_type.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
+import { cutoffAfter, datedInOrder } from "./dated_data_test_helpers.ts";
 import {
   refTo,
   resultJson,
@@ -70,15 +71,6 @@ const versionsOf = (
   modelId: string,
   name: string,
 ) => repo.listVersions(SHELL, modelId, name);
-
-/** a cutoff after newest, polling the clock rather than sleeping */
-function cutoffAfter(newest: Data): Date {
-  const cutoff = newest.createdAt.getTime() + 1;
-  // deno-lint-ignore no-empty
-  while (Date.now() < cutoff) {
-  }
-  return new Date(cutoff);
-}
 
 const notExempt = () => false;
 
@@ -204,6 +196,8 @@ Deno.test("deleteDataOlderThan: an aged result a newer log shows is kept, whole 
     const trimmed = crypto.randomUUID();
     const wholeNames = shellNames();
     const trimNames = shellNames();
+    datedInOrder(wholeNames.result);
+    datedInOrder(trimNames.result);
     for (const stdout of ["a", "b"]) {
       await repo.save(SHELL, whole, wholeNames.result, resultJson(stdout));
       await repo.save(SHELL, trimmed, trimNames.result, resultJson(stdout));
@@ -255,9 +249,7 @@ Deno.test("deleteDataOlderThan: a result aged out with its log goes in the same 
     const names = shellNames();
     await writeRun(repo, names, modelId, "a");
     await writeRun(repo, names, modelId, "b");
-    const cutoff = cutoffAfter(
-      (await repo.findByName(SHELL, modelId, "log", 2))!,
-    );
+    const cutoff = new Date(Date.now() + 60_000);
 
     const result = await new DefaultDataLifecycleService(repo, {} as never)
       .deleteDataOlderThan(cutoff, { dryRun: false, isExempt: notExempt });
