@@ -60,6 +60,13 @@ export type OfflineWork =
     /** The method's resolved kind; undefined counts as one that changes things. */
     readonly methodKind: MethodKind | undefined;
   }
+  | {
+    /** a run by type of a name no behavior has yet */
+    readonly kind: "first-run";
+    readonly behaviorName: string;
+    readonly method: string;
+    readonly methodKind: MethodKind | undefined;
+  }
   | { readonly kind: "config-edit"; readonly what: string };
 
 export type OfflineDecision =
@@ -69,7 +76,10 @@ export type OfflineDecision =
   }
   | {
     readonly allowed: false;
-    readonly error: OfflineLeaseRequiredError | OfflineConfigEditError;
+    readonly error:
+      | OfflineLeaseRequiredError
+      | OfflineFirstRunError
+      | OfflineConfigEditError;
   };
 
 export class OfflineLeaseRequiredError extends UserError {
@@ -86,6 +96,20 @@ export class OfflineLeaseRequiredError extends UserError {
       OFFLINE_LEASE_REQUIRED_CODE,
     );
     this.name = "OfflineLeaseRequiredError";
+  }
+}
+
+/** no lease can exist on a behavior serve never saw, so none is suggested */
+export class OfflineFirstRunError extends UserError {
+  constructor(readonly behaviorName: string, readonly method: string) {
+    super(
+      `Serve is unreachable, so ${method} on ${behaviorName} cannot run: ` +
+        `${behaviorName} does not exist yet, and a first run that changes ` +
+        `things needs serve. Nothing was changed. Try again once serve is ` +
+        `reachable.`,
+      OFFLINE_LEASE_REQUIRED_CODE,
+    );
+    this.name = "OfflineFirstRunError";
   }
 }
 
@@ -127,6 +151,13 @@ export function decideOfflineWork(
       return { allowed: true };
     case "config-edit":
       return { allowed: false, error: new OfflineConfigEditError(work.what) };
+    case "first-run":
+      return isMutatingKind(work.methodKind)
+        ? {
+          allowed: false,
+          error: new OfflineFirstRunError(work.behaviorName, work.method),
+        }
+        : { allowed: true };
     case "method": {
       if (!isMutatingKind(work.methodKind)) return { allowed: true };
       const lease = liveOfflineLease(work.model, context);

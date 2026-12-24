@@ -115,6 +115,12 @@ export interface DefinitionRepository {
     name: string,
   ): Promise<{ definition: Definition; type: ModelType } | null>;
 
+  /**
+   * runs fn while no other process creates a definition under this name; fn
+   * looks the name up again before it creates one
+   */
+  withCreateLock?<T>(name: string, fn: () => Promise<T>): Promise<T>;
+
   save(type: ModelType, definition: Definition): Promise<void>;
 
   /**

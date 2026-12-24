@@ -3719,3 +3719,89 @@ Deno.test("methodExecutionFailed: a lifecycle refusal keeps its code; a thrown m
     "method_execution_failed",
   );
 });
+
+function directRunHarness(relookup?: () => Definition | null) {
+  const steps: string[] = [];
+  let saved: Definition | null = null;
+  let locked = false;
+  let inScope = false;
+  const base = createTestDeps(null, createTestModelDef("run"));
+  const deps: ModelMethodRunDeps = {
+    ...base,
+    createExecutionService: () => ({
+      ...base.createExecutionService(),
+      executeWorkflow: () => {
+        steps.push(inScope ? "method under lock" : "method");
+        return Promise.resolve({ dataHandles: [] });
+      },
+    }),
+    lookupDefinition: () => {
+      const definition = locked && relookup ? relookup() : saved;
+      return Promise.resolve(
+        definition ? { definition, type: TEST_MODEL_TYPE } : null,
+      );
+    },
+    createAndSaveDefinition: (_type, definition) => {
+      steps.push("create");
+      saved = definition;
+      return Promise.resolve();
+    },
+    getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
+    createEvaluationService: () => {
+      steps.push("evaluate");
+      return base.createEvaluationService();
+    },
+    lockResolved: ({ modelId, name }) => {
+      steps.push(`lock ${name} ${modelId === saved?.id}`);
+      locked = true;
+      return Promise.resolve(async (fn) => {
+        inScope = true;
+        try {
+          return await fn();
+        } finally {
+          inScope = false;
+        }
+      });
+    },
+  };
+  const run = () =>
+    collect(modelMethodRun(createLibSwampContext(), deps, {
+      ...createTestInput("fresh", "run"),
+      typeArg: TEST_MODEL_TYPE.normalized,
+      definitionName: "fresh",
+    }));
+  return { steps, run };
+}
+
+Deno.test("modelMethodRun: a direct run locks what it created before evaluating it, and runs the method under that lock", async () => {
+  const { steps, run } = directRunHarness();
+  const events = await run();
+  assertEquals(events.at(-1)?.kind, "completed");
+  assertEquals(steps, [
+    "create",
+    "lock fresh true",
+    "evaluate",
+    "method under lock",
+  ]);
+});
+
+for (
+  const [what, relookup] of [
+    ["removed", () => null],
+    [
+      "created again",
+      () =>
+        Definition.create({ name: "fresh", type: TEST_MODEL_TYPE.normalized }),
+    ],
+  ] as const
+) {
+  Deno.test(`modelMethodRun: a direct run whose behavior was ${what} before its lock is refused, never run`, async () => {
+    const { steps, run } = directRunHarness(relookup);
+    const last = (await run()).at(-1);
+    assertEquals(
+      last?.kind === "error" ? last.error.code : last?.kind,
+      "definition_changed_under_lock",
+    );
+    assertEquals(steps, ["create", "lock fresh true"]);
+  });
+}

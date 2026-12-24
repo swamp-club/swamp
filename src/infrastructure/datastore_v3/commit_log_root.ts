@@ -175,7 +175,7 @@ export async function runInCommitLogRoot<T>(
     }
     const refused = onRefused === undefined || parent !== undefined
       ? undefined
-      : await settleRefusals(root, onRefused, unitOptions.endRelease);
+      : await settleRefusals(root, onRefused, unitOptions.endRelease?.());
     await root.commit();
     committed = true;
     if (refused !== undefined) {

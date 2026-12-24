@@ -620,9 +620,13 @@ runs, as a workflow step does, so it serializes with any other run on Y. It
 pushes Y's writes under that lock and releases it before X resumes. When the
 call chain already holds Y's lock (X calling a method on its own behavior, or
 on the behavior of a run further up the chain), the nested run uses that lock
-instead of waiting on itself. A lock that cannot be taken within the lock
-timeout returns `{ ok: false }`: two behaviors whose methods call each other
-fail this way rather than hang. The lock comes from the `nestedRunLock` the
+instead of waiting on itself. A call by type and name that finds no definition
+creates one under the per-name create lock a direct run and a workflow step use
+(`withCreateLock` on the definition repository), looking the name up again
+inside it, so overlapping first calls share one definition and its one lock. A
+lock that cannot be taken within the lock timeout returns `{ ok: false }`: two
+behaviors whose methods call each other fail this way rather than hang. The
+lock comes from the `nestedRunLock` the
 run's `ModelInvocationService` is built with;
 `integration/model_lock_scope_rules_test.ts` pins the sites that supply it. In a
 child `swamp` process the call chain does not reach the parent's, so a nested

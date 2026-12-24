@@ -469,6 +469,41 @@ Deno.test({
 
 Deno.test({
   name:
+    "team-mode method run: a first run by type sends its new definition, then what any run sends",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withMember(async (member) => {
+      let n = 0;
+      const requests = await steadyState(
+        member,
+        () =>
+          runCommand(
+            member.scratch,
+            member.client,
+            member.env,
+            ["model", "method", "run"],
+            (root) =>
+              root.command(
+                "cmd",
+                createModelMethodRunCommand(MODEL_METHOD_RUN_SYNTAX),
+              ),
+            [`@${member.serve.modelType.normalized}`, "write", `new-${n++}`],
+          ),
+      );
+      assertEquals(requests, [
+        CHANGES, // whether another member made the name
+        COMMIT, // the definition
+        "GET partitions/{partition}/commits",
+        LOCK,
+        BATCH, // the write, ending the lease
+      ]);
+    });
+  },
+});
+
+Deno.test({
+  name:
     "team-mode method run: a read run takes the behavior's lock, so its requests to serve are pinned (swamp-club#4578)",
   sanitizeOps: false,
   sanitizeResources: false,

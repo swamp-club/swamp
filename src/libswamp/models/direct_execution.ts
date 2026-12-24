@@ -86,7 +86,11 @@ import {
 } from "../errors.ts";
 import type { RecordedDataOwner } from "../../domain/data/data_query_service.ts";
 import { wordedText } from "../../domain/behavior_wording.ts";
-import { FileLock } from "../../infrastructure/persistence/file_lock.ts";
+import {
+  AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS,
+  autoDefinitionLockKey,
+  createAutoDefinitionLock,
+} from "../../infrastructure/persistence/auto_definition_lock.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
 import {
   observeDiagnosticPhase,
@@ -235,34 +239,11 @@ function withRealGlobals(
   return inMemory;
 }
 
-/**
- * flattens '/' from scoped names so the lock path gets no intermediate
- * directories
- */
-export function autoDefinitionLockKey(name: string): string {
-  const sanitized = name.replace(/\//g, "--");
-  return `.auto-definition-create/${sanitized}.lock`;
-}
-
-/**
- * short initial interval: the lock guards only a re-check and a save, so the
- * FileLock default made race losers sleep through a release that came
- * milliseconds later; matches the per-model lock interval
- */
-export const AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS = 25;
-
-export function createAutoDefinitionLock(
-  lockDir: string,
-  name: string,
-): FileLock {
-  return new FileLock(lockDir, {
-    lockKey: autoDefinitionLockKey(name),
-    diagnosticKind: "auto_definition",
-    ttlMs: 5_000,
-    maxWaitMs: 10_000,
-    retryIntervalMs: AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS,
-  });
-}
+export {
+  AUTO_DEFINITION_LOCK_RETRY_INTERVAL_MS,
+  autoDefinitionLockKey,
+  createAutoDefinitionLock,
+};
 
 /**
  * expressions that arrived through data substitution, not written by an author;

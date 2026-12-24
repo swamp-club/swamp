@@ -2085,6 +2085,27 @@ export function writesThroughServe(config: DatastoreConfig): boolean {
     serveUpstreamAt(locking.path) !== undefined;
 }
 
+/** for a direct run of a name no behavior has, judged before it creates one */
+export async function assertOfflineFirstRunAllowed(
+  config: DatastoreConfig,
+  run: {
+    readonly behaviorName: string;
+    readonly methodName: string;
+    readonly methodKind: MethodKind | undefined;
+  },
+): Promise<void> {
+  const locking = lockingConfigOf(config);
+  if (isCustomDatastoreConfig(locking)) return;
+  if (serveOfflineAt(locking.path) === undefined) return;
+  const decision = decideOfflineWork({
+    kind: "first-run",
+    behaviorName: run.behaviorName,
+    method: run.methodName,
+    methodKind: run.methodKind,
+  }, await offlineContextAt(locking.path));
+  if (!decision.allowed) throw decision.error;
+}
+
 /**
  * when offline, reads and lists are allowed and their partition is registered
  * so what they record queues; anything that changes things needs a live

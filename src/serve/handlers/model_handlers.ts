@@ -88,7 +88,10 @@ import {
   typeDescribe,
 } from "../../libswamp/types/describe.ts";
 import { isSwampError } from "../../libswamp/errors.ts";
-import { modelMethodRun } from "../../libswamp/models/run.ts";
+import {
+  modelMethodRun,
+  type ResolvedBehavior,
+} from "../../libswamp/models/run.ts";
 import {
   currentDiagnosticTally,
   observeDiagnosticPhase,
@@ -129,7 +132,12 @@ import {
   typeSearch,
   type TypeSearchDeps,
 } from "../../libswamp/types/search.ts";
-import { createModelMethodRunDeps, createStepLockHook } from "../deps.ts";
+import {
+  createModelMethodRunDeps,
+  createRecordLock,
+  createStepLockHook,
+  refreshCatalogAfterLockPull,
+} from "../deps.ts";
 import { withRunSyncGate, withSharedSyncGate } from "../sync_gate.ts";
 import { createCommandTelemetry } from "../telemetry.ts";
 import { serializeEvent } from "../serializer.ts";
@@ -610,6 +618,28 @@ async function resolveMethodRunTarget(
     expectedName,
     resourceId: definition?.definition.id,
   };
+}
+
+/** the lock of the behavior a direct run created, or found another run had */
+async function acquireResolvedLock(
+  ctx: ConnectionContext,
+  behavior: ResolvedBehavior,
+): Promise<ModelLockResult> {
+  const locks = await createRecordLock(
+    ctx.repoDir,
+    ctx.repoContext,
+    ctx.datastoreConfig,
+    ctx.syncService,
+    ctx.syncGate,
+  )(behavior.modelType, behavior.modelId);
+  if (locks.synced) {
+    await refreshCatalogAfterLockPull(
+      locks,
+      ctx.repoContext.dataQueryService,
+      ctx.repoContext.catalogStore,
+    );
+  }
+  return locks;
 }
 
 /**
@@ -1160,6 +1190,12 @@ export async function handleModelMethodRun(
                 ctx.syncService,
                 ctx.syncGate,
               ),
+              lockResolved: preResult ? undefined : async (behavior) => {
+                if (modelLocks) return undefined;
+                const locks = await acquireResolvedLock(ctx, behavior);
+                modelLocks = locks;
+                return (fn) => runUnderModelLocks(locks, fn);
+              },
               onWrittenVersions: (versions) => {
                 for (const version of versions) written.push(version);
               },
@@ -1559,6 +1595,12 @@ export async function handleModelMethodRun(
                 ctx.syncService,
                 ctx.syncGate,
               ),
+              lockResolved: preResult ? undefined : async (behavior) => {
+                if (modelLocks) return undefined;
+                const locks = await acquireResolvedLock(ctx, behavior);
+                modelLocks = locks;
+                return (fn) => runUnderModelLocks(locks, fn);
+              },
               onWrittenVersions: (versions) => {
                 for (const version of versions) written.push(version);
               },
