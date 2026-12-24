@@ -54,6 +54,7 @@ import {
   withScratch,
   writeCommand,
 } from "./serve_upstream_fixtures.ts";
+import { onThisHost } from "./killed_writer_host.ts";
 
 await initializeLogging({});
 
@@ -89,6 +90,7 @@ import { Data } from ${src("src/domain/data/data.ts")};
 import { dataOf, json } from ${src("integration/serve_upstream_fixtures.ts")};
 setInterval(() => {}, 1000);
 await initializeLogging({});
+${onThisHost()}
 const type = ModelType.create(${JSON.stringify(TYPE.normalized)});
 const modelId = ${JSON.stringify(modelId)};
 const { repoContext } = await requireInitializedRepoUnlocked({
@@ -877,6 +879,7 @@ import { dataOf, json, withClientEnv } from ${
   };
 setInterval(() => {}, 1000);
 await initializeLogging({});
+${onThisHost()}
 const type = ModelType.create(${JSON.stringify(serve.modelType.normalized)});
 const modelId = ${JSON.stringify(modelId)};
 const repoDir = ${JSON.stringify(member.repoDir)};

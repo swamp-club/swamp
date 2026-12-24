@@ -54,6 +54,7 @@ import {
   withReplicationEnv,
 } from "./datastore_v3_litestream_helpers.ts";
 import { dataOf, json } from "./serve_upstream_fixtures.ts";
+import { onThisHost } from "./killed_writer_host.ts";
 
 await initializeLogging({});
 
@@ -115,6 +116,7 @@ setV3ReplicationForTesting({
   timings: TIMINGS,
 }, { syncDeadlineMs: 20_000 });
 await initializeLogging({});
+${onThisHost()}
 const type = ModelType.create(${JSON.stringify(TYPE.normalized)});
 const modelId = ${JSON.stringify(modelId)};
 const repoDir = ${JSON.stringify(repoDir)};

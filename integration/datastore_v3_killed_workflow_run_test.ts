@@ -50,6 +50,7 @@ import {
   RunTrackerStore,
 } from "../src/infrastructure/persistence/run_tracker_store.ts";
 import { flushDatastoreSync } from "../src/infrastructure/persistence/datastore_sync_coordinator.ts";
+import { onThisHost } from "./killed_writer_host.ts";
 
 await initializeLogging({});
 
@@ -130,6 +131,7 @@ const NESTED = ${JSON.stringify(nested)};
 // A pending promise alone lets Deno exit; only the parent's SIGKILL may end this.
 setInterval(() => {}, 1000);
 await initializeLogging({});
+${onThisHost()}
 const type = ModelType.create("test/killed-run-" + crypto.randomUUID());
 modelRegistry.register({
   type,
@@ -314,6 +316,7 @@ const REPO_DIR = ${JSON.stringify(repoDir)};
 // A pending promise alone lets Deno exit; only the parent's SIGKILL may end this.
 setInterval(() => {}, 1000);
 await initializeLogging({});
+${onThisHost()}
 const type = ModelType.create("test/killed-method-" + crypto.randomUUID());
 const writer = Definition.create({ name: "writer", globalArguments: {} });
 modelRegistry.register({
