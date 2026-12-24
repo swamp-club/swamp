@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
-import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { showNextStepOnce } from "../next_step_hints.ts";
 import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
@@ -872,7 +872,7 @@ export const workflowRunCommand = new Command()
       throw lapsed;
     }
     if (
-      !Deno.exitCode && isExperimentalFlowEnabled((name) => Deno.env.get(name))
+      !Deno.exitCode && isGuidedFlowEnabled((name) => Deno.env.get(name))
     ) {
       await showNextStepOnce("workflow_run", {
         interactive: Deno.stdout.isTerminal(),

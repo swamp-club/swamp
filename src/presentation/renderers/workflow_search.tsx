@@ -19,7 +19,7 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
-import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
@@ -217,7 +217,7 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
           renderWorkflowScrollback,
           "workflows",
           {
-            ...(isExperimentalFlowEnabled((name) => Deno.env.get(name))
+            ...(isGuidedFlowEnabled((name) => Deno.env.get(name))
               ? {
                 noneYet: [
                   yellow("No workflows in this repo yet."),

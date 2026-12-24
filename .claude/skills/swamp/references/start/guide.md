@@ -6,8 +6,8 @@ the same machine none of this is needed: `swamp start` opens on loopback.
 
 ## What has to be true
 
-- The guided flow is on: run with `SWAMP_EXPERIMENTAL_FLOW=1`. The flags below
-  are hidden from `--help` while it is experimental.
+- The guided flow is on, which it is unless `SWAMP_CLASSIC_FLOW=1` is set. The
+  certificate flags below are hidden from `--help`.
 - The machine running `swamp start` is signed in to swamp-club as a person
   (`swamp auth login`). A collective API key has no person to match, so remote
   sign-in refuses everyone.
@@ -43,7 +43,7 @@ LAN address) rather than `0.0.0.0`, so only that network can reach it.
 
 ```sh
 tailscale cert studio.tail1234.ts.net   # writes studio.tail1234.ts.net.crt and .key
-SWAMP_EXPERIMENTAL_FLOW=1 swamp start --no-browser \
+swamp start --no-browser \
   --host "$(tailscale ip -4)" --port 8765 \
   --cert-file studio.tail1234.ts.net.crt \
   --key-file studio.tail1234.ts.net.key \
@@ -61,7 +61,7 @@ machine name becomes public.
 ```sh
 mkcert -install                       # on the host
 mkcert 192.168.1.20 studio.local      # writes 192.168.1.20+1.pem and -key.pem
-SWAMP_EXPERIMENTAL_FLOW=1 swamp start --no-browser --host 192.168.1.20 \
+swamp start --no-browser --host 192.168.1.20 \
   --port 8765 --cert-file 192.168.1.20+1.pem --key-file 192.168.1.20+1-key.pem
 ```
 
@@ -78,7 +78,7 @@ in `--trusted-hosts`.
 Start on loopback on a fixed port, and name the address the browser will use:
 
 ```sh
-SWAMP_EXPERIMENTAL_FLOW=1 swamp start --no-browser --port 8765 \
+swamp start --no-browser --port 8765 \
   --trusted-hosts studio.example.com
 ```
 
@@ -123,7 +123,7 @@ refuse the page.
 | "This machine is not signed in to swamp-club as a person" | Run `swamp auth login` on the host; unset `SWAMP_API_KEY` if it holds a collective key.               |
 | The browser warns about the certificate                   | The name or address in the bar is not on the certificate, or its root is not trusted on this machine. |
 | The page stopped working after weeks                      | The certificate expired: renew it (`tailscale cert`, `certbot renew`) and restart start.              |
-| The page is the old one, with no guided flow              | `SWAMP_EXPERIMENTAL_FLOW=1` was not set when start ran.                                               |
+| The page is the old one, with no guided flow              | `SWAMP_CLASSIC_FLOW=1` was set when start ran: unset it.                                              |
 
 ## Do not
 

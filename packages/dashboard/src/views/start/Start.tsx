@@ -336,7 +336,7 @@ function StartSession(
         Promise.all([
           c.request<StartStatus>("start.status"),
           // no answer keeps the previous pages, the default; only an explicit
-          // `classic: false` (SWAMP_EXPERIMENTAL_FLOW=1) shows the guided flow
+          // `classic: false` shows the guided flow; SWAMP_CLASSIC_FLOW=1 keeps the previous pages
           c.request<{ classic?: boolean }>("start.ui").catch(() => null),
         ])
       )
@@ -901,7 +901,7 @@ function renderClassicScreen(
   }
 }
 
-/** True unless SWAMP_EXPERIMENTAL_FLOW=1: the previous pages, unchanged. */
+/** True under SWAMP_CLASSIC_FLOW=1: the previous pages, unchanged. */
 const ClassicFlow = createContext(false);
 
 function renderScreen(

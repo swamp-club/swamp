@@ -19,16 +19,25 @@
 
 import { assertEquals } from "@std/assert";
 import {
-  EXPERIMENTAL_FLOW_GATE_VARIABLE,
-  isExperimentalFlowEnabled,
-} from "./experimental_flow_gate.ts";
+  CLASSIC_FLOW_VARIABLE,
+  isGuidedFlowEnabled,
+} from "./guided_flow_gate.ts";
 
-Deno.test("isExperimentalFlowEnabled: only the value 1 turns it on", () => {
-  assertEquals(EXPERIMENTAL_FLOW_GATE_VARIABLE, "SWAMP_EXPERIMENTAL_FLOW");
-  const env = (value: string | undefined) => (name: string) =>
-    name === EXPERIMENTAL_FLOW_GATE_VARIABLE ? value : undefined;
-  assertEquals(isExperimentalFlowEnabled(env("1")), true);
-  for (const value of [undefined, "", "0", "true", "yes", " 1"]) {
-    assertEquals(isExperimentalFlowEnabled(env(value)), false, String(value));
+Deno.test("isGuidedFlowEnabled: on unless SWAMP_CLASSIC_FLOW is exactly 1", () => {
+  assertEquals(CLASSIC_FLOW_VARIABLE, "SWAMP_CLASSIC_FLOW");
+  const env = (vars: Record<string, string>) => (name: string) => vars[name];
+  assertEquals(isGuidedFlowEnabled(env({ SWAMP_CLASSIC_FLOW: "1" })), false);
+  for (const value of ["", "0", "true", "yes", " 1"]) {
+    assertEquals(
+      isGuidedFlowEnabled(env({ SWAMP_CLASSIC_FLOW: value })),
+      true,
+      value,
+    );
   }
+  assertEquals(isGuidedFlowEnabled(env({})), true);
+  // the old opt-in no longer decides anything
+  assertEquals(
+    isGuidedFlowEnabled(env({ SWAMP_EXPERIMENTAL_FLOW: "0" })),
+    true,
+  );
 });

@@ -19,7 +19,7 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
-import { isExperimentalFlowEnabled } from "../../domain/start/experimental_flow_gate.ts";
+import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { Box, Text } from "ink";
 import { dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
@@ -264,7 +264,7 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
           labels.itemLabel,
           {
             // a --state filter that matched nothing is not an empty repo
-            ...(isExperimentalFlowEnabled((name) => Deno.env.get(name)) &&
+            ...(isGuidedFlowEnabled((name) => Deno.env.get(name)) &&
                 (e.data.state?.length ?? 0) === 0
               ? { noneYet: noneYetLines(labels.itemLabel) }
               : {}),

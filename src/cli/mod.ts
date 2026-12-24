@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isExperimentalFlowEnabled } from "../domain/start/experimental_flow_gate.ts";
+import { isGuidedFlowEnabled } from "../domain/start/guided_flow_gate.ts";
 import { renderWelcome, shouldShowWelcome } from "./welcome.ts";
 import { isBehaviorGroupWord, MODEL_GROUP_WORD } from "./behavior_twin.ts";
 import { runRetentionAtCommandEnd } from "./retention_teardown.ts";
@@ -2599,7 +2599,7 @@ async function runInvocation(
   );
 
   if (
-    isExperimentalFlowEnabled((name) => Deno.env.get(name)) &&
+    isGuidedFlowEnabled((name) => Deno.env.get(name)) &&
     shouldShowWelcome(
       args,
       Deno.stdout.isTerminal() && Deno.stdin.isTerminal(),
