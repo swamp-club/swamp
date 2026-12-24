@@ -302,6 +302,15 @@ function reportDataHandles(
   return results.flatMap((result) => result.dataHandles ?? []);
 }
 
+export interface ResolvedBehavior {
+  readonly modelType: string;
+  readonly modelId: string;
+  readonly name: string;
+}
+
+/** runs fn as the lock's holder, so what it nests never waits on that lock */
+export type LockedRunScope = <T>(fn: () => Promise<T>) => Promise<T>;
+
 export interface ModelMethodRunDeps {
   repoDir: string;
   /**
@@ -351,6 +360,14 @@ export interface ModelMethodRunDeps {
   createExecutionService: () => MethodExecutionService;
   /** the lock a context.runModel nested run takes on its target */
   nestedRunLock?: NestedRunLock;
+  /**
+   * locks the behavior a direct run resolved, for a caller that found none to
+   * lock first; the caller keeps the lock until the run's writes commit.
+   * Undefined when the run needs no lock or the caller already holds it
+   */
+  lockResolved?: (
+    behavior: ResolvedBehavior,
+  ) => Promise<LockedRunScope | undefined>;
   /** lowers the run's attribute budget; production runs leave it at the default */
   resourceAttributeCapBytes?: number;
   createVaultService: () => Promise<VaultService>;
@@ -564,6 +581,7 @@ export async function* modelMethodRun(
             let routedGlobalsProvenance = ProvenanceMap.authored();
             let modelType: ModelType;
             let modelDef: ModelDefinition;
+            let underLock: LockedRunScope = (fn) => fn();
 
             if (
               input.definitionTags && !(input.typeArg && input.definitionName)
@@ -760,6 +778,26 @@ export async function* modelMethodRun(
                   input.inputs,
                   input.literalInputs ? ProvenanceMap.data() : callerDataMap,
                 );
+              }
+
+              const scope = await deps.lockResolved?.({
+                modelType: modelType.normalized,
+                modelId: definition.id,
+                name: definition.name,
+              });
+              if (scope) {
+                underLock = scope;
+                // retention or a delete may have removed it before the lock
+                const held = await inPrepare(deps.lookupDefinition)(
+                  definition.name,
+                );
+                if (held?.definition.id !== definition.id) {
+                  yield prepareFailed({
+                    kind: "error",
+                    error: definitionChangedUnderLock(definition.name),
+                  });
+                  return;
+                }
               }
 
               // Use routed method arguments as the inputs for downstream processing.
@@ -1515,6 +1553,10 @@ export async function* modelMethodRun(
                   : preExecSpan.spanContext().traceId,
               });
               methodProgress.enter("executing");
+              const runMethod = <T>(work: () => Promise<T>) =>
+                underLock(() => withRunProgress(methodProgress!, work));
+              const runReports: typeof executeReports = (...args) =>
+                underLock(() => executeReports(...args));
 
               // output YAML is only written in terminal state (write-once)
               let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
@@ -1590,7 +1632,7 @@ export async function* modelMethodRun(
                   MethodResult
                 >(
                   (push) =>
-                    withRunProgress(methodProgress!, () =>
+                    runMethod(() =>
                       executionService.executeWorkflow(
                         evaluatedDefinition,
                         modelDef,
@@ -1668,7 +1710,8 @@ export async function* modelMethodRun(
                           unreadReferences: sensitiveValues,
                           anchor: input.anchor,
                         },
-                      )),
+                      )
+                    ),
                 );
                 methodProgress.enter("finalizing");
               } catch (error) {
@@ -1753,7 +1796,7 @@ export async function* modelMethodRun(
                     },
                   );
 
-                  const failedSummary = await executeReports(
+                  const failedSummary = await runReports(
                     reportRegistry,
                     failedMethodContext,
                     modelType,
@@ -2020,7 +2063,7 @@ export async function* modelMethodRun(
                   },
                 );
 
-                const methodSummary = await executeReports(
+                const methodSummary = await runReports(
                   reportRegistry,
                   methodContext,
                   modelType,
@@ -2074,7 +2117,7 @@ export async function* modelMethodRun(
                   scope: "model",
                 };
 
-                const modelSummary = await executeReports(
+                const modelSummary = await runReports(
                   reportRegistry,
                   modelContext,
                   modelType,

@@ -37,6 +37,7 @@ import {
 import {
   acquireModelLocks,
   acquirePublishLocksOrDefer,
+  assertOfflineFirstRunAllowed,
   assertOfflineRunAllowed,
   cancelOnLeaseLost,
   catchUpDeferred,
@@ -524,7 +525,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             reportRegistry.ensureLoaded(),
           ]);
 
-          let createsUnlocked = false;
+          let createsDefinition = false;
           let datastoreUnchecked = false;
           let created: { modelType: string; modelId: string } | undefined;
           const deps: ModelMethodRunDeps = {
@@ -619,7 +620,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                   repoContext.markDirty,
                 );
                 await autoDefRepo.save(type, definition);
-                if (createsUnlocked) {
+                if (createsDefinition) {
                   created = {
                     modelType: type.normalized,
                     modelId: definition.id,
@@ -700,9 +701,9 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               },
             );
           }
-          // a v2 synced checkout publishes the definition a run creates, which
-          // no lock covered, so another checkout finds it under the same id
-          createsUnlocked = !preResult &&
+          // a v2 synced checkout publishes the definition a run creates, so
+          // another checkout finds it under the same id
+          createsDefinition = !preResult &&
             repoContext.recoverAutoDefinition !== undefined;
           let modelLocks: ModelLockResult | undefined;
           // the definition the lock was taken for, which the run must execute
@@ -710,6 +711,57 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           // set when a read or list run takes its model's lock only to publish
           // what it wrote.
           let publishModel: { modelType: string; modelId: string } | undefined;
+          const lockForRun = async (
+            run: Parameters<typeof assertOfflineRunAllowed>[1],
+          ): Promise<ModelLockResult> => {
+            const { modelType, modelId, behaviorName: name } = run;
+            const lockResult = await acquireModelLocks(
+              datastoreConfig,
+              [{ modelType, modelId, name }],
+              repoDir,
+              syncService,
+              repoContext.catalogStore,
+              undefined,
+              { repoContext },
+            );
+            // a lock that found serve unreachable may have put the checkout
+            // offline: judged again, as an offline command is from the start
+            try {
+              await assertOfflineRunAllowed(datastoreConfig, run);
+            } catch (error) {
+              await lockResult.release();
+              throw error;
+            }
+            if (lockResult.synced) repoContext.catalogStore.invalidate();
+            modelLocks = lockResult;
+            lockedDefinitionId = modelId;
+            // a lapsed lease at serve cancels the run, as a signal would; its
+            // cause names the lapse.
+            cancelOnLeaseLost(lockResult.leaseLost, abort);
+            return lockResult;
+          };
+          const lockResolved: ModelMethodRunDeps["lockResolved"] = async (
+            { modelType, modelId, name },
+          ) => {
+            if (modelLocks) return undefined;
+            const lockMode = await methodRunLockMode({
+              modelType,
+              methodName,
+              config: datastoreConfig,
+              syncService,
+              repoContext,
+              teamMode: writesThroughServe(datastoreConfig),
+            });
+            if (lockMode !== "run") return undefined;
+            const locks = await lockForRun({
+              modelType,
+              modelId,
+              behaviorName: name,
+              methodName,
+              methodKind: await methodKindOf(modelType, methodName),
+            });
+            return (fn) => runUnderModelLocks(locks, fn);
+          };
           if (preResult) {
             const model = {
               modelType: preResult.type.normalized,
@@ -736,29 +788,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             // starts: one that changes things needs the behavior's lease.
             await assertOfflineRunAllowed(datastoreConfig, offlineRun);
             if (lockMode === "run") {
-              const lockResult = await acquireModelLocks(
-                datastoreConfig,
-                [{ ...model, name: preResult.definition.name }],
-                repoDir,
-                syncService,
-                repoContext.catalogStore,
-                undefined,
-                { repoContext },
-              );
-              // a lock that found serve unreachable may have put the checkout
-              // offline: judged again, as an offline command is from the start
-              try {
-                await assertOfflineRunAllowed(datastoreConfig, offlineRun);
-              } catch (error) {
-                await lockResult.release();
-                throw error;
-              }
-              if (lockResult.synced) repoContext.catalogStore.invalidate();
-              modelLocks = lockResult;
-              lockedDefinitionId = model.modelId;
-              // a lapsed lease at serve cancels the run, as a signal would; its
-              // cause names the lapse.
-              cancelOnLeaseLost(lockResult.leaseLost, abort);
+              await lockForRun(offlineRun);
             } else if (lockMode === "publish") {
               if (
                 await pullModelsUnlocked(
@@ -771,6 +801,18 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                 repoContext.catalogStore.invalidate();
               }
               publishModel = model;
+            }
+          } else if (
+            typeArg !== undefined && writesThroughServe(datastoreConfig)
+          ) {
+            const directType = (await resolveDirectExecutionType(typeArg))
+              ?.modelDef.type.normalized;
+            if (directType !== undefined) {
+              await assertOfflineFirstRunAllowed(datastoreConfig, {
+                behaviorName: modelIdOrName,
+                methodName,
+                methodKind: await methodKindOf(directType, methodName),
+              });
             }
           }
 
@@ -796,6 +838,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           let methodFailed = false;
           const runDeps: typeof deps = {
             ...deps,
+            lockResolved: preResult ? undefined : lockResolved,
             // a context.runModel target is locked as a workflow step's is
             nestedRunLock: workflowStepLockHook(
               repoDir,
@@ -856,7 +899,6 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               publishLogger.error("{message}", { message: error.message });
             }
           };
-          const locks = modelLocks;
           const publishTo = publishModel;
           // Set once every input set ran and succeeded: only then does a
           // failed publish fail the command; otherwise it is logged.
@@ -915,33 +957,44 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               );
             }
           };
+          const warnCreatedUnpublished = (
+            target: { modelType: string; modelId: string },
+            error: unknown,
+          ) =>
+            publishLogger.warn(
+              "The definition this run created ({model}) and its data were not published to the datastore, so they stay on this host until the next run of it publishes them: {error}",
+              {
+                model: `${target.modelType}/${target.modelId}`,
+                error: error instanceof Error ? error.message : String(error),
+              },
+            );
+          const pushUnderLock = async (locks: ModelLockResult) => {
+            try {
+              await pushWritten(locks);
+            } catch (error) {
+              if (created) return warnCreatedUnpublished(created, error);
+              // a run that failed keeps its own exit, and a lease lapse
+              // that stopped it is thrown once the root has ended
+              if (runSucceeded || isUnpublishedDataError(error)) throw error;
+              publishLogger.error(
+                "This run's data was not published to the datastore: {error}",
+                {
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              );
+            }
+          };
+          const lockedAtStart = modelLocks;
           const finished = await runCommandInRootUnit(
             repoContext,
             {
               // progress streams in log mode; the result waits for the commit.
               output: ctx.outputMode === "log" ? "live-until-outcome" : "held",
-              push: locks
+              push: lockedAtStart
+                ? () => pushUnderLock(lockedAtStart)
+                : publishTo || preResult === null
                 ? async () => {
-                  try {
-                    await pushWritten(locks);
-                  } catch (error) {
-                    // a run that failed keeps its own exit, and a lease lapse
-                    // that stopped it is thrown once the root has ended
-                    if (runSucceeded || isUnpublishedDataError(error)) {
-                      throw error;
-                    }
-                    publishLogger.error(
-                      "This run's data was not published to the datastore: {error}",
-                      {
-                        error: error instanceof Error
-                          ? error.message
-                          : String(error),
-                      },
-                    );
-                  }
-                }
-                : publishTo || createsUnlocked
-                ? async () => {
+                  if (modelLocks) return await pushUnderLock(modelLocks);
                   const target = publishTo ?? created;
                   if (target === undefined) return;
                   if (written.length === 0 && target !== created) return;
@@ -985,15 +1038,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                     // a run that changed things must not be told to run again:
                     // the next run of the behavior takes its lock and pushes
                     if (publishTo === undefined) {
-                      publishLogger.warn(
-                        "The definition this run created ({model}) and its data were not published to the datastore, so they stay on this host until the next run of it publishes them: {error}",
-                        {
-                          model: `${target.modelType}/${target.modelId}`,
-                          error: error instanceof Error
-                            ? error.message
-                            : String(error),
-                        },
-                      );
+                      warnCreatedUnpublished(target, error);
                       return;
                     }
                     // Another clone wrote the same version while this run was
@@ -1041,10 +1086,8 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                   }
                 }
                 : undefined,
-              release: modelLocks?.release,
-              ...(modelLocks?.releasableLease() === undefined
-                ? {}
-                : { releaseWithEnd: modelLocks.releasableLease() }),
+              release: async () => await modelLocks?.release(),
+              releaseWithEnd: () => modelLocks?.releasableLease(),
               onCleanupError: (releaseError) => {
                 publishLogger.warn(
                   "Failed to release locks during cleanup: {error}",

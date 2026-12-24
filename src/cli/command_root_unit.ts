@@ -43,7 +43,7 @@ export interface CommandRootUnitOptions {
   checkpoint?: (options: CheckpointOptions) => Promise<number | void>;
   release?: () => Promise<void>;
   /** a lease the root's final commits end with them, sparing a release */
-  releaseWithEnd?: string;
+  releaseWithEnd?: () => string | undefined;
   /**
    * a push that failed after fn resolved is always thrown, never passed here;
    * otherwise cleanup errors come here so they never hide fn's error

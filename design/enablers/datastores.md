@@ -1048,12 +1048,26 @@ that reads only the cache would treat the name as new.
   the checkout has pulled; recovery is the primary path. On v3, where
   `reconnect` refuses, the message names only `swamp data prune`
   (`orphansReconnectable`).
-- **A first run publishes**: a direct run whose definition did not exist takes
-  no behavior lock before it runs. On a v2 synced checkout it takes the
-  publish lock afterwards for the definition it created, so the binding and
-  the run's data are pushed rather than left in the cache. A publish that
-  fails is a warning, never advice to run again (the method may have changed
-  things); the next run of the behavior takes its lock and pushes. Two checkouts
+- **A first run locks what it created**: a direct run whose definition did not
+  exist creates it, or adopts the one another run just created, under the
+  per-name create lock (an adopting run saves its own global arguments there, as
+  a workflow step does). It then takes that behavior's lock before it evaluates
+  anything or reads data, checks the name still names that definition, and holds
+  the lock until its writes commit (`lockResolved` in `ModelMethodRunDeps`, supplied
+  by the CLI and by serve's streamed and detached handlers). Overlapping first
+  runs therefore serialize like any other runs on one behavior. As for an
+  existing behavior, a CLI read or list run that needs no lock
+  (`methodRunLockMode`) takes none, and a direct run through serve always locks,
+  since it can rewrite global arguments. For a checkout that
+  writes through serve, the definition's own early commit ("A new
+  auto-definition commits first") lets serve decide the lease by the behavior's
+  name; with serve unreachable when the command starts, a first run that changes
+  things is refused before it saves the definition.
+- **A first run publishes**: on a v2 synced checkout the binding and the run's
+  data are pushed under that lock rather than left in the cache; a read or list
+  run takes the publish lock afterwards. A publish that fails is a warning,
+  never advice to run again (the method may have changed things); the next run
+  of the behavior takes its lock and pushes. Two checkouts
   creating one new name within the window between the fetch and the push can
   still both create one; the later push wins.
 - **Repair** (`swamp behavior reconnect <name> [--id] [--yes]`, `src/libswamp/models/reconnect.ts`):

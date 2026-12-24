@@ -68,6 +68,7 @@ import {
   swampPath,
 } from "./paths.ts";
 import { readDirSorted } from "./sorted_dir_entries.ts";
+import { createAutoDefinitionLock } from "./auto_definition_lock.ts";
 import { AutoDefinitionNameIndex } from "./auto_definition_name_index.ts";
 import type {
   DefinitionIdLookup,
@@ -1347,6 +1348,15 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       logger.warn`Skipping broken definition file ${fullPath}: ${msg}`;
       return null;
     }
+  }
+
+  // in the auto-definitions directory whichever one fn saves to, since a direct
+  // run creating the same name locks there
+  withCreateLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    return createAutoDefinitionLock(
+      this.secondaryBaseDir ?? this.baseDir,
+      name,
+    ).withLock(fn);
   }
 
   async save(type: ModelType, definition: Definition): Promise<void> {

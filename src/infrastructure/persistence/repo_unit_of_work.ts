@@ -133,8 +133,8 @@ export interface CommitLogRootRunOptions<T> {
   disposition?: (outcome: CommitLogRunOutcome<T>) => "commit" | "discard";
   reconcileRuns?: boolean;
   onEnded?: (committed: boolean) => void;
-  /** a lease the root's final commits end, once they all land */
-  releaseWithEnd?: string;
+  /** a lease the root's final commits end, once they all land; read then */
+  releaseWithEnd?: () => string | undefined;
 }
 
 /**

@@ -29,6 +29,7 @@ import { ensureDir } from "@std/fs";
 import { dirname, join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
+import { createAutoDefinitionLock } from "./auto_definition_lock.ts";
 import { YamlDefinitionRepository } from "./yaml_definition_repository.ts";
 import {
   DefinitionIdIndex,
@@ -5087,5 +5088,24 @@ Deno.test("YamlDefinitionRepository.isAutoDefinition: inside a diagnostic area, 
         assert(isChildOf(scan, lookups[i]));
       }
     });
+  });
+});
+
+Deno.test("YamlDefinitionRepository.withCreateLock: holds the lock a direct run creates the name under, and no other name's", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(dir);
+    const take = async (name: string) => {
+      const lock = createAutoDefinitionLock(autoDir, name);
+      const taken = await lock.tryAcquire();
+      if (taken) await lock.release();
+      return taken;
+    };
+    const during = await repo.withCreateLock(
+      "@acme/one",
+      async () => [await take("@acme/one"), await take("@acme/two")],
+    );
+    assertEquals(during, [false, true]);
+    assertEquals(await take("@acme/one"), true);
   });
 });

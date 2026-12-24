@@ -248,6 +248,45 @@ Deno.test("every site that starts a method run hands its nested runs a target lo
   assertEquals(unlocked, [], "these sites must pass nestedRunLock");
 });
 
+/** without autoDefinitionsDir a direct run creates its name under no lock, and nothing fails */
+Deno.test("every site that lets a direct run create a definition hands it the create lock's directory", async () => {
+  const sites: string[] = [];
+  const unlocked: string[] = [];
+  for await (const filePath of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(filePath);
+    if (!/\bcreateAndSaveDefinition\s*:/.test(source)) continue;
+    const site = repoRelative(filePath);
+    sites.push(site);
+    if (!/\bautoDefinitionsDir\s*:/.test(source)) unlocked.push(site);
+  }
+
+  assertEquals(sites.length > 0, true);
+  assertEquals(unlocked, [], "these sites must pass autoDefinitionsDir");
+});
+
+/** a run that found no behavior to lock runs unlocked without lockResolved, and nothing fails */
+Deno.test("every site that locks a run's behavior by an earlier lookup also locks one the run creates", async () => {
+  const counts: Record<string, number> = {};
+  for await (const filePath of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(filePath);
+    if (
+      callCount(source, "modelMethodRun") === 0 ||
+      !/\blockedDefinitionId\b/.test(source) ||
+      !/\bdefinitionName\b/.test(source)
+    ) continue;
+    const site = repoRelative(filePath);
+    if (site === "src/libswamp/models/run.ts") continue;
+    counts[site] = source.match(/\blockResolved\s*:\s*preResult\b/g)?.length ??
+      0;
+  }
+
+  assertEquals(counts, {
+    "src/cli/commands/model_method_run.ts": 1,
+    // the streamed and the detached handler
+    "src/serve/handlers/model_handlers.ts": 2,
+  });
+});
+
 /** a site without outputRepository or runTracker leaves nested runs unrecorded or untracked, and nothing fails */
 const NESTED_RUN_RECORDED = [
   "src/domain/workflows/execution_service.ts",

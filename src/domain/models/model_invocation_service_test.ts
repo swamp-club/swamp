@@ -2517,6 +2517,66 @@ Deno.test("ModelInvocationService: a behavior created after the access check is 
   assertEquals(ran, false);
 });
 
+Deno.test("ModelInvocationService: a tagged behavior created after the access check is judged by its tags, though the call sets none", async () => {
+  let ran = false;
+  let created = false;
+  const svc = makeArgRoutingSvc({
+    captureDefinition: () => {
+      ran = true;
+    },
+    captureContext: () => {},
+    get targetDefName() {
+      return created ? "item-1" : "__no_match__";
+    },
+    targetDef: Definition.create({
+      name: "item-1",
+      type: "test/arg-routing-target",
+      tags: { team: "b" },
+    }),
+  });
+  const access = RunVaultAccess.create({
+    stepPolicy: {
+      principal: "user:u",
+      decide: (target) => {
+        created = true;
+        return { allowed: target.tags.team !== "b", reason: "team b" };
+      },
+    },
+  });
+  const result = await runWithVaultAccess(access, () =>
+    svc.invoke({
+      modelType: "test/arg-routing-target",
+      name: "item-1",
+      method: "greet",
+      arguments: { name: "World" },
+    }, makeStubContext()));
+  assertEquals(result.ok, false);
+  assertEquals(ran, false);
+});
+
+Deno.test("ModelInvocationService: a create lock that cannot be taken fails the call and saves nothing", async () => {
+  let saved = 0;
+  const svc = makeSvc({
+    definitionRepo: {
+      findByNameGlobal: () => Promise.resolve(null),
+      withCreateLock: () => Promise.reject(new Error("lock timed out")),
+      save: () => {
+        saved++;
+        return Promise.resolve();
+      },
+    },
+  });
+  const result = await svc.invoke({
+    modelType: "test/arg-routing-target",
+    name: "item-1",
+    method: "greet",
+    arguments: { name: "World" },
+  }, makeStubContext());
+  assertEquals(result.ok, false);
+  if (!result.ok) assertEquals(result.error.message, "lock timed out");
+  assertEquals(saved, 0);
+});
+
 Deno.test("ModelInvocationService: a behavior deleted after the access check is judged as a creation", async () => {
   let present = true;
   const saved: Definition[] = [];

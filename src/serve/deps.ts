@@ -479,6 +479,9 @@ export async function createModelMethodRunDeps(
         );
       }
       : undefined,
+    autoDefinitionsDir: isDirectExecution
+      ? repoContext.autoDefinitionsDir
+      : undefined,
     runTracker: options?.runTracker,
     eventBus: repoContext.eventBus,
     workflowRepo: repoContext.workflowRepo,

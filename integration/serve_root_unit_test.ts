@@ -675,7 +675,7 @@ Deno.test("serve root units: a vault.create replies before it pushes, and pushes
   });
 });
 
-Deno.test("serve root units: a model.method.run by type pushes once after the run, under the gate", async () => {
+Deno.test("serve root units: a model.method.run by type pushes the definition it created once, under its behavior's lock", async () => {
   await withRowRepos({}, async (repos) => {
     await settle(repos);
     const ctx = serveCtx(repos);
@@ -696,13 +696,24 @@ Deno.test("serve root units: a model.method.run by type pushes once after the ru
     const observation = observe(repos, base);
 
     assertEquals(errorFrame(frames), undefined);
-    assertEquals(observation.ops.filter((op) => op.startsWith("push")), [
-      "push[3]",
-    ]);
+    assertEquals(
+      observation.ops.filter((op) => /^(push|commit)/.test(op)).length,
+      1,
+      JSON.stringify(observation.ops),
+    );
+    assertEquals(
+      [...repos.remote.files().keys()].some((key) =>
+        key.includes("auto-definitions/") && key.endsWith("/fresh.yaml")
+      ),
+      true,
+      "the definition reached the remote",
+    );
     assertRootUnit(
       {
         name: "model method run by type",
-        syncOrder: { serve: ["push", "release"] },
+        syncOrder: {
+          serve: ["pull", "release", "prepare", "commit", "release"],
+        },
       },
       "serve",
       repos,
@@ -900,7 +911,7 @@ async function methodRunTimeline(
 
 const LOCKED_RUN = { modelIdOrName: "m1", methodName: "touch" };
 
-function unlockedRun(repos: Repos) {
+function newNameRun(repos: Repos) {
   return {
     modelIdOrName: "fresh",
     typeArg: repos.modelType.normalized,
@@ -1057,26 +1068,37 @@ Deno.test("serve root units: an inline model.method.run whose lock pull fails re
   });
 });
 
-Deno.test("serve root units: an inline model.method.run without a lock replies, pushes, then deregisters", async () => {
+Deno.test("serve root units: an inline model.method.run of a new name takes its lock in the run, then replies, pushes and releases as one that held it", async () => {
   await withRowRepos({}, async (repos) => {
     await settle(repos);
     assertEquals(
       await methodRunTimeline(repos, {
         detached: false,
-        payload: unlockedRun(repos),
+        payload: newNameRun(repos),
       }),
-      ["event", "done", "push", "release", "deregister"],
+      [
+        "event",
+        "pull",
+        "release",
+        "event",
+        "done",
+        "deregister",
+        "prepare",
+        "commit",
+        "release",
+      ],
     );
+    assertEquals(getRegisteredLockKeys(), [], "the model lock was released");
   });
 });
 
-Deno.test("serve root units: an inline model.method.run without a lock that throws replies with its error and pushes nothing", async () => {
+Deno.test("serve root units: an inline model.method.run of a new name that throws before its lock replies with its error and pushes nothing", async () => {
   await withRowRepos({}, async (repos) => {
     await settle(repos);
     assertEquals(
       await methodRunTimeline(repos, {
         detached: false,
-        payload: unlockedRun(repos),
+        payload: newNameRun(repos),
         failFirstEvent: true,
       }),
       ["event (send failed)", "error", "deregister"],
@@ -1110,16 +1132,27 @@ Deno.test("serve root units: a detached model.method.run with a model lock ends 
   });
 });
 
-Deno.test("serve root units: a detached model.method.run without a lock pushes before it ends its stream", async () => {
+Deno.test("serve root units: a detached model.method.run of a new name ends its stream before its lock pushes and releases", async () => {
   await withRowRepos({}, async (repos) => {
     await settle(repos);
     assertEquals(
       await methodRunTimeline(repos, {
         detached: true,
-        payload: unlockedRun(repos),
+        payload: newNameRun(repos),
       }),
-      ["event", "push", "release", "done", "deregister"],
+      [
+        "event",
+        "pull",
+        "release",
+        "event",
+        "done",
+        "prepare",
+        "commit",
+        "release",
+        "deregister",
+      ],
     );
+    assertEquals(getRegisteredLockKeys(), [], "the model lock was released");
   });
 });
 

@@ -264,6 +264,7 @@ export {
 
 export {
   type EnvVarUsage,
+  type LockedRunScope,
   methodExecutionFailed,
   modelMethodRun,
   type ModelMethodRunDeps,
@@ -271,6 +272,7 @@ export {
   type ModelMethodRunInput,
   modelNotFound,
   noEvaluatedDefinition,
+  type ResolvedBehavior,
   type RunLog,
   unknownMethod,
   unknownModelType,

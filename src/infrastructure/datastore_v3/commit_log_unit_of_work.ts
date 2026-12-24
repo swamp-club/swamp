@@ -295,7 +295,7 @@ export interface SinkOutbox {
 export interface CommitLogUnitOptions {
   readonly sink: CommitSink;
   /** a root's: the lease its final commits end, once they all land */
-  readonly endRelease?: string;
+  readonly endRelease?: () => string | undefined;
   readonly chunkStore: ChunkStore;
   readonly namespace: Namespace;
   readonly writer: CommitWriter;
@@ -1193,9 +1193,8 @@ export function createCommitLogUnitOfWork(
     // and, when it failed before forming them, its staged changes.
     let unlanded: readonly PartitionKey[] = [];
     try {
-      await flush(
-        options.endRelease === undefined ? {} : { release: options.endRelease },
-      );
+      const release = options.endRelease?.();
+      await flush(release === undefined ? {} : { release });
     } catch (error) {
       unlanded = [
         ...pending.map((group) => group.partition),

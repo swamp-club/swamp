@@ -443,8 +443,7 @@ export class ModelInvocationService {
       const resolved = await this.#resolveByType(
         options,
         async (existing) =>
-          options.definitionTags === undefined ||
-            judged === (existing ? "existing" : "created")
+          judged === (existing ? "existing" : "created")
             ? null
             : await this.#refusedStep(() =>
               existing ? accessTarget(existing.tags) : creationTarget()
@@ -959,6 +958,7 @@ export class ModelInvocationService {
       existing: Definition | undefined,
     ) => Promise<RunModelResult | null>,
     targets?: RunTargetPolicy,
+    mayCreate = false,
   ): Promise<ResolveResult> {
     const modelDef = await resolveModelType(
       options.modelType,
@@ -979,6 +979,16 @@ export class ModelInvocationService {
 
     const definitionRepo = this.#deps.commonDeps.definitionRepository;
     const existing = await definitionRepo.findByNameGlobal(options.name);
+    if (!existing && !mayCreate && definitionRepo.withCreateLock) {
+      try {
+        return await definitionRepo.withCreateLock(
+          options.name,
+          () => this.#resolveByType(options, recheck, targets, true),
+        );
+      } catch (error) {
+        return failureOf(error);
+      }
+    }
     let definition: Definition;
 
     if (existing) {

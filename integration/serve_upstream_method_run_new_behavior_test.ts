@@ -37,6 +37,8 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
   type Client,
   endCommand,
+  refuseServe,
+  refuseServeWhile,
   type Scratch,
   type Serve,
   serveEnv,
@@ -59,7 +61,10 @@ const ALICE_ALL: readonly GrantSpec[] = [
   { user: "caller", actions: ["read", "write"], kind: "data", pattern: "*" },
 ];
 
-function registerMethods(type: ModelType): void {
+function registerMethods(
+  type: ModelType,
+  onRun?: (method: string) => void,
+): void {
   modelRegistry.invalidateType(type);
   modelRegistry.register({
     type,
@@ -78,11 +83,23 @@ function registerMethods(type: ModelType): void {
         description: "Writes one data version",
         kind: "update",
         arguments: z.object({}),
-        execute: async (_args, context) => ({
-          dataHandles: [
-            await context.writeResource!("out", "out", { body: "x" }),
-          ],
-        }),
+        execute: async (_args, context) => {
+          onRun?.("write");
+          return {
+            dataHandles: [
+              await context.writeResource!("out", "out", { body: "x" }),
+            ],
+          };
+        },
+      },
+      look: {
+        description: "Reads nothing",
+        kind: "read",
+        arguments: z.object({}),
+        execute: () => {
+          onRun?.("look");
+          return Promise.resolve({ dataHandles: [] });
+        },
       },
     },
   });
@@ -218,6 +235,155 @@ Deno.test({
       const landed = await dataCommitsOf(serve, id);
       assertEquals(landed.length, 1, JSON.stringify(await serve.log()));
       assert(landed[0].leaseFence !== undefined, JSON.stringify(landed[0]));
+    });
+  },
+});
+
+async function newBehaviorRun(
+  method: "write" | "look",
+  options: { serveDown: boolean; sendAfter?: boolean },
+) {
+  const ran: string[] = [];
+  let error: unknown;
+  let log: Awaited<ReturnType<Serve["log"]>> = [];
+  await withScratch(async (scratch) => {
+    const serve = await scratch.serve({
+      grants: ALICE_ALL,
+      managedConfig: true,
+    });
+    registerMethods(serve.modelType, (name) => ran.push(name));
+    const runner = await scratch.client("runner", { managedConfig: true });
+    await writeCommand(
+      scratch,
+      runner,
+      serveEnv(serve, "alice-token"),
+      (repos) =>
+        repos.definitionRepo.save(
+          serve.modelType,
+          Definition.create({ name: "warm", globalArguments: {} }),
+        ),
+    );
+    const go = () =>
+      run(scratch, runner, serve, [
+        `@${serve.modelType.normalized}`,
+        method,
+        "unborn",
+      ]);
+    error = options.serveDown
+      ? (await refuseServe(serve.origin, go)).result
+      : await go();
+    // the next command that writes sends what an offline one queued
+    if (options.sendAfter) {
+      await writeCommand(
+        scratch,
+        runner,
+        serveEnv(serve, "alice-token"),
+        (repos) =>
+          repos.definitionRepo.save(
+            serve.modelType,
+            Definition.create({ name: "after", globalArguments: {} }),
+          ),
+      );
+    }
+    log = await serve.log();
+  });
+  const named = log.filter((entry) =>
+    entry.keys.some((key) =>
+      key.startsWith("auto-definitions/") && key.endsWith("/unborn.yaml")
+    )
+  );
+  const data = log.filter((entry) =>
+    entry.keys.some((key) => key.includes("/out/1/"))
+  );
+  return { ran, error, named, data };
+}
+
+Deno.test({
+  name:
+    "team-mode run: a member's first run of a new name lands its definition, then its data under the behavior's lease",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { ran, error, named, data } = await newBehaviorRun("write", {
+      serveDown: false,
+    });
+    assertEquals(error, undefined);
+    assertEquals(ran, ["write"]);
+    assertEquals(named.length, 1);
+    assertEquals(data.length, 1);
+    assert(data[0].leaseFence !== undefined, JSON.stringify(data[0]));
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: with serve unreachable, a first run that changes things is refused before its method and leaves nothing to send",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { ran, error, named, data } = await newBehaviorRun("write", {
+      serveDown: true,
+      sendAfter: true,
+    });
+    assert(String(error).includes("unborn does not exist yet"), String(error));
+    assertEquals({ ran, named, data }, { ran: [], named: [], data: [] });
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: with serve unreachable, a first run that only reads still runs",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { ran, error } = await newBehaviorRun("look", {
+      serveDown: true,
+    });
+    assertEquals(error, undefined);
+    assertEquals(ran, ["look"]);
+  },
+});
+
+Deno.test({
+  name:
+    "team-mode run: a first run that loses serve while it creates its behavior never runs, and suggests no lease on it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({
+        grants: ALICE_ALL,
+        managedConfig: true,
+      });
+      const ran: string[] = [];
+      registerMethods(serve.modelType, (name) => ran.push(name));
+      const runner = await scratch.client("runner", { managedConfig: true });
+      let cutOff = false;
+      const refusal = refuseServeWhile(serve.origin);
+      const registered = modelRegistry.get(serve.modelType)!;
+      modelRegistry.invalidateType(serve.modelType);
+      modelRegistry.register({
+        ...registered,
+        // parsed as the run creates the definition, just before it is saved
+        globalArguments: z.object({}).superRefine(() => {
+          cutOff = true;
+          refusal.refuse();
+        }),
+      });
+      let error: unknown;
+      try {
+        error = await run(scratch, runner, serve, [
+          `@${serve.modelType.normalized}`,
+          "write",
+          "unborn",
+        ]);
+      } finally {
+        refusal[Symbol.dispose]();
+      }
+      assert(cutOff, "serve was cut off during the run");
+      assert(String(error).includes("could not reach serve"), String(error));
+      assertEquals(ran, []);
+      assertEquals(String(error).includes("lease acquire"), false);
     });
   },
 });
