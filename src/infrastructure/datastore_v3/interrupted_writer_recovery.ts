@@ -623,6 +623,17 @@ async function recover(
   });
 }
 
+const announced = new WeakSet<V3Datastore>();
+
+/** once per open datastore: landing finished versions and the replay both tell */
+export function announceRecovery(handle: V3Datastore): void {
+  if (announced.has(handle)) return;
+  announced.add(handle);
+  recoveryProgress?.(
+    "Recovering work an interrupted command left in this checkout…",
+  );
+}
+
 async function recoverLocked(
   handle: V3Datastore,
   repoDir: string,
@@ -642,9 +653,7 @@ async function recoverLocked(
     }, which this process cannot judge, and the writer lease is no longer that writer's`;
   }
   const since = file.kind === "marker" ? file.marker.since : file.since;
-  recoveryProgress?.(
-    "Recovering work an interrupted command left in this checkout…",
-  );
+  announceRecovery(handle);
   // the replay reads these at random, so cold it waits on every page
   await prewarmForRecovery({
     paths: [

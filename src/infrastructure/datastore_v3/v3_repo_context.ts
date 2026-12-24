@@ -50,6 +50,7 @@ import { resolveCustomProvider } from "../persistence/datastore_global_lock.ts";
 import {
   type CatchUpOptions,
   datastoreKeyFilter,
+  type LandFinishedWritesOptions,
   openV3Datastore,
   type V3CommitOutcome,
   v3CommitsDbPath,
@@ -137,6 +138,7 @@ import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import type { DirtyNamePin } from "./v3_catalog.ts";
 import {
+  announceRecovery,
   checkoutPeers,
   holdsOwnWriterMarker,
   markerPathOfRecoveryError,
@@ -825,7 +827,7 @@ export function v3DatastoreFor(
       }
       // serve's retake of a lost hold, and a commit section taking over from a
       // holder that left entries, recovers what that holder left; a first hold
-      // recovers in recoverAndMark and a read-only hold never recovers
+      // recovers in recoverAndMark, and a read-only hold recovers its own
       if (
         v3ReplicatesAt(path) || !holdsV3WriterLock(path) ||
         predecessorClean === true
@@ -2566,6 +2568,7 @@ async function landFinishedWrites(
   handle: V3Datastore,
   repoDir: string,
   instance: string,
+  options: LandFinishedWritesOptions = {},
 ): Promise<boolean> {
   let waitMs = FINISHED_WRITE_LOCK_WAIT_MS;
   const outcome = await handle.landFinishedWrites?.(
@@ -2577,6 +2580,7 @@ async function landFinishedWrites(
       }
       return release;
     },
+    options,
   );
   if (outcome === undefined) return true;
   if (outcome.landed > 0) {
@@ -2587,8 +2591,9 @@ async function landFinishedWrites(
 }
 
 /**
- * a read-only command commits only on a local datastore: elsewhere a commit
- * needs the replica or serve, which only a writing command holds
+ * a read-only command commits what a killed one finished, except through serve,
+ * where it would commit under its reader's token, and on a serve team's node,
+ * where a lease it took would move the lead
  */
 async function landFinishedWhileReading(
   config: V3DatastoreConfig,
@@ -2596,14 +2601,18 @@ async function landFinishedWhileReading(
   handle: V3Datastore,
   instance: string,
 ): Promise<boolean> {
+  const replicated = landsOnReplicaWhileReading(config, repoDir);
   if (
-    !takesCommitSections(config, {}) ||
+    !(replicated || takesCommitSections(config, {})) ||
     claimRefusal(
         handle.commitStore.owner(),
         ownerCheckOf(config, undefined),
       ) !== undefined
   ) {
     return false;
+  }
+  if (replicated) {
+    return await landFinishedOnReplica(config, repoDir, handle, instance);
   }
   let release: V3WriterLockRelease;
   try {
@@ -2621,6 +2630,144 @@ async function landFinishedWhileReading(
     return await landFinishedWrites(config, handle, repoDir, instance);
   } finally {
     await release({ clean: false });
+  }
+}
+
+function landsOnReplicaWhileReading(
+  config: V3DatastoreConfig,
+  repoDir: string,
+): boolean {
+  return v3ReplicatesAt(config.path) &&
+    serveUpstreamAt(config.path) === undefined &&
+    !repoState().serveTeams.has(resolve(config.path)) &&
+    !repoState().serveFollowerCopies.has(handleKey(repoDir, config)) &&
+    // never joins, and so never ends, a hold this process already has
+    !holdsV3WriterLock(config.path) &&
+    ownerCheckOf(config, undefined).as === "writer";
+}
+
+/**
+ * tried before the lease is taken, so a behavior a live run holds costs no
+ * lease; long enough to clear the lock the killed run itself left
+ */
+async function finishedBehaviorsFree(
+  config: V3DatastoreConfig,
+  handle: V3Datastore,
+  instance: string,
+): Promise<boolean> {
+  for (const partition of handle.finishedWritePartitions?.(instance) ?? []) {
+    const release = await lockForLanding(
+      config,
+      partition,
+      FINISHED_WRITE_LOCK_WAIT_MS,
+    );
+    if (release === undefined) return false;
+    await release();
+  }
+  return true;
+}
+
+/**
+ * the dead writer's records and marker go only after this returns true, once
+ * the replica confirmed: until then the next command tries again
+ */
+async function landFinishedOnReplica(
+  config: V3DatastoreConfig,
+  repoDir: string,
+  handle: V3Datastore,
+  instance: string,
+): Promise<boolean> {
+  if (!await finishedBehaviorsFree(config, handle, instance)) return false;
+  const datastore = resolve(config.path);
+  const deadlineMs = v3SyncDeadlineMs();
+  const deadlineAt = Date.now() + deadlineMs;
+  const left = () => deadlineAt - Date.now();
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () =>
+      deadline.abort(
+        new V3ReplicationError(
+          `it did not finish within ${Math.round(deadlineMs / 1000)}s`,
+        ),
+      ),
+    deadlineMs,
+  );
+  const watch = watchStorageDuringSync(datastore, [handle], false);
+  const signal = AbortSignal.any([
+    deadline.signal,
+    commandStopSignal(),
+    ...(watch.signal === undefined ? [] : [watch.signal]),
+  ]);
+  let release: V3WriterLockRelease | undefined;
+  let replication: ReplicationHandle | undefined;
+  try {
+    release = await acquireV3WriterLock(config.path, {
+      maxWaitMs: 0,
+      fenceStore: handle,
+    });
+    announceRecovery(handle);
+    await ensureV3CopyCurrent(repoDir, config, "write", { signal });
+    const fence = v3WriterFence(config.path);
+    if (fence === undefined) return false;
+    await handle.raiseWriterFence(fence);
+    // again, on the copy the lease made current
+    if (
+      claimRefusal(
+        handle.commitStore.owner(),
+        ownerCheckOf(config, undefined),
+      ) !== undefined
+    ) {
+      return false;
+    }
+    await recordWriterCheckout(config.path, repoDir);
+    await recoverV3Outbox(handle, fence);
+    const key = handleKey(repoDir, config);
+    await prepareV3WriterLineage(copyOf(repoDir, config), fence, {
+      restored: repoState().restoredCopies.has(key),
+    });
+    repoState().restoredCopies.delete(key);
+    replication = await acquireV3Replication(
+      handle.commitsDbPath,
+      config.path,
+      fence,
+    );
+    signal.throwIfAborted();
+    // a landing the replica has no time to confirm is left to a later command
+    if (replication === undefined || left() < deadlineMs / 4) return false;
+    const landed = await landFinishedWrites(config, handle, repoDir, instance, {
+      keepRecords: true,
+      signal,
+    });
+    // also when nothing landed now: an earlier try may be unconfirmed
+    await syncAndPublish(datastore, replication, [handle], left(), signal);
+    await boundedLineageCollections(Math.max(0, left()));
+    return landed;
+  } catch (error) {
+    if (error instanceof V3WriterBusyError) return false;
+    logger
+      .warn`Data an interrupted command had finished writing in ${repoDir} could not be committed yet; the next command tries again: ${
+      errorMessage(error)
+    }`;
+    return false;
+  } finally {
+    clearTimeout(timer);
+    const unreachable = watch.stop() || signal.aborted;
+    await replication?.release().catch((error) => {
+      logger.debug`Releasing the replication of ${datastore} failed: ${error}`;
+    });
+    const releaseLease = release;
+    if (releaseLease !== undefined) {
+      await boundedRelease(
+        () => releaseLease({ clean: false }),
+        unreachable
+          ? repoState().teardownTiming.releaseBoundMs
+          : SHUTDOWN_RELEASE_BOUND_MS,
+      );
+      // a writer of this process that joined the lease keeps the record
+      if (!holdsV3WriterLock(config.path)) {
+        await removeOwnWriterCheckout(config.path);
+      }
+    }
   }
 }
 
@@ -2944,7 +3091,7 @@ export async function v3RepositoryFactoryConfig(
       throw error;
     }
   }
-  const handle = v3DatastoreFor(repoDir, config);
+  let handle = v3DatastoreFor(repoDir, config);
   // before the recovery and catch-up: a projection another view built (a serve
   // copy of another token, address or namespace, or the solo log) is rebuilt
   // from this one first
@@ -2986,6 +3133,11 @@ export async function v3RepositoryFactoryConfig(
     } catch (error) {
       logger
         .warn`Recovering ${repoDir} after an interrupted v3 writer failed; the next command retries: ${error}`;
+    }
+    // a restore the recovery ran that failed midway closed the store
+    if (handle.commitStore.closed) {
+      await ensureV3CopyCurrent(repoDir, config, "read");
+      handle = v3DatastoreFor(repoDir, config);
     }
   }
   const otherWriter = writer && caughtUpWriters.has(handle)

@@ -117,6 +117,7 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/v3_repo_context.ts:recoverAndMarkTraced",
   // on the handle its read-only command already opened past the guard
   "src/infrastructure/datastore_v3/v3_repo_context.ts:landFinishedWhileReading",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:landFinishedOnReplica",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:refuseUnlessOwner",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3ClaimCommitLog",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:followV3Datastore",
@@ -125,7 +126,7 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3CommitFeedSource",
   "src/infrastructure/datastore_v3/serve_feed.ts:applyV3LeaderChanges",
   "src/infrastructure/datastore_v3/serve_feed.ts:v3FollowerCopyCursor",
-  "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RepositoryFactoryConfig",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RepositoryFactoryConfig (x2)",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RetentionHistory",
   // datastore compact --history, after requireInitializedRepo's guard
   "src/infrastructure/datastore_v3/v3_repo_context.ts:compactV3HistoryNow",
