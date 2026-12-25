@@ -61,9 +61,12 @@ team uses. The app checks them against what it reads and shows every mismatch on
 the process page:
 
 - every state in `states` exists, and every state has an entry;
-- every move in `people` exists, and no stage step makes it too;
+- every move in `people` exists, and no stage step makes it too, unless the
+  entry says both may (`alsoStage: true`), which is checked both ways;
 - every part in `parts` is used, and every own part used is in `parts`;
-- every move is made by something: a stage, a timer or a person.
+- every move is made by something: a stage, a timer, a person, or any workflow
+  that ran for the factory, nested ones included (such as a move workflow that
+  intake calls).
 
 A wrong description or a wrong person can't be checked; say so on the page. Key
 a part by its behavior name (`{item}-…`), or by its type when it is only named
@@ -115,8 +118,16 @@ decision.
   which condition holds, and label it as the app's reading.
 - **Moves:** each version of `_lifecycle`, in order. Loops (back to a state
   already visited) are drawn as loops. What made a move: the one run going at
-  its `transitionedAt` that has a step calling its method. With several or none,
-  it is "unknown".
+  its `transitionedAt` that has a step calling its method, with no slack in time
+  (a refused run just before it is not the one). With several or none, it is
+  "unknown".
+- **Stages:** a `triggers[]` entry whose workflow only shows the item (such as
+  `outputs`) is an output, not a stage; draw it apart from the stages.
+- **Intake:** a source's runs don't name the item in their inputs; find them
+  through the signals ledger's events for the item, or show intake as "unknown".
+- **The process page** checks `design.ts` against the runs of more than one item
+  (the newest few in each state), so what it can check doesn't depend on which
+  item is newest.
 - **People:** a state no slot works in (`approving`) shows the person's move
   from `design.people` and the workflow that ran it, with who started that run.
 

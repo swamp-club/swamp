@@ -46,6 +46,9 @@ extensions first; do that only when the user names one or asks for alternatives.
      it.
    - **Volume:** how many items, and how fast? Each stage takes seconds to tens
      of seconds under serve.
+   - **For items that come back (alerts):** which events belong together, how
+     often one may return before a person looks, when it is over, and where a
+     waiting person is told.
 
    Summarise the answers as the factory's states and gates, and confirm them
    before writing anything.

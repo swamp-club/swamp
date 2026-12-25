@@ -64,7 +64,11 @@ swamp access grant create --subject user:bot --allow run \
   ```
 
   Add `data:lease-acme-*` when leases are named for a resource rather than the
-  item. Grants made while serve runs need `swamp access reload`.
+  item.
+- While a local serve holds the datastore, `swamp access grant create` and
+  `revoke` are refused locally: run them through serve with `--server` and an
+  admin's token, or make them before serve starts. Grants changed on disk while
+  serve runs need `swamp access reload`.
 - `overrideWhen` and every rule on `actor.initiatedBy` need sign-in: people and
   the watcher reach serve with tokens (`--auth-mode token`). Locally you are
   your OS user. Making tokens: [../../serve/guide.md](../../serve/guide.md).
