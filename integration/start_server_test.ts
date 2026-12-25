@@ -48,7 +48,11 @@ import type { LaunchOutcome } from "../src/domain/start/terminal_launcher.ts";
 import { CodexSessionFinder } from "../src/infrastructure/process/agent_sessions/codex_session_finder.ts";
 import type { WorkspaceHub } from "../src/serve/local/workspace_hub.ts";
 import { TrustedHosts } from "../src/serve/local/trusted_hosts.ts";
-import { EmbeddedTerminals } from "../src/infrastructure/process/terminal/embedded_terminal.ts";
+import {
+  EmbeddedTerminals,
+  type EmbeddedTerminalSession,
+  type EmbeddedTerminalViewer,
+} from "../src/infrastructure/process/terminal/embedded_terminal.ts";
 import { ListenHost } from "../src/serve/local/listen_host.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { StartSessionFileRepository } from "../src/infrastructure/persistence/start_session_file_repository.ts";
@@ -857,6 +861,58 @@ Deno.test("startStartServer: /start/pty refuses a page reached through a trusted
       embeddedTerminals,
       trustedHosts: TrustedHosts.parse("proxy.example"),
     },
+  );
+});
+
+Deno.test("startStartServer: /start/pty marks where the kept output ends and live output begins", async () => {
+  let viewer: EmbeddedTerminalViewer | undefined;
+  const encoder = new TextEncoder();
+  const session = {
+    attach(attached: EmbeddedTerminalViewer) {
+      viewer = attached;
+      attached.data(encoder.encode("kept one"));
+      attached.data(encoder.encode("kept two"));
+      return () => {};
+    },
+  } as unknown as EmbeddedTerminalSession;
+  class OneSession extends EmbeddedTerminals {
+    override get(): EmbeddedTerminalSession {
+      return session;
+    }
+  }
+  await withStartServer(
+    async ({ handle }) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/start/pty`, [
+        "bearer." + TOKEN,
+      ]);
+      ws.binaryType = "arraybuffer";
+      const frames: string[] = [];
+      ws.onmessage = (event) =>
+        frames.push(
+          event.data instanceof ArrayBuffer
+            ? new TextDecoder().decode(event.data)
+            : String(event.data),
+        );
+      const closed = new Promise((resolve) => ws.onclose = resolve);
+      try {
+        await waitFor(() => frames.length === 3, "the kept output and its end");
+        viewer?.data(encoder.encode("live"));
+        await waitFor(() => frames.length === 4, "the live output");
+        assertEquals(frames, [
+          "kept one",
+          "kept two",
+          '{"type":"replayed"}',
+          "live",
+        ]);
+      } finally {
+        ws.close();
+        await closed;
+      }
+    },
+    LONG,
+    undefined,
+    undefined,
+    { embeddedTerminals: new OneSession() },
   );
 });
 

@@ -38,20 +38,27 @@ import {
   lookSteps,
 } from "./look_steps.ts";
 import type { StartStatus, SwampifyProgress } from "./types.ts";
+import { TrustPrompt } from "./trust_prompt.ts";
 import { copyText } from "../../components/clipboard.ts";
 
 type TerminalState = "connecting" | "running" | "exited" | "lost";
 
-const TRUST_SCAN_BYTES = 256 * 1024;
 /** output this soon after a key press is its echo */
 const ECHO_WINDOW_MS = 500;
 const ACTIVITY_POLL_MS = 5000;
-// Claude Code asks "Trust this folder?"; Codex asks whether you trust it
-const TRUST_QUESTION = /trust\s*(this|the\s*files\s*in\s*this)\s*folder/i;
 
 /** the agent's terminal, running on this machine and drawn in the page */
 export function EmbeddedTerminal(
-  { client, name, onFirstInput, onTrustPrompt, onExit, typeRef, runs }: {
+  {
+    client,
+    name,
+    onFirstInput,
+    onTrustPrompt,
+    onExit,
+    typeRef,
+    trustRef,
+    runs,
+  }: {
     client: StartClient;
     name: string;
     /** swamp's runs in progress, read for the whole launched screen */
@@ -60,10 +67,12 @@ export function EmbeddedTerminal(
     onFirstInput?: () => void;
     /** called when the agent's process ends */
     onExit?: () => void;
-    /** called once, when the agent's output asks to trust the folder */
-    onTrustPrompt?: () => void;
+    /** called as the agent's folder trust prompt appears and goes */
+    onTrustPrompt?: (asking: boolean) => void;
     /** set while connected: types a message to the agent and submits it */
     typeRef?: { current: ((text: string) => void) | null };
+    /** set while connected: answers Yes to the trust prompt, if it is open */
+    trustRef?: { current: (() => void) | null };
   },
 ) {
   const firstInput = useRef(onFirstInput);
@@ -137,6 +146,16 @@ export function EmbeddedTerminal(
     const sendSize = () =>
       send({ type: "resize", cols: term.cols, rows: term.rows });
 
+    const trust = new TrustPrompt({
+      read: () => visibleRows(term),
+      send: (keys) => {
+        activity.current.inputAt = Date.now();
+        send({ type: "input", data: keys });
+      },
+      onAsking: (asking) => trustPrompt.current?.(asking),
+    });
+    const parsed = term.onWriteParsed(() => trust.screenChanged());
+
     socket.onopen = () => {
       const opened = Date.now();
       activity.current = {
@@ -148,10 +167,6 @@ export function EmbeddedTerminal(
       setState("running");
       sendSize();
     };
-    const decoder = new TextDecoder();
-    let scanned = 0;
-    let tail = "";
-    let asked = false;
     socket.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
         const bytes = new Uint8Array(event.data);
@@ -163,24 +178,16 @@ export function EmbeddedTerminal(
           if (at - seen.lastOutputAt >= QUIET_AFTER_MS) seen.workingSince = at;
           seen.lastOutputAt = at;
         }
-        // the trust question comes first, if at all; later output is not read
-        if (!asked && scanned < TRUST_SCAN_BYTES) {
-          scanned += bytes.length;
-          // tested before trimming: a replayed screen arrives as one chunk
-          const seen = (tail + decoder.decode(bytes, { stream: true }))
-            // deno-lint-ignore no-control-regex
-            .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
-          tail = seen.slice(-400);
-          if (TRUST_QUESTION.test(seen)) {
-            asked = true;
-            trustPrompt.current?.();
-          }
-        }
         return;
       }
       try {
         const frame = JSON.parse(String(event.data));
+        if (frame?.type === "replayed") {
+          // runs once the history before it is drawn
+          term.write("", () => trust.replayed());
+        }
         if (frame?.type === "exit") {
+          trust.close();
           setExitCode(typeof frame.code === "number" ? frame.code : null);
           setState("exited");
           exited.current?.();
@@ -190,6 +197,7 @@ export function EmbeddedTerminal(
       }
     };
     socket.onclose = () => {
+      trust.close();
       setState((s) => (s === "exited" ? s : "lost"));
     };
 
@@ -206,10 +214,17 @@ export function EmbeddedTerminal(
         term.focus();
       };
     }
+    if (trustRef) {
+      trustRef.current = () => {
+        trust.trust();
+        term.focus();
+      };
+    }
     // onData also carries xterm's own replies to the agent's terminal
     // queries, so only a real key press counts as the user answering
     let typed = false;
     const keyed = term.onKey(() => {
+      trust.userTyped();
       if (typed) return;
       typed = true;
       firstInput.current?.();
@@ -227,6 +242,9 @@ export function EmbeddedTerminal(
 
     return () => {
       if (typeRef) typeRef.current = null;
+      if (trustRef) trustRef.current = null;
+      trust.close();
+      parsed.dispose();
       observer.disconnect();
       input.dispose();
       keyed.dispose();
@@ -275,6 +293,20 @@ export function EmbeddedTerminal(
   );
 }
 
+/** the screen's rows as drawn, whatever the user has scrolled to */
+function visibleRows(term: Terminal): string[] {
+  const buffer = term.buffer.active;
+  const rows: string[] = [];
+  for (let y = buffer.baseY; y < buffer.baseY + term.rows; y++) {
+    const line = buffer.getLine(y);
+    if (line === undefined) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && rows.length > 0) rows[rows.length - 1] += text;
+    else rows.push(text);
+  }
+  return rows;
+}
+
 /** The launched screen when the agent runs in the page: the terminal first. */
 export function EmbeddedLaunched(
   { status, client, onStatus, name, dashboardHref, chips, relaunch }: {
@@ -313,6 +345,7 @@ export function EmbeddedLaunched(
   const hideNote = () => setAnswered(true);
   const showNote = asking && !answered;
   const typeRef = useRef<((text: string) => void) | null>(null);
+  const trustRef = useRef<(() => void) | null>(null);
   const newTask = async () => {
     setBusy(true);
     try {
@@ -354,11 +387,7 @@ export function EmbeddedLaunched(
           <button
             type="button"
             className="start-secondary"
-            onClick={() => {
-              // ↓ then Enter, the keys a keyboard presses; a phone has no ↓
-              typeRef.current?.("\x1b[B");
-              hideNote();
-            }}
+            onClick={() => trustRef.current?.()}
           >
             Trust this folder
           </button>
@@ -395,8 +424,9 @@ export function EmbeddedLaunched(
           client={client}
           name={name}
           onFirstInput={hideNote}
-          onTrustPrompt={() => setAsking(true)}
+          onTrustPrompt={setAsking}
           typeRef={typeRef}
+          trustRef={trustRef}
           runs={activity}
         />
         <KeptPanel
