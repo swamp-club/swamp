@@ -20,6 +20,7 @@
 import {
   type ArgumentGap,
   readMethodListing,
+  type SourceFile,
 } from "./extension_content_extractor.ts";
 
 /**
@@ -31,15 +32,20 @@ export interface MethodListingGap {
   omitted: string[];
   /** what push could not read of the global arguments and of read methods' arguments */
   arguments: ArgumentGap[];
+  /** methods left out because the registry discards a longer listing whole */
+  overLimit: string[];
 }
 
 /** built on the catalog's own listing, so it flags exactly what that listing could not read */
-export function unlistedMethods(content: string): MethodListingGap | null {
-  const listing = readMethodListing(content);
+export function unlistedMethods(
+  content: string,
+  source?: SourceFile,
+): MethodListingGap | null {
+  const listing = readMethodListing(content, source);
   if (
     !listing ||
     (listing.unreadKeys.length === 0 && listing.unreadSources.length === 0 &&
-      listing.argumentGaps.length === 0)
+      listing.argumentGaps.length === 0 && listing.overLimit.length === 0)
   ) {
     return null;
   }
@@ -47,5 +53,6 @@ export function unlistedMethods(content: string): MethodListingGap | null {
     bare: listing.unreadKeys,
     omitted: listing.unreadSources,
     arguments: listing.argumentGaps,
+    overLimit: listing.overLimit,
   };
 }

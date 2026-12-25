@@ -276,9 +276,7 @@ export function buildAcceptedWarnings(prepared: {
       ...(w.line !== undefined ? { line: w.line } : {}),
       message: w.message,
     })),
-    review: prepared.reviewRulesResult.warnings.filter((w) =>
-      gatesPush(w.ruleId)
-    ).map((w) => ({
+    review: prepared.reviewRulesResult.warnings.filter(gatesPush).map((w) => ({
       ruleId: w.ruleId,
       dimension: w.dimension,
       severity: w.severity,

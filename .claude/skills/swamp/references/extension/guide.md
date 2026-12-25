@@ -115,7 +115,7 @@ so existing extensions need no change.
    its methods and arguments, plus workflows, vaults, and other content. If the
    type you need isn't listed, don't pull — move to step 5. Method lists are
    read from source at push time and can be incomplete (versions pushed by older
-   CLIs, methods imported from another file or spread in from one), so if the
+   CLIs, or methods and arguments built by code push cannot read), so if the
    type matches but a method seems missing, pull and confirm with
    `swamp behavior type describe <type> --json` before ruling it out.
 

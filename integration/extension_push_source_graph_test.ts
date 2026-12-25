@@ -953,3 +953,108 @@ Deno.test("extension push: the safety check reads audit sink sources", async () 
     assertStringIncludes(JSON.stringify(failure), "kafka.ts");
   });
 });
+
+const LISTED_MODEL = [
+  'import { z } from "npm:zod@4.6.7";',
+  'import { RunArgs } from "ARGS";',
+  "export const model = {",
+  '  type: "@test/listed",',
+  '  version: "2026.12.25.1",',
+  "  globalArguments: z.object({}),",
+  '  methods: { run: { description: "Run", arguments: RunArgs, execute: () => ({}) } },',
+  "};",
+  "",
+].join("\n");
+const LISTED_ARGS = 'import { z } from "npm:zod@4.6.7";\n' +
+  "export const RunArgs = z.object({ prompt: z.string() });\n";
+
+/** the listed arguments of run, and the partial-method-listing warnings beside them */
+async function listed(
+  repo: string,
+  manifestPath: string,
+  localGates: "enforce" | "collect" = "enforce",
+) {
+  const prepared = await prepare(
+    repo,
+    manifestPath,
+    { ...stubDeps, extractContentMetadata },
+    localGates,
+  );
+  return {
+    run: prepared.contentMetadata?.models.flatMap((m) =>
+      m.methods.flatMap((method) => method.arguments.map((a) => a.name))
+    ),
+    warnings: prepared.reviewRulesResult.warnings
+      .filter((w) => w.ruleId === "partial-method-listing").length,
+  };
+}
+
+Deno.test("extension push: lists arguments whose schema another file of the archive declares (swamp-club#6407)", async () => {
+  await withRepo(async (repo) => {
+    const models = join(repo, "extensions", "models");
+    await write(
+      join(models, "m.ts"),
+      LISTED_MODEL.replace("ARGS", "./_lib/args.ts"),
+    );
+    await write(join(models, "_lib", "args.ts"), LISTED_ARGS);
+    assertEquals(await listed(repo, await writeManifest(repo, "listed")), {
+      run: ["prompt"],
+      warnings: 0,
+    });
+  });
+});
+
+Deno.test("extension push: lists arguments whose schema a vault of the archive also uses (swamp-club#6407)", async () => {
+  await withRepo(async (repo) => {
+    const extensions = join(repo, "extensions");
+    await write(
+      join(extensions, "models", "m.ts"),
+      LISTED_MODEL.replace("ARGS", "../vaults/_lib/args.ts"),
+    );
+    await write(join(extensions, "vaults", "_lib", "args.ts"), LISTED_ARGS);
+    await write(
+      join(extensions, "vaults", "v.ts"),
+      'import { RunArgs } from "./_lib/args.ts";\n' +
+        'export const vault = { type: "@test/v", createProvider: () => RunArgs };\n',
+    );
+    const manifestPath = join(repo, "manifest.yaml");
+    await write(
+      manifestPath,
+      stringifyYaml({
+        manifestVersion: 1,
+        name: "@test/listed",
+        version: "2026.10.13.1",
+        models: ["m.ts"],
+        vaults: ["v.ts"],
+      }),
+    );
+    assertEquals(await listed(repo, manifestPath), {
+      run: ["prompt"],
+      warnings: 0,
+    });
+  });
+});
+
+Deno.test({
+  name:
+    "extension push: an imported schema behind a symlink is never read into the listing (swamp-club#6407)",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withRepo(async (repo) => {
+      await withOutside(async (outside) => {
+        const models = join(repo, "extensions", "models");
+        await write(
+          join(models, "m.ts"),
+          LISTED_MODEL.replace("ARGS", "./_lib/args.ts"),
+        );
+        await write(join(outside, "args.ts"), LISTED_ARGS);
+        await Deno.symlink(outside, join(models, "_lib"), { type: "dir" });
+        assertEquals(
+          (await listed(repo, await writeManifest(repo, "listed"), "collect"))
+            .run,
+          [],
+        );
+      });
+    });
+  },
+});

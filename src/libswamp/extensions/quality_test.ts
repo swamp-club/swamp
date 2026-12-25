@@ -561,7 +561,7 @@ Deno.test("extensionQuality: names each argument push cannot read, per method, i
         ).map((w) => w.message),
         [
           "The registry listing for this file is missing argument details, " +
-          "which push reads from this file's text: " +
+          "which push reads from the extension's source text: " +
           "global arguments (no type for region); " +
           "method record (no type for who; no description for note); " +
           "method all (nothing from Args); " +

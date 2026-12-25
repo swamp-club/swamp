@@ -3094,6 +3094,7 @@ Deno.test("readMethodListing: an imported methods value lists nothing and is rep
         unreadKeys: [],
         unreadSources: [field.includes("METHODS") ? "METHODS" : "methods"],
         argumentGaps: [],
+        overLimit: [],
       }, `${field} with ${stray.length} stray`);
     }
   }
@@ -3140,6 +3141,7 @@ Deno.test("readMethodListing: methods spread in from a definition are read when 
       unreadKeys: [],
       unreadSources: ["...definition"],
       argumentGaps: [],
+      overLimit: [],
     },
   );
 });
@@ -3160,6 +3162,7 @@ Deno.test("readMethodListing: the model's own methods win over a later spread th
       unreadKeys: [],
       unreadSources: [],
       argumentGaps: [],
+      overLimit: [],
     },
   );
 });
@@ -3209,6 +3212,7 @@ Deno.test("readMethodListing: layered spreads in the export body are searched on
     unreadKeys: [],
     unreadSources: ["...a0"],
     argumentGaps: [],
+    overLimit: [],
   });
 });
 

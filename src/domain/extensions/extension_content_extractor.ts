@@ -63,6 +63,23 @@ export function contentFileName(dir: string, filePath: string): string {
   return SEPARATOR === "/" ? rel : rel.split(SEPARATOR).join("/");
 }
 
+/** a file's text, and how to find what a name it imports refers to */
+export interface SourceFile {
+  /** tells files apart; empty for text read on its own */
+  readonly path: string;
+  readonly content: string;
+  /** where an imported name is declared; null when that cannot be followed */
+  locate(name: string): { source: SourceFile; name: string } | null;
+}
+
+export interface ListingSources {
+  file(path: string, content: string): SourceFile;
+}
+
+function loneSource(content: string): SourceFile {
+  return { path: "", content, locate: () => null };
+}
+
 /**
  * extraction is best-effort: files that fail to read or parse are skipped and
  * partial results returned
@@ -81,6 +98,7 @@ export async function extractContentMetadata(
   webhooksDir = "",
   auditSinkFiles: string[] = [],
   auditSinksDir = "",
+  sources?: ListingSources,
 ): Promise<ExtensionContentMetadata> {
   const models: ExtractedModel[] = [];
   const extensions: ExtractedExtension[] = [];
@@ -94,11 +112,12 @@ export async function extractContentMetadata(
   for (const filePath of modelFiles) {
     try {
       const content = await readSourceText(filePath);
-      const model = extractModelFromSource(content, filePath, modelsDir);
+      const source = sources?.file(filePath, content) ?? loneSource(content);
+      const model = extractModelFromSource(source, filePath, modelsDir);
       if (model) {
         models.push(model);
       } else {
-        const ext = extractExtensionFromSource(content, filePath, modelsDir);
+        const ext = extractExtensionFromSource(source, filePath, modelsDir);
         if (ext) {
           extensions.push(ext);
         }
@@ -201,10 +220,11 @@ export async function extractContentMetadata(
 }
 
 function extractModelFromSource(
-  content: string,
+  source: SourceFile,
   filePath: string,
   modelsDir: string,
 ): ExtractedModel | null {
+  const { content } = source;
   const model = modelExport(content);
   const type = model && typeIn(content, () => model.body);
   if (!type) return null;
@@ -212,8 +232,8 @@ function extractModelFromSource(
   const version = versionIn(model.body);
   if (!version) return null;
 
-  const globalArguments = globalArgumentListing(content, model).arguments;
-  const methods = modelMethodListing(content, model).methods;
+  const globalArguments = globalArgumentListing(source, model).arguments;
+  const methods = modelMethodListing(source, model).methods;
   const resources = extractResources(content);
   const files = extractFiles(content);
 
@@ -229,17 +249,17 @@ function extractModelFromSource(
 }
 
 function extractExtensionFromSource(
-  content: string,
+  source: SourceFile,
   filePath: string,
   modelsDir: string,
 ): ExtractedExtension | null {
-  const extension = extensionExport(content);
+  const extension = extensionExport(source.content);
   if (!extension) return null;
 
   return {
     fileName: contentFileName(modelsDir, filePath),
     extendsType: extension.extendsType,
-    methods: extensionMethodListing(extension.body, content).methods,
+    methods: extensionMethodListing(extension.body, source).methods,
     resources: extractResources(extension.body),
   };
 }
@@ -263,9 +283,9 @@ function extensionExport(
 
 function extensionMethodListing(
   extensionBody: string,
-  fullContent: string,
+  source: SourceFile,
 ): MethodListing {
-  const listing = new MethodListingBuilder(fullContent);
+  const listing = new MethodListingBuilder(source);
 
   const methodsBlockMatch = extensionBody.match(/methods:\s*\[/);
   if (!methodsBlockMatch || methodsBlockMatch.index === undefined) {
@@ -277,7 +297,7 @@ function extensionMethodListing(
   if (!arrayBody) return listing.result();
 
   for (const record of extractArrayObjectBodies(arrayBody)) {
-    listing.addEntries(record);
+    listing.addEntries({ text: record, source });
   }
   return listing.result();
 }
@@ -516,9 +536,13 @@ export function extractVaultFromSource(
     description: topLevel.get("description") ?? "",
     hasConfigSchema,
     configFields: listSchemaArguments(
-      schemaExpression(extractTopLevelEntries(vaultBody), "configSchema"),
+      schemaExpression(
+        extractTopLevelEntries(vaultBody),
+        "configSchema",
+        loneSource(content),
+      ),
       configFields,
-      new SchemaReader(content),
+      new SchemaReader(),
       REGISTRY_LISTING_LIMITS.configFieldsPerVault,
     ).arguments,
   };
@@ -638,6 +662,8 @@ export interface MethodListing {
   unreadKeys: string[];
   unreadSources: string[];
   argumentGaps: ArgumentGap[];
+  /** left out because the registry discards a longer listing whole */
+  overLimit: string[];
 }
 
 export interface ArgumentGap {
@@ -656,25 +682,28 @@ export interface ArgumentGap {
 }
 
 /** chooses model or model extension exactly as extractContentMetadata does */
-export function readMethodListing(content: string): MethodListing | null {
+export function readMethodListing(
+  content: string,
+  source: SourceFile = loneSource(content),
+): MethodListing | null {
   const model = modelExport(content);
   if (model && typeIn(content, () => model.body) && versionIn(model.body)) {
-    const listing = modelMethodListing(content, model);
-    const { gap } = globalArgumentListing(content, model);
+    const listing = modelMethodListing(source, model);
+    const { gap } = globalArgumentListing(source, model);
     return gap
       ? { ...listing, argumentGaps: [gap, ...listing.argumentGaps] }
       : listing;
   }
   const extension = extensionExport(content);
-  return extension ? extensionMethodListing(extension.body, content) : null;
+  return extension ? extensionMethodListing(extension.body, source) : null;
 }
 
 function modelMethodListing(
-  content: string,
+  source: SourceFile,
   model: ModelExport,
 ): MethodListing {
-  const listing = new MethodListingBuilder(content);
-  const found = listing.addMethodsOf(model.entries);
+  const listing = new MethodListingBuilder(source);
+  const found = listing.addMethodsOf(model.entries, source);
   if (found.kind === "read") return listing.result();
   if (found.kind === "unread" && found.keyed) {
     return listing.result(found.sources);
@@ -682,10 +711,10 @@ function modelMethodListing(
 
   // an export whose methods cannot be read or are absent falls back to the
   // first methods: { in the file, keeping only the methods it can read
-  const block = methodsObjectBody(content);
+  const block = methodsObjectBody(source.content);
   if (block !== null) {
-    const anywhere = new MethodListingBuilder(content);
-    anywhere.addEntries(block);
+    const anywhere = new MethodListingBuilder(source);
+    anywhere.addEntries({ text: block, source });
     const read = anywhere.readOnlyResult();
     if (read.methods.length > 0) {
       return {
@@ -719,46 +748,65 @@ const MAX_REFERENCE_DEPTH = 8;
 
 const METHOD_KEYS = new Set(["description", "arguments", "execute"]);
 
+/** text, and the file whose names it refers to */
+interface Scoped {
+  text: string;
+  source: SourceFile;
+}
+
+function scopedKey(text: string, source: SourceFile): string {
+  return `${source.path}\0${text}`;
+}
+
+interface ListedMethod {
+  method: ExtractedMethod;
+  read: boolean;
+  gap?: ArgumentGap;
+  /** its key is written in the entry point */
+  own: boolean;
+}
+
 /** a repeated key keeps its first position and its last definition, as in an object literal */
 class MethodListingBuilder {
-  readonly #content: string;
-  readonly #resolver: ObjectLiteralResolver;
-  readonly #schemas: SchemaReader;
-  readonly #methods = new Map<
-    string,
-    { method: ExtractedMethod; read: boolean; gap?: ArgumentGap }
-  >();
+  readonly #entryPoint: SourceFile;
+  readonly #resolver = new ObjectLiteralResolver();
+  readonly #schemas = new SchemaReader(this.#resolver);
+  readonly #methods = new Map<string, ListedMethod>();
   readonly #unreadSources = new Set<string>();
   // a spread expanded once is skipped after, which ends cycles and keeps a
   // spread repeated at every level from expanding exponentially
   readonly #expanded = new Set<string>();
   readonly #lookedUp = new Set<string>();
 
-  constructor(content: string) {
-    this.#content = content;
-    this.#resolver = new ObjectLiteralResolver(content);
-    this.#schemas = new SchemaReader(content, this.#resolver);
+  constructor(entryPoint: SourceFile) {
+    this.#entryPoint = entryPoint;
   }
 
   /** the last methods entry wins, keyed or spread in; a spread it cannot read is taken not to replace one */
-  addMethodsOf(entries: TopLevelEntry[], depth = 0): MethodsLookup {
+  addMethodsOf(
+    entries: TopLevelEntry[],
+    source: SourceFile,
+    depth = 0,
+  ): MethodsLookup {
     // groups in source order; reading back to front, each is put in front
     const sources: string[][] = [];
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
       if (entry.form === "spread") {
         const spread = entry.expression ?? "";
-        if (this.#lookedUp.has(spread)) continue;
-        this.#lookedUp.add(spread);
+        const key = scopedKey(spread, source);
+        if (this.#lookedUp.has(key)) continue;
+        this.#lookedUp.add(key);
         const body = depth < MAX_REFERENCE_DEPTH
-          ? this.#resolver.resolve(spread)
+          ? this.#resolver.resolve(spread, source)
           : null;
         if (body === null) {
           sources.unshift([sourceLabel(`...${spread}`)]);
           continue;
         }
         const inner = this.addMethodsOf(
-          extractTopLevelEntries(body),
+          extractTopLevelEntries(body.text),
+          body.source,
           depth + 1,
         );
         if (inner.kind === "read" || (inner.kind === "unread" && inner.keyed)) {
@@ -769,11 +817,11 @@ class MethodListingBuilder {
       }
       if (entry.key !== "methods") continue;
       if (entry.body !== undefined) {
-        this.addEntries(entry.body);
+        this.addEntries({ text: entry.body, source });
         return { kind: "read" };
       }
       if (entry.expression === undefined) continue;
-      const body = this.#resolver.resolve(entry.expression);
+      const body = this.#resolver.resolve(entry.expression, source);
       if (body === null) {
         return {
           kind: "unread",
@@ -789,77 +837,138 @@ class MethodListingBuilder {
       : { kind: "absent" };
   }
 
-  addEntries(block: string, depth = 0): void {
-    for (const entry of extractTopLevelEntries(block)) {
+  addEntries({ text, source }: Scoped, depth = 0): void {
+    for (const entry of extractTopLevelEntries(text)) {
       if (entry.form === "spread") {
         const spread = entry.expression ?? "";
-        if (this.#expanded.has(spread)) continue;
+        const key = scopedKey(spread, source);
+        if (this.#expanded.has(key)) continue;
         const body = depth < MAX_REFERENCE_DEPTH
-          ? this.#resolver.resolve(spread)
+          ? this.#resolver.resolve(spread, source)
           : null;
         if (body === null) {
           this.#unreadSources.add(sourceLabel(`...${spread}`));
           continue;
         }
-        this.#expanded.add(spread);
+        this.#expanded.add(key);
         this.addEntries(body, depth + 1);
         continue;
       }
       if (entry.body === undefined && entry.expression === undefined) continue;
-      const body = entry.body ??
-        this.#resolver.resolve(entry.expression ?? "");
+      const body = entry.body !== undefined
+        ? { text: entry.body, source }
+        : this.#resolver.resolve(entry.expression ?? "", source);
       // a referenced object counts as a method only when it reads like one,
       // so a wrapper call returning { ...m, retries } is reported, not read
       const read = body !== null &&
-        (entry.body !== undefined || hasMethodShape(body));
+        (entry.body !== undefined || hasMethodShape(body.text));
+      const own = source === this.#entryPoint ||
+        this.#methods.get(entry.key)?.own === true;
       this.#methods.set(
         entry.key,
-        read ? { ...this.#readMethod(entry.key, body), read: true } : {
+        read ? { ...this.#readMethod(entry.key, body), read: true, own } : {
           method: { name: entry.key, description: "", arguments: [] },
           read: false,
+          own,
         },
       );
     }
   }
 
   result(moreSources: string[] = []): MethodListing {
-    const entries = [...this.#methods.values()];
+    const { entries, overLimit } = withinLimit([...this.#methods.values()]);
     return {
       methods: entries.map((e) => e.method),
       unreadKeys: entries.filter((e) => !e.read).map((e) => e.method.name),
       unreadSources: [...new Set([...this.#unreadSources, ...moreSources])],
       argumentGaps: entries.flatMap((e) => e.gap ?? []),
+      overLimit,
     };
   }
 
   readOnlyResult(): MethodListing {
-    const read = [...this.#methods.values()].filter((e) => e.read);
+    const { entries: read, overLimit } = withinLimit(
+      [...this.#methods.values()].filter((e) => e.read),
+    );
     return {
       methods: read.map((e) => e.method),
       unreadKeys: [],
       unreadSources: [],
       argumentGaps: read.flatMap((e) => e.gap ?? []),
+      overLimit,
     };
   }
 
   #readMethod(
     name: string,
-    body: string,
+    body: Scoped,
   ): { method: ExtractedMethod; gap?: ArgumentGap } {
-    const entries = extractTopLevelEntries(body);
-    const description =
-      entries.find((e) => e.key === "description" && !e.form)?.value ?? "";
+    const entries = extractTopLevelEntries(body.text);
+    const described = this.#property(entries, body.source, "description");
+    const own = entries.find((e) => e.key === "description" && !e.form);
+    const schema = this.#property(entries, body.source, "arguments");
+    const expression = schema.found?.entry.expression;
     const listed = listSchemaArguments(
-      schemaExpression(entries, "arguments"),
-      extractMethodArguments(body, this.#content),
+      schema.found && expression !== undefined
+        ? { text: expression, source: schema.found.source }
+        : undefined,
+      // the pattern reader never sees another file, which keeps the score still
+      body.source === this.#entryPoint
+        ? extractMethodArguments(body.text, body.source.content)
+        : [],
       this.#schemas,
       REGISTRY_LISTING_LIMITS.argumentsPerMethod,
+      schema.unread,
     );
     return {
-      method: { name, description, arguments: listed.arguments },
+      method: {
+        name,
+        description: described.found?.entry.value ?? own?.value ?? "",
+        arguments: listed.arguments,
+      },
       gap: listed.gap && { method: name, ...listed.gap },
     };
   }
+
+  /** the last definition wins; spreads after it that might replace it are unread */
+  #property(
+    entries: TopLevelEntry[],
+    source: SourceFile,
+    key: string,
+  ): {
+    found?: { entry: TopLevelEntry; source: SourceFile };
+    unread: string[];
+  } {
+    const unread: string[] = [];
+    for (const entry of entries.toReversed()) {
+      if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        const found = this.#resolver.lookup(spread, source, key);
+        if (found.kind === "found") return { found, unread };
+        if (found.kind === "unread") {
+          unread.unshift(sourceLabel(`...${spread}`));
+        }
+      } else if (entry.key === key) {
+        return { found: { entry, source }, unread };
+      }
+    }
+    return { unread };
+  }
+}
+
+/** a key written in the entry point is never left out */
+function withinLimit(
+  methods: ListedMethod[],
+): { entries: ListedMethod[]; overLimit: string[] } {
+  let room = REGISTRY_LISTING_LIMITS.methodsPerModel -
+    methods.filter((m) => m.own).length;
+  const entries: ListedMethod[] = [];
+  const overLimit: string[] = [];
+  for (const entry of methods) {
+    if (entry.own || room-- > 0) entries.push(entry);
+    else overLimit.push(entry.method.name);
+  }
+  return { entries, overLimit };
 }
 
 /** a source is named in a one-line warning, so long or multi-line ones are shortened */
@@ -940,21 +1049,17 @@ function constDeclaration(name: string): RegExp {
 }
 
 /**
- * same file only, and declarations are found by name anywhere in its text, so a
- * shadowed nested local or a commented-out declaration can be read first
+ * declarations are found by name anywhere in a file's text, so a shadowed
+ * nested local or a commented-out declaration can be read first
  */
 class ObjectLiteralResolver {
-  readonly #content: string;
-  readonly #resolved = new Map<string, string | null>();
+  readonly #resolved = new Map<string, Scoped | null>();
   readonly #members = new Map<string, MemberLookup>();
   #depthLimited = false;
 
-  constructor(content: string) {
-    this.#content = content;
-  }
-
-  resolve(expression: string, depth = 0): string | null {
-    const key = expression.trim();
+  resolve(expression: string, source: SourceFile, depth = 0): Scoped | null {
+    const text = expression.trim();
+    const key = scopedKey(text, source);
     const known = this.#resolved.get(key);
     if (known !== undefined) return known;
     if (depth >= MAX_REFERENCE_DEPTH) {
@@ -965,7 +1070,7 @@ class ObjectLiteralResolver {
     this.#resolved.set(key, null);
     const outer = this.#depthLimited;
     this.#depthLimited = false;
-    const body = this.#resolveReference(key, depth);
+    const body = this.#resolveReference(text, source, depth);
     // a failure caused by the depth cap could succeed from a shallower start
     if (body === null && this.#depthLimited) this.#resolved.delete(key);
     else this.#resolved.set(key, body);
@@ -973,15 +1078,29 @@ class ObjectLiteralResolver {
     return body;
   }
 
-  #resolveReference(expression: string, depth: number): string | null {
+  /** the member of the object an expression leads to */
+  lookup(
+    expression: string,
+    source: SourceFile,
+    member: string,
+  ): MemberLookup {
+    return this.#lookupInSpread(expression, source, member, 0);
+  }
+
+  #resolveReference(
+    expression: string,
+    source: SourceFile,
+    depth: number,
+  ): Scoped | null {
     const ref = parseReference(expression, 0);
     if (
       !ref ||
       !REFERENCE_TAIL.test(withoutComments(expression.slice(ref.end)).trim())
     ) return null;
+    const at = source.locate(ref.name) ?? { source, name: ref.name };
     let body = ref.call
-      ? this.#functionResult(ref.name, depth)
-      : this.#constValue(ref.name, depth);
+      ? this.#functionResult(at.name, at.source, depth)
+      : this.#constValue(at.name, at.source, depth);
     for (const member of ref.members) {
       if (body === null) return null;
       body = this.#member(body, member, depth);
@@ -989,22 +1108,26 @@ class ObjectLiteralResolver {
     return body;
   }
 
-  #constValue(name: string, depth: number): string | null {
-    const match = this.#content.match(constDeclaration(name));
+  #constValue(name: string, source: SourceFile, depth: number): Scoped | null {
+    const { content } = source;
+    const match = content.match(constDeclaration(name));
     if (!match || match.index === undefined) return null;
-    const content = this.#content;
     const start = match.index + match[0].length;
     if (content[start] === "{") {
-      return extractBalancedBraces(content, start + 1);
+      return scoped(extractBalancedBraces(content, start + 1), source);
     }
     // a reference must end the statement: arithmetic or a ternary is unresolved
     const ref = parseReference(content, start);
     if (!ref || !STATEMENT_END.test(content.slice(ref.end))) return null;
-    return this.resolve(content.slice(start, ref.end), depth + 1);
+    return this.resolve(content.slice(start, ref.end), source, depth + 1);
   }
 
-  #functionResult(name: string, depth: number): string | null {
-    const content = this.#content;
+  #functionResult(
+    name: string,
+    source: SourceFile,
+    depth: number,
+  ): Scoped | null {
+    const { content } = source;
     const pattern = identifierPattern(name);
     const declared = content.match(
       new RegExp(
@@ -1020,7 +1143,7 @@ class ObjectLiteralResolver {
       const head = content.slice(close + 1).match(/^\s*(?::[^{;]*)?\{/);
       if (!head) return null;
       const body = extractBalancedBraces(content, close + 1 + head[0].length);
-      return body === null ? null : this.#returnedObject(body, depth);
+      return body === null ? null : this.#returnedObject(body, source, depth);
     }
 
     const arrow = content.match(
@@ -1045,17 +1168,24 @@ class ObjectLiteralResolver {
     if (content[i] === "(") {
       const inner = content.slice(i + 1).match(/^\s*\{/);
       if (!inner) return null;
-      return extractBalancedBraces(content, i + 1 + inner[0].length);
+      return scoped(
+        extractBalancedBraces(content, i + 1 + inner[0].length),
+        source,
+      );
     }
     if (content[i] === "{") {
       const body = extractBalancedBraces(content, i + 1);
-      return body === null ? null : this.#returnedObject(body, depth);
+      return body === null ? null : this.#returnedObject(body, source, depth);
     }
     return null;
   }
 
   /** only a function body with exactly one return at its own depth is read */
-  #returnedObject(body: string, depth: number): string | null {
+  #returnedObject(
+    body: string,
+    source: SourceFile,
+    depth: number,
+  ): Scoped | null {
     const returns = topLevelReturns(body);
     if (returns.length !== 1) return null;
     let i = returns[0];
@@ -1065,52 +1195,57 @@ class ObjectLiteralResolver {
       while (i < body.length && /\s/.test(body[i])) i++;
       if (body[i] !== "{") return null;
     }
-    if (body[i] === "{") return extractBalancedBraces(body, i + 1);
+    if (body[i] === "{") {
+      return scoped(extractBalancedBraces(body, i + 1), source);
+    }
     const ref = parseReference(body, i);
     if (!ref || !/^\s*(?:;|$)/.test(body.slice(ref.end))) return null;
-    return this.resolve(body.slice(i, ref.end), depth + 1);
+    return this.resolve(body.slice(i, ref.end), source, depth + 1);
   }
 
-  #member(body: string, member: string, depth: number): string | null {
+  #member(body: Scoped, member: string, depth: number): Scoped | null {
     const found = this.#lookupMember(body, member, depth);
-    return found.kind === "found" ? found.body : null;
+    if (found.kind !== "found") return null;
+    const { entry, source } = found;
+    if (entry.body !== undefined) return { text: entry.body, source };
+    return entry.expression === undefined
+      ? null
+      : this.resolve(entry.expression, source, depth + 1);
   }
 
   /** the last definition of the member wins, whether keyed or spread in */
-  #lookupMember(body: string, member: string, depth: number): MemberLookup {
+  #lookupMember(
+    { text, source }: Scoped,
+    member: string,
+    depth: number,
+  ): MemberLookup {
     if (depth >= MAX_REFERENCE_DEPTH) {
       this.#depthLimited = true;
       return { kind: "unread" };
     }
-    const entries = extractTopLevelEntries(body);
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const entry = entries[i];
+    for (const entry of extractTopLevelEntries(text).toReversed()) {
       if (entry.form === "spread") {
         const found = this.#lookupInSpread(
           entry.expression ?? "",
+          source,
           member,
           depth + 1,
         );
         if (found.kind === "absent") continue;
         return found;
       }
-      if (entry.key !== member) continue;
-      if (entry.body !== undefined) return { kind: "found", body: entry.body };
-      if (entry.expression === undefined) return { kind: "unread" };
-      const resolved = this.resolve(entry.expression, depth + 1);
-      return resolved === null
-        ? { kind: "unread" }
-        : { kind: "found", body: resolved };
+      if (entry.key === member) return { kind: "found", entry, source };
     }
     return { kind: "absent" };
   }
 
   #lookupInSpread(
     expression: string,
+    source: SourceFile,
     member: string,
     depth: number,
   ): MemberLookup {
-    const key = `${expression.trim()}\0${member}`;
+    const key = `${scopedKey(expression.trim(), source)}\0${member}`;
     const known = this.#members.get(key);
     if (known) return known;
     // memoised, and unread while in progress, so cycles end and a spread
@@ -1118,7 +1253,7 @@ class ObjectLiteralResolver {
     this.#members.set(key, { kind: "unread" });
     const outer = this.#depthLimited;
     this.#depthLimited = false;
-    const spread = this.resolve(expression, depth);
+    const spread = this.resolve(expression, source, depth);
     const found: MemberLookup = spread === null
       ? { kind: "unread" }
       : this.#lookupMember(spread, member, depth);
@@ -1130,9 +1265,13 @@ class ObjectLiteralResolver {
   }
 }
 
+function scoped(text: string | null, source: SourceFile): Scoped | null {
+  return text === null ? null : { text, source };
+}
+
 /** absent: the object certainly lacks the member; unread: something that might carry it could not be read */
 type MemberLookup =
-  | { kind: "found"; body: string }
+  | { kind: "found"; entry: TopLevelEntry; source: SourceFile }
   | { kind: "unread" }
   | { kind: "absent" };
 
@@ -1421,13 +1560,13 @@ function extractMethodArguments(
 }
 
 function globalArgumentListing(
-  content: string,
+  source: SourceFile,
   model: ModelExport,
 ): SchemaListing {
   return listSchemaArguments(
-    schemaExpression(model.entries, "globalArguments"),
-    extractGlobalArguments(content),
-    new SchemaReader(content),
+    schemaExpression(model.entries, "globalArguments", source),
+    extractGlobalArguments(source.content),
+    new SchemaReader(),
     REGISTRY_LISTING_LIMITS.globalArgumentsPerModel,
   );
 }
@@ -1436,8 +1575,10 @@ function globalArgumentListing(
 function schemaExpression(
   entries: TopLevelEntry[],
   key: string,
-): string | undefined {
-  return entries.findLast((e) => e.key === key)?.expression;
+  source: SourceFile,
+): Scoped | undefined {
+  const text = entries.findLast((e) => e.key === key)?.expression;
+  return text === undefined ? undefined : { text, source };
 }
 
 interface SchemaListing {
@@ -1451,20 +1592,24 @@ interface SchemaListing {
  * reader finds never changes what that check treats as a secret.
  */
 function listSchemaArguments(
-  expression: string | undefined,
+  expression: Scoped | undefined,
   inline: ExtractedArgument[],
   reader: SchemaReader,
   limit: number,
+  unreadSpreads: string[] = [],
 ): SchemaListing {
-  if (expression === undefined) return { arguments: inline };
-  const reading = reader.readObject(expression);
-  if (reading === null) {
+  const reading = expression && reader.readObject(expression);
+  if (!reading) {
+    const unread = expression
+      ? [sourceLabel(expression.text), ...unreadSpreads]
+      : unreadSpreads;
+    if (unread.length === 0) return { arguments: inline };
     return {
       arguments: inline,
       gap: {
         untyped: [],
         undescribed: [],
-        unread: [sourceLabel(expression)],
+        unread,
         approximate: [],
         overLimit: [],
       },
@@ -1508,7 +1653,8 @@ function listSchemaArguments(
     if (field.undescribed && type !== "") undescribed.push(name);
   }
 
-  const { unread, approximate } = reading;
+  const { approximate } = reading;
+  const unread = [...reading.unread, ...unreadSpreads];
   const complete = [untyped, undescribed, unread, approximate, overLimit]
     .every((list) => list.length === 0);
   return {
@@ -1535,7 +1681,7 @@ interface ArgumentReading {
   type: string;
   description: string;
   required: boolean;
-  /** the schema sets a description this file's text does not show */
+  /** the schema sets a description the source text does not show */
   undescribed: boolean;
 }
 
@@ -1579,156 +1725,184 @@ const UNWRAPPING_CALLS = new Set([
   "unwrap",
 ]);
 
+/** a chain link, whose arguments refer to names in the file it is written in */
+interface ScopedLink extends ChainLink {
+  text: string;
+  source: SourceFile;
+}
+
 /**
- * same file only, with the resolver's limits: a const is found by name anywhere
- * in the text, and references are followed to a capped depth
+ * has the resolver's limits: a const is found by name anywhere in a file's
+ * text, and references are followed to a capped depth
  */
 class SchemaReader {
-  readonly #content: string;
   readonly #resolver: ObjectLiteralResolver;
-  readonly #consts = new Map<string, string | null>();
+  readonly #consts = new Map<string, Scoped | null>();
   // null while in progress, so a cycle ends and a repeated spread is read once
   readonly #shapes = new Map<string, SchemaReading | null>();
 
-  constructor(
-    content: string,
-    resolver = new ObjectLiteralResolver(content),
-  ) {
-    this.#content = content;
+  constructor(resolver = new ObjectLiteralResolver()) {
     this.#resolver = resolver;
   }
 
-  /** null when the expression does not lead to an object schema in this file */
-  readObject(expression: string, depth = 0): SchemaReading | null {
-    const chain = this.#followed(expression);
-    const factory = chain?.links[0];
+  /** null when the expression does not lead to an object schema */
+  readObject(expression: Scoped): SchemaReading | null {
+    return this.#readObjectChain(this.#followed(expression), 0);
+  }
+
+  #readObjectChain(
+    links: ScopedLink[] | null,
+    depth: number,
+  ): SchemaReading | null {
+    const factory = links?.[0];
     if (
-      !chain || factory?.args === undefined ||
+      !links || factory?.args === undefined ||
       !OBJECT_FACTORIES.has(factory.name)
     ) return null;
-    const shape = this.#readShape(factory.args, depth);
+    const shape = this.#readShape(factory.args, factory.source, depth);
     if (shape === null) return null;
 
     const reading = copyReading(shape);
-    for (const { name, args } of chain.links.slice(1)) {
+    for (const { name, args, source } of links.slice(1)) {
       if (args === undefined) return null;
       if (FIELD_KEEPING_CALLS.has(name)) continue;
       if (name !== "extend" && name !== "safeExtend") {
         reading.approximate.push(name);
         continue;
       }
-      const more = this.#readShape(args, depth);
+      const more = this.#readShape(args, source, depth);
       if (more) addReading(reading, more);
       else reading.unread.push(sourceLabel(`.${name}(${args.trim()})`));
     }
     return reading;
   }
 
-  #readShape(source: string, depth: number): SchemaReading | null {
-    const text = withoutComments(source).trim().replace(/,$/, "");
+  #readShape(
+    expression: string,
+    source: SourceFile,
+    depth: number,
+  ): SchemaReading | null {
+    const text = withoutComments(expression).trim().replace(/,$/, "");
     if (text.startsWith("{")) {
       const body = extractBalancedBraces(text, 1);
-      return body === null ? null : this.#readEntries(body, depth);
+      return body === null
+        ? null
+        : this.#readEntries({ text: body, source }, depth);
     }
-    const known = this.#shapes.get(text);
+    const key = scopedKey(text, source);
+    const known = this.#shapes.get(key);
     if (known !== undefined) return known;
     if (depth >= MAX_REFERENCE_DEPTH) return null;
-    this.#shapes.set(text, null);
-    const body = this.#resolver.resolve(text);
+    this.#shapes.set(key, null);
+    const body = this.#resolver.resolve(text, source);
     const reading = body === null
-      ? this.#readShapeOf(text, depth)
+      ? this.#readShapeOf({ text, source }, depth)
       : this.#readEntries(body, depth + 1);
-    this.#shapes.set(text, reading);
+    this.#shapes.set(key, reading);
     return reading;
   }
 
-  #readShapeOf(text: string, depth: number): SchemaReading | null {
-    const chain = this.#followed(text);
-    const last = chain?.links.at(-1);
-    if (!chain || last?.name !== "shape" || last.args !== undefined) {
+  #readShapeOf(expression: Scoped, depth: number): SchemaReading | null {
+    const links = this.#followed(expression);
+    const last = links?.at(-1);
+    if (!links || last?.name !== "shape" || last.args !== undefined) {
       return null;
     }
-    return this.readObject(chain.text.slice(0, last.start), depth + 1);
+    return this.#readObjectChain(links.slice(0, -1), depth + 1);
   }
 
-  #readEntries(body: string, depth: number): SchemaReading {
+  #readEntries({ text, source }: Scoped, depth: number): SchemaReading {
     const reading: SchemaReading = {
       fields: new Map(),
       unread: [],
       approximate: [],
     };
-    for (const entry of extractTopLevelEntries(body)) {
+    for (const entry of extractTopLevelEntries(text)) {
       if (entry.form === "computed") {
         reading.unread.push(sourceLabel(entry.raw ?? ""));
       } else if (entry.form === "spread") {
         const spread = entry.expression ?? "";
-        const inner = this.#readShape(spread, depth);
+        const inner = this.#readShape(spread, source, depth);
         if (inner) addReading(reading, inner);
         else reading.unread.push(sourceLabel(`...${spread}`));
       } else {
-        reading.fields.set(entry.key, this.#readField(entry.expression ?? ""));
+        reading.fields.set(
+          entry.key,
+          this.#readField({ text: entry.expression ?? "", source }),
+        );
       }
     }
     return reading;
   }
 
-  #readField(expression: string): ArgumentReading {
-    const chain = this.#followed(expression);
-    const links = chain?.links ?? [];
+  #readField(expression: Scoped): ArgumentReading {
+    const links = this.#followed(expression) ?? [];
     const base = links.findIndex((l) => l.args !== undefined);
     const rest = links.slice(base + 1);
+    const inline = parseSchemaChain(withoutComments(expression.text).trim());
     if (
-      !chain || base === -1 ||
+      base === -1 ||
       rest.some((l) => l.args === undefined || UNWRAPPING_CALLS.has(l.name))
     ) {
       // calls written on a schema that cannot be read still show what they set
-      const own = parseSchemaChain(withoutComments(expression).trim());
       return {
         type: "",
-        ...chainedSettings("", own?.text ?? "", own?.links ?? []),
+        ...chainedSettings("", inline?.text ?? "", inline?.links ?? []),
       };
     }
     const type = links.slice(0, base + 1).map((l) => l.name).join(".");
-    const calls = chain.text.slice(rest[0]?.start ?? chain.text.length);
-    const inline = parseSchemaChain(withoutComments(expression).trim());
+    const calls = rest.map((l) => l.text).join("");
     return {
       type,
       ...chainedSettings(type, calls, rest, inline?.root === "z"),
     };
   }
 
-  /** the expression with its leading const references replaced by what they hold */
-  #followed(expression: string): SchemaChain | null {
-    let text = withoutComments(expression).trim();
+  /** the links after z, with leading const references replaced by what they hold */
+  #followed(expression: Scoped): ScopedLink[] | null {
+    let { text, source } = expression;
+    text = withoutComments(text).trim();
+    let links: ScopedLink[] = [];
     for (let i = 0; i <= MAX_REFERENCE_DEPTH; i++) {
       const chain = parseSchemaChain(text);
       if (
         !chain || !REFERENCE_TAIL.test(text.slice(chain.text.length).trim())
       ) return null;
-      if (chain.root === "z") return chain;
-      const value = this.#constSchema(chain.root);
+      links = [...scopedLinks(chain, source), ...links];
+      if (chain.root === "z") return links;
+      const value = this.#constSchema(chain.root, source);
       if (value === null) return null;
-      text = value + chain.text.slice(chain.root.length);
+      ({ text, source } = value);
     }
     return null;
   }
 
-  #constSchema(name: string): string | null {
-    const known = this.#consts.get(name);
+  #constSchema(root: string, from: SourceFile): Scoped | null {
+    const { source, name } = from.locate(root) ?? { source: from, name: root };
+    const key = scopedKey(name, source);
+    const known = this.#consts.get(key);
     if (known !== undefined) return known;
-    const match = this.#content.match(constDeclaration(name));
-    let value: string | null = null;
+    const { content } = source;
+    const match = content.match(constDeclaration(name));
+    let value: Scoped | null = null;
     if (match && match.index !== undefined) {
       const start = match.index + match[0].length;
-      const chain = parseSchemaChain(this.#content, start);
-      if (
-        chain &&
-        SCHEMA_END.test(this.#content.slice(start + chain.text.length))
-      ) value = withoutComments(chain.text).trim();
+      const chain = parseSchemaChain(content, start);
+      if (chain && SCHEMA_END.test(content.slice(start + chain.text.length))) {
+        value = { text: withoutComments(chain.text).trim(), source };
+      }
     }
-    this.#consts.set(name, value);
+    this.#consts.set(key, value);
     return value;
   }
+}
+
+function scopedLinks(chain: SchemaChain, source: SourceFile): ScopedLink[] {
+  return chain.links.map((link, i) => ({
+    ...link,
+    text: chain.text.slice(link.start, chain.links[i + 1]?.start),
+    source,
+  }));
 }
 
 const SCHEMA_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\/[/*]|\r?\n|$)/;
@@ -2212,9 +2386,13 @@ export function extractDatastoreFromSource(
     description: topLevel.get("description") ?? "",
     hasConfigSchema,
     configFields: listSchemaArguments(
-      schemaExpression(extractTopLevelEntries(datastoreBody), "configSchema"),
+      schemaExpression(
+        extractTopLevelEntries(datastoreBody),
+        "configSchema",
+        loneSource(content),
+      ),
       configFields,
-      new SchemaReader(content),
+      new SchemaReader(),
       REGISTRY_LISTING_LIMITS.configFieldsPerDatastore,
     ).arguments,
   };

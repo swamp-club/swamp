@@ -203,7 +203,7 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     acceptable: true,
     advisoryInPush: true,
     remediation:
-      "Define each named method where push can read it from this file's text: inline in methods, as a const object in this file, or as a member of an object literal a function in this file returns (const SNAPSHOTS = snapshotMethods(); snapshotVm: SNAPSHOTS.snapshot). A method imported from another file, or wrapped in a call, is listed without its description or arguments, and a spread or methods value that push cannot read adds none of its methods. The same goes for arguments: write each argument's schema in this file, inline or as a const, with its description as a string literal. An argument whose schema is imported is listed by name only.",
+      "Define each named method where push can read it from the extension's source text: inline in methods, as a const object, or as a member of an object literal a function returns (const SNAPSHOTS = snapshotMethods(); snapshotVm: SNAPSHOTS.snapshot). The const or function can be in this file or in another file of the extension that this one imports by name with a relative path. A method wrapped in a call, or imported from a package, as a default or through import *, is listed without its description or arguments, and a spread or methods value that push cannot read adds none of its methods. The same goes for arguments: write each argument's schema inline or as a const, with its description as a string literal. An argument whose schema a function returns is listed by name only.",
   },
   // acceptable: an author targeting only current releases may acknowledge that
   // older clients and workers cannot load the extension
@@ -295,8 +295,11 @@ export function isAcceptableRule(ruleId: string): boolean {
     entry.acceptable;
 }
 
-export function gatesPush(ruleId: string): boolean {
-  return BY_ID.get(ruleId)?.advisoryInPush !== true;
+/** a stale acceptance gates only when the rule it named does */
+export function gatesPush(
+  { ruleId, acceptedRuleId }: { ruleId: string; acceptedRuleId?: string },
+): boolean {
+  return BY_ID.get(acceptedRuleId ?? ruleId)?.advisoryInPush !== true;
 }
 
 export function remediationFor(ruleId: string): string | undefined {

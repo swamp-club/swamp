@@ -540,3 +540,26 @@ Deno.test("buildAcceptedWarnings: an advisory review warning neither counts towa
     { kind: "proceed" },
   );
 });
+
+Deno.test("buildAcceptedWarnings: a stale acceptance gates the push only when the rule it named does", () => {
+  const stale = (acceptedRuleId: string) => ({
+    ruleId: "stale-acceptance",
+    acceptedRuleId,
+    dimension: "Acceptances",
+    severity: "medium" as const,
+    file: `models/${acceptedRuleId}.ts`,
+    message: "matches nothing",
+  });
+  const record = buildAcceptedWarnings({
+    safetyWarnings: [],
+    reviewRulesResult: {
+      warnings: [
+        stale("partial-method-listing"),
+        stale("unscoped-data-query"),
+        stale("deno-command"),
+      ],
+    },
+    dependencyTrustResult: { warnings: [] },
+  });
+  assertEquals(record.review.map((w) => w.file), ["models/deno-command.ts"]);
+});

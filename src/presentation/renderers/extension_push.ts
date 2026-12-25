@@ -443,8 +443,8 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
   renderReviewRuleWarnings(warnings: ReviewFinding[]): void {
     // No "(non-blocking)" qualifier on gated warnings — they trigger the push
     // confirmation prompt, matching the `Safety warnings:` style.
-    const gated = warnings.filter((w) => gatesPush(w.ruleId));
-    const advisory = warnings.filter((w) => !gatesPush(w.ruleId));
+    const gated = warnings.filter(gatesPush);
+    const advisory = warnings.filter((w) => !gatesPush(w));
     if (gated.length > 0) {
       this.logger.warn`Extension review warnings:`;
       for (const w of gated) this.#renderReviewWarning(w);

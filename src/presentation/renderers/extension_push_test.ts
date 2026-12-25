@@ -1490,3 +1490,28 @@ Deno.test("extensionPushRenderer: log lists an advisory review warning apart, as
   assertStringIncludes(output, "lists run by name only");
   assertEquals(output.includes("Extension review warnings:"), false);
 });
+
+Deno.test("extensionPushRenderer: log lists a stale acceptance of an advisory rule as non-blocking", async () => {
+  const stale = {
+    ruleId: "stale-acceptance",
+    dimension: "Acceptances",
+    severity: "medium" as const,
+    file: "extensions/models/a.ts",
+    message: "matches nothing",
+  };
+  const headings = async (acceptedRuleId: string) => {
+    const renderer = createExtensionPushRenderer("log", PATHS);
+    const logs = await capture(() => {
+      renderer.renderReviewRuleWarnings([{ ...stale, acceptedRuleId }]);
+    });
+    return logs.join("\n");
+  };
+  assertStringIncludes(
+    await headings("partial-method-listing"),
+    "Extension review warnings (non-blocking):",
+  );
+  assertStringIncludes(
+    await headings("deno-command"),
+    "Extension review warnings:",
+  );
+});

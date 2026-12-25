@@ -159,9 +159,16 @@ Deno.test("isAcceptableRule: partial-method-listing is a known file-scoped warni
 });
 
 Deno.test("gatesPush: partial-method-listing is advisory in push while other review rules gate it", () => {
-  assertEquals(gatesPush("partial-method-listing"), false);
-  assertEquals(gatesPush("uncatalogued-model"), true);
-  assertEquals(gatesPush("not-a-rule"), true);
+  assertEquals(gatesPush({ ruleId: "partial-method-listing" }), false);
+  assertEquals(gatesPush({ ruleId: "uncatalogued-model" }), true);
+  assertEquals(gatesPush({ ruleId: "not-a-rule" }), true);
+  const stale = { ruleId: "stale-acceptance" };
+  assertEquals(gatesPush(stale), true);
+  assertEquals(
+    gatesPush({ ...stale, acceptedRuleId: "partial-method-listing" }),
+    false,
+  );
+  assertEquals(gatesPush({ ...stale, acceptedRuleId: "deno-command" }), true);
 });
 
 Deno.test("isAcceptableRule: secret-unsafe-docs is a site-scoped warning an author may accept", () => {
@@ -176,7 +183,7 @@ Deno.test("isAcceptableRule: unscoped-data-query is a site-scoped warning an aut
   assertEquals(entry?.severity, "warning");
   assertEquals(entry?.scope, "site");
   assertEquals(isAcceptableRule("unscoped-data-query"), true);
-  assertEquals(gatesPush("unscoped-data-query"), false);
+  assertEquals(gatesPush({ ruleId: "unscoped-data-query" }), false);
 });
 
 Deno.test("isAcceptableRule: behavior-spelling is a known extension-scoped warning an author may accept", () => {
