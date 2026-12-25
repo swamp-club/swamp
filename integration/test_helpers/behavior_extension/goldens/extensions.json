@@ -797,8 +797,33 @@
           "fileName": "multi/model.ts",
           "type": "@acme/multi",
           "version": "2026.04.01.1",
-          "globalArguments": [],
-          "methods": [],
+          "globalArguments": [
+            {
+              "name": "endpoint",
+              "type": "string",
+              "description": "Service endpoint",
+              "required": true
+            }
+          ],
+          "methods": [
+            {
+              "name": "sync",
+              "description": "Sync the multi resource",
+              "arguments": [
+                {
+                  "name": "dryRun",
+                  "type": "boolean",
+                  "description": "",
+                  "required": false
+                }
+              ]
+            },
+            {
+              "name": "purge",
+              "description": "Purge old entries",
+              "arguments": []
+            }
+          ],
           "resources": [],
           "files": []
         },
@@ -889,12 +914,6 @@
         "unaudited": []
       }
     },
-    "reviewWarnings": [
-      {
-        "ruleId": "partial-method-listing",
-        "file": "extensions/models/multi/model.ts",
-        "message": "The registry listing for this file lists none of the methods in methods: push reads method definitions from this file's text and could not resolve them. It is also missing argument details, which push reads from this file's text: global arguments (nothing from GlobalArgs). The methods still install and run."
-      }
-    ]
+    "reviewWarnings": []
   }
 }

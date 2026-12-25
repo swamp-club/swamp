@@ -480,6 +480,7 @@ export interface ExtensionPushPrepareDeps {
     webhooksDir: string,
     auditSinkFiles: string[],
     auditSinksDir: string,
+    sources?: ListingSources,
   ) => Promise<ExtensionContentMetadata>;
   analyzeExtensionSafety: (
     files: string[],
@@ -629,7 +630,9 @@ import {
   type ArgumentGap,
   contentFileName,
   extractContentMetadata,
+  type ListingSources,
 } from "../../domain/extensions/extension_content_extractor.ts";
+import { ListingModules } from "../../domain/extensions/listing_modules.ts";
 import { remediationFor } from "../../domain/extensions/extension_rule_catalog.ts";
 import {
   type ArchiveFile,
@@ -1144,6 +1147,7 @@ export async function extensionPushPrepare(
   const readable = symlinked.size > 0
     ? withoutFiles(input, new Set(symlinked.keys()))
     : input;
+  const listingSources = await readListingSources(readable);
   let contentMetadata: ExtensionContentMetadata | undefined;
   try {
     // entry points under the behaviors directory are read from it, so each
@@ -1169,6 +1173,7 @@ export async function extensionPushPrepare(
       readable.webhooksDir,
       readable.allAuditSinkFiles,
       readable.auditSinksDir,
+      listingSources,
     );
     if (behaviorEntryPoints.length > 0) {
       const fromBehaviors = await deps.extractContentMetadata(
@@ -1185,6 +1190,7 @@ export async function extensionPushPrepare(
         "",
         [],
         "",
+        listingSources,
       );
       contentMetadata = {
         ...contentMetadata,
@@ -1599,6 +1605,7 @@ export async function extensionPushPrepare(
     sidecar,
     safetyWarnings: safetyResult.warnings,
     files: allFiles.filter(notRejected),
+    listingSources,
     ...(contentMetadata
       ? { argumentSchemas: argumentSchemas(contentMetadata), contentMetadata }
       : {}),
@@ -1976,6 +1983,8 @@ export interface QualityFindingsInput {
   files: string[];
   argumentSchemas?: ArgumentSchemas;
   contentMetadata?: ExtensionContentMetadata;
+  /** what contentMetadata was read from, so its warnings match its listing */
+  listingSources?: ListingSources;
 }
 
 /**
@@ -2046,8 +2055,15 @@ function partialMethodListingMessage(gap: MethodListingGap): string {
   if (parts.length > 0) {
     sentences.push(
       `The registry listing for this file ${parts.join(", and ")}: push ` +
-        "reads method definitions from this file's text and could not resolve " +
-        "them.",
+        "reads method definitions from the extension's source text and could " +
+        "not resolve them.",
+    );
+  }
+  if (gap.overLimit.length > 0) {
+    sentences.push(
+      `The registry listing for this file leaves out ${
+        shortList(gap.overLimit)
+      }, since the registry discards a listing with more than ${REGISTRY_LISTING_LIMITS.methodsPerModel} methods.`,
     );
   }
   if (gap.arguments.length > 0) {
@@ -2055,7 +2071,7 @@ function partialMethodListingMessage(gap: MethodListingGap): string {
       ? "It is also missing"
       : "The registry listing for this file is missing";
     sentences.push(
-      `${subject} argument details, which push reads from this file's text: ${
+      `${subject} argument details, which push reads from the extension's source text: ${
         shortList(gap.arguments.map(argumentGapMessage), "; ")
       }.`,
     );
@@ -2354,6 +2370,7 @@ export async function runQualityFindings(
     files,
     argumentSchemas: schemas,
     contentMetadata,
+    listingSources,
   }: QualityFindingsInput,
 ): Promise<QualityFindings> {
   // report findings are warnings: a missing or stale report prompts rather than
@@ -2471,7 +2488,7 @@ export async function runQualityFindings(
         remediation: remediationFor("uncatalogued-model"),
       });
     }
-    const listingGap = unlistedMethods(src);
+    const listingGap = unlistedMethods(src, listingSources?.file(file, src));
     if (listingGap) {
       reviewRulesResult.warnings.push({
         ruleId: "partial-method-listing",
@@ -3380,6 +3397,30 @@ function buildResolvedData(
     labels: input.manifest.labels,
     dependencies: input.manifest.dependencies,
   };
+}
+
+/** the files of every kind, since a model can import a file listed under another one */
+async function readListingSources(
+  readable: ExtensionPushPrepareInput,
+): Promise<ListingSources> {
+  const texts = new Map<string, string>();
+  for (
+    const file of [
+      ...readable.allModelFiles,
+      ...readable.allVaultFiles,
+      ...readable.allDatastoreFiles,
+      ...readable.allReportFiles,
+      ...readable.allWebhookFiles,
+      ...readable.allAuditSinkFiles,
+    ]
+  ) {
+    try {
+      texts.set(file, await Deno.readTextFile(file));
+    } catch {
+      // the gates report a file that cannot be read
+    }
+  }
+  return new ListingModules(texts);
 }
 
 /**

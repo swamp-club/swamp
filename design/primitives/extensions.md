@@ -2186,37 +2186,46 @@ rule-wide or file-wide acceptance of a site-scoped rule is not expressible.
   read the same version (swamp-club#2486).
 - **Partial method listings** (`unlistedMethods` in
   `src/domain/extensions/method_listing_gap.ts`): the metadata reads each
-  model's `methods` from its export object, its last definition winning,
-  keyed or spread in, and each method from the entry point's text, resolving a
-  same-file `const`, a member of one, a shorthand property, a spread, or the
-  object literal a same-file function returns, with a capped depth and a memo
-  per file. A method it cannot resolve (an import, a wrapped call) is listed by
-  name with no description or arguments, a spread or `methods` value it cannot
-  resolve adds nothing, and a repeated key keeps
-  its first position and last definition. `unlistedMethods` reads the same
-  listing (`readMethodListing`) and `runQualityFindings` reports one
-  file-scoped `partial-method-listing` warning per entry point that has any of
-  these, or an argument it could not read in full.
-  It is acceptable with a file comment, since a method shared across files can
-  only be listed by name, and advisory in push (`advisoryInPush` in the rule
-  catalog, read by `gatesPush`): shown as non-blocking, never counted toward the
-  confirmation prompt. A longer listing can still newly cross a
-  `registry-listing-limit`, which does gate.
+  model's `methods` from its export object, its last definition winning, keyed
+  or spread in, and each method from source text, resolving a `const`, a member
+  of one, a shorthand property, a spread, or the object literal a function
+  returns, with a capped depth and a memo per listing. A name the file imports
+  is followed to the file that declares it (`ListingModules` in
+  `src/domain/extensions/listing_modules.ts`): only named relative imports and
+  re-exports, and only to code files push hands it, which are the ones the
+  archive ships and never a symlink. Every piece of text keeps the file it was
+  read from, since names in it are resolved there. A method's description and
+  arguments are also read through spreads in its object. Methods that only
+  another file names stop at the registry's limit; keys written in the entry
+  point never do. A method it cannot resolve (a package, default or namespace
+  import, a wrapped call) is listed by name with no description or arguments, a
+  spread or `methods` value it cannot resolve adds nothing, and a repeated key
+  keeps its first position and last definition. `unlistedMethods` reads the same
+  listing (`readMethodListing`) and `runQualityFindings` reports one file-scoped
+  `partial-method-listing` warning per entry point that has any of these, or an
+  argument it could not read in full. It is acceptable with a file comment,
+  since a method built by code can only be listed by name, and advisory in push
+  (`advisoryInPush` in the rule catalog, read by `gatesPush`): shown as
+  non-blocking, never counted toward the confirmation prompt. A longer listing
+  can still newly cross a `registry-listing-limit`, which does gate. A stale
+  acceptance of an advisory rule is advisory too, so reading more never adds a
+  prompt.
 - **Argument listings** (`SchemaReader` and `listSchemaArguments` in
   `src/domain/extensions/extension_content_extractor.ts`): method arguments,
   global arguments and vault and datastore config fields list every top-level
-  key of the schema. The reader follows same-file consts, `.shape` spreads and
-  literal `extend` calls. An argument whose schema is out of reach is listed by
-  name with an empty type; an unreadable object or spread adds nothing; `pick`,
-  `omit`, `partial` and `merge` keep the base's list and are reported, since
-  their effect is not read. Listing more never moves a score, although
-  `secret-safe-docs` reads types and sensitive marks from the listing. An
-  argument that only this reader finds, and not the older pattern for fields
-  written inline in a `z.object`, carries no sensitive mark, and no type when
-  `namesSecretValue` accepts its name. A field found inside another field's
-  schema is dropped unless that check reads it. Newly found arguments stop at
-  the registry's limit, past which the whole listing is discarded. Config
-  fields get no warning (swamp-club#6401).
+  key of the schema. The reader follows consts, in the file or imported as
+  above, `.shape` spreads and literal `extend` calls. An argument whose schema
+  is out of reach is listed by name with an empty type; an unreadable object or
+  spread adds nothing; `pick`, `omit`, `partial` and `merge` keep the base's
+  list and are reported, since their effect is not read. Listing more never
+  moves a score, although `secret-safe-docs` reads types and sensitive marks
+  from the listing. An argument that only this reader finds, and not the older
+  pattern for fields written inline in a `z.object`, carries no sensitive mark,
+  and no type when `namesSecretValue` accepts its name. A field found inside
+  another field's schema is dropped unless that check reads it. Newly found
+  arguments stop at the registry's limit, past which the whole listing is
+  discarded. Config fields are read from their own file only and get no warning
+  (swamp-club#6401).
 - **Registry listing limits** (`registryListingLimitBreaches` in
   `src/domain/extensions/registry_listing_limits.ts`): the registry rejects the
   whole content metadata on the first list over one of its limits and falls

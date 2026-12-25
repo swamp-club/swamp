@@ -34,6 +34,7 @@ import {
   type ExtensionPushPrepareDeps,
   type ExtensionPushPrepareInput,
 } from "../src/libswamp/extensions/push.ts";
+import { extractContentMetadata } from "../src/domain/extensions/extension_content_extractor.ts";
 import { fileRelativeToManifest } from "../src/domain/extensions/extension_acceptances.ts";
 import { DenoInfoModuleGraphReader } from "../src/infrastructure/runtime/deno_info_module_graph_reader.ts";
 import { emptyArchiveIndex } from "../src/libswamp/extensions/extension_tree_index_test_helpers.ts";
@@ -98,11 +99,12 @@ async function withLinkedRepo(
     await Deno.writeTextFile(
       join(models, "fields.ts"),
       'import { helper } from "./helper.ts";\n' +
-        'export const model = { type: "@test/fields", helper };\n',
+        'export const model = { type: "@test/fields", version: "2026.01.01.1", ' +
+        "methods: { run: { arguments: helper } } };\n",
     );
     await Deno.writeTextFile(
       join(models, "helper.ts"),
-      "export const helper = 1;\n",
+      "export const helper = z.object({ prompt: z.string() });\n",
     );
     await Deno.writeTextFile(
       join(real, "workflows", "deploy.yaml"),
@@ -201,8 +203,15 @@ for (
       };
       const prepared = await extensionPushPrepare(
         createLibSwampContext(),
-        prepareDeps,
+        { ...prepareDeps, extractContentMetadata },
         input,
+      );
+      // the schema is read from the helper, whose path the graph spelled
+      assertEquals(
+        prepared.contentMetadata?.models[0].methods[0].arguments.map((a) =>
+          a.name
+        ),
+        ["prompt"],
       );
 
       assertEquals(

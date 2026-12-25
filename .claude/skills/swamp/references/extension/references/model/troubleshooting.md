@@ -88,10 +88,12 @@ Republish after the fix; the new version is catalogued.
 
 ### Method missing from the registry listing (`partial-method-listing`)
 
-The listing reads each method's definition from the behavior file's own text. A
-method imported from another file, or wrapped in a call, is listed by name with
-no description or arguments; a spread or `methods` value that push cannot read
-adds none of its methods. Define the method where the file shows it:
+The listing reads each method's definition from source text: the behavior file,
+and files of the same extension it imports by name with a relative path. A
+method wrapped in a call, or imported from a package, as a default or through
+`import *`, is listed by name with no description or arguments; a spread or
+`methods` value that push cannot read adds none of its methods. Define the
+method where the file shows it:
 
 ```typescript
 // Read — a member of an object literal a function in this file returns
@@ -105,22 +107,25 @@ export const behavior = {
   methods: { snapshotVm: VM_SNAPSHOTS.snapshot },
 };
 
-// Listed by name only — the definition lives in another file
+// Read too — a named import from a file of this extension
 import { snapshot } from "./_lib/snapshots.ts";
+
+// Listed by name only — the definition is not in the source as an object
+const snapshot = withRetries(snapshotMethod);
 ```
 
 The warning also names arguments it could not read, per method:
 
 | Message                         | Cause and fix                                                                                   |
 | ------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `no type for x`                 | `x`'s schema is imported or wrapped; write it inline or as a `const` in this file               |
+| `no type for x`                 | `x`'s schema is returned by a function or comes from a package; write it inline or as a `const` |
 | `no description for x`          | `.describe()` or `.meta()` takes a variable; use a string literal                               |
-| `nothing from X`                | An imported object or spread; declare it in this file                                           |
+| `nothing from X`                | An object or spread push cannot reach; declare it as a `const` and import it by name            |
 | `may be wrong as well as short` | `pick`, `omit`, `partial` or `merge` is not evaluated; write the resulting object, or accept it |
 | `left out, since the registry…` | More than 30 arguments; fold related ones into an object                                        |
 
 The warning is non-blocking: push lists it but never asks to confirm. If the
-methods or schemas must stay shared, accept the finding with
+code must stay as it is, accept the finding with
 `// swamp-quality-ignore partial-method-listing: <reason>` anywhere in the file.
 
 ### "Content uses collectives that don't match"

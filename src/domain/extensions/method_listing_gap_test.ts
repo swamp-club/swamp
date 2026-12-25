@@ -54,7 +54,12 @@ Deno.test("unlistedMethods: names imported methods as bare and unread spreads as
         'run: { description: "Run" },',
       ],
     )),
-    { bare: ["remote", "aliased"], omitted: ["...more"], arguments: [] },
+    {
+      bare: ["remote", "aliased"],
+      omitted: ["...more"],
+      arguments: [],
+      overLimit: [],
+    },
   );
 });
 
@@ -77,7 +82,7 @@ Deno.test("unlistedMethods: reads a model extension's methods array", () => {
       '  methods: [{ remote, local: { description: "Local" } }],',
       "};",
     ].join("\n")),
-    { bare: ["remote"], omitted: [], arguments: [] },
+    { bare: ["remote"], omitted: [], arguments: [], overLimit: [] },
   );
 });
 
@@ -98,6 +103,7 @@ Deno.test("unlistedMethods: an argument push cannot read is a gap of its method"
         approximate: [],
         overLimit: [],
       }],
+      overLimit: [],
     },
   );
 });

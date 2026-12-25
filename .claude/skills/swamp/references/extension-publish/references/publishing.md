@@ -426,18 +426,19 @@ examples and helper script details.
   object instead). A behavior that misses this still installs and runs, but
   `extension search --content-type models` and `extension info` do not list it;
   push and `extension quality` report it as `uncatalogued-model`.
-- The listing reads each method from the same file's text: inline in `methods`,
-  a `const` object in the file, or a member of an object literal a function in
-  the file returns (`snapshotVm: SNAPSHOTS.snapshot` after
-  `const SNAPSHOTS = snapshotMethods("qemu")`). A method imported from another
-  file or wrapped in a call is listed by name only, without description or
-  arguments, and a spread or `methods` value that push cannot read adds none of
-  its methods; push and `extension quality` report either as
-  `partial-method-listing`.
-- Arguments are read the same way: inline, from a `const` schema in the file, or
-  spread in with `...Base.shape`. An argument whose schema is imported is listed
-  by name without a type, and an imported `arguments` object lists none; both
-  are reported as `partial-method-listing`.
+- The listing reads each method from source text: inline in `methods`, a `const`
+  object, or a member of an object literal a function returns
+  (`snapshotVm: SNAPSHOTS.snapshot` after
+  `const SNAPSHOTS = snapshotMethods("qemu")`). The `const` or function can be
+  in another file of the extension, imported by name with a relative path. A
+  method wrapped in a call, or imported from a package, as a default or through
+  `import *`, is listed by name only, without description or arguments, and a
+  spread or `methods` value that push cannot read adds none of its methods; push
+  and `extension quality` report either as `partial-method-listing`.
+- Arguments are read the same way: inline, from a `const` schema, or spread in
+  with `...Base.shape`. An argument whose schema a function returns is listed by
+  name without a type, and an `arguments` object a function returns lists none;
+  both are reported as `partial-method-listing`.
 
 ## Examples
 
