@@ -328,7 +328,12 @@ them all.
   `start.ui` `classic: false` only when started with the gate on, and the page
   keeps the previous pages for any other answer.
 - **The agent in the page.** The launch runs in a pseudo-terminal made by the
-  system `script` tool and streams over `/start/pty`; see Security.
+  system `script` tool and streams over `/start/pty`; see Security. A page that
+  attaches late is sent the output kept so far, then a `replayed` frame. From
+  that frame on, the page reads the drawn screen for Claude Code's folder trust
+  prompt: its trust banner shows only while the prompt is the question on
+  screen, and **Trust this folder** sends Enter only once the screen shows Yes
+  highlighted.
 - **What the server reads.** For a workspace with behaviors, each status runs
   this binary's own `swamp data query` for method-summary reports (the last
   run) and Swampify items. A status never waits on it: start serves the

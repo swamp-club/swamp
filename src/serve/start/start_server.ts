@@ -1938,6 +1938,8 @@ export function startStartServer(
           }
         },
       });
+      // attach sent the kept output; what follows is live
+      socket.send(JSON.stringify({ type: "replayed" }));
       socket.addEventListener("message", (message) => {
         let frame: unknown;
         try {
