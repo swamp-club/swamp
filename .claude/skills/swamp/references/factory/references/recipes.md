@@ -67,19 +67,45 @@ swamp extension pull @swamp/factory/outputs
 swamp extension pull @swamp/factory/output-http
 ```
 
-| Part                              | Role                                                                                                                                                                                              |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| serve webhook route               | verifies the sender (HMAC, token, OIDC)                                                                                                                                                           |
-| source-payload                    | maps the payload to events by CEL (`eventId`, `signalId`, `status`), dedupes, correlates within `window`, opens or reopens items                                                                  |
-| signals                           | per item: events, signals, firing or resolved; the `event` subject                                                                                                                                |
-| decider-rules plus decider-method | `precedence: true`: rules decide when they can (an active incident means attach); the AI (any classifier behind decider-method) decides the rest; `ranked` outcomes let a label rule cap priority |
-| decision                          | the gate reads `outcomes`; `needs_person` waits for an override                                                                                                                                   |
-| outputs plus output-http          | one chat message per incident: posted, then edited as state changes; mentions off; the webhook from a vault                                                                                       |
+| Part                              | Role                                                                                                                                                                                                      |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| serve webhook route               | verifies the sender (HMAC, token, OIDC)                                                                                                                                                                   |
+| source-payload                    | maps the payload to events by CEL (`eventId`, `signalId`, `status`), dedupes, joins events of one signal (and of several with `correlateBy`) within `windowMinutes`, and opens an item for a new incident |
+| signals                           | per item: events, signals, firing or resolved; the `event` subject. It never moves the item                                                                                                               |
+| decider-rules plus decider-method | `precedence: true`: rules decide when they can; the AI (any classifier behind decider-method) decides the rest; `ranked` outcomes let a label rule cap priority                                           |
+| decision                          | the gate reads `outcomes`; `needs_person` waits for an override                                                                                                                                           |
+| outputs plus output-http          | one chat message per incident: posted, then edited as state changes; mentions off; the webhook in output-http `secrets`                                                                                   |
 
+| State           | Stage does                                                                                                         | Gate out                                                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| triaging        | copy the alert's labels into fields; `advance` an `incident` subject; ask the deciders; then run the move workflow | `route` is `incident` with a named priority (active), or `ignore` (ignored)  |
+| waiting         | none: a person overrides                                                                                           | the same gates as triaging                                                   |
+| active, ignored | none: the move workflow resolves when every signal is resolved                                                     | `summary.allResolved` (resolved)                                             |
+| resolved        | none: the move workflow reopens on a new firing; a timer closes it                                                 | not `allResolved` (back to triaging, with a `limit` for flapping); the timer |
+| needs_attention | none: a person resumes                                                                                             | —                                                                            |
+| closed          | —                                                                                                                  | —                                                                            |
+
+- **Ask about the item, not the event.** An item that signals opened has empty
+  `fields`, and a decider sees only notes about the subject it is asked about.
+  So the stage first copies what the rules need from the signals note
+  (`set_field` with
+  `notes["note-signals-event"].summary.untrusted.fields.labels`), then makes a
+  subject of its own with `advance` (kind `incident`, digest the item's name),
+  and asks about that. A new event voids decisions about `event`; it never
+  touches `incident`.
+- **Resolve and reopen:** the signals ledger never moves the item. Add a small
+  workflow that reads `summary` and runs `<prefix>_resolve` or `<prefix>_reopen`
+  (each only when its state allows it), and call it after intake's `record` and
+  at the end of triage, since an alert can resolve while it is being triaged.
+- **Flapping:** put a `limit` on reopen
+  (`{ times: 3, then: "needs_attention", resetOn: ["needs_attention"] }`). No
+  automatic move may leave `needs_attention`, so resolve must not run from it.
+- **When it is over:** a timer from `resolved` to `closed` longer than the
+  source's `windowMinutes`; after that a new firing opens a new item.
 - Gate resolution on `summary.allResolved` from the signals note, never on an AI
   answer.
-- Ask the AI about the item, not the event: a new event voids decisions about
-  `event`.
+- The output's trigger signals the `outputs` workflow from states that aren't
+  working ones; list those in `nonWorkingStages` for `process@1`.
 - On S3 or GCS, run a single serve for intake and delivery.
 
 ## Change review

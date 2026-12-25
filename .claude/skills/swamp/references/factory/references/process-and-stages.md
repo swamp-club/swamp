@@ -137,7 +137,9 @@ Rules for the process:
   every state.
 - Give every working state a timer that runs `<factory>_stalled` into
   `needs_attention`. Keep `needs_attention` non-final, and list it in each
-  `limit`'s `resetOn` so people can resume.
+  `limit`'s `resetOn` so people can resume. No automatic move (a timer, a
+  trigger, a workflow called from intake) may leave `needs_attention`: only a
+  person's resume does, or a flapping item takes itself away from the person.
 - Add a `<factory>_resume` from `needs_attention`.
 
 ## Gates
@@ -284,6 +286,10 @@ the step's outputs:
       subject: ${{ inputs.subject }}
 ```
 
+With several questions in one stage, prefix the step names (`route-asked`,
+`priority-asked`) and read them as `steps['route-asked'].outputs.source`: a name
+with a hyphen needs the bracket form.
+
 `outcome` gives `outcome`, `why`, `source` (`decider`, `override`, or `none`
 while open), `by`, `blockers` and `attempts`.
 
@@ -325,7 +331,9 @@ item being lost. Read only recent runs. A stage waiting for a person is healthy.
 ## Checking the process with `process@1`
 
 Run `assertProcessConformance` against your process, with
-`{ lifecycle, workingStates }` and your prefix. It isn't in a published
-extension yet; [example-change-review.md](example-change-review.md) says which
-files to copy and shows the test. It checks the rules above by matching
-conditions as text, so write gates in the forms shown here.
+`{ lifecycle, workingStates, nonWorkingStages }` and your prefix.
+`nonWorkingStages` lists states whose trigger signals a workflow without the
+item doing work there, such as states that only signal `outputs`. It isn't in a
+published extension yet; [example-change-review.md](example-change-review.md)
+says which files to copy and shows the test. It checks the rules above by
+matching conditions as text, so write gates in the forms shown here.
