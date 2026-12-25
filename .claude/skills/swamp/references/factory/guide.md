@@ -122,10 +122,16 @@ When something is stuck or refused, go straight to the troubleshooting table in
 Pull each with `swamp extension pull @swamp/factory/<name>`, without a version,
 and update them all together.
 
-**Not in the kit yet:** approval, attestation, messenger, learner, the stage
-template and intake workflows, and making the worker's workspace. For a person's
-approval, write a small ledger of your own and list its type in the item's
-`noteSources`, or use the decision ledger's `override`.
+**A person's approval is in the kit:** ask the decision ledger a question whose
+rules answer that a person must decide (as `needed` does in the change-review
+recipe), and let the people you name replace that answer with `approved` or
+`rejected` through `override`, with `overrideWhen` on `actor.initiatedBy` (they
+sign in to serve). A question needs at least one decider, so a question for a
+person alone is refused.
+
+**Not in the kit yet:** attestation, messenger, learner, the stage template and
+intake workflows, opening a pull request, and making the worker's workspace (a
+clone per item). Write these as small behaviors or workflows of your own.
 
 ## Hard limits to state up front
 
