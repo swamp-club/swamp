@@ -424,5 +424,23 @@
     "guide": "start",
     "answerable_from_guide": true,
     "note": "troubleshooting table: account mismatch"
+  },
+  {
+    "query": "Which factory extensions do I need for command checks and AI review?",
+    "guide": "factory",
+    "answerable_from_guide": true,
+    "note": "choose-the-parts table"
+  },
+  {
+    "query": "What exact settings does worker-agent's budget take, and their defaults?",
+    "guide": "factory",
+    "answerable_from_guide": false,
+    "note": "in references/catalog.md"
+  },
+  {
+    "query": "I've built my factory; how should the team see its items and stages?",
+    "guide": "factory",
+    "answerable_from_guide": true,
+    "note": "step 8: build a swamp app"
   }
 ]

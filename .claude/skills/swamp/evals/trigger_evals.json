@@ -398,5 +398,15 @@
     "query": "Put swamp start behind caddy so I can open it from another machine",
     "should_trigger": true,
     "note": "start — reverse proxy"
+  },
+  {
+    "query": "Build me a software factory where an agent implements issues and checkers verify them",
+    "should_trigger": true,
+    "note": "factory guide"
+  },
+  {
+    "query": "Set up a lights-off pipeline with the @swamp/factory kit: webhook intake, AI triage, Discord output",
+    "should_trigger": true,
+    "note": "factory guide"
   }
 ]

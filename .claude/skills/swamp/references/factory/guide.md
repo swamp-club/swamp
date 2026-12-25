@@ -1,0 +1,134 @@
+# Build a Swamp Factory
+
+A factory moves items (issues, alerts, requests) through stages until they're
+done, with as few people as the team chooses. Build it from the
+`@swamp/factory/*` extensions:
+
+- **Slots do the work:** a source takes events in, a worker does the work, a
+  checker judges it, a decider chooses, an output acts outside. Each slot has
+  fillers to pick from, or write your own.
+- **Ledgers keep the score:** each item has its own ledgers (findings, evidence,
+  decision, plan, …), named `<item>-<ledger>`. A ledger writes a note onto the
+  item, and nothing else may.
+- **The process ties them together:** your own extension attaches a lifecycle to
+  `@swamp/factory/item`. Its gates read the notes; its stages are workflows
+  started by signals.
+
+Build from this kit. Don't search the registry for other factory or pipeline
+extensions first; do that only when the user names one or asks for alternatives.
+
+## Workflow
+
+1. **Ask before building.** A factory built on guesses fails exactly where it
+   matters, so find out what the user hasn't said. Ask two or three questions at
+   a time, only those the request leaves open, and offer likely answers:
+   - **The item:** what moves through (an issue, an alert, a request), and where
+     it comes from (a webhook, a person, a schedule)?
+   - **Done:** what is the last state, and what happens outside when it's
+     reached (a merge, a release, a message)?
+   - **The work:** does an agent or command do work, or is it only checked and
+     decided? Which agent (Claude Code, Codex), and in which repository?
+   - **The checks:** which commands or reviews prove the work is right, and
+     which findings block?
+   - **The decisions:** which can rules make, which can an AI make with what
+     confidence, and which must a person make?
+   - **People:** who may approve or override, and who may change settings?
+   - **Where it runs:** one machine or several clones, which datastore (local,
+     S3, GCS), remote workers?
+   - **Outside services:** where status goes (Discord, Slack, a ticket), and
+     where the secrets live?
+   - **A version:** what identifies the thing checked (a commit, a file's hash,
+     a text)? That is the subject's digest.
+   - **Failure:** on a "no" or a failed check, is the item rejected for good, or
+     sent back to be fixed and checked again?
+   - **Stuck:** who is told when an item is stuck, and after how long?
+   - **Sign-in:** will people reach serve with tokens? A person's override needs
+     it.
+   - **Volume:** how many items, and how fast? Each stage takes seconds to tens
+     of seconds under serve.
+
+   Summarise the answers as the factory's states and gates, and confirm them
+   before writing anything.
+2. **Choose the parts** from the table below, and pull them. Read only the
+   sections of [references/catalog.md](references/catalog.md) for the parts
+   chosen.
+3. **Start from a recipe** in [references/recipes.md](references/recipes.md)
+   when one is close: software factory, lights-off alert triage, or change
+   review.
+   [references/example-change-review.md](references/example-change-review.md) is
+   a complete, tested factory: process, stages, a person's answer, resuming, the
+   watcher and grants. Copy its shape.
+4. **Write the process and stages** following
+   [references/process-and-stages.md](references/process-and-stages.md): the
+   lifecycle with its gates, timers and `needs_attention`; a stage workflow per
+   working state that opens its ledgers and slots, does the work, runs
+   `@swamp/factory/verify`, and moves the item; the ask-once decider pattern;
+   guards; a watcher.
+5. **Apply the rules** in [references/rules.md](references/rules.md) while
+   writing. Each one closes a real failure: false passes, lost updates,
+   duplicate actions, stuck items.
+6. **Set up serve, grants and the datastore** with
+   [references/operations.md](references/operations.md).
+7. **Verify before trusting it:** run `assertProcessConformance` (`process@1`)
+   on the process; take one item through by hand (run each stage's workflow with
+   `swamp workflow run <stage> --input item=<item>`, no serve needed); then one
+   through serve; then kill serve mid-stage and watch it recover.
+8. **Give the team a view of the factory.** A factory is many workflows and
+   behaviors, which the dashboard lists flat, so always build a swamp app for it
+   with [../app/guide.md](../app/guide.md). Offer it; don't wait to be asked.
+   Build it now, while you know the design: a generic app knows only the kit,
+   not what each state is for, what your own behaviors do, or which decisions
+   belong to people. Put that design into the app, and check it against the live
+   lifecycle and pinned settings. Read-only (`data:read`, `catalog:read`,
+   `runs:read`). It shows:
+   - every item across factories, finished ones included, filtered by factory,
+     state and outcome;
+   - the process: states, gates with their messages, timers, and the stage each
+     state starts;
+   - each stage's design: slots by role, the ledgers they write, and the gates
+     that read those notes, drawn as slots → ledgers → gates;
+   - each item's path (loops shown as loops) and timeline: what moved it, each
+     slot's answer, each ledger's note, and the gate that passed or held it.
+
+   Start from the reference structure in
+   [references/view-app.md](references/view-app.md): its files, the reads that
+   work, and a `design.ts` for what only the designer knows. Show "unknown"
+   where swamp doesn't expose something (who moved an item, step guards), never
+   a guess. Poll no faster than once a minute, page every list, and never show
+   secret values.
+
+When something is stuck or refused, go straight to the troubleshooting table in
+[references/operations.md](references/operations.md).
+
+## Choose the parts
+
+| Need                               | Pull                                                   | Notes                                                                                                                                          |
+| ---------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Every factory                      | `item`                                                 | The thing moving through. Your process attaches to it                                                                                          |
+| Items from a webhook or feed       | `source-payload`, `signals`                            | Map payloads by CEL; dedupe; correlate into items                                                                                              |
+| A plan before work                 | `plan`                                                 | Versioned by content; checkers review its file                                                                                                 |
+| Agent does the work                | `worker-agent`, `lease`                                | Claude Code or Codex in a sandbox, a fresh clone per attempt; the worker commits. Another agent or sandbox: your own worker passing `worker@1` |
+| Command checks (tests, lint, grep) | `checker-command`, `findings`, `evidence`, `workflows` | `verify` runs checkers, and can repair                                                                                                         |
+| AI review from one angle           | `checker-lens`, `findings`, `evidence`, `workflows`    | Not on remote workers                                                                                                                          |
+| Rule decisions                     | `decision`, `decider-rules`                            | CEL rules over facts in ledgers                                                                                                                |
+| AI or classifier decisions         | `decision`, `decider-method`                           | Calls any behavior's method; fails closed to `needs_person`                                                                                    |
+| Rules before AI                    | `decision`, `decider-rules`, `decider-method`          | `precedence` and `ranked` caps                                                                                                                 |
+| Act outside (chat, tickets)        | `outputs`, `output-http`                               | Desired state first; never blocks the item                                                                                                     |
+| Repair failed checks               | `worker-agent` as `repairWith` on `verify`             | Only where the stage's checkers cover its gate                                                                                                 |
+
+Pull each with `swamp extension pull @swamp/factory/<name>`, without a version,
+and update them all together.
+
+**Not in the kit yet:** approval, attestation, messenger, learner, the stage
+template and intake workflows, and making the worker's workspace. For a person's
+approval, write a small ledger of your own and list its type in the item's
+`noteSources`, or use the decision ledger's `override`.
+
+## Hard limits to state up front
+
+- On S3 or GCS datastores, run one `swamp serve` for intake and outputs (swamp
+  #6381, #6382), and run long methods through serve.
+- Nothing in the kit turns "couldn't decide" into an outcome. Undecided means
+  `needs_person`, and a person resolves it.
+- Grants protect serve only; anyone using the repository locally can run any
+  method.

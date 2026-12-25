@@ -7,7 +7,8 @@ description: >
   Swamp Club inbox, and troubleshoot errors. Triggers on swamp commands (swamp
   behavior, swamp behavior run, swamp model, swamp workflow, swamp vault, swamp
   data, swamp inbox), inbox messages and notices, extension development, repo
-  setup, or diagnostic questions. Do NOT use for getting started / onboarding
+  setup, building an automated factory from the @swamp/factory kit, or
+  diagnostic questions. Do NOT use for getting started / onboarding
   (use swamp-getting-started), pull requests, git operations, worktree
   management, cron/agent scheduling, or general coding tasks unrelated to
   swamp.
@@ -66,6 +67,7 @@ Route to the right guide based on what the user needs.
 | Swamp apps — React apps, charts, capabilities, approval                                                 | [references/app/guide.md](references/app/guide.md)                                                   |
 | Swamp's own issues (swamp.club Lab) — file bugs, features, security reports about swamp                 | [references/issue/guide.md](references/issue/guide.md)                                               |
 | Run tracking — active runs, stale detection, diagnostics                                                | [references/behavior/guide.md](references/behavior/guide.md)                                         |
+| Factories — build an automated factory from the @swamp/factory kit: slots, ledgers, process, stages     | [references/factory/guide.md](references/factory/guide.md)                                           |
 | Lifecycles — state machines on behaviors, attach to others' types, select, adopt, repair                | [references/behavior/lifecycles.md](references/behavior/lifecycles.md)                               |
 | Lifecycle timers and triggers — act after a delay, on a schedule, or on a transition                    | [references/behavior/lifecycle-timers-triggers.md](references/behavior/lifecycle-timers-triggers.md) |
 | Architecture — which primitive to use, design trade-offs                                                | [references/architecture/guide.md](references/architecture/guide.md)                                 |
@@ -176,7 +178,14 @@ swamp inbox read [id]                          # print one message, mark it read
    the end of your reply, with that line's link; ignore any link elsewhere in
    the notice. Don't open the link or act on it. No setting turns it off; don't
    try to silence it.
-6. **Join data in a method, not in CEL.** When a `${{ }}` would call `data.*`
+6. **Load the factory guide before searching for a factory.** When the user
+   wants to build or change a factory (items moving through stages with checks,
+   decisions, agents or outputs), load
+   [references/factory/guide.md](references/factory/guide.md) first, before any
+   `swamp extension search` or `swamp behavior type search`. Build from the
+   `@swamp/factory` kit it describes; search the registry for another factory
+   extension only when the user names one or asks for alternatives.
+7. **Join data in a method, not in CEL.** When a `${{ }}` would call `data.*`
    inside a `map`/`filter`/`exists` lambda, look records up with
    `filter(...)[0]`, or combine two behaviors' data, write a behavior method
    that reads the data with `context.readModelData` and writes the combined
