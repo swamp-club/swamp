@@ -27,20 +27,22 @@ swamp extension pull @swamp/factory/checker-lens
 swamp extension pull @swamp/factory/lease
 swamp extension pull @swamp/factory/worker-agent
 swamp extension pull @swamp/factory/workflows
+swamp extension pull @swamp/factory/decision
+swamp extension pull @swamp/factory/decider-rules
 # optional, for intake from a webhook and posting status:
 swamp extension pull @swamp/factory/source-payload
 swamp extension pull @swamp/factory/output-http
 ```
 
-| State          | Stage does                                                                          | Gate out                                   |
-| -------------- | ----------------------------------------------------------------------------------- | ------------------------------------------ |
-| planning       | open the plan ledger; write the plan (`plan.write`, file outside any workspace)     | plan exists                                |
-| reviewing_plan | open lens checkers with `expectedFiles: { plan: … }`; verify kind `plan`            | plan note clean                            |
-| approving      | a person approves (your own approval ledger in `noteSources`, or a signal)          | approval note                              |
-| implementing   | acquire the lease; `worker.work` with the approved plan                             | commit evidence current                    |
-| verifying      | open `tests`/`lint` checkers; verify kind `commit` with `repairWith: <item>-worker` | commit note clean, by name                 |
-| conforming     | a lens checks the commit against the plan (`expectedFiles`)                         | commit note fully clean, evidence complete |
-| done           | release the lease                                                                   | —                                          |
+| State          | Stage does                                                                                                                                                    | Gate out                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| planning       | open the plan ledger; write the plan (`plan.write`, file outside any workspace)                                                                               | plan exists                                |
+| reviewing_plan | open lens checkers with `expectedFiles: { plan: … }`; verify kind `plan`                                                                                      | plan note clean                            |
+| approving      | ask decider-rules `approve_plan` (outcomes `needed`, `approved`, `rejected`); the rules answer `needed`, and a person overrides it (`overrideWhen` names who) | `approve_plan` is `approved` for the plan  |
+| implementing   | acquire the lease; `worker.work` with the approved plan                                                                                                       | commit evidence current                    |
+| verifying      | open `tests`/`lint` checkers; verify kind `commit` with `repairWith: <item>-worker`                                                                           | commit note clean, by name                 |
+| conforming     | a lens checks the commit against the plan (`expectedFiles`)                                                                                                   | commit note fully clean, evidence complete |
+| done           | release the lease                                                                                                                                             | —                                          |
 
 - The worker needs a held lease, an approved plan, `scope`, `budget` and the
   agent's sandbox. Its `budget` counts every attempt, repairs included.
