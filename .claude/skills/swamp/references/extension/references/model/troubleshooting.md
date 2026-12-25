@@ -116,13 +116,13 @@ const snapshot = withRetries(snapshotMethod);
 
 The warning also names arguments it could not read, per method:
 
-| Message                         | Cause and fix                                                                                   |
-| ------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `no type for x`                 | `x`'s schema is returned by a function or comes from a package; write it inline or as a `const` |
-| `no description for x`          | `.describe()` or `.meta()` takes a variable; use a string literal                               |
-| `nothing from X`                | An object or spread push cannot reach; declare it as a `const` and import it by name            |
-| `may be wrong as well as short` | `pick`, `omit`, `partial` or `merge` is not evaluated; write the resulting object, or accept it |
-| `left out, since the registry…` | More than 30 arguments; fold related ones into an object                                        |
+| Message                         | Cause and fix                                                                                                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `no type for x`                 | `x`'s schema is made inside a function (`port()`; one passed in, `wrap(z.string())`, is read) or comes from a package; write it inline or as a `const` |
+| `no description for x`          | `.describe()` or `.meta()` takes a variable; use a string literal                                                                                      |
+| `nothing from X`                | An object or spread push cannot reach; declare it as a `const` and import it by name                                                                   |
+| `may be wrong as well as short` | `pick`, `omit`, `partial` or `merge` is not evaluated; write the resulting object, or accept it                                                        |
+| `left out, since the registry…` | More than 30 arguments; fold related ones into an object                                                                                               |
 
 The warning is non-blocking: push lists it but never asks to confirm. If the
 code must stay as it is, accept the finding with

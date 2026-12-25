@@ -375,7 +375,14 @@ const scoredFieldArb = fc.record({
     "region",
     "size",
   ),
-  form: fc.constantFrom("inline", "const", "imported", "nested", "spread"),
+  form: fc.constantFrom(
+    "inline",
+    "const",
+    "imported",
+    "nested",
+    "spread",
+    "wrapped",
+  ),
   sensitive: fc.boolean(),
 });
 
@@ -408,6 +415,8 @@ Deno.test("readMethodListing: listing more arguments never changes which documen
                 return `    ${f.name}: ${f.sensitive ? "Marked" : "Plain"},`;
               case "imported":
                 return `    ${f.name}: Imported,`;
+              case "wrapped":
+                return `    ${f.name}: wrap(z.string()${mark(f.sensitive)}),`;
               case "nested":
                 return `    w${i}: wrap({ ${f.name}: z.string()${
                   mark(f.sensitive)

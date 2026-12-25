@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import {
@@ -3404,6 +3404,165 @@ Deno.test("readMethodListing: reports what it could not read of a method's argum
   for (const [schema, expected] of cases) {
     assertEquals(listingOf(schema).gap, expected, schema);
   }
+});
+
+const WRAPPED_CONSTS = [
+  ...SCHEMA_CONSTS,
+  "const w = (schema) => schema;",
+  "const Num = z.number();",
+  'const Note = text("z.string()");',
+  'const Settings = z.object({ a: z.string() }).describe("All").optional();',
+  "const Held = w(Num).optional();",
+  "const Bare = w(z.string());",
+  "const Self = w(Self);",
+  "const M1 = w(M2);",
+  "const M2 = w(M1).optional();",
+];
+
+Deno.test("readMethodListing: a schema passed through a function is listed by its own type and the calls after it", () => {
+  const cases: [string, string][] = [
+    ["w(z.record(z.string(), z.unknown())).optional()", "v?:record"],
+    ["w(z.string()).nullish()", "v?:string"],
+    ['w(z.string()).default("x")', "v?:string"],
+    ['w(z.string()).catch("x")', "v?:string"],
+    ['w(z.string()).prefault("x")', "v?:string"],
+    ["w(z.string())", "v:string"],
+    ["w(z.string().optional())", "v?:string"],
+    ["w(w(z.string())).optional()", "v?:string"],
+    ["w(\n  z.string(),\n).optional()", "v?:string"],
+    ["w(z.string() /* z.date(), */).optional()", "v?:string"],
+    ["w(z.string(), Note).default({})", "v?:string"],
+    ['w(z.string(), "use z.string()")', "v:string"],
+    ["w(Num)", "v:number"],
+    ["Held", "v?:number"],
+    ["Bare.optional()", "v?:string"],
+    ["w(z.object({ a: z.string().optional() }))", "v:object"],
+    ["w(z.string()).refine((v) => S.optional().parse(v))", "v:string"],
+    ["w(z.string()).optional().nonoptional()", "v:"],
+    ["w(z.string().optional()).nonoptional()", "v:"],
+    ["w(z.string()).nonoptional().optional()", "v?:"],
+    ["w(z.object({ a: z.string() })).shape.a.optional()", "v?:"],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(
+      listingOf(`z.object({ v: ${schema} })`, WRAPPED_CONSTS).args,
+      [expected],
+      schema,
+    );
+  }
+});
+
+Deno.test("readMethodListing: a function that does not show which schema it returns gives no type", () => {
+  const cases: [string, string][] = [
+    ["w()", "v:"],
+    ["w().optional()", "v?:"],
+    ['w("text")', "v:"],
+    ["w(Name)", "v:"],
+    ["w(flag ? z.string() : z.number())", "v:"],
+    ['fieldOf(Settings, "region")', "v:"],
+    ["either(z.string().optional(), z.number())", "v:"],
+    ["either(z.string(), Num)", "v:"],
+    ["either(z.string(), [z.number()])", "v:"],
+    ["either(z.string(), { other: z.number() })", "v:"],
+    ["either(z.string(), w(Num))", "v:"],
+    ["Self", "v:"],
+    ["M1", "v:"],
+  ];
+  for (const [schema, expected] of cases) {
+    assertEquals(
+      listingOf(`z.object({ v: ${schema} })`, WRAPPED_CONSTS),
+      { args: [expected], descriptions: [""], gap: { untyped: ["v"] } },
+      schema,
+    );
+  }
+});
+
+Deno.test("readMethodListing: a description set after the function replaces the passed schema's", () => {
+  const cases: [string, string, Record<string, string[]>][] = [
+    ['w(z.string().describe("In"))', "In", {}],
+    ['w(z.string().describe("In")).describe("Out")', "Out", {}],
+    ['w(z.string()).optional().meta({ description: "Out" })', "Out", {}],
+    ['w(z.string().describe("In")).meta({ id: 1 })', "In", {}],
+    ['w(z.string().describe("In")).describe("")', "", {}],
+    [
+      'w(z.string().describe("In")).describe(HELP)',
+      "",
+      { undescribed: ["v"] },
+    ],
+    ['w(z.string().describe("In")).meta(META)', "", { undescribed: ["v"] }],
+    ['w().describe("Out")', "Out", { untyped: ["v"] }],
+  ];
+  for (const [schema, description, gap] of cases) {
+    const listing = listingOf(`z.object({ v: ${schema} })`, WRAPPED_CONSTS);
+    assertEquals(listing.descriptions, [description], schema);
+    assertEquals(listing.gap, gap, schema);
+  }
+});
+
+Deno.test("readMethodListing: an object schema passed through a function is reported, not listed", () => {
+  const cases: [string, string[]][] = [
+    ["w(Base)", ["w(Base)"]],
+    ["z.object({ ...w(Base).shape })", ["...w(Base).shape"]],
+  ];
+  for (const [schema, unread] of cases) {
+    assertEquals(
+      listingOf(schema, WRAPPED_CONSTS),
+      { args: [], descriptions: [], gap: { unread } },
+      schema,
+    );
+  }
+});
+
+Deno.test("readMethodListing: a chain of functions past the depth cap never changes how a shorter one reads", () => {
+  const consts = [
+    "const W0 = z.string();",
+    ...Array.from({ length: 12 }, (_, i) => `const W${i + 1} = w(W${i});`),
+  ];
+  for (const fields of ["x: W12, y: W5", "y: W5, x: W12"]) {
+    const { args } = listingOf(`z.object({ ${fields} })`, consts);
+    assert(args.includes("y:string"), fields);
+  }
+  const longer = [
+    ...consts,
+    "const U0 = W5;",
+    ...Array.from({ length: 7 }, (_, i) => `const U${i + 1} = w(U${i});`),
+  ];
+  assert(
+    listingOf("z.object({ x: W12, u: U7, y: U2 })", longer).args
+      .includes("y:string"),
+  );
+  assertEquals(
+    listingOf("z.object({ y: either(z.string(), W12) })", consts).args,
+    ["y:"],
+  );
+});
+
+Deno.test("readMethodListing: functions given the same schemas many times over are read once each", () => {
+  const consts = [
+    "const F0 = z.string();",
+    ...Array.from(
+      { length: 12 },
+      (_, i) => `const F${i + 1} = f(z.string()${`, F${i}`.repeat(20)});`,
+    ),
+  ];
+  const content = [
+    ...consts,
+    'export const model = { type: "@test/fan", version: "2026.12.25.1",',
+    `  methods: { run: { arguments: z.object({ ${
+      Array.from({ length: 13 }, (_, i) => `a${i}: F${i}`).join(", ")
+    } }) } } };`,
+  ].join("\n");
+  let lookups = 0;
+  const listing = readMethodListing(content, {
+    path: "m.ts",
+    content,
+    locate: () => {
+      lookups++;
+      return null;
+    },
+  });
+  assertEquals(listing!.methods[0].arguments.length, 13);
+  assert(lookups < 5_000, `${lookups} lookups`);
 });
 
 Deno.test("readMethodListing: a newly read secret-named argument has no type, no sensitive mark and no warning", () => {

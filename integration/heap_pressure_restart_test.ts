@@ -50,6 +50,7 @@ function startNode(
   liveMiB: number,
 ) {
   const messages: NodeMessage[] = [];
+  let turn: Promise<unknown> = Promise.resolve();
   const host = startProcessHost<{ kind: "health" }, NodeMessage>(
     instanceId,
     (post, signal) => {
@@ -62,11 +63,13 @@ function startNode(
         enabled: () => true,
         shuttingDown: () => restarted,
         takeTurn: async () => {
-          const taken = await takeRestartTurn({
+          const claim = takeRestartTurn({
             store,
             instanceId,
             windowMs: 60 * 60_000,
           });
+          turn = claim.catch(() => {});
+          const taken = await claim;
           post({ kind: "asked", taken });
           return taken;
         },
@@ -122,6 +125,7 @@ function startNode(
   return {
     host,
     messages,
+    settled: () => turn,
     restarts: () => messages.filter((m) => m.kind === "restarted").length,
     refusals: () =>
       messages.filter((m) => m.kind === "asked" && !m.taken).length,
@@ -161,14 +165,7 @@ Deno.test("heap pressure restart: nodes of one datastore go one at a time, and a
     assertEquals(urgent.messages.some((m) => m.kind === "asked"), false);
   } finally {
     for (const node of nodes) node.host.terminate();
-    // a claim in flight may still be writing its record
-    await waitFor(async () => {
-      try {
-        await Deno.remove(datastore, { recursive: true });
-        return true;
-      } catch (error) {
-        return error instanceof Deno.errors.NotFound;
-      }
-    }, "the datastore to be removed");
+    await Promise.all(nodes.map((node) => node.settled()));
+    await Deno.remove(datastore, { recursive: true });
   }
 });
