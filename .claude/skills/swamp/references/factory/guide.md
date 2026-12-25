@@ -17,6 +17,9 @@ done, with as few people as the team chooses. Build it from the
 Build from this kit. Don't search the registry for other factory or pipeline
 extensions first; do that only when the user names one or asks for alternatives.
 
+Swamp needs a swamp-club sign-in (`swamp auth login`) before `swamp repo init`,
+on every machine that runs serve or pulls extensions.
+
 ## Workflow
 
 1. **Ask before building.** A factory built on guesses fails exactly where it
@@ -74,8 +77,10 @@ extensions first; do that only when the user names one or asks for alternatives.
    [references/operations.md](references/operations.md).
 7. **Verify before trusting it:** run `assertProcessConformance` (`process@1`)
    on the process; take one item through by hand (run each stage's workflow with
-   `swamp workflow run <stage> --input item=<item>`, no serve needed); then one
-   through serve; then kill serve mid-stage and watch it recover.
+   `swamp workflow run <stage> --input item=<item>`, no serve needed) as far as
+   the first person's decision, since an `overrideWhen` names a signed-in user
+   and needs serve; then one through serve; then kill serve mid-stage and watch
+   it recover.
 8. **Give the team a view of the factory.** A factory is many workflows and
    behaviors, which the dashboard lists flat, so always build a swamp app for it
    with [../app/guide.md](../app/guide.md). Offer it; don't wait to be asked.
@@ -105,19 +110,20 @@ When something is stuck or refused, go straight to the troubleshooting table in
 
 ## Choose the parts
 
-| Need                               | Pull                                                   | Notes                                                                                                                                          |
-| ---------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Every factory                      | `item`                                                 | The thing moving through. Your process attaches to it                                                                                          |
-| Items from a webhook or feed       | `source-payload`, `signals`                            | Map payloads by CEL; dedupe; correlate into items                                                                                              |
-| A plan before work                 | `plan`                                                 | Versioned by content; checkers review its file                                                                                                 |
-| Agent does the work                | `worker-agent`, `lease`                                | Claude Code or Codex in a sandbox, a fresh clone per attempt; the worker commits. Another agent or sandbox: your own worker passing `worker@1` |
-| Command checks (tests, lint, grep) | `checker-command`, `findings`, `evidence`, `workflows` | `verify` runs checkers, and can repair                                                                                                         |
-| AI review from one angle           | `checker-lens`, `findings`, `evidence`, `workflows`    | Not on remote workers                                                                                                                          |
-| Rule decisions                     | `decision`, `decider-rules`                            | CEL rules over facts in ledgers                                                                                                                |
-| AI or classifier decisions         | `decision`, `decider-method`                           | Calls any behavior's method; fails closed to `needs_person`                                                                                    |
-| Rules before AI                    | `decision`, `decider-rules`, `decider-method`          | `precedence` and `ranked` caps                                                                                                                 |
-| Act outside (chat, tickets)        | `outputs`, `output-http`                               | Desired state first; never blocks the item                                                                                                     |
-| Repair failed checks               | `worker-agent` as `repairWith` on `verify`             | Only where the stage's checkers cover its gate                                                                                                 |
+| Need                                       | Pull                                                   | Notes                                                                                                                                          |
+| ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Every factory                              | `item`                                                 | The thing moving through. Your process attaches to it                                                                                          |
+| Items from a webhook or feed               | `source-payload`, `signals`                            | Map payloads by CEL; dedupe; correlate into items                                                                                              |
+| A plan before work                         | `plan`                                                 | Versioned by content; checkers review its file                                                                                                 |
+| Agent does the work                        | `worker-agent`, `lease`                                | Claude Code or Codex in a sandbox, a fresh clone per attempt; the worker commits. Another agent or sandbox: your own worker passing `worker@1` |
+| Command checks (tests, lint, grep)         | `checker-command`, `findings`, `evidence`, `workflows` | `verify` runs checkers, and can repair                                                                                                         |
+| AI review from one angle                   | `checker-lens`, `findings`, `evidence`, `workflows`    | Sandboxed; on a remote worker from 2026.12.27.1 (absolute `workingDir`, `documents: [plan]`)                                                   |
+| Rule decisions                             | `decision`, `decider-rules`                            | CEL rules over facts in ledgers                                                                                                                |
+| AI or classifier decisions                 | `decision`, `decider-method`                           | Calls any behavior's method; fails closed to `needs_person`                                                                                    |
+| Rules before AI                            | `decision`, `decider-rules`, `decider-method`          | `precedence` and `ranked` caps                                                                                                                 |
+| Act outside (chat, tickets)                | `outputs`, `output-http`                               | Desired state first; never blocks the item                                                                                                     |
+| Repair failed checks                       | `worker-agent` as `repairWith` on `verify`             | Only where the stage's checkers cover its gate                                                                                                 |
+| The item's clone, and its commit delivered | `workspace-git`                                        | Prepare a clone per item on any machine, save the commit into swamp, push it from serve; `done` waits for `delivered`                          |
 
 Pull each with `swamp extension pull @swamp/factory/<name>`, without a version,
 and update them all together.
@@ -130,13 +136,16 @@ sign in to serve). A question needs at least one decider, so a question for a
 person alone is refused.
 
 **Not in the kit yet:** attestation, messenger, learner, the stage template and
-intake workflows, opening a pull request, and making the worker's workspace (a
-clone per item). Write these as small behaviors or workflows of your own.
+intake workflows. Write these as small behaviors or workflows of your own. (A
+pull request is an output-http object, waiting for workspace-git's `delivered`.)
 
 ## Hard limits to state up front
 
-- On S3 or GCS datastores, run one `swamp serve` for intake and outputs (swamp
-  #6381, #6382), and run long methods through serve.
+- On S3 or GCS datastores, run in team mode
+  ([../serve/team-mode.md](../serve/team-mode.md)): serve owns the datastore,
+  members' checkouts go through it, and with several serves only the elected
+  leader runs work. Clones that write the datastore directly can deliver an
+  output twice (swamp #6382).
 - Nothing in the kit turns "couldn't decide" into an outcome. Undecided means
   `needs_person`, and a person resolves it.
 - Grants protect serve only; anyone using the repository locally can run any

@@ -29,26 +29,41 @@ swamp extension pull @swamp/factory/worker-agent
 swamp extension pull @swamp/factory/workflows
 swamp extension pull @swamp/factory/decision
 swamp extension pull @swamp/factory/decider-rules
+swamp extension pull @swamp/factory/workspace-git
 # optional, for intake from a webhook and posting status:
 swamp extension pull @swamp/factory/source-payload
 swamp extension pull @swamp/factory/output-http
 ```
 
-| State          | Stage does                                                                                                                                                    | Gate out                                   |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| planning       | open the plan ledger; write the plan (`plan.write`, file outside any workspace)                                                                               | plan exists                                |
-| reviewing_plan | open lens checkers with `expectedFiles: { plan: … }`; verify kind `plan`                                                                                      | plan note clean                            |
-| approving      | ask decider-rules `approve_plan` (outcomes `needed`, `approved`, `rejected`); the rules answer `needed`, and a person overrides it (`overrideWhen` names who) | `approve_plan` is `approved` for the plan  |
-| implementing   | acquire the lease; `worker.work` with the approved plan                                                                                                       | commit evidence current                    |
-| verifying      | open `tests`/`lint` checkers; verify kind `commit` with `repairWith: <item>-worker`                                                                           | commit note clean, by name                 |
-| conforming     | a lens checks the commit against the plan (`expectedFiles`)                                                                                                   | commit note fully clean, evidence complete |
-| done           | release the lease                                                                                                                                             | —                                          |
+| State          | Stage does                                                                                                                                                                                                                                                                                                                                               | Gate out                                               |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| planning       | open the plan ledger; write the plan (`plan.write`, file outside any workspace)                                                                                                                                                                                                                                                                          | plan exists                                            |
+| reviewing_plan | open lens checkers with `expectedFiles: { plan: … }`; verify kind `plan`                                                                                                                                                                                                                                                                                 | plan note clean                                        |
+| approving      | ask decider-rules `approve_plan` (outcomes `needed`, `approved`, `rejected`); the rules answer `needed`, and a person overrides it (`overrideWhen` names who)                                                                                                                                                                                            | `approve_plan` is `approved` for the plan              |
+| building       | one stage, on the worker's label with `affinity: true`: acquire the lease; workspace `prepare`; `worker.work`; workspace `save`; verify kind `commit` with the `tests`/`lint` checkers and `repairWith: <item>-worker`; a lens checks the commit against the plan (`documents: [plan]`); workspace `save` again; release the lease, also after a failure | commit note fully clean, by name                       |
+| delivering     | workspace `push` (no label: runs at serve, from what was saved)                                                                                                                                                                                                                                                                                          | evidence `delivered` for the commit, evidence complete |
+| done           | workspace `tidy`, with the building stage's label and `writes: true` (it runs where the clone is); a PR, if you want one, is an output-http object                                                                                                                                                                                                       | —                                                      |
+| rejected       | final: a person rejected the plan; workspace `tidy` the same way, if a clone was made                                                                                                                                                                                                                                                                    | —                                                      |
 
+- Keep the work, the checks, the conformance review and the release in one
+  stage, as the worker README's stage does: the lease's `turn` stays in that
+  run, and `affinity` keeps every step on the machine that holds the workspace.
 - The worker needs a held lease, an approved plan, `scope`, `budget` and the
   agent's sandbox. Its `budget` counts every attempt, repairs included.
-- Repair only in `verifying`; `conforming` sends the item back.
-- Making the workspace (the clone the worker leases) and opening a PR are your
-  own steps for now.
+- On a remote worker, the conformance lens runs in that stage too (checker-lens
+  2026.12.27.1 or later): give it an absolute `workingDir`, `runner.settings`
+  for `@swamp/agent-runner`, and `documents: [plan]`. The worker README's "On
+  another machine" has the step to copy.
+- `approving` asks the rules and then waits for a person, and `done` starts only
+  `tidy`: list both in `nonWorkingStages` for `process@1`.
+- Workflow names refuse underscores: name a stage's workflow with hyphens
+  (`acme-reviewing-plan` for `reviewing_plan`).
+- To change the plan after `needs_attention`, `write` the plan again (a new
+  version), then resume; the person approves that version.
+- `workspace-git` makes the item's clone on whichever machine runs the step and
+  gets the commit off it: `save` into swamp, then `push` from serve. Give the
+  worker's machine only a read-only key. Its README has the stage steps, the
+  evidence settings, and the pull request settings for GitHub and Forgejo.
 
 ## Lights-off alert triage
 
@@ -108,7 +123,9 @@ swamp extension pull @swamp/factory/output-http
   answer.
 - The output's trigger signals the `outputs` workflow from states that aren't
   working ones; list those in `nonWorkingStages` for `process@1`.
-- On S3 or GCS, run a single serve for intake and delivery.
+- On S3 or GCS, use team mode
+  ([../../serve/team-mode.md](../../serve/team-mode.md)) for intake and
+  delivery.
 
 ## Change review
 

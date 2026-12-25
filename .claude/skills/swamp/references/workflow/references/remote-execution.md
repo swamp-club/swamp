@@ -533,8 +533,9 @@ swamp behavior run my-model create --server ws://orchestrator:4000
 Events stream back live through the same renderers as a local run; Ctrl-C
 cancels the run on the server. `http://` URLs are accepted and upgraded. Flags
 the serve protocol does not carry (`--skip-checks`, report filters, direct
-`@type` execution for method runs) are rejected with a clear error. There is no
-authentication yet — same trust model as `swamp serve` itself.
+`@type` execution for method runs) are rejected with a clear error. The client
+signs in to serve as any client does (a token with `--auth-mode token`); see
+[../../serve/guide.md](../../serve/guide.md).
 
 ## Semantics worth knowing
 

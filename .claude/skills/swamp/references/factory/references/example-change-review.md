@@ -689,10 +689,12 @@ jobs:
 ## A runner without a paid model
 
 `checker-lens` calls a runner's `run` method with `prompt`, `readOnly`,
-`persistSession`, `workingDir`, `outputSchema` and `model`, and reads the
-`runResult` record it writes: `output` is JSON text with `verdict` (`pass`,
-`fail` or `error`), `reason` and `findings`, and `exitCode` is 0. This stand-in
-always passes; use `@swamp/agent-runner` for a real review.
+`persistSession`, `workingDir`, `outputSchema`, `model` and `sandbox` (always
+`required`), and reads the `runResult` record it writes: `output` is JSON text
+with `verdict` (`pass`, `fail` or `error`), `reason` and `findings`, `exitCode`
+is 0, and `sandboxed` is `true`; a runner that doesn't take `sandbox` or answer
+`sandboxed: true` is refused. This stand-in always passes; use
+`@swamp/agent-runner` for a real review.
 
 ```ts
 // A stand-in for @swamp/agent-runner: no model. It keeps what it was asked, to see what a lens sends.
@@ -719,6 +721,7 @@ export const model = {
         workingDir: z.string(),
         outputSchema: z.record(z.string(), z.unknown()),
         model: z.string(),
+        sandbox: z.string(),
       }),
       execute: async (
         args: Record<string, unknown>,
@@ -737,6 +740,7 @@ export const model = {
                 findings: [],
               }),
               exitCode: 0,
+              sandboxed: true,
               asked: args,
             },
           ),
