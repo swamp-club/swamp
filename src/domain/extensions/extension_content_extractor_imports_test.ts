@@ -118,6 +118,25 @@ Deno.test("readMethodListing: a name is read in the file that uses it when two f
   }
 });
 
+Deno.test("readMethodListing: a schema passed through a function is read in the file that makes the call", () => {
+  const listing = listingOf(
+    [
+      'import { Wrapped, wrap } from "./lib.ts";',
+      "const Same = z.number();",
+    ].join("\n"),
+    "  methods: { run: { arguments: z.object({ a: Wrapped, b: wrap(Same) }) } },",
+    {
+      "lib.ts": [
+        "const Same = z.string();",
+        "export const wrap = (schema) => schema;",
+        "export const Wrapped = wrap(Same).optional();",
+      ].join("\n"),
+    },
+  );
+  assertEquals(summary(listing), ["run(a?:string, b:number)"]);
+  assertEquals(listing.argumentGaps, []);
+});
+
 Deno.test("readMethodListing: methods objects that each spread a same-named object keep both", () => {
   const listing = listingOf(
     [

@@ -1355,6 +1355,43 @@ function findClosingParen(source: string, start: number): number {
   return -1;
 }
 
+/** a call's arguments, each also as code with its literals and comments blanked */
+function splitArguments(text: string): { text: string; code: string }[] {
+  const scan = newScanState();
+  const parts: { text: string; code: string }[] = [];
+  let depth = 0;
+  let prev = "";
+  let code = "";
+  let start = 0;
+  let i = 0;
+  const push = (end: number) => {
+    const part = text.slice(start, end).trim();
+    if (part !== "") parts.push({ text: part, code });
+    code = "";
+  };
+  while (i < text.length) {
+    const next = skipNonCode(text, i, prev, scan);
+    if (next !== i) {
+      if (!isComment(text, i)) prev = '"';
+      code += " ";
+      i = next;
+      continue;
+    }
+    const c = text[i];
+    trackParen(text, i, scan);
+    if (c === "," && depth === 0) {
+      push(i);
+      start = i + 1;
+    } else code += c;
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) depth--;
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  push(text.length);
+  return parts;
+}
+
 function extractArrayObjectBodies(arrayBody: string): string[] {
   const bodies: string[] = [];
   let i = 0;
@@ -1725,10 +1762,27 @@ const UNWRAPPING_CALLS = new Set([
   "unwrap",
 ]);
 
+const OPTIONAL_CALLS = new Set([
+  "catch",
+  "default",
+  "nullable",
+  "nullish",
+  "optional",
+  "prefault",
+]);
+
+const SCHEMA_CALL = /(?<![\w$.])z\s*\.[\w$.\s]*\(/;
+
 /** a chain link, whose arguments refer to names in the file it is written in */
 interface ScopedLink extends ChainLink {
   text: string;
   source: SourceFile;
+}
+
+interface FollowedChain {
+  links: ScopedLink[];
+  /** the arguments of the function call the chain starts with, if it does */
+  call?: Scoped;
 }
 
 /**
@@ -1740,6 +1794,12 @@ class SchemaReader {
   readonly #consts = new Map<string, Scoped | null>();
   // null while in progress, so a cycle ends and a repeated spread is read once
   readonly #shapes = new Map<string, SchemaReading | null>();
+  // from is the depth a reading holds from, above 0 when the cap cut it short
+  readonly #callArguments = new Map<
+    string,
+    { reading: ArgumentReading | null; from: number }
+  >();
+  #depthLimited = false;
 
   constructor(resolver = new ObjectLiteralResolver()) {
     this.#resolver = resolver;
@@ -1747,7 +1807,13 @@ class SchemaReader {
 
   /** null when the expression does not lead to an object schema */
   readObject(expression: Scoped): SchemaReading | null {
-    return this.#readObjectChain(this.#followed(expression), 0);
+    return this.#readObjectChain(this.#schemaLinks(expression), 0);
+  }
+
+  /** null too for a chain that starts with a call, which may return anything */
+  #schemaLinks(expression: Scoped): ScopedLink[] | null {
+    const chain = this.#followed(expression);
+    return chain && !chain.call ? chain.links : null;
   }
 
   #readObjectChain(
@@ -1803,7 +1869,7 @@ class SchemaReader {
   }
 
   #readShapeOf(expression: Scoped, depth: number): SchemaReading | null {
-    const links = this.#followed(expression);
+    const links = this.#schemaLinks(expression);
     const last = links?.at(-1);
     if (!links || last?.name !== "shape" || last.args !== undefined) {
       return null;
@@ -1835,8 +1901,10 @@ class SchemaReader {
     return reading;
   }
 
-  #readField(expression: Scoped): ArgumentReading {
-    const links = this.#followed(expression) ?? [];
+  #readField(expression: Scoped, depth = 0): ArgumentReading {
+    const chain = this.#followed(expression);
+    if (chain?.call) return this.#readWrapped(chain.call, chain.links, depth);
+    const links = chain?.links ?? [];
     const base = links.findIndex((l) => l.args !== undefined);
     const rest = links.slice(base + 1);
     const inline = parseSchemaChain(withoutComments(expression.text).trim());
@@ -1847,7 +1915,12 @@ class SchemaReader {
       // calls written on a schema that cannot be read still show what they set
       return {
         type: "",
-        ...chainedSettings("", inline?.text ?? "", inline?.links ?? []),
+        ...chainedSettings(
+          "",
+          inline?.text.slice(inline.links[0]?.start ?? inline.text.length) ??
+            "",
+          inline?.links ?? [],
+        ),
       };
     }
     const type = links.slice(0, base + 1).map((l) => l.name).join(".");
@@ -1858,8 +1931,76 @@ class SchemaReader {
     };
   }
 
-  /** the links after z, with leading const references replaced by what they hold */
-  #followed(expression: Scoped): ScopedLink[] | null {
+  /** a field whose schema is passed through a function, as in wrap(z.string()).optional() */
+  #readWrapped(
+    call: Scoped,
+    links: ScopedLink[],
+    depth: number,
+  ): ArgumentReading {
+    // a member that is not called, as in wrap(X).shape.a, leads to another schema
+    const member = links.findLastIndex((l) => l.args === undefined);
+    const calls = links.slice(member + 1);
+    const inner = member === -1 ? this.#readCallArgument(call, depth) : null;
+    let type = inner?.type ?? "";
+    let required = inner?.required ?? true;
+    for (const { name } of calls) {
+      if (UNWRAPPING_CALLS.has(name)) {
+        type = "";
+        required = true;
+      } else if (OPTIONAL_CALLS.has(name)) required = false;
+    }
+    const { description, undescribed } = inner && !calls.some(setsDescription)
+      ? inner
+      : chainedSettings("", "", calls);
+    return { type, description, required, undescribed };
+  }
+
+  /** the schema passed to a call, or null when it is unclear which one that is */
+  #readCallArgument(call: Scoped, depth: number): ArgumentReading | null {
+    const key = scopedKey(call.text, call.source);
+    const known = this.#callArguments.get(key);
+    if (known && depth >= known.from) {
+      this.#depthLimited ||= known.from > 0;
+      return known.reading;
+    }
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return null;
+    }
+    this.#callArguments.set(key, { reading: null, from: 0 });
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
+    const reading = this.#passedSchema(call, depth);
+    // one cut short by the depth cap could succeed from a shallower start
+    this.#callArguments.set(key, {
+      reading,
+      from: this.#depthLimited ? depth : 0,
+    });
+    this.#depthLimited ||= outer;
+    return reading;
+  }
+
+  #passedSchema(
+    { text, source }: Scoped,
+    depth: number,
+  ): ArgumentReading | null {
+    const [first, ...others] = splitArguments(text);
+    if (!first) return null;
+    if (others.length > 0) {
+      // a const passed with more, as in fieldOf(Base, "region"), may be picked from
+      if (parseSchemaChain(first.text)?.root !== "z") return null;
+      const second = others.some((other) =>
+        SCHEMA_CALL.test(other.code) ||
+        this.#readField({ text: other.text, source }, depth + 1).type !== ""
+      );
+      if (second || this.#depthLimited) return null;
+    }
+    const reading = this.#readField({ text: first.text, source }, depth + 1);
+    return reading.type === "" ? null : reading;
+  }
+
+  /** the links after z or a call, with leading const references replaced by what they hold */
+  #followed(expression: Scoped): FollowedChain | null {
     let { text, source } = expression;
     text = withoutComments(text).trim();
     let links: ScopedLink[] = [];
@@ -1869,7 +2010,10 @@ class SchemaReader {
         !chain || !REFERENCE_TAIL.test(text.slice(chain.text.length).trim())
       ) return null;
       links = [...scopedLinks(chain, source), ...links];
-      if (chain.root === "z") return links;
+      if (chain.rootArgs !== undefined) {
+        return { links, call: { text: chain.rootArgs, source } };
+      }
+      if (chain.root === "z") return { links };
       const value = this.#constSchema(chain.root, source);
       if (value === null) return null;
       ({ text, source } = value);
@@ -1950,6 +2094,13 @@ function chainedSettings(
   };
 }
 
+function setsDescription({ name, args = "" }: ChainLink): boolean {
+  return name === "describe" ||
+    (name === "meta" &&
+      (!args.trimStart().startsWith("{") ||
+        metaDescription(args) !== undefined));
+}
+
 interface ChainLink {
   name: string;
   /** absent for a member that is not called */
@@ -1960,11 +2111,13 @@ interface ChainLink {
 
 interface SchemaChain {
   root: string;
+  /** set when the root is itself called, as in wrap(...).optional() */
+  rootArgs?: string;
   links: ChainLink[];
   text: string;
 }
 
-/** reads name.member.call(...).call(...), stopping at the first text that does not continue it */
+/** reads name.member.call(...).call(...) or name(...).call(...), stopping at the first text that does not continue it */
 function parseSchemaChain(source: string, start = 0): SchemaChain | null {
   let i = start;
   const skipSpace = () => {
@@ -1989,6 +2142,15 @@ function parseSchemaChain(source: string, start = 0): SchemaChain | null {
   if (root === null) return null;
   let end = i;
   const links: ChainLink[] = [];
+  let rootArgs: string | undefined;
+  skipSpace();
+  if (source[i] === "(") {
+    const close = findClosingParen(source, i);
+    if (close === -1) return null;
+    rootArgs = source.slice(i + 1, close);
+    i = close + 1;
+    end = i;
+  }
   while (true) {
     skipSpace();
     if (source[i] !== "." || source[i + 1] === ".") break;
@@ -2007,7 +2169,7 @@ function parseSchemaChain(source: string, start = 0): SchemaChain | null {
     i = close + 1;
     end = i;
   }
-  return { root, links, text: source.slice(start, end) };
+  return { root, rootArgs, links, text: source.slice(start, end) };
 }
 
 /**

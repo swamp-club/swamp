@@ -2215,7 +2215,15 @@ rule-wide or file-wide acceptance of a site-scoped rule is not expressible.
   global arguments and vault and datastore config fields list every top-level
   key of the schema. The reader follows consts, in the file or imported as
   above, `.shape` spreads and literal `extend` calls. An argument whose schema
-  is out of reach is listed by name with an empty type; an unreadable object or
+  is out of reach is listed by name with an empty type. A schema passed through
+  a function, as in `wrap(z.string()).optional()`, takes its type from the
+  schema passed in and its settings from the calls after the function, then from
+  that schema. The type is left empty when another argument holds a schema too,
+  or when a `const` is passed with other arguments. A function that returns
+  another type than it is given is listed with the one it is given, and a
+  description passed to it as an extra argument is not read. Calls with type
+  arguments (`wrap<string>(...)`, `z.custom<Foo>()`) and curried calls are not
+  read past, so they list as required. An unreadable object or
   spread adds nothing; `pick`, `omit`, `partial` and `merge` keep the base's
   list and are reported, since their effect is not read. Listing more never
   moves a score, although `secret-safe-docs` reads types and sensitive marks
