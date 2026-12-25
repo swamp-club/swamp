@@ -1360,7 +1360,28 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   async save(type: ModelType, definition: Definition): Promise<void> {
-    const writeBaseDir = await this.resolveSaveBaseDir(type, definition);
+    await this.saveIn(
+      type,
+      definition,
+      await this.resolveSaveBaseDir(type, definition),
+    );
+  }
+
+  // models/ is a clone's own git tree; only auto-definitions are shared
+  // through the datastore
+  async saveCreated(type: ModelType, definition: Definition): Promise<void> {
+    await this.saveIn(
+      type,
+      definition,
+      this.secondaryBaseDir ?? this.baseDir,
+    );
+  }
+
+  private async saveIn(
+    type: ModelType,
+    definition: Definition,
+    writeBaseDir: string,
+  ): Promise<void> {
     const dir = this.getTypeDir(type, writeBaseDir);
     await assertSafePath(dir, writeBaseDir);
     await ensureDir(dir);

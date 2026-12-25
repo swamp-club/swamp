@@ -121,6 +121,12 @@ export interface DefinitionRepository {
    */
   withCreateLock?<T>(name: string, fn: () => Promise<T>): Promise<T>;
 
+  /**
+   * saves a definition a run by type has just created where every clone
+   * sharing the datastore finds it, as a CLI run by type does
+   */
+  saveCreated?(type: ModelType, definition: Definition): Promise<void>;
+
   save(type: ModelType, definition: Definition): Promise<void>;
 
   /**

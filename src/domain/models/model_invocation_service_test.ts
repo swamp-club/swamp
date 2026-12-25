@@ -22,6 +22,7 @@ import {
   assertNotEquals,
   assertStringIncludes,
 } from "@std/assert";
+import { join } from "@std/path";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import "../../domain/models/models.ts";
 import type {
@@ -1035,6 +1036,7 @@ async function withResolvingSvc(
     definitionRepo: YamlDefinitionRepository;
     redactor: SecretRedactor;
     save: (def: Definition) => Promise<void>;
+    repoDir: string;
   }) => Promise<void>,
 ): Promise<void> {
   const tempDir = await Deno.makeTempDir({ prefix: "swamp-invoke-resolve-" });
@@ -1071,6 +1073,7 @@ async function withResolvingSvc(
       definitionRepo,
       redactor,
       save: (def) => definitionRepo.save(RESOLVE_TYPE, def),
+      repoDir: tempDir,
     });
   } finally {
     await Deno.remove(tempDir, { recursive: true }).catch(() => {});
@@ -1271,6 +1274,73 @@ Deno.test("ModelInvocationService: auto-creation stores another system's text wr
       );
       assertEquals(resolveCalls[0].globalArgs.url, url, label);
     }
+  });
+});
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await Deno.stat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+Deno.test("ModelInvocationService: a behavior created by type is saved in auto-definitions, where other clones sharing the datastore find it, and not in models/", async () => {
+  await withResolvingSvc(async ({ svc, definitionRepo, repoDir }) => {
+    const name = `auto-${crypto.randomUUID()}`;
+    const result = await svc.invoke(
+      { modelType: RESOLVE_TYPE.normalized, name, method: "show" },
+      makeStubContext(),
+    );
+    assertEquals(result.ok, true, result.ok ? "" : errorOf(result));
+
+    const typeDir = RESOLVE_TYPE.toDirectoryPath();
+    assertEquals(
+      await fileExists(
+        join(repoDir, ".swamp", "auto-definitions", typeDir, `${name}.yaml`),
+      ),
+      true,
+    );
+    assertEquals(
+      await fileExists(join(repoDir, "models", typeDir, `${name}.yaml`)),
+      false,
+    );
+    const found = await definitionRepo.findByNameGlobal(name);
+    assertEquals(found?.definition.name, name);
+  });
+});
+
+Deno.test("ModelInvocationService: a behavior by type that already has a definition in models/ is reused there, and no copy is created", async () => {
+  await withResolvingSvc(async ({ svc, save, repoDir }) => {
+    const name = `authored-${crypto.randomUUID()}`;
+    const authored = Definition.create({
+      name,
+      type: RESOLVE_TYPE.normalized,
+      globalArguments: {},
+    });
+    await save(authored);
+    resolveCalls.length = 0;
+
+    const result = await svc.invoke(
+      { modelType: RESOLVE_TYPE.normalized, name, method: "show" },
+      makeStubContext(),
+    );
+    assertEquals(result.ok, true, result.ok ? "" : errorOf(result));
+    assertEquals(resolveCalls[0].selfName, name);
+
+    const typeDir = RESOLVE_TYPE.toDirectoryPath();
+    assertEquals(
+      await fileExists(join(repoDir, "models", typeDir, `${name}.yaml`)),
+      true,
+    );
+    assertEquals(
+      await fileExists(
+        join(repoDir, ".swamp", "auto-definitions", typeDir, `${name}.yaml`),
+      ),
+      false,
+    );
   });
 });
 
