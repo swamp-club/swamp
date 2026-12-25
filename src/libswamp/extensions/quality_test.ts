@@ -532,6 +532,49 @@ Deno.test("extensionQuality: a partial-method-listing finding is accepted by a c
   );
 });
 
+Deno.test("extensionQuality: names each argument push cannot read, per method, in one partial-method-listing finding", async () => {
+  const wide = Array.from({ length: 10 }, (_, i) => `n${i}: Name`).join(", ");
+  await withQualityFixture(
+    'import { Name, Args } from "./shared.ts";\n' +
+      "const Base = z.object({ a: z.string() });\n" +
+      'export const model = {\n  type: "@testuser/echo",\n' +
+      '  version: "2026.12.24.1",\n' +
+      "  globalArguments: z.object({ region: Name }),\n  methods: {\n" +
+      '    record: { description: "R", arguments: z.object({ who: Name, note: z.string().describe(NOTE) }) },\n' +
+      '    all: { description: "A", arguments: Args },\n' +
+      '    some: { description: "S", arguments: Base.pick({ a: true }) },\n' +
+      `    wide: { description: "W", arguments: z.object({ ${wide} }) },\n` +
+      "  },\n};\n",
+    async (repoDir, cacheRoot) => {
+      const data = completedData(
+        await collect(
+          extensionQuality(
+            ctx,
+            makeQualityDeps(cacheRoot),
+            makeQualityInput(repoDir, makeManifest()),
+          ),
+        ),
+      );
+      assertEquals(
+        data.findings.reviewRulesResult.warnings.filter((w) =>
+          w.ruleId === "partial-method-listing"
+        ).map((w) => w.message),
+        [
+          "The registry listing for this file is missing argument details, " +
+          "which push reads from this file's text: " +
+          "global arguments (no type for region); " +
+          "method record (no type for who; no description for note); " +
+          "method all (nothing from Args); " +
+          "method some (the list may be wrong as well as short, since the " +
+          "effect of pick is not read); " +
+          "method wide (no type for n0, n1, n2, n3, n4, n5, n6, n7, and 2 " +
+          "more). The methods still install and run.",
+        ],
+      );
+    },
+  );
+});
+
 Deno.test("extensionQuality: methods read from a same-file factory are not a partial-method-listing finding", async () => {
   await withQualityFixture(
     methodModelSource('{ description: "Wrapped" }'),

@@ -149,10 +149,11 @@ A file over 1 MiB, or more than 10,000 files, is not read; the factor then fails
 and no acceptance covers it. Flagged forms: vault syntax swamp does not resolve
 (`vault://`, `<vault:`, `{{ vault …}}`, `swamp vault set`); `--global-arg` or
 `--input` setting a secret argument (sensitive in a schema — `extensions:`
-methods included — or, undeclared, named like a token, key, secret or password)
-to anything but `${{ … }}`; `swamp vault put` with the value on the command line
-(unless `--server` or a shell variable); full-length credential shapes. In
-Markdown, all but credential shapes count only inside fenced code blocks.
+methods included — or named like a token, key, secret or password and undeclared
+or listed without a type) to anything but `${{ … }}`; `swamp vault put` with the
+value on the command line (unless `--server` or a shell variable); full-length
+credential shapes. In Markdown, all but credential shapes count only inside
+fenced code blocks.
 
 ### `description` (1 pt)
 

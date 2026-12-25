@@ -434,6 +434,10 @@ examples and helper script details.
   arguments, and a spread or `methods` value that push cannot read adds none of
   its methods; push and `extension quality` report either as
   `partial-method-listing`.
+- Arguments are read the same way: inline, from a `const` schema in the file, or
+  spread in with `...Base.shape`. An argument whose schema is imported is listed
+  by name without a type, and an imported `arguments` object lists none; both
+  are reported as `partial-method-listing`.
 
 ## Examples
 
@@ -804,15 +808,15 @@ swamp extension push manifest.yaml --repo-dir /path/to/repo --json
    before push. It cannot be accepted. An `uncatalogued-model` warning is added
    the same way for each behavior entry point the registry catalog would leave
    out (see "How Content Maps to Manifest"), and a `partial-method-listing`
-   warning for each one whose listing names a method without its definition or
-   leaves out a spread; that one is listed as non-blocking and never asks to
-   confirm, because the methods still install and run. A
-   `registry-listing-limit` warning is added for each list over a registry
-   listing limit (more than 50 behaviors, 50 methods per behavior, 30 arguments
-   per method, and so on): the registry discards the whole listing on any
-   breach, so the published page can list nothing. A `behavior-spelling` warning
-   is added once when the extension uses the behavior spelling (see "Warnings
-   (prompted)").
+   warning for each one whose listing names a method without its definition,
+   leaves out a spread, or is missing an argument's type or description; that
+   one is listed as non-blocking and never asks to confirm, because the methods
+   still install and run. A `registry-listing-limit` warning is added for each
+   list over a registry listing limit (more than 50 behaviors, 50 methods per
+   behavior, 30 arguments per method, and so on): the registry discards the
+   whole listing on any breach, so the published page can list nothing. A
+   `behavior-spelling` warning is added once when the extension uses the
+   behavior spelling (see "Warnings (prompted)").
 9. **Bundle TypeScript** — compiles each entry point (behaviors, vaults,
    datastores) to standalone JS. Include files are not bundled. If a `deno.json`
    is present, the import map governs dependency resolution.

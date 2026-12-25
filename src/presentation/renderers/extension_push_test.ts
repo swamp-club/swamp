@@ -1026,6 +1026,19 @@ Deno.test("extensionPushRenderer: log marks sensitive arguments, required or opt
   );
 });
 
+Deno.test("extensionPushRenderer: log prints an argument without a type as its name alone", async () => {
+  const renderer = createExtensionPushRenderer("log", PATHS);
+  const data = populated();
+  data.models[0].globalArguments = [
+    { name: "verifier", type: "", required: true, description: "" },
+    { name: "receipt", type: "", required: false, description: "" },
+  ];
+  const lines = (await capture(() => renderer.renderResolved(data)))
+    .map((line) => line.trimEnd());
+  assertEquals(lines.some((l) => l.endsWith(' "verifier"')), true);
+  assertEquals(lines.some((l) => l.endsWith(' "receipt" (optional)')), true);
+});
+
 Deno.test("extensionPushRenderer: log prints quality output one plain line per line", async () => {
   const renderer = createExtensionPushRenderer("log", PATHS);
   const logs = await capture(() =>

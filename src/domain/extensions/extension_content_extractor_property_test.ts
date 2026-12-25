@@ -20,7 +20,15 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import fc from "fast-check";
-import { extractContentMetadata } from "./extension_content_extractor.ts";
+import {
+  extractContentMetadata,
+  readMethodListing,
+} from "./extension_content_extractor.ts";
+import {
+  argumentSchemas,
+  detectSecretDocs,
+  namesSecretValue,
+} from "@swamp-club/extension-scoring/secret-docs";
 
 const identifierArb = fc.stringMatching(/^[a-z][a-zA-Z0-9_]{0,10}$/);
 const kebabArb = fc.stringMatching(/^[a-z][a-z0-9]{0,6}(-[a-z0-9]{1,6}){1,3}$/);
@@ -356,4 +364,81 @@ Deno.test("extractContentMetadata: a literal description set through describe or
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
+});
+
+const scoredFieldArb = fc.record({
+  name: fc.constantFrom(
+    "apiToken",
+    "password",
+    "secretKey",
+    "pin",
+    "region",
+    "size",
+  ),
+  form: fc.constantFrom("inline", "const", "imported", "nested", "spread"),
+  sensitive: fc.boolean(),
+});
+
+Deno.test("readMethodListing: listing more arguments never changes which documented values count as secrets", () => {
+  fc.assert(
+    fc.property(
+      fc.uniqueArray(scoredFieldArb, { selector: (f) => f.name }),
+      fc.constantFrom("object", "strictObject", "looseObject"),
+      (fields, factory) => {
+        const mark = (sensitive: boolean) =>
+          sensitive ? ".meta({ sensitive: true })" : "";
+        const source = [
+          'import { Imported } from "./shared.ts";',
+          "const Plain = z.string();",
+          `const Marked = z.string()${mark(true)};`,
+          ...fields.map((f, i) =>
+            `const Group${i} = z.object({ ${f.name}: z.string()${
+              mark(f.sensitive)
+            } });`
+          ),
+          "export const model = {",
+          '  type: "@test/scored",',
+          '  version: "2026.12.24.1",',
+          `  methods: { run: { arguments: z.${factory}({`,
+          ...fields.map((f, i) => {
+            switch (f.form) {
+              case "inline":
+                return `    ${f.name}: z.string()${mark(f.sensitive)},`;
+              case "const":
+                return `    ${f.name}: ${f.sensitive ? "Marked" : "Plain"},`;
+              case "imported":
+                return `    ${f.name}: Imported,`;
+              case "nested":
+                return `    w${i}: wrap({ ${f.name}: z.string()${
+                  mark(f.sensitive)
+                } }),`;
+              default:
+                return `    ...Group${i}.shape,`;
+            }
+          }),
+          "  }) } },",
+          "};",
+        ].join("\n");
+        const schemas = argumentSchemas({
+          models: [{
+            globalArguments: [],
+            methods: readMethodListing(source)!.methods,
+          }],
+          vaults: [],
+          datastores: [],
+        });
+        for (const { name, form, sensitive } of fields) {
+          // only fields written inline in a z.object are scored by their schema
+          const scored = factory === "object" &&
+            (form === "inline" || form === "nested");
+          const secret = scored ? sensitive : namesSecretValue(name);
+          assertEquals(
+            detectSecretDocs(`--input ${name}=value`, "plain", schemas).length,
+            secret ? 1 : 0,
+            `${name} as ${form} in ${factory}`,
+          );
+        }
+      },
+    ),
+  );
 });

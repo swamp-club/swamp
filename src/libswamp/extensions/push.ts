@@ -626,6 +626,7 @@ import {
   type ReadOnlyLock,
 } from "../../domain/models/bundle.ts";
 import {
+  type ArgumentGap,
   contentFileName,
   extractContentMetadata,
 } from "../../domain/extensions/extension_content_extractor.ts";
@@ -662,6 +663,7 @@ import {
 } from "../../domain/extensions/method_listing_gap.ts";
 import {
   type ListingLimitBreach,
+  REGISTRY_LISTING_LIMITS,
   registryListingLimitBreaches,
 } from "../../domain/extensions/registry_listing_limits.ts";
 import {
@@ -2040,9 +2042,68 @@ function partialMethodListingMessage(gap: MethodListingGap): string {
   if (spreads.length > 0) {
     parts.push(`leaves out every method spread in from ${spreads.join(", ")}`);
   }
-  return `The registry listing for this file ${parts.join(", and ")}: push ` +
-    "reads method definitions from this file's text and could not resolve " +
-    "them. The methods still install and run.";
+  const sentences: string[] = [];
+  if (parts.length > 0) {
+    sentences.push(
+      `The registry listing for this file ${parts.join(", and ")}: push ` +
+        "reads method definitions from this file's text and could not resolve " +
+        "them.",
+    );
+  }
+  if (gap.arguments.length > 0) {
+    const subject = sentences.length > 0
+      ? "It is also missing"
+      : "The registry listing for this file is missing";
+    sentences.push(
+      `${subject} argument details, which push reads from this file's text: ${
+        shortList(gap.arguments.map(argumentGapMessage), "; ")
+      }.`,
+    );
+  }
+  return `${sentences.join(" ")} The methods still install and run.`;
+}
+
+const MAX_LISTED_NAMES = 8;
+
+function shortList(names: string[], separator = ", "): string {
+  const more = names.length - MAX_LISTED_NAMES;
+  return names.slice(0, MAX_LISTED_NAMES).join(separator) +
+    (more > 0 ? `${separator}and ${more} more` : "");
+}
+
+function argumentGapMessage(gap: ArgumentGap): string {
+  const owner = gap.method === undefined
+    ? "global arguments"
+    : `method ${gap.method}`;
+  const parts: string[] = [];
+  if (gap.untyped.length > 0) {
+    parts.push(`no type for ${shortList(gap.untyped)}`);
+  }
+  if (gap.undescribed.length > 0) {
+    parts.push(`no description for ${shortList(gap.undescribed)}`);
+  }
+  if (gap.unread.length > 0) {
+    parts.push(`nothing from ${shortList(gap.unread)}`);
+  }
+  if (gap.approximate.length > 0) {
+    parts.push(
+      `the list may be wrong as well as short, since the effect of ${
+        shortList([...new Set(gap.approximate)])
+      } is not read`,
+    );
+  }
+  if (gap.overLimit.length > 0) {
+    parts.push(
+      `${
+        shortList(gap.overLimit)
+      } left out, since the registry discards a listing with more than ${
+        gap.method === undefined
+          ? REGISTRY_LISTING_LIMITS.globalArgumentsPerModel
+          : REGISTRY_LISTING_LIMITS.argumentsPerMethod
+      }`,
+    );
+  }
+  return `${owner} (${parts.join("; ")})`;
 }
 
 function exportNameOf(source: string): "model" | "behavior" {
