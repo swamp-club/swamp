@@ -65,6 +65,8 @@ Three properties drove the design:
 | **Error budget**         | `maxFailures`: the failed lanes a rollout tolerates, as a count or a percentage of planned lanes rounded down. Once it is spent, no lane starts and the lanes that never started are held.                                                                                                                                                   |
 | **Capability**           | A side-effecting function a method reaches through its context, proxied to the orchestrator. A fixed, closed set.                                                                                                                                                                                                                            |
 | **Step lease**           | The orchestrator's record that a step is in flight on a worker. A built-in behavior.                                                                                                                                                                                                                                                         |
+| **Held dispatch** | A dispatch whose worker lost its control socket. Its runner keeps going and serve keeps waiting, until the worker reconnects or the grace window ends. |
+| **Settled dispatch** | One serve has the outcome of, or has stopped waiting for. Told of it, the worker forgets the result, or stops the runner. |
 | **Environment snapshot** | The orchestrator's full process environment, shipped with each dispatch and kept in worker memory only while the step runs.                                                                                                                                                                                                                  |
 | **Spool file**           | The worker-local file behind `getFilePath()` on a remote executor. Uploaded to the orchestrator as one streamed `POST` on `finalize()`.                                                                                                                                                                                                      |
 | **Fleet probe**          | Built-in behavior (`swamp/fleet-probe`). Its one `verify` method tests every seam between worker and orchestrator: dispatch metadata (`probeMarker`), capability RPC (`queryData`), and the HTTP data plane (`writeResource`/`readResource`). Used by `swamp worker verify` and `--verify-on-enroll`.                                        |
@@ -154,8 +156,8 @@ frame set carried by `RpcChannel` (`src/domain/remote/rpc_channel.ts`), with a
 
 | Direction             | Methods the receiver handles                                                                                                                                            |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability |
-| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.drain`, and the ten `capability.*` verbs; run events ride `rpc.stream`                              |
+| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability; `worker.dispatch.resume` and `worker.dispatch.settled` to one that declared `dispatch.resume` |
+| worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.ping`, `worker.drain`, and the ten `capability.*` verbs; run events ride `rpc.stream`                              |
 
 Both sides share the framing, error envelope and `serializeEvent()`. Bulk bytes
 do not use this socket; they go over the HTTP/2 data plane (see
@@ -260,7 +262,13 @@ worker control socket is separate. It aborts the session's in-flight requests an
 subscriptions before sending the close frame, and `onmessage` serves nothing
 once the socket is no longer open. The close event only fires when the peer
 answers the close frame, so without this a peer that ignores it would keep the
-session's work running. The 8-hour session cap still applies.
+session's work running. The 8-hour session cap still applies, except to a
+socket a worker has enrolled on with a server token of its own, which the
+30-second revalidation above checks for as long as the socket is open. A worker
+relayed through a follower is still closed there at 8 hours; that close, like a
+drop, leaves its dispatches held (see [Held dispatches](#held-dispatches)). Every
+other server-initiated close loses them, as does a drop of a worker on a
+delegated token, which serve has no way to watch once the socket is gone.
 
 On the client, a run whose socket closes with 4003 stops and reports the
 server's reason (`src/cli/remote_run.ts`) instead of reconnecting: the
@@ -1623,7 +1631,9 @@ find the right dispatch for behavior-type scope isolation.
 **Idle semantics**: a worker is "idle" when `activeDispatchIds.length === 0`.
 The idle timeout starts only when all slots are empty. `maxDispatches` counts
 total completed dispatches, not concurrent ones. Drain waits for all active
-runners to finish (`activeRunners === 0`).
+runners to finish and, from a serve that can resume a dispatch, for each result
+to be settled. A held dispatch keeps the idle timeout from starting, and counts
+towards `maxDispatches` only once settled.
 
 **Drain**: a worker that starts draining (a signal, `maxDispatches` or the idle
 timeout) sends `worker.drain` at once, before its active runners finish. The
@@ -2224,15 +2234,11 @@ double execution. A worker whose token loses its authority gets no grace
 window, since it can never re-enroll (see "Cutting off a token's workers"
 below).
 
-- **Worker reconnects within the window** (same `{token, machineId}`): it stays
-  the same pool member, with a fresh session credential. As built, the
-  in-flight dispatch does not survive the drop. The RPC pending state dies
-  with the socket on both ends, and the worker aborts its in-flight execution
-  when the channel closes, so a reconnected worker can never double-execute. A
-  step that had **not written** is re-dispatched to the reconnected worker or
-  any other match, which looks the same as resuming. If a **write** had landed,
-  the step fails the run under the write-then-fail rule below.
-- **Worker does not reconnect within the window:** the lease ends the same way.
+- **Worker reconnects within the window** (same process, by `instanceUuid`): it
+  stays the same pool member, with a fresh session credential, and its **held
+  dispatches** resume; see below. The step is never started again.
+- **The dispatch is lost:** the worker does not reconnect within the window,
+  comes back as a new process, or cannot hold a dispatch.
   A **no-write** step re-dispatches to another matching worker. A
   **write-bearing** step fails the run and surfaces the partial state, as a
   local mid-method crash does today. swamp does not auto-retry crashed methods
@@ -2244,6 +2250,59 @@ below).
   `worker_busy` or `worker_draining`. Nothing ran, so the step goes back to the
   scheduler whatever it declares about writes, and is still bound by its
   `queueTimeout`. A fleet probe names one worker and fails instead.
+
+### Held dispatches
+
+A worker that declares `dispatch.resume` keeps its dispatches in
+`RunningDispatches` (`src/worker/running_dispatches.ts`), which lives as long as
+the process, not the socket. On a drop the runner keeps going. It still reaches
+the data plane, since its dispatch credential does not depend on the socket. On
+serve, `WorkerGateway.dispatch` keeps waiting, so the slot, lease, lent locks and
+credential all stay as they were.
+
+1. The worker reconnects. It pings such a serve every 15 s and gives an answer
+   30 s, so it also leaves a connection that died without closing in time to
+   come back within the window. The enroll reply's `resumableDispatchIds` names the
+   dispatches serve still waits for, and the worker stops every other one. A
+   serve that cannot resume sends no list, so the worker holds nothing for it.
+2. Serve calls `worker.dispatch.resume` with the last event sequence it has. The
+   worker replays the later events and answers with the result, which it may
+   have had since before the reconnect. It buffers 1 MiB of events and says in
+   the step's output if some were lost.
+3. Serve sends `worker.dispatch.settled` once it is done with a dispatch, however
+   it ended. Until then the worker keeps the result, as a reply sent on a dying
+   socket may never have arrived.
+
+Neither side can run a step twice this way: the worker starts a dispatch id once,
+and serve re-dispatches only after it stops waiting for the first attempt.
+Neither waits past the window. The two clocks start when each side sees the
+drop, so on a total network loss a cut-off runner can outlive serve's wait by up
+to a window; `writes: true` covers steps whose side effects make that matter.
+
+**A credential that ends, ends the hold.** Only a drop and the 8-hour close leave
+a dispatch held. While it is, serve keeps the session listed
+(`registerHeldSession`), so a revoke, rotation, expiry or deprovisioning loses
+the dispatch and its credential at once, as it would with the socket open. The
+run reports it once the worker returns or its window ends, as for any lost
+worker.
+
+**What a drop still breaks:**
+
+- `deleteData`, `putSecret` and `runModel` calls in flight. Whether they took
+  effect is unknown, so they are not sent again and the method gets an error;
+  serve cancels the nested run. Reads are sent again.
+
+  A call made while disconnected waits for the reconnect. The worker therefore
+  limits each attempt (`RESUMABLE_CALL_TIMEOUT_MS`, longer than its pings take to
+  find a dead connection), and the runner's own limit covers an attempt, the hold
+  and another attempt.
+- A data-plane write, if the drop's cause also killed its HTTP connection. A
+  write is never sent again, so on a connection that died without closing the
+  step waits out `DATA_PLANE_WRITE_TIMEOUT_MS`, or for content the operating
+  system's own limit, before it fails.
+- The rest of an affinity group: a step pinned to a worker that is disconnected
+  when it starts still fails.
+- An enrollment probe, which the reconnect starts afresh.
 
 ### Write-bearing classification
 
@@ -2259,7 +2318,8 @@ Two mechanisms decide whether a dispatch is write-bearing:
 - **Declared at the step level (`writes: true`):** a step, job or workflow may
   set `writes: true` in the workflow YAML. The dispatch is then marked
   write-bearing **before the method body runs**, so a worker disconnect fails
-  the run immediately instead of re-dispatching, even with no data-plane write.
+  the run instead of re-dispatching once the dispatch is lost, even with no
+  data-plane write.
   Steps that change external systems (API calls, `kubectl apply`, SSH commands)
   without calling `writeResource` need this, because the orchestrator cannot
   observe those side effects. Inheritance is child-wins: step overrides job, job
@@ -2271,8 +2331,9 @@ same way as a data-plane write.
 With both `writes: true` and runtime writes, `recordFirstWrite` is a no-op on
 the already-marked dispatch.
 
-Transparent re-dispatch (or mid-step resume) of a write-bearing step is a later
-feature that must first solve write idempotency. v1 does not promise it.
+Transparent re-dispatch of a write-bearing step is a later feature that must
+first solve write idempotency. v1 does not promise it. Resuming a held dispatch
+does not need it, since the step runs once.
 
 ### Pre-enrollment failure handling
 
@@ -2314,9 +2375,9 @@ connection error with two guards:
 
 Socket drops after enrollment, while the worker is running dispatches, still
 use exponential backoff and reconnect normally. A brief network interruption
-during a session should not end the worker. A restart longer than the 60 s
-reconnection grace window still loses the worker's in-flight leases, as
-described under "Failure, reconnection, and retry" above.
+during a session should not end the worker or its steps. A serve restart loses
+the worker's in-flight dispatches whatever its length, since the new process
+waits for none of them, and so does a drop longer than the 60 s window.
 
 ## Security and trust
 
@@ -2519,7 +2580,7 @@ credentials and extensions onto workers:
 | Spool + append write modes           | **New**: worker-local spool for `getFilePath`; `POST /data/writers/{id}/line` for `writeLine`                                                |
 | HTTP/2 data plane + auth             | **New**: worker-initiated bulk transfer; bearer-token auth, existing spec-write enforcement                                                  |
 | Label scheduler + direct target      | **New**: data-backed pool, label/platform matching, target by name/uuid; step-level `target:`/`labels:`/`platform:` YAML fields              |
-| Lease + reconnection + failure       | **New**: grace window, full re-dispatch of no-write steps after a drop, write-then-fail                                                      |
+| Lease + reconnection + failure       | **New**: grace window, held dispatches, full re-dispatch of lost no-write steps, write-then-fail                                                      |
 | `swamp worker connect` command       | **New**: the CLI command a worker runs to connect                                                                                            |
 
 Report bundles do not ship: `reportBundleFingerprints` is always `[]`
@@ -2551,7 +2612,8 @@ In scope:
 - Label + platform scheduling and direct targeting by name/uuid over the
   data-backed pool; step-level `target:`/`labels:`/`platform:` fields; `forEach`
   fan-out within the existing level-parallel loop.
-- Reconnection grace window; a drop after a write fails the run.
+- Reconnection grace window, through which a running step is held; a step lost
+  after a write fails the run.
 - The mint behavior and connect contract, so host launching is a swamp workflow
   (mint behavior → vault → launch behavior → worker connects), bootstrapped on
   the loopback executor.
@@ -2598,9 +2660,10 @@ Non-goals for v1:
   result in serve's memory before streaming it; they do not page, and the
   worker's unary read deadline (`DATA_PLANE_TIMEOUT_MS`, 60 s) covers the whole
   streamed reply.
-- **No in-flight resume.** A dispatch that loses its control socket is
-  re-dispatched from scratch if no write had landed
-  (`src/serve/dispatch_service.ts`); partial progress on the worker is lost.
+- **A dispatch is held only so long.** A drop past the grace window, or a
+  restart of the worker or serve, loses it: it is re-dispatched from scratch if
+  no write had landed (`src/serve/dispatch_service.ts`), and partial progress on
+  the worker is lost. See [Held dispatches](#held-dispatches).
 - **No certificate pinning.** Worker TLS trust is CA-based (`--ca-cert`).
 - **Report bundles do not ship.** Reports run at the orchestrator only.
 - **A nested run's method runs on serve's host.** `runModel` from a worker is not

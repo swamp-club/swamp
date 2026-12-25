@@ -37,6 +37,10 @@ import {
   registerDispatchHandler,
   type WorkerDispatchEvent,
 } from "./dispatch_handler.ts";
+import {
+  RunningDispatches,
+  type WorkerConnection,
+} from "./running_dispatches.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   observeExecutionWork,
@@ -58,6 +62,9 @@ import {
 
 const logger = getSwampLogger(["worker", "connect"]);
 
+/** together below serve's grace window, so a dead connection is left in time */
+export const PING_INTERVAL_MS = 15_000;
+export const PING_TIMEOUT_MS = 30_000;
 const REFRESH_FRACTION = 2 / 3;
 
 const RECONNECT_BASE_DELAY_MS = 1_000;
@@ -130,6 +137,9 @@ export interface RunWorkerOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
   isServeRestarting?: (failure: string) => Promise<boolean>;
+  dispatchHoldMs?: number;
+  pingIntervalMs?: number;
+  pingTimeoutMs?: number;
 }
 
 interface SessionState {
@@ -210,6 +220,22 @@ async function runWorkerFrom(
   let currentCloseConnection: (() => void) | null = null;
   let _drainPromise: Promise<void> | null = null;
 
+  const running = new RunningDispatches({
+    holdMs: options.dispatchHoldMs,
+    // counted once serve has the result, so the drain cannot lose it
+    onReleased: () => {
+      dispatchCount++;
+      if (
+        options.maxDispatches !== undefined &&
+        dispatchCount >= options.maxDispatches
+      ) {
+        triggerDrain("max-dispatches");
+      } else if (running.size === 0) {
+        startIdleTimer();
+      }
+    },
+  });
+
   const startIdleTimer = () => {
     if (options.idleTimeoutMs === undefined || drainReason !== null) return;
     clearIdleTimer();
@@ -232,6 +258,8 @@ async function runWorkerFrom(
     clearIdleTimer();
     options.onStatus?.({ kind: "draining", reason });
 
+    // off the wire, a held result has no way to reach serve before the exit
+    if (currentChannel?.closed) running.abandonHeld();
     const handle = currentDrainHandle;
     const channel = currentChannel;
     const close = currentCloseConnection;
@@ -308,23 +336,18 @@ async function runWorkerFrom(
               close();
               return;
             }
-            startIdleTimer();
+            if (running.size === 0) startIdleTimer();
           },
+          running,
+          holdsDispatches: () =>
+            drainReason === null && options.reconnect !== false &&
+            !(options.signal?.aborted ?? false),
           onDispatchStarted: () => {
             dispatches.active++;
             clearIdleTimer();
           },
           onDispatchFinished: () => {
             dispatches.active--;
-            dispatchCount++;
-            if (
-              options.maxDispatches !== undefined &&
-              dispatchCount >= options.maxDispatches
-            ) {
-              triggerDrain("max-dispatches");
-            } else if (dispatches.active === 0) {
-              startIdleTimer();
-            }
           },
         }));
       failureStreakStartMs = null;
@@ -336,6 +359,7 @@ async function runWorkerFrom(
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       if (isPermanentEnrollmentFailure(error)) {
+        running.abandonHeld();
         // The gate's block is reported in full once, by the caller.
         options.onStatus?.({
           kind: "stopped",
@@ -368,6 +392,7 @@ async function runWorkerFrom(
       if (giveUp !== undefined) {
         const reason = `${giveUp} — giving up (last error: ${message})`;
         logger.error(reason);
+        running.abandonHeld();
         options.onStatus?.({ kind: "stopped", reason });
         throw new Error(reason);
       }
@@ -397,6 +422,7 @@ async function runWorkerFrom(
   }
 
   clearIdleTimer();
+  running.abandonHeld();
   const reason = drainReason ?? "shutdown";
   options.onStatus?.({ kind: "stopped", reason });
   return { reason };
@@ -559,6 +585,9 @@ interface ConnectOnceArgs {
     channel: RpcChannel,
     closeConnection: () => void,
   ) => void;
+  running: RunningDispatches;
+  /** false once the worker is stopping, so a drop ends its dispatches */
+  holdsDispatches: () => boolean;
   onDispatchStarted: () => void;
   onDispatchFinished: () => void;
 }
@@ -579,8 +608,10 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
       options.headers,
     );
     const channel = new RpcChannel({ send: (data) => socket.send(data) });
+    const connection: WorkerConnection = { channel, resumable: false };
     let enrolled = false;
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let pingTimer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
 
     const finish = (reason: string, error?: Error) => {
@@ -591,8 +622,10 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
       if (refreshTimer !== undefined) {
         clearTimeout(refreshTimer);
       }
+      clearTimeout(pingTimer);
       options.signal?.removeEventListener("abort", onShutdown);
       channel.close(reason);
+      args.running.connectionClosed(connection, args.holdsDispatches());
       try {
         socket.close();
       } catch {
@@ -630,6 +663,17 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
       }, delay);
     };
 
+    // serve pings each socket, but its pings are not visible here, so a dead
+    // connection has to be found from this side in time for a resume
+    const schedulePing = () => {
+      if (settled) return;
+      pingTimer = setTimeout(() => {
+        channel.call(RemoteMethod.ping, {}, {
+          timeoutMs: options.pingTimeoutMs ?? PING_TIMEOUT_MS,
+        }).then(schedulePing, () => finish("serve stopped answering"));
+      }, options.pingIntervalMs ?? PING_INTERVAL_MS);
+    };
+
     socket.onopen = () => {
       // the orchestrator can dispatch before its enroll reply arrives, so the
       // handler exists from the start and holds each dispatch until enrollment
@@ -655,6 +699,8 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
         capacity: args.concurrency,
         runnerCommand: options.runnerCommand,
         admitted: ready.promise,
+        dispatches: args.running,
+        connection,
         onDispatch: (event) => {
           if (event.kind === "dispatch_started") {
             args.onDispatchStarted();
@@ -686,6 +732,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
             capabilities: [
               WorkerCapability.tokenRotate,
               WorkerCapability.enrollBusy,
+              WorkerCapability.dispatchResume,
             ],
             ...(gate.admitted ? {} : { needsGatePass: true }),
           }),
@@ -714,12 +761,19 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
             return;
           }
           enrolled = true;
+          // the reply is not schema-checked, so a malformed list counts as absent
+          const resumable = Array.isArray(result.resumableDispatchIds)
+            ? result.resumableDispatchIds
+            : undefined;
+          connection.resumable = resumable !== undefined;
+          args.running.reconnected(resumable);
           args.onDispatchHandlerRegistered(
             handle,
             channel,
             () => finish("drained"),
           );
           scheduleRefresh();
+          if (connection.resumable) schedulePing();
           logger.info("Enrolled as {workerId}", { workerId: result.workerId });
           options.onStatus?.({
             kind: "enrolled",

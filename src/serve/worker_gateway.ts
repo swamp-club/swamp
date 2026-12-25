@@ -37,6 +37,7 @@ import {
 import type { RpcTransport } from "../domain/remote/rpc_channel.ts";
 import {
   DataPlaneCapability,
+  DISPATCH_UNKNOWN,
   type DispatchParams,
   type DispatchResult,
   DispatchResultSchema,
@@ -282,10 +283,32 @@ interface WorkerEntry {
    * slots held probes it again.
    */
   probeRefusedForCapacity?: boolean;
+  /** sent dispatches that survive a drop, until each one ends */
+  resumableDispatchIds: Set<string>;
+  /** the channel whose handlers are registered, null from a drop until then */
+  wiredChannel: RpcChannel | null;
+  /** nothing may resume from the current drop */
+  holdEnded: boolean;
+  /** ends the watch on the dropped session's credential */
+  releaseHold?: () => void;
+  resumeWaiters: Set<() => void>;
   graceTimer?: ReturnType<typeof setTimeout>;
   expiryTimer?: ReturnType<typeof setTimeout>;
   /** the deadline expiryTimer is armed for */
   expiresAtMs?: number;
+}
+
+/**
+ * Keeps watch on the credential of a session that dropped with dispatches held:
+ * calls abandon if it is revoked, rotated or expires. Returns the release.
+ */
+export type HoldAuthority = (abandon: () => void) => () => void;
+
+export interface WorkerAttachment {
+  feed: (raw: string) => boolean;
+  /** without an authority the worker's dispatches end with the socket */
+  closed: (authority?: HoldAuthority) => void;
+  readonly enrolled: boolean;
 }
 
 interface RotationTarget {
@@ -424,6 +447,7 @@ interface SocketState {
   closeSocket: (() => void) | null;
   workerName: string | null;
   forwardedPrefix: string | undefined;
+  closeAuthority?: HoldAuthority;
 }
 
 /** how often a pull that changed nothing still checks the connected workers' records */
@@ -650,6 +674,7 @@ export class WorkerGateway {
 
   dispose(): void {
     for (const entry of this.#workers.values()) {
+      if (entry.wiredChannel === null) this.#endHold(entry);
       if (entry.graceTimer !== undefined) {
         clearTimeout(entry.graceTimer);
         entry.graceTimer = undefined;
@@ -680,10 +705,7 @@ export class WorkerGateway {
     transport: RpcTransport,
     close?: () => void,
     forwardedPrefix?: string,
-  ): {
-    feed: (raw: string) => boolean;
-    closed: () => void;
-  } {
+  ): WorkerAttachment {
     const state: SocketState = {
       channel: new RpcChannel(transport),
       closeSocket: close ?? null,
@@ -740,7 +762,10 @@ export class WorkerGateway {
     );
     return {
       feed: (raw) => state.channel.handleRaw(raw),
-      closed: () => this.#handleSocketClosed(state),
+      closed: (authority) => this.#handleSocketClosed(state, authority),
+      get enrolled() {
+        return state.workerName !== null;
+      },
     };
   }
 
@@ -846,6 +871,10 @@ export class WorkerGateway {
    */
   async recordShutdownDepartures(): Promise<void> {
     this.#departuresRecorded = true;
+    // a stopping serve takes no reconnect
+    for (const entry of this.#workers.values()) {
+      if (entry.wiredChannel === null) this.#endHold(entry);
+    }
     const departed = new Set<string>();
     // a second pass catches an entry an in-flight transition added meanwhile
     for (let pass = 0; pass < 2; pass++) {
@@ -1499,15 +1528,11 @@ export class WorkerGateway {
         ...params,
         dispatchCredential: dispatchCredential.credential,
       };
-      const raw = await channel.call(
-        WorkerMethod.dispatch,
+      const raw = await this.#callDispatch(
+        entry,
+        channel,
         dispatchParams,
-        {
-          timeoutMs: null,
-          signal: options?.signal,
-          onStream: options?.onEvent,
-          waitForPeerOnCancel: true,
-        },
+        options,
       );
       const result = parseUntrustedOrThrow(DispatchResultSchema, raw);
       logger.info(
@@ -1586,6 +1611,146 @@ export class WorkerGateway {
         this.#startEnrollmentVerify(name);
       }
     }
+  }
+
+  /**
+   * sends a dispatch and waits for its result; a worker that can hold one
+   * across a drop is asked for it again on its next connection
+   */
+  async #callDispatch(
+    entry: WorkerEntry,
+    first: RpcChannel,
+    params: DispatchParams & { dispatchCredential: string },
+    options?: {
+      signal?: AbortSignal;
+      onEvent?: (event: RpcStreamEvent) => void;
+    },
+  ): Promise<unknown> {
+    const { dispatchId } = params;
+    // a probe is never held: the reconnect starts one of its own
+    const resumable = params.probeMarker === undefined &&
+      entry.capabilities.includes(WorkerCapability.dispatchResume);
+    let lastSeq = 0;
+    const call = (channel: RpcChannel, method: string, args: unknown) =>
+      channel.call(method, args, {
+        timeoutMs: null,
+        signal: options?.signal,
+        onStream: (event) => {
+          if (!resumable || typeof event.seq !== "number") {
+            options?.onEvent?.(event);
+            return;
+          }
+          const { seq, ...unnumbered } = event;
+          if ((seq as number) <= lastSeq) return;
+          lastSeq = seq as number;
+          options?.onEvent?.(unnumbered as RpcStreamEvent);
+        },
+        waitForPeerOnCancel: true,
+      });
+    if (!resumable) return await call(first, WorkerMethod.dispatch, params);
+
+    entry.resumableDispatchIds.add(dispatchId);
+    let channel = first;
+    try {
+      let method: string = WorkerMethod.dispatch;
+      let args: unknown = params;
+      while (true) {
+        try {
+          return await call(channel, method, args);
+        } catch (error) {
+          if (error instanceof RpcError && error.code === DISPATCH_UNKNOWN) {
+            throw new ChannelClosedError(
+              `Worker '${entry.name}' came back without the dispatch`,
+            );
+          }
+          if (!channel.closed || options?.signal?.aborted) throw error;
+          channel = await this.#awaitResume(entry, channel, options?.signal);
+          logger.info(
+            "Worker {worker} is back; resuming dispatch {dispatchId}",
+            { worker: entry.name, dispatchId },
+          );
+          method = WorkerMethod.resumeDispatch;
+          args = { dispatchId, afterSeq: lastSeq };
+        }
+      }
+    } finally {
+      entry.resumableDispatchIds.delete(dispatchId);
+      if (entry.resumableDispatchIds.size === 0) this.#releaseHold(entry);
+      // the worker keeps the result, or a runner nobody waits for, until told
+      const wired = entry.wiredChannel;
+      if (wired !== null && !wired.closed) {
+        wired.call(WorkerMethod.settleDispatch, { dispatchId }).catch(
+          (error: unknown) => {
+            logger.debug(
+              "Settling dispatch {dispatchId} on {worker} failed: {error}",
+              {
+                dispatchId,
+                worker: entry.name,
+                error: error instanceof Error ? error.message : String(error),
+              },
+            );
+          },
+        );
+      }
+    }
+  }
+
+  /** the channel the same worker process comes back on, or a ChannelClosedError */
+  async #awaitResume(
+    entry: WorkerEntry,
+    dropped: RpcChannel,
+    signal: AbortSignal | undefined,
+  ): Promise<RpcChannel> {
+    let expired = false;
+    let wake = () => {};
+    // its own deadline: a reconnect that fails midway leaves no grace timer
+    const deadline = setTimeout(() => {
+      expired = true;
+      wake();
+    }, this.#graceWindowMs);
+    const onAbort = () => wake();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw new DOMException("Dispatch was aborted", "AbortError");
+        }
+        const wired = entry.wiredChannel;
+        if (wired !== null && wired !== dropped && !wired.closed) return wired;
+        if (
+          expired || entry.holdEnded || this.#workers.get(entry.name) !== entry
+        ) {
+          throw new ChannelClosedError(
+            `Worker '${entry.name}' did not come back for its dispatch`,
+          );
+        }
+        const { promise, resolve } = Promise.withResolvers<void>();
+        wake = resolve;
+        entry.resumeWaiters.add(resolve);
+        await promise;
+        entry.resumeWaiters.delete(resolve);
+      }
+    } finally {
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  #wakeResumeWaiters(entry: WorkerEntry): void {
+    for (const wake of [...entry.resumeWaiters]) wake();
+  }
+
+  #releaseHold(entry: WorkerEntry): void {
+    const release = entry.releaseHold;
+    entry.releaseHold = undefined;
+    release?.();
+  }
+
+  /** the worker's held dispatches are lost; each revokes its credential as it ends */
+  #endHold(entry: WorkerEntry): void {
+    entry.holdEnded = true;
+    this.#releaseHold(entry);
+    this.#wakeResumeWaiters(entry);
   }
 
   get pendingGraceWindows(): number {
@@ -1796,6 +1961,10 @@ export class WorkerGateway {
               // pool
               const initialStatus = verifyOnEnroll ? "unverified" : "idle";
 
+              const superseded = reconnecting ? existing.wiredChannel : null;
+              if (existing !== undefined && !reconnecting) {
+                this.#endHold(existing);
+              }
               if (reconnecting) {
                 existing.channel = state.channel;
                 existing.capacity = capacity;
@@ -1862,6 +2031,10 @@ export class WorkerGateway {
                 status: initialStatus,
                 capacity,
                 activeDispatchIds: [],
+                resumableDispatchIds: new Set(),
+                wiredChannel: null,
+                holdEnded: false,
+                resumeWaiters: new Set(),
               };
               if (reconnecting && verifyOnEnroll) {
                 entry.status = "unverified";
@@ -1886,7 +2059,7 @@ export class WorkerGateway {
                   "Worker {worker} closed its socket before enrollment finished",
                   { worker: workerName },
                 );
-                this.#handleSocketClosed(state);
+                this.#handleSocketClosed(state, state.closeAuthority);
                 throw new ChannelClosedError(
                   "control socket closed during enrollment",
                 );
@@ -1912,9 +2085,26 @@ export class WorkerGateway {
                   this.#handleSessionRefresh(workerName),
               );
               state.channel.register(
+                RemoteMethod.ping,
+                () => Promise.resolve({}),
+              );
+              state.channel.register(
                 RemoteMethod.drain,
                 () => this.#handleDrain(workerName),
               );
+
+              // the old socket may not have noticed the drop yet; its calls move
+              // to this one now rather than at its idle timeout
+              if (superseded !== null && superseded !== state.channel) {
+                superseded.close("superseded by a reconnect");
+              }
+              const resumableDispatchIds = entry.holdEnded
+                ? []
+                : [...entry.resumableDispatchIds];
+              entry.wiredChannel = state.channel;
+              entry.holdEnded = false;
+              this.#releaseHold(entry);
+              this.#wakeResumeWaiters(entry);
 
               const session = this.#sessions.issue(workerName);
               logger.info("Worker {worker} enrolled ({mode})", {
@@ -1945,6 +2135,11 @@ export class WorkerGateway {
                   DataPlaneCapability.contentRef,
                   DataPlaneCapability.runModel,
                 ],
+                ...(params.capabilities?.includes(
+                    WorkerCapability.dispatchResume,
+                  )
+                  ? { resumableDispatchIds }
+                  : {}),
               };
             },
           ).catch((error: unknown) => {
@@ -2012,10 +2207,12 @@ export class WorkerGateway {
     this.#options.onWorkerDraining?.(this.#snapshot(entry));
   }
 
-  #handleSocketClosed(state: SocketState): void {
+  #handleSocketClosed(state: SocketState, authority?: HoldAuthority): void {
     state.channel.close("control socket closed");
     const name = state.workerName;
     if (name === null) {
+      // an enrollment still recording finds the drop once it is done
+      state.closeAuthority = authority;
       return;
     }
     const entry = this.#workers.get(name);
@@ -2024,6 +2221,20 @@ export class WorkerGateway {
       return;
     }
     entry.channel = null;
+    entry.wiredChannel = null;
+    if (
+      authority === undefined || entry.status === "draining" ||
+      this.#departuresRecorded
+    ) {
+      this.#endHold(entry);
+    } else if (entry.resumableDispatchIds.size > 0) {
+      // a drop during a reconnect finds the first drop's hold still registered
+      this.#releaseHold(entry);
+      entry.releaseHold = authority(() => {
+        // released and ended together, so the watch never fires twice
+        if (entry.wiredChannel === null) this.#endHold(entry);
+      });
+    }
     const snapshot = this.#snapshot(entry);
     const live = this.#enrollmentOf(entry);
 
@@ -2078,6 +2289,7 @@ export class WorkerGateway {
       }
       this.#workers.delete(name);
       this.#sessions.revokeAllForWorker(name);
+      this.#endHold(entry);
       logger.info("Reconnection grace window expired for {worker}", {
         worker: name,
       });
@@ -2186,6 +2398,8 @@ export class WorkerGateway {
 
     const channel = entry.channel;
     entry.channel = null;
+    entry.wiredChannel = null;
+    this.#endHold(entry);
     if (channel !== null) {
       channel.close(reason);
       entry.closeSocket?.();

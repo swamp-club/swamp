@@ -64,6 +64,7 @@ import {
 import { createInMemoryWorkerContext } from "../domain/models/worker/worker_test_helpers.ts";
 import {
   DataPlaneCapability,
+  DISPATCH_UNKNOWN,
   type DispatchParams,
   ENROLL_BUSY,
   type EnrollResult,
@@ -71,6 +72,7 @@ import {
   PERMANENT_ENROLLMENT_ERROR_CODES,
   REMOTE_PROTOCOL_VERSION,
   RemoteMethod,
+  type RpcStreamEvent,
   WorkerCapability,
   WorkerMethod,
 } from "../domain/remote/protocol.ts";
@@ -5527,4 +5529,359 @@ Deno.test("WorkerGateway: a revoke queued behind enrollments that wait together 
   assertEquals((await revoking).length, 3);
   await Promise.all(joining);
   assertEquals(h.gateway.workers().map((w) => w.name), ["other-runner"]);
+});
+
+const resumeParams = {
+  ...enrollParams,
+  capabilities: [WorkerCapability.dispatchResume],
+};
+
+const okResult = { status: "success", outputs: [], logs: [], durationMs: 1 };
+
+/** a socket the test can drop with or without a credential watch */
+function connectResumable(gateway: WorkerGateway) {
+  const channel: RpcChannel = new RpcChannel({
+    send: (data) => void Promise.resolve().then(() => attached.feed(data)),
+  });
+  const attached = gateway.attachTransport({
+    send: (data) => void Promise.resolve().then(() => channel.handleRaw(data)),
+  });
+  const settled: string[] = [];
+  const resumes: { dispatchId: string; afterSeq: number }[] = [];
+  channel.register(WorkerMethod.settleDispatch, (params) => {
+    settled.push((params as { dispatchId: string }).dispatchId);
+    return Promise.resolve({});
+  });
+  const watch = { released: 0, abandon: () => {} };
+  return {
+    channel,
+    attached,
+    settled,
+    resumes,
+    watch,
+    onDispatch: (handler: () => Promise<unknown>) => {
+      const got = Promise.withResolvers<void>();
+      channel.register(WorkerMethod.dispatch, () => {
+        got.resolve();
+        return handler();
+      });
+      return got.promise;
+    },
+    onResume: (handler: () => Promise<unknown>) =>
+      channel.register(WorkerMethod.resumeDispatch, (params) => {
+        resumes.push(params as { dispatchId: string; afterSeq: number });
+        return handler();
+      }),
+    drop: () => {
+      attached.closed((abandon) => {
+        watch.abandon = abandon;
+        return () => watch.released++;
+      });
+      channel.close("dropped");
+    },
+    dropRevoked: () => {
+      attached.closed();
+      channel.close("revoked");
+    },
+  };
+}
+
+const never = () => new Promise<unknown>(() => {});
+
+Deno.test("WorkerGateway: a dispatch survives a drop and resumes on the worker's next socket", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  assertEquals(
+    (await enroll(first.channel, resumeParams)).resumableDispatchIds,
+    [],
+  );
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await sent;
+  first.drop();
+  assertEquals(h.gateway.worker("ci-runner-3")?.activeDispatchIds, ["d-1"]);
+
+  const second = connectResumable(h.gateway);
+  second.onResume(() => Promise.resolve(okResult));
+  const enrolled = await enroll(second.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, ["d-1"]);
+  assertEquals((await result).status, "success");
+  assertEquals(second.resumes, [{ dispatchId: "d-1", afterSeq: 0 }]);
+  await waitFor(() => second.settled.length === 1, "dispatch settled");
+  assertEquals(first.watch.released, 1);
+  assertEquals(h.gateway.worker("ci-runner-3")?.status, "idle");
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a dispatch survives repeated drops, and events serve already has are not repeated", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const events: RpcStreamEvent[] = [];
+  const got = Promise.withResolvers<void>();
+  first.channel.register(WorkerMethod.dispatch, (_params, ctx) => {
+    ctx.stream({ kind: "log", line: "one", seq: 1 });
+    ctx.stream({ kind: "log", line: "two", seq: 2 });
+    return never();
+  });
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams(), {
+    onEvent: (event) => {
+      events.push(event);
+      if (events.length === 2) got.resolve();
+    },
+  });
+  await got.promise;
+  first.drop();
+
+  const second = connectResumable(h.gateway);
+  second.onResume(never);
+  await enroll(second.channel, resumeParams);
+  await waitFor(() => second.resumes.length === 1, "dispatch resumed");
+  assertEquals(second.resumes[0].afterSeq, 2);
+  second.drop();
+
+  const third = connectResumable(h.gateway);
+  third.channel.register(WorkerMethod.resumeDispatch, (_params, ctx) => {
+    ctx.stream({ kind: "log", line: "two", seq: 2 });
+    ctx.stream({ kind: "log", line: "three", seq: 3 });
+    return Promise.resolve(okResult);
+  });
+  await enroll(third.channel, resumeParams);
+  await result;
+  assertEquals(events, [
+    { kind: "log", line: "one" },
+    { kind: "log", line: "two" },
+    { kind: "log", line: "three" },
+  ]);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a reconnect before the old socket is seen to close moves the dispatch at once", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await sent;
+  const second = connectResumable(h.gateway);
+  second.onResume(() => Promise.resolve(okResult));
+  const enrolled = await enroll(second.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, ["d-1"]);
+  assertEquals((await result).status, "success");
+  first.drop();
+  assertEquals(h.gateway.worker("ci-runner-3")?.connected, true);
+  h.gateway.dispose();
+});
+
+for (
+  const [name, params, end] of [
+    [
+      "the worker cannot hold one",
+      enrollParams,
+      (c: ReturnType<typeof connectResumable>) => c.drop(),
+    ],
+    [
+      "the session's credential ended",
+      resumeParams,
+      (c: ReturnType<typeof connectResumable>) => c.dropRevoked(),
+    ],
+    [
+      "the credential ends while the dispatch is held",
+      resumeParams,
+      (c: ReturnType<typeof connectResumable>) => {
+        c.drop();
+        c.watch.abandon();
+      },
+    ],
+  ] as const
+) {
+  Deno.test(`WorkerGateway: a drop loses the dispatch and its credential at once when ${name}`, async () => {
+    const h = createHarness({ graceWindowMs: 60_000 });
+    const first = connectResumable(h.gateway);
+    await enroll(first.channel, params);
+    let credential = "";
+    const got = Promise.withResolvers<void>();
+    first.channel.register(WorkerMethod.dispatch, (sent) => {
+      credential = (sent as { dispatchCredential: string }).dispatchCredential;
+      got.resolve();
+      return never();
+    });
+    const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+    result.catch(() => {});
+    await got.promise;
+    assertEquals(h.gateway.sessions.verify(credential)?.dispatchId, "d-1");
+    end(first);
+    await assertRejects(() => result, ChannelClosedError);
+    assertEquals(h.gateway.sessions.verify(credential), null);
+
+    const second = connectResumable(h.gateway);
+    const enrolled = await enroll(second.channel, resumeParams);
+    assertEquals(enrolled.resumableDispatchIds, []);
+    h.gateway.dispose();
+  });
+}
+
+Deno.test("WorkerGateway: a held dispatch is lost when the grace window ends", async () => {
+  const h = createHarness();
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await assertRejects(() => result, ChannelClosedError);
+  assertEquals(first.watch.released, 1);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a held dispatch is lost when another process takes the worker over, or the worker no longer has it", async () => {
+  for (const restarted of [true, false]) {
+    const h = createHarness({ graceWindowMs: 60_000 });
+    const first = connectResumable(h.gateway);
+    await enroll(first.channel, resumeParams);
+    const sent = first.onDispatch(never);
+    const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+    result.catch(() => {});
+    await sent;
+    first.drop();
+    const second = connectResumable(h.gateway);
+    second.onResume(() =>
+      Promise.reject(new RpcError({ code: DISPATCH_UNKNOWN, message: "gone" }))
+    );
+    const enrolled = await enroll(second.channel, {
+      ...resumeParams,
+      ...(restarted ? { instanceUuid: "uuid-2" } : {}),
+    });
+    assertEquals(enrolled.resumableDispatchIds, restarted ? [] : ["d-1"]);
+    await assertRejects(() => result, ChannelClosedError);
+    assertEquals(second.resumes.length, restarted ? 0 : 1);
+    h.gateway.dispose();
+  }
+});
+
+Deno.test("WorkerGateway: a dispatch cancelled while held ends at once and is not offered to the worker again", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const cancel = new AbortController();
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams(), {
+    signal: cancel.signal,
+  });
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  cancel.abort();
+  const error = await assertRejects(() => result, DOMException);
+  assertEquals(error.name, "AbortError");
+  const second = connectResumable(h.gateway);
+  const enrolled = await enroll(second.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, []);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a probe is never held across a drop", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", {
+    ...dispatchParams(),
+    probeMarker: "probe",
+  });
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await assertRejects(() => result, ChannelClosedError);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a stopping serve does not wait for a dropped worker's dispatch", async () => {
+  const h = createHarness({ graceWindowMs: 60_000 });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  result.catch(() => {});
+  await sent;
+  first.drop();
+  await h.gateway.recordShutdownDepartures();
+  await assertRejects(() => result, ChannelClosedError);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: attachTransport reports a worker only once one is enrolled", async () => {
+  const h = createHarness();
+  const first = connectResumable(h.gateway);
+  assertEquals(first.attached.enrolled, false);
+  await enroll(first.channel, resumeParams);
+  assertEquals(first.attached.enrolled, true);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a second drop while the reconnect is still recording keeps the dispatch", async () => {
+  const recording: { gate?: Promise<void> } = {};
+  let blocked = 0;
+  const h = createHarness({
+    graceWindowMs: 60_000,
+    runModelMethod: async (input) => {
+      if (!recording.gate || input.inputs?.status !== "busy") return;
+      blocked++;
+      await recording.gate;
+    },
+  });
+  const first = connectResumable(h.gateway);
+  await enroll(first.channel, resumeParams);
+  const sent = first.onDispatch(never);
+  const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+  await sent;
+  first.drop();
+  await waitFor(() => h.gateway.pendingGraceWindows === 1, "drop seen");
+
+  const release = Promise.withResolvers<void>();
+  recording.gate = release.promise;
+  const second = connectResumable(h.gateway);
+  const refused = enroll(second.channel, resumeParams).catch(() => {});
+  await waitFor(() => blocked === 1, "reconnect recording");
+  second.drop();
+  release.resolve();
+  await refused;
+
+  const third = connectResumable(h.gateway);
+  third.onResume(() => Promise.resolve(okResult));
+  const enrolled = await enroll(third.channel, resumeParams);
+  assertEquals(enrolled.resumableDispatchIds, ["d-1"]);
+  assertEquals((await result).status, "success");
+  assertEquals([first.watch.released, second.watch.released], [1, 1]);
+  h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: a reconnect that fails partway does not leave a held dispatch waiting for good", async () => {
+  for (const stopping of [false, true]) {
+    let failing = false;
+    const h = createHarness({
+      graceWindowMs: stopping ? 600_000 : 200,
+      runModelMethod: (input) =>
+        failing && input.inputs?.status === "busy"
+          ? Promise.reject(new Error("stubbed failure"))
+          : Promise.resolve(),
+    });
+    const first = connectResumable(h.gateway);
+    await enroll(first.channel, resumeParams);
+    const sent = first.onDispatch(never);
+    const result = h.gateway.dispatch("ci-runner-3", dispatchParams());
+    result.catch(() => {});
+    await sent;
+    first.drop();
+    const second = connectResumable(h.gateway);
+    failing = true;
+    await assertRejects(() => enroll(second.channel, resumeParams));
+    second.drop();
+    assertEquals(h.gateway.pendingGraceWindows, 0);
+    if (stopping) await h.gateway.recordShutdownDepartures();
+    await assertRejects(() => result, ChannelClosedError);
+    h.gateway.dispose();
+  }
 });

@@ -75,6 +75,10 @@ export interface Orchestrator {
   shutdown: () => Promise<void>;
   /** closes every worker socket, as a network drop would */
   dropConnections: () => void;
+  /** drops every frame on the open sockets, which stay open, as a dead route does */
+  deadenConnections: () => void;
+  /** as a revoke does: ends every hold on a dropped worker's dispatches */
+  endHolds: () => void;
   mintToken: (
     name: string,
     opts?: { maxEnrollments?: number | "unlimited" },
@@ -89,7 +93,14 @@ export interface Orchestrator {
 
 export async function startOrchestrator(
   repoDir: string,
-  opts?: { skipInit?: boolean; trustProxy?: boolean; dispatchScope?: boolean },
+  opts?: {
+    skipInit?: boolean;
+    trustProxy?: boolean;
+    dispatchScope?: boolean;
+    graceWindowMs?: number;
+    /** takes each worker socket in place of the bare gateway, as serve does */
+    acceptSocket?: (socket: WebSocket, gateway: WorkerGateway) => void;
+  },
 ): Promise<Orchestrator> {
   if (!opts?.skipInit) {
     const libCtx = createLibSwampContext({});
@@ -159,6 +170,8 @@ export async function startOrchestrator(
     ...(opts?.dispatchScope ? { dispatches } : {}),
   });
   const sockets = new Set<WebSocket>();
+  const holds = new Set<() => void>();
+  const dead = new WeakSet<WebSocket>();
   const bundles = new BundleRegistry();
   const dispatchService = new DispatchService({
     repoDir,
@@ -172,7 +185,7 @@ export async function startOrchestrator(
     repoDir,
     repoContext,
     capabilityService,
-    graceWindowMs: 1_000,
+    graceWindowMs: opts?.graceWindowMs ?? 1_000,
     onWorkerIdle: (worker) => dispatchService.notifyWorkerIdle(worker),
     onGraceExpired: (worker) => dispatchService.notifyGraceExpired(worker),
     onWorkerEnrolled: (worker) => dispatchService.notifyWorkerEnrolled(worker),
@@ -203,10 +216,15 @@ export async function startOrchestrator(
         );
         const { socket, response } = Deno.upgradeWebSocket(req);
         sockets.add(socket);
+        if (opts?.acceptSocket) {
+          socket.addEventListener("close", () => sockets.delete(socket));
+          opts.acceptSocket(socket, gateway);
+          return response;
+        }
         const attachment = gateway.attachTransport(
           {
             send: (data) => {
-              if (socket.readyState === WebSocket.OPEN) {
+              if (socket.readyState === WebSocket.OPEN && !dead.has(socket)) {
                 socket.send(data);
               }
             },
@@ -215,13 +233,16 @@ export async function startOrchestrator(
           forwardedPrefix,
         );
         socket.onmessage = (event) => {
-          if (typeof event.data === "string") {
+          if (typeof event.data === "string" && !dead.has(socket)) {
             attachment.feed(event.data);
           }
         };
         socket.onclose = () => {
           sockets.delete(socket);
-          attachment.closed();
+          attachment.closed((abandon) => {
+            holds.add(abandon);
+            return () => holds.delete(abandon);
+          });
         };
         return response;
       }
@@ -263,6 +284,12 @@ export async function startOrchestrator(
     serverUrl: `ws://127.0.0.1:${port}`,
     dropConnections: () => {
       for (const socket of sockets) socket.close();
+    },
+    deadenConnections: () => {
+      for (const socket of sockets) dead.add(socket);
+    },
+    endHolds: () => {
+      for (const abandon of [...holds]) abandon();
     },
     shutdown: async () => {
       await server.shutdown();

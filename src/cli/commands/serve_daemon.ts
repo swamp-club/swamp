@@ -327,7 +327,7 @@ const daemonEnableCommand = new Command()
   )
   .option(
     "--ws-idle-timeout <duration:string>",
-    "WebSocket idle timeout (env: SWAMP_WS_IDLE_TIMEOUT). Default: 30s",
+    "WebSocket idle timeout, for clients and workers (env: SWAMP_WS_IDLE_TIMEOUT). Default: 30s",
   )
   .option(
     "--queue-timeout <duration:string>",

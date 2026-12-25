@@ -36,11 +36,17 @@ import {
 import { MAX_UNTRUSTED_RECORD_ENTRIES } from "../domain/untrusted_parse.ts";
 import {
   closeSession,
+  listTokenSessions,
+  removeConnection,
   setConnectionCollectives,
+  setConnectionDelegation,
   setConnectionLoginIdentity,
+  setConnectionToken,
+  terminateTokenSessions,
 } from "./handlers/shared.ts";
 import type { ConnectionContext } from "./connection.ts";
 import type { ServerRequest } from "./protocol.ts";
+import type { HoldAuthority } from "./worker_gateway.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import { UserError } from "../domain/errors.ts";
 import {
@@ -6842,4 +6848,138 @@ Deno.test("handleMessage: a rejection replay returns the original decision", asy
       await Deno.remove(dir, { recursive: true });
     }
   }
+});
+
+const EIGHT_HOURS_MS = 8 * 60 * 60 * 1000;
+
+function connectWorkerSession(
+  options: {
+    enrolled?: boolean;
+    bound?: boolean;
+    delegated?: boolean;
+    principal?: Principal | null;
+  } = {},
+) {
+  const { enrolled = true, bound = true, delegated = false } = options;
+  const principal = options.principal === undefined
+    ? { kind: "user", id: "alice" } as const
+    : options.principal;
+  const token = `tok-${crypto.randomUUID()}`;
+  const closes: number[] = [];
+  const authorities: (HoldAuthority | undefined)[] = [];
+  const socket = {
+    readyState: WebSocket.OPEN,
+    send() {},
+    close: (code: number) => closes.push(code),
+  } as unknown as WebSocket;
+  if (bound) {
+    setConnectionToken(socket, {
+      name: token,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      principalId: "user:alice",
+    });
+  }
+  if (delegated) setConnectionDelegation(socket, "delegation-1");
+  const ctx = {
+    workerGateway: {
+      attachTransport: () => ({
+        feed: () => true,
+        closed: (authority?: HoldAuthority) => authorities.push(authority),
+        enrolled,
+      }),
+    },
+  } as unknown as ConnectionContext;
+  handleConnection(socket, ctx, principal);
+  return {
+    socket,
+    token,
+    closes,
+    authorities,
+    /** serve's own close listener unbinds the token before teardown runs */
+    dropped: () => {
+      removeConnection(socket);
+      socket.onclose?.(new CloseEvent("close"));
+    },
+    sessions: () => listTokenSessions().filter((s) => s.name === token),
+    revoke: () =>
+      terminateTokenSessions(token, {
+        code: 4003,
+        reason: "Session revoked: token revoked",
+        cause: "revoked",
+        initiatedBy: "test",
+      }),
+  };
+}
+
+Deno.test("handleConnection: the 8-hour close spares only a worker whose own token is revalidated (swamp-club#6421)", () => {
+  const original = globalThis.setTimeout;
+  const caps: (() => void)[] = [];
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    if (ms !== EIGHT_HOURS_MS) return original(fn, ms);
+    caps.push(fn);
+    return 0;
+  }) as typeof globalThis.setTimeout;
+  using _restore = {
+    [Symbol.dispose]: () => globalThis.setTimeout = original,
+  };
+  const worker = connectWorkerSession();
+  const client = connectWorkerSession({ enrolled: false });
+  const unbound = connectWorkerSession({ bound: false });
+  const delegated = connectWorkerSession({ delegated: true });
+  assertEquals(caps.length, 4);
+  for (const fire of caps) fire();
+  assertEquals(worker.closes, []);
+  assertEquals(client.closes, [4002]);
+  assertEquals(unbound.closes, [4002]);
+  assertEquals(delegated.closes, [4002]);
+  worker.revoke();
+  assertEquals(worker.closes, [4003]);
+  for (const s of [worker, client, unbound, delegated]) s.dropped();
+});
+
+Deno.test("handleConnection: a drop may be resumed, and a session serve ends may not", () => {
+  const drop = connectWorkerSession();
+  drop.dropped();
+  assertEquals(drop.authorities.map((a) => a !== undefined), [true]);
+
+  const open = connectWorkerSession({ principal: null, bound: false });
+  open.dropped();
+  assertEquals(open.authorities.map((a) => a !== undefined), [true]);
+
+  const revoked = connectWorkerSession();
+  revoked.revoke();
+  revoked.dropped();
+  assertEquals(revoked.authorities, [undefined]);
+
+  const ended = connectWorkerSession();
+  closeSession(ended.socket, 4002, "any other reason");
+  ended.dropped();
+  assertEquals(ended.authorities, [undefined]);
+
+  for (const options of [{ bound: false }, { delegated: true }]) {
+    const session = connectWorkerSession(options);
+    session.dropped();
+    assertEquals(session.authorities, [undefined]);
+  }
+});
+
+Deno.test("handleConnection: a held session stays listed for revalidation, and a revoke ends the hold", () => {
+  const drop = connectWorkerSession();
+  drop.dropped();
+  assertEquals(drop.sessions(), []);
+  let abandoned = 0;
+  const release = drop.authorities[0]!(() => abandoned++);
+  assertEquals(drop.sessions().length, 1);
+  assertEquals(drop.revoke(), 1);
+  assertEquals(abandoned, 1);
+  assertEquals(drop.sessions(), []);
+  release();
+
+  const resumed = connectWorkerSession();
+  resumed.dropped();
+  const releaseResumed = resumed.authorities[0]!(() => abandoned++);
+  releaseResumed();
+  assertEquals(resumed.sessions(), []);
+  assertEquals(resumed.revoke(), 0);
+  assertEquals(abandoned, 1);
 });

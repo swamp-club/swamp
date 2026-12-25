@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { join } from "@std/path";
 import { z } from "zod";
 import { defineModel, type MethodContext } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
@@ -55,14 +56,62 @@ defineModel({
       kind: "action",
       arguments: z.object({
         echo: z.string(),
-        mode: z.enum(["normal", "hang", "clash", "fail", "fail-before-write"])
+        mode: z.enum([
+          "normal",
+          "hang",
+          "clash",
+          "fail",
+          "fail-before-write",
+          "gated",
+          "gated-write-last",
+        ])
           .default("normal"),
+        /** gated modes add a file here per start, and end once `open` exists */
+        gateDir: z.string().default(""),
       }),
       execute: async (args, context: MethodContext) => {
         const input = args as {
           echo: string;
-          mode: "normal" | "hang" | "clash" | "fail" | "fail-before-write";
+          mode:
+            | "normal"
+            | "hang"
+            | "clash"
+            | "fail"
+            | "fail-before-write"
+            | "gated"
+            | "gated-write-last";
+          gateDir: string;
         };
+        if (input.mode === "gated" || input.mode === "gated-write-last") {
+          if (input.mode === "gated") {
+            await context.writeResource!("result", "gated-first", {
+              echo: "before the gate",
+            });
+          }
+          await Deno.writeTextFile(
+            join(input.gateDir, `start-${crypto.randomUUID()}`),
+            "",
+          );
+          while (true) {
+            context.signal.throwIfAborted();
+            try {
+              await Deno.stat(join(input.gateDir, "open"));
+              break;
+            } catch (error) {
+              if (!(error instanceof Deno.errors.NotFound)) throw error;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          // the write needs no control socket, where the read waits for one
+          const prior = input.mode === "gated"
+            ? await context.readResource!("gated-first")
+            : null;
+          const last = await context.writeResource!("result", "gated-last", {
+            echo: input.echo,
+            priorWasNull: prior === null,
+          });
+          return { dataHandles: [last] };
+        }
         if (input.mode === "fail-before-write") {
           throw new Error(`Command exited with code 1: ${input.echo}`);
         }
