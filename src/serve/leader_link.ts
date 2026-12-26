@@ -167,6 +167,10 @@ export class LeaderLink {
   // clients replaced while in use; each closes when its last user is done
   readonly #retired = new Set<Deno.HttpClient>();
   readonly #uses = new Map<Deno.HttpClient, number>();
+  readonly #sockets = new Map<
+    WebSocket,
+    { instanceId: string; end: () => void }
+  >();
   readonly #closed = new AbortController();
   // writes until their reply is relayed; a GET may stream for as long as its caller reads
   readonly #inFlight = new Set<Promise<void>>();
@@ -389,6 +393,18 @@ export class LeaderLink {
     superseded.abort(
       new DOMException("This node took the lead", "AbortError"),
     );
+    this.#endSockets(() => true);
+  }
+
+  /** ends the sockets open to any other serve: a frozen one never closes them */
+  leaderNamed(instanceId: string): void {
+    this.#endSockets((other) => other !== instanceId);
+  }
+
+  #endSockets(ends: (instanceId: string) => boolean): void {
+    for (const open of [...this.#sockets.values()]) {
+      if (ends(open.instanceId)) open.end();
+    }
   }
 
   /** a mark or count kept for another leader ends when the leader changes */
@@ -541,6 +557,8 @@ export class LeaderLink {
   openSocket(
     pathAndQuery: string,
     headers: Readonly<Record<string, string>>,
+    /** called when the leader changes, without waiting for the socket to close */
+    onLeaderChanged?: () => void,
   ): { socket: WebSocket; leader: ServeLeader } | undefined {
     const leader = this.#options.leader();
     const address = leader?.address;
@@ -561,7 +579,21 @@ export class LeaderLink {
         : { ...headers, [TEAM_PEER_HEADER]: peer },
       ...(client !== undefined ? { client } : {}),
     } as unknown as string[]);
-    socket.addEventListener("close", this.#use(client), { once: true });
+    const release = this.#use(client);
+    const forget = () => {
+      this.#sockets.delete(socket);
+      release();
+    };
+    socket.addEventListener("close", forget, { once: true });
+    if (onLeaderChanged !== undefined) {
+      this.#sockets.set(socket, {
+        instanceId: leader.instanceId,
+        end: () => {
+          forget();
+          onLeaderChanged();
+        },
+      });
+    }
     return { socket, leader };
   }
 

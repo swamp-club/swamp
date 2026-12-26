@@ -24,11 +24,17 @@ export interface CutProxy {
    * route dies; later ones work. `lost` says which way bytes stop first: a lost
    * reply still lets the request through.
    */
-  cut(lost: "request" | "reply"): void;
+  cut(
+    lost: "request" | "reply",
+    options?: { keepControlSockets: boolean },
+  ): void;
+  /** holds every reply, as a stalled serve does, until the returned call */
+  holdReplies(): () => void;
   /** while true, a new connection is cut as soon as it carries a request */
   loseNewRequests: boolean;
   /** requests sent into a cut connection, its control sockets left out */
   lostRequests(): number;
+  dataRequests(): number;
   close(): Promise<void>;
 }
 
@@ -42,6 +48,8 @@ export function startCutProxy(target: string): CutProxy {
     controlSocket: boolean;
   }>();
   let lostRequests = 0;
+  let dataRequests = 0;
+  let held: Promise<void> | undefined;
 
   const serve = async (client: Deno.TcpConn) => {
     const upstream = await Deno.connect({
@@ -76,12 +84,14 @@ export function startCutProxy(target: string): CutProxy {
           }
           // a request's body may come in later chunks than its head
           if (
-            connection.lost !== undefined && !connection.controlSocket &&
+            !connection.controlSocket &&
             /^(GET|POST|DELETE) /.test(new TextDecoder().decode(chunk))
           ) {
-            lostRequests++;
+            dataRequests++;
+            if (connection.lost !== undefined) lostRequests++;
           }
         }
+        if (way === "reply") await held;
         if (connection.lost === way) continue;
         for (let sent = 0; sent < chunk.length;) {
           sent += await to.write(chunk.subarray(sent));
@@ -105,10 +115,19 @@ export function startCutProxy(target: string): CutProxy {
   const proxy: CutProxy = {
     loseNewRequests: false,
     url: `${protocol}//127.0.0.1:${listener.addr.port}`,
-    cut: (lost) => {
-      for (const connection of connections) connection.lost = lost;
+    cut: (lost, options) => {
+      for (const connection of connections) {
+        if (options?.keepControlSockets && connection.controlSocket) continue;
+        connection.lost = lost;
+      }
+    },
+    holdReplies: () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      held = promise;
+      return resolve;
     },
     lostRequests: () => lostRequests,
+    dataRequests: () => dataRequests,
     close: async () => {
       listener.close();
       for (const { conns } of connections) conns.forEach(closeQuietly);

@@ -26,6 +26,8 @@ const REPEAT_RETRY_MS = 1_000;
 export const UPLOAD_CHECK_MS = 10_000;
 /** how long neither end of an upload may move before it is given up */
 export const UPLOAD_STALL_MS = 40_000;
+/** as UPLOAD_STALL_MS, for one serve has not seen and no reconnect explains */
+export const UPLOAD_UNSEEN_MS = 5 * 60_000;
 /** a body handed over whole shows no progress of its own, so it is given this rate */
 const WHOLE_BODY_BYTES_PER_MS = 1024;
 
@@ -211,13 +213,24 @@ export class SentBytes {
 export class UploadWatch {
   readonly #sent: SentBytes;
   readonly #checkMs: number;
+  readonly #unseenMs: number;
+  #reconnected = false;
   #lastSent = -1;
   #lastReceived = -1;
   #stalledChecks = 0;
 
-  constructor(sent: SentBytes, checkMs = UPLOAD_CHECK_MS) {
+  constructor(
+    sent: SentBytes,
+    checkMs = UPLOAD_CHECK_MS,
+    unseenMs = UPLOAD_UNSEEN_MS,
+  ) {
     this.#sent = sent;
     this.#checkMs = checkMs;
+    this.#unseenMs = unseenMs;
+  }
+
+  reconnected(): void {
+    this.#reconnected = true;
   }
 
   observe(state: DataPlaneUploadState): "ended" | "wait" | "stalled" {
@@ -231,8 +244,10 @@ export class UploadWatch {
       return "wait";
     }
     this.#stalledChecks++;
-    return this.#stalledChecks * this.#checkMs >= this.#sent.stallMs
-      ? "stalled"
-      : "wait";
+    // it may be queued on a healthy path, as behind a busy follower
+    const limitMs = state.state === "unknown" && !this.#reconnected
+      ? Math.max(this.#unseenMs, this.#sent.stallMs)
+      : this.#sent.stallMs;
+    return this.#stalledChecks * this.#checkMs >= limitMs ? "stalled" : "wait";
   }
 }

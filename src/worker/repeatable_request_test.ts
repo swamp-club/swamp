@@ -128,8 +128,9 @@ Deno.test("UploadWatch: gives up only once neither end has moved for the whole s
   assertEquals(watch.observe(state(2)), "stalled");
 });
 
-Deno.test("UploadWatch: an upload that never arrived stalls, and one being saved never does", () => {
+Deno.test("UploadWatch: an upload that never arrived stalls after a reconnect, and one being saved never does", () => {
   const lost = new UploadWatch(SentBytes.whole(0, 10), 10);
+  lost.reconnected();
   assertEquals(lost.observe(state(0, "unknown")), "wait");
   assertEquals(lost.observe(state(0, "unknown")), "stalled");
   const saving = new UploadWatch(SentBytes.whole(0, 10), 10);
@@ -158,4 +159,17 @@ Deno.test("SentBytes: a body handed over whole is given time in proportion to it
   const small = SentBytes.whole(1024, 100).stallMs;
   const large = SentBytes.whole(1024 * 1024, 100).stallMs;
   assertEquals([small, large], [101, 1124]);
+});
+
+Deno.test("UploadWatch: an upload serve has not seen waits longer when no reconnect explains it", () => {
+  const unseen = { state: "unknown", receivedBytes: 0 } as const;
+  const checksUntilStalled = (reconnected: boolean) => {
+    const watch = new UploadWatch(SentBytes.whole(0, 30), 10, 100);
+    if (reconnected) watch.reconnected();
+    let checks = 1;
+    while (watch.observe(unseen) !== "stalled") checks++;
+    return checks;
+  };
+  assertEquals(checksUntilStalled(true), 4);
+  assertEquals(checksUntilStalled(false), 11);
 });

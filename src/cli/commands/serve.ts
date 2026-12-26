@@ -10533,7 +10533,10 @@ export const serveCommand = new Command()
         ...(leaderAddress !== undefined ? { address: leaderAddress } : {}),
         ...(followerFeed !== undefined ? { feed: followerFeed } : {}),
         ...(leaderLink !== undefined
-          ? { abortForwards: () => leaderLink.abortForwards() }
+          ? {
+            abortForwards: () => leaderLink.abortForwards(),
+            leaderNamed: (id: string) => leaderLink.leaderNamed(id),
+          }
           : {}),
         ...(teamPeerKey !== undefined
           ? {

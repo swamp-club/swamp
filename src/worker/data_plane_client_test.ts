@@ -1046,3 +1046,62 @@ Deno.test("DataPlaneClient: an upload serve no longer knows of ends instead of b
   await assertRejects(() => upload, Error, "whether it was saved is unknown");
   assertEquals(requests.length, 2);
 });
+
+Deno.test("DataPlaneClient: writes that fall silent are sent again under their numbers on one new connection, with one repeat of each open at a time (swamp-club#6444)", async () => {
+  const { client, requests } = heldClient({
+    writeSilentMs: 1,
+    writeResendMs: 1,
+  });
+  const writes = [client.writeResource(RESOURCE), client.writeLine("w", "x")];
+  await waitFor(() => requests.length >= 8, "each was sent again repeatedly");
+  const seqs = requests.map((r) => r.headers.get(WRITE_SEQ_HEADER));
+  assertEquals([...new Set(seqs)].sort(), ["1", "2"]);
+  // the two first repeats share the connection that replaced the silent one
+  assertEquals(requests.slice(0, 4).map((r) => r.fetch), [0, 0, 1, 1]);
+  for (const seq of ["1", "2"]) {
+    const open = requests.filter((r) =>
+      r.headers.get(WRITE_SEQ_HEADER) === seq && !r.signal.aborted
+    );
+    assertEquals(open.length, 2);
+  }
+  // the slow original still wins
+  requests[0].reply(Response.json({ version: 5 }));
+  requests[1].reply(new Response("{}"));
+  const [saved] = await Promise.all(writes);
+  assertEquals((saved as { version: number }).version, 5);
+  assertEquals(requests.every((r, i) => i < 2 || r.signal.aborted), true);
+});
+
+Deno.test("DataPlaneClient: silence repeats no read, and no write serve cannot run once", async () => {
+  const silence = { writeSilentMs: 1, writeResendMs: 1 };
+  const old = heldClient({ ...silence, writeOnce: false });
+  const write = old.client.writeResource(RESOURCE);
+  const current = heldClient(silence);
+  const read = current.client.queryData({ predicate: "true" });
+  const other = current.client.writeResource(RESOURCE);
+  // the numbered write's repeats show that the silence has passed
+  await waitFor(() => current.requests.length >= 4, "the write was repeated");
+  assertEquals(old.requests.length, 1);
+  assertEquals(
+    current.requests.filter((r) => r.path === "/data/query").length,
+    1,
+  );
+  old.requests[0].reply(Response.json({}));
+  current.requests[0].reply(new Response('{"count":0}\n'));
+  current.requests[1].reply(Response.json({}));
+  await Promise.all([write, read, other]);
+});
+
+Deno.test("DataPlaneClient: an upload that falls silent is checked on a new connection, and is never sent again (swamp-club#6444)", async () => {
+  const { client, requests } = heldClient({ writeSilentMs: 1 });
+  const upload = client.writeContent("w", "content");
+  await waitFor(() => requests.length === 2, "the upload was checked");
+  assertEquals(requests.map((r) => [r.method, r.fetch]), [
+    ["POST", 0],
+    ["GET", 1],
+  ]);
+  requests[1].reply(
+    Response.json({ state: "saved", receivedBytes: 7, handle: { version: 3 } }),
+  );
+  assertEquals((await upload).version, 3);
+});

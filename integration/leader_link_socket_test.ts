@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
+import { startCutProxy } from "./cut_proxy.ts";
 import { LeaderLink } from "../src/serve/leader_link.ts";
 
 Deno.test("LeaderLink.renewClients: a client carrying an open socket is closed once that socket ends", async () => {
@@ -53,6 +54,41 @@ Deno.test("LeaderLink.renewClients: a client carrying an open socket is closed o
     await waitFor(() => closed === 1, "the client closed with its socket");
   } finally {
     forwarder.close();
+    await server.shutdown();
+  }
+});
+
+Deno.test("LeaderLink.leaderNamed: a socket to a leader that went silent ends at once when another serve leads (swamp-club#6444)", async () => {
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    (req) => Deno.upgradeWebSocket(req).response,
+  );
+  const proxy = startCutProxy(`http://127.0.0.1:${server.addr.port}`);
+  const link = new LeaderLink({
+    leader: () => ({
+      instanceId: "leader",
+      fence: 1,
+      since: "2026-10-29T00:00:00.000Z",
+      address: proxy.url,
+    }),
+  });
+  try {
+    let ended = 0;
+    const { socket } = link.openSocket("/", {}, () => ended++)!;
+    await waitFor(() => socket.readyState === WebSocket.OPEN, "socket open");
+    proxy.cut("reply");
+    link.leaderNamed("leader");
+    assertEquals(ended, 0);
+    link.leaderNamed("other");
+    assertEquals(ended, 1);
+    link.leaderNamed("other");
+    assertEquals(ended, 1);
+    link.openSocket("/", {}, () => ended++);
+    link.abortForwards();
+    assertEquals(ended, 2);
+  } finally {
+    link.close();
+    await proxy.close();
     await server.shutdown();
   }
 });
