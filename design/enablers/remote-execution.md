@@ -2304,6 +2304,13 @@ worker.
 
 ### Requests on a dead connection
 
+When a leader is lost to its follower, the follower ends the sockets it opened
+to it as soon as it leads, or reads another serve named as the leader
+(`LeaderLink.leaderNamed`). It does not wait for them to close: a frozen leader
+never closes one. A client waiting on a run there gets the refusal it gets when a
+leader dies, and a relayed worker reconnects. A client connected straight to a
+frozen leader is not told.
+
 A connection that dies without closing leaves the runner's data-plane requests
 waiting on it, with nothing to say so. The worker's pings find it out for the
 control socket, so on every resume the supervisor sends the runner
@@ -2326,8 +2333,14 @@ unanswered, which lets serve drop older replies and refuse a late original. Past
 its limits serve forgets the oldest replies, and a repeat of one is refused, never
 run. The register lives in memory and ends with the dispatch.
 
-**A file's content cannot be sent twice,** so after a resume the runner asks serve
-about the upload every 10 s (`GET /data/writers/<id>`). It takes the saved file if
+**Silence is doubted too,** since the data connection can die while the control
+socket stays healthy. A numbered write with no reply for 30 s is sent again on a
+new HTTP client, and every 60 s after that. A slow write is therefore received
+twice in ordinary use, and only its number keeps it from being saved twice. Reads
+are not repeated on silence; they fail at their own 60 s deadline.
+
+**A file's content cannot be sent twice,** so after a resume, or 30 s without a
+reply, the runner asks serve about the upload every 10 s (`GET /data/writers/<id>`). It takes the saved file if
 there is one, and waits while bytes move, serve is saving, or the method has
 nothing to send yet. When neither end has moved for 40 s of answered checks, it
 discards the upload (`DELETE`), which rolls it back, and the step fails saying the
@@ -2336,6 +2349,9 @@ file was not saved.
 A serve without the `data.writeOnce` capability gets no write twice, so there a
 write on a dead connection still waits out its deadline. A reply cut off after its
 headers is not asked for again.
+
+An upload serve has not seen at all gets 5 minutes instead of 40 s when no
+reconnect explains it, as it may be queued behind a busy follower.
 
 ### Write-bearing classification
 

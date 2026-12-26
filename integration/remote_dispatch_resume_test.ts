@@ -43,6 +43,7 @@ import {
 } from "../src/serve/follower_forwarder.ts";
 import { dataPlaneOnFollower } from "../src/serve/follower_http_routes.ts";
 import { LeaderLink } from "../src/serve/leader_link.ts";
+import { WRITE_SILENT_MS } from "../src/worker/data_plane_client.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import "../src/domain/models/models.ts";
 import { IT_DEFINITION_ID, IT_TYPE } from "./remote_execution_test_model.ts";
@@ -477,8 +478,11 @@ function team() {
     socket.addEventListener("close", () => removeConnection(socket));
   };
   const clients = new Set<WebSocket>();
+  let current: LeaderLink | undefined;
   return {
     clients,
+    /** the follower reads a third node named as the leader */
+    leaderNamed: (instanceId: string) => current!.leaderNamed(instanceId),
     revoke: () =>
       terminateTokenSessions(token, {
         code: 4003,
@@ -505,6 +509,7 @@ function team() {
         address: leaderUrl.replace("ws:", "http:"),
       };
       const link = new LeaderLink({ leader: () => leader });
+      current = link;
       const ctx = {
         leaderLink: link,
         followerGate: {
@@ -755,5 +760,102 @@ resumeTest(
         };
       },
     }, (f) => surviveCut(f, proxy, "resource", "request"));
+  },
+);
+
+for (const op of ["resource", "upload"] as const) {
+  resumeTest(
+    `dispatch resume: a ${op} whose data connection alone died succeeds while the control connection stays up (swamp-club#6444)`,
+    () =>
+      withCut(async (f, proxy) => {
+        await surviveCut(f, proxy, op, "reply", () => {
+          proxy.cut("reply", { keepControlSockets: true });
+        });
+        assertEquals(f.events.filter((e) => e.kind === "enrolled").length, 1);
+      }),
+  );
+}
+
+resumeTest(
+  "dispatch resume: a write a stalled serve answers only after its repeat is saved once, and the step succeeds (swamp-club#6444)",
+  () => {
+    let proxy: CutProxy;
+    // no ping fails in the stall, so only silence can repeat the write
+    return withFixture({
+      worker: { pingIntervalMs: 600_000 },
+      through: (orchestrator) => proxy = startCutProxy(orchestrator.serverUrl),
+    }, async (f) => {
+      const result = f.orchestrator.dispatchService.executeRemote(
+        remoteStepRequest({
+          methodArgs: {
+            echo: "once",
+            mode: "gated-op",
+            op: "resource",
+            gateDir: f.gateDir,
+          },
+        }),
+      );
+      result.catch(() => {});
+      await waitFor(() => f.starts() === 1, "step started", {
+        timeoutMs: 20_000,
+      });
+      const before = proxy.dataRequests();
+      const release = proxy.holdReplies();
+      try {
+        await f.open();
+        await waitFor(
+          () => proxy.dataRequests() >= before + 2,
+          "the silent write was sent again",
+          { timeoutMs: WRITE_SILENT_MS + 30_000 },
+        );
+      } finally {
+        release();
+      }
+      assertEquals((await result).outputs.map((o) => o.name), ["gated-last"]);
+      assertEquals(f.starts(), 1);
+      assertEquals(
+        await f.orchestrator.repoContext.unifiedDataRepo.listVersions(
+          IT_TYPE,
+          IT_DEFINITION_ID,
+          "gated-last",
+        ),
+        [1],
+      );
+    });
+  },
+);
+
+resumeTest(
+  "dispatch resume: a relayed worker leaves a leader that went silent as soon as a third node leads (swamp-club#6444)",
+  () => {
+    const nodes = team();
+    let proxy: CutProxy;
+    return withFixture({
+      acceptSocket: nodes.acceptSocket,
+      through: (orchestrator) => {
+        proxy = startCutProxy(orchestrator.serverUrl);
+        const follower = nodes.through(orchestrator, proxy.url);
+        return {
+          url: follower.url,
+          close: async () => {
+            await proxy.close();
+            await follower.close();
+          },
+        };
+      },
+    }, async (f) => {
+      const enrolled = () =>
+        f.events.filter((e) => e.kind === "enrolled").length;
+      await waitFor(() => enrolled() === 1, "enrolled", { timeoutMs: 20_000 });
+      proxy.cut("reply");
+      nodes.leaderNamed("leader");
+      assertEquals(nodes.clients.size, 1);
+      const [old] = nodes.clients;
+      nodes.leaderNamed("third");
+      await waitFor(() => !nodes.clients.has(old), "the old socket ended");
+      await waitFor(() => enrolled() === 2, "the worker came back", {
+        timeoutMs: 20_000,
+      });
+    });
   },
 );

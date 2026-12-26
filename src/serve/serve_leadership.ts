@@ -167,6 +167,8 @@ export interface ServeLeadershipDeps {
    * longer land them.
    */
   abortForwards?(): void;
+  /** called with the leader each time its record is read and proven */
+  leaderNamed?(instanceId: string): void;
   /** stopped turns true once stop() is called: a promotion then ends early */
   onLead(stopped: () => boolean): Promise<void>;
   /**
@@ -1078,6 +1080,9 @@ export class ServeLeadership {
       this.#leader = leader?.instanceId === this.#deps.instanceId
         ? undefined
         : leader;
+      if (this.#leader?.address !== undefined) {
+        this.#deps.leaderNamed?.(this.#leader.instanceId);
+      }
       return true;
     } catch (error) {
       logger.debug`Reading the serve leader record failed: ${error}`;

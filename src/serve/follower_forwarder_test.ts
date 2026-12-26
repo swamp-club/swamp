@@ -231,3 +231,62 @@ Deno.test("FollowerForwarder: a relayed worker's end renews the connections to t
     assertEquals(renewed, relayed ? 1 : 0);
   }
 });
+
+Deno.test("FollowerForwarder: a changed leader fails what waits on the old one at once, and the old socket's late close spares newer requests (swamp-club#6444)", async () => {
+  const toClient: { id: string; type: string }[] = [];
+  const client = Object.assign(new EventTarget(), {
+    readyState: WebSocket.OPEN,
+    send: (data: string) => toClient.push(JSON.parse(data)),
+  });
+  const sockets: {
+    onclose: ((event: CloseEvent) => void) | null;
+    close: () => void;
+  }[] = [];
+  const changed: (() => void)[] = [];
+  const link = {
+    leader: () => undefined,
+    openSocket: (_path: string, _headers: unknown, onChange: () => void) => {
+      const socket = {
+        readyState: WebSocket.OPEN,
+        send: () => {},
+        // a frozen peer never lets the close finish
+        close: () => {},
+        onopen: null as (() => void) | null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+      };
+      sockets.push(socket);
+      changed.push(onChange);
+      return { socket, leader: {} };
+    },
+  } as unknown as LeaderLink;
+  const forwarder = new FollowerForwarder(
+    client as unknown as WebSocket,
+    link,
+    { headers: {}, pathAndQuery: "/" },
+  );
+  const forward = (id: string) => {
+    const done = Promise.withResolvers<void>();
+    forwarder.forward(
+      id,
+      "workflow.run",
+      JSON.stringify({ type: "workflow.run", id }),
+      new AbortController().signal,
+      () => done.resolve(),
+    );
+    return done.promise;
+  };
+  const first = forward("first");
+  const lateClose = sockets[0].onclose!;
+  changed[0]();
+  await first;
+  assertEquals(toClient.map((f) => [f.type, f.id]), [["error", "first"]]);
+  assertEquals(sockets[0].onclose, null);
+
+  forward("second");
+  assertEquals(sockets.length, 2);
+  sockets[0].onclose?.(new CloseEvent("close"));
+  assertEquals(toClient.length, 1);
+  assertEquals(typeof lateClose, "function");
+});

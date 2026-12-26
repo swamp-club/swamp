@@ -2931,3 +2931,50 @@ Deno.test("ServeLeadership: when a team's leader freezes, some node answers /rea
     for (const f of followers) await f.leadership.stop();
   }
 });
+
+Deno.test("ServeLeadership: a follower names each leader it reads, and none while the record cannot be read (swamp-club#6444)", async () => {
+  const store = memoryStore();
+  const named: string[] = [];
+  const record = (instanceId: string, fence: number) =>
+    store.put(
+      SERVE_LEADER_KEY,
+      serializeServeLeader({
+        instanceId,
+        fence,
+        address: `https://${instanceId}.internal:9090`,
+        since: "2026-10-29T00:00:00.000Z",
+      }),
+    );
+  await record("a", 1);
+  let unreadable = false;
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    lease: new FakeLease(),
+    store: {
+      ...store,
+      get: (key: string) =>
+        unreadable
+          ? Promise.reject(new Error("store unavailable"))
+          : store.get(key),
+    },
+    refreshCopy: () => Promise.resolve(),
+    leaderNamed: (id) => named.push(id),
+    onLead: () => Promise.resolve(),
+    onLostLead: () => Promise.resolve(),
+    tickMs: 3_600_000,
+  });
+  await leadership.start("follower");
+  try {
+    assertEquals([...new Set(named)], ["a"]);
+    named.length = 0;
+    unreadable = true;
+    await leadership.tick();
+    assertEquals(named, []);
+    unreadable = false;
+    await record("b", 2);
+    await leadership.tick();
+    assertEquals([...new Set(named)], ["b"]);
+  } finally {
+    await leadership.stop();
+  }
+});

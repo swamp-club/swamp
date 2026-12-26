@@ -74,10 +74,17 @@ export function resolveDataPlaneTimeoutMs(): number {
 
 /**
  * serve saves an accepted write even if the worker stops waiting and writes are
- * not idempotent, so a write cannot be retried; a short timeout would fail a
- * step whose data was saved
+ * not idempotent, so one is sent again only under its write number; a short
+ * timeout would fail a step whose data was saved
  */
 export const DATA_PLANE_WRITE_TIMEOUT_MS = 15 * 60_000;
+
+/** how long a write goes unanswered before its connection is doubted */
+export const WRITE_SILENT_MS = 30_000;
+export const WRITE_RESEND_MS = 60_000;
+
+/** a fetch on its own HTTP client; closing it leaves its open requests alone */
+export type DataPlaneFetch = typeof fetch & { close?: () => void };
 
 export interface RemoteDataHandle {
   dataId: string;
@@ -158,11 +165,14 @@ export interface DataPlaneClientOptions {
   maxCacheEntries?: number;
   extraHeaders?: Record<string, string>;
   /** a fetch that shares no connection with an earlier one, for a reconnect */
-  freshFetch?: () => typeof fetch;
+  freshFetch?: () => DataPlaneFetch;
   /** serve runs a numbered write once, so one without a reply is sent again */
   writeOnce?: boolean;
   uploadCheckMs?: number;
   uploadStallMs?: number;
+  uploadUnseenMs?: number;
+  writeSilentMs?: number;
+  writeResendMs?: number;
 }
 
 function combineSignals(
@@ -193,7 +203,7 @@ export interface BundleAssetListing {
 
 export class DataPlaneClient {
   readonly #options: DataPlaneClientOptions;
-  #fetch: typeof fetch;
+  #fetch: DataPlaneFetch;
   readonly #timeoutMs: number;
   readonly #writeTimeoutMs: number;
   readonly #maxCacheEntries: number;
@@ -219,24 +229,56 @@ export class DataPlaneClient {
 
   /** the worker's connections may be dead, so nothing waits on them alone */
   reconnected(): void {
-    // the old client is left open: an upload on it may be healthy
-    this.#fetch = this.#options.freshFetch?.() ?? this.#fetch;
+    this.#renewFetch();
     for (const again of [...this.#unanswered]) again();
+  }
+
+  #renewFetch(): void {
+    const fresh = this.#options.freshFetch?.();
+    if (fresh === undefined) return;
+    this.#fetch.close?.();
+    this.#fetch = fresh;
+  }
+
+  /** requests that fall silent on one connection share its replacement */
+  #doubt(used: DataPlaneFetch): void {
+    if (used === this.#fetch) this.#renewFetch();
   }
 
   /** the reply to `send`, which a reconnect repeats when that is safe */
   async #reply(
-    send: (signal: AbortSignal) => Promise<Response>,
-    repeatable: boolean,
+    send: (fetch: DataPlaneFetch, signal: AbortSignal) => Promise<Response>,
+    how: { repeatable: boolean; onceOnly: boolean },
     signal: AbortSignal | undefined,
   ): Promise<Response> {
-    const request = new RepeatableRequest(send, { signal });
-    if (!repeatable) return await request.start();
+    let used = this.#fetch;
+    const request = new RepeatableRequest((attempt) => {
+      used = this.#fetch;
+      return send(used, attempt);
+    }, { signal });
+    if (!how.repeatable) return await request.start();
     const again = () => request.repeat();
     this.#unanswered.add(again);
+    let silence: ReturnType<typeof setTimeout> | undefined;
+    // only where serve runs it once: a stalled serve gets the write twice
+    if (how.onceOnly) {
+      const silent = () => {
+        this.#doubt(used);
+        request.repeat();
+        silence = setTimeout(
+          silent,
+          this.#options.writeResendMs ?? WRITE_RESEND_MS,
+        );
+      };
+      silence = setTimeout(
+        silent,
+        this.#options.writeSilentMs ?? WRITE_SILENT_MS,
+      );
+    }
     try {
       return await request.start();
     } finally {
+      clearTimeout(silence);
       this.#unanswered.delete(again);
     }
   }
@@ -282,8 +324,8 @@ export class DataPlaneClient {
     try {
       response = await observation.run(() =>
         this.#reply(
-          (attempt) =>
-            this.#fetch(url, {
+          (fetch, attempt) =>
+            fetch(url, {
               method,
               body: init?.body,
               headers: {
@@ -301,7 +343,11 @@ export class DataPlaneClient {
               },
               signal: combineSignals(signal, attempt),
             }),
-          !init?.upload && (!init?.write || writeSeq !== undefined),
+          {
+            repeatable: !init?.upload &&
+              (!init?.write || writeSeq !== undefined),
+            onceOnly: writeSeq !== undefined,
+          },
           signal,
         )
       );
@@ -582,27 +628,43 @@ export class DataPlaneClient {
     const settled = new AbortController();
     const checked = Promise.withResolvers<RemoteDataHandle>();
     checked.promise.catch(() => {});
+    const used = this.#fetch;
+    const progress = new UploadWatch(
+      sent,
+      this.#options.uploadCheckMs,
+      this.#options.uploadUnseenMs,
+    );
     let watching = false;
     const watch = () => {
       if (watching) return;
       watching = true;
       this.#watchUpload(
         writerId,
-        sent,
+        progress,
         combineSignals(settled.signal, signal)!,
       ).then(checked.resolve, (error: unknown) => {
         // the upload itself reports a cancel or its own end
         if (!settled.signal.aborted && !signal?.aborted) checked.reject(error);
       });
     };
-    this.#unanswered.add(watch);
+    const reconnected = () => {
+      progress.reconnected();
+      watch();
+    };
+    this.#unanswered.add(reconnected);
+    const silence = setTimeout(() => {
+      // the checks must not wait on the connection they are to judge
+      this.#doubt(used);
+      watch();
+    }, this.#options.writeSilentMs ?? WRITE_SILENT_MS);
     try {
       return await Promise.race([
         upload(body as BodyInit, combineSignals(settled.signal, signal)),
         checked.promise,
       ]);
     } finally {
-      this.#unanswered.delete(watch);
+      clearTimeout(silence);
+      this.#unanswered.delete(reconnected);
       settled.abort();
     }
   }
@@ -610,11 +672,10 @@ export class DataPlaneClient {
   /** resolves with the saved file, or rejects once the upload is known lost */
   async #watchUpload(
     writerId: string,
-    sent: SentBytes,
+    watch: UploadWatch,
     signal: AbortSignal,
   ): Promise<RemoteDataHandle> {
     const checkMs = this.#options.uploadCheckMs ?? UPLOAD_CHECK_MS;
-    const watch = new UploadWatch(sent, checkMs);
     const ask = async (method: "GET" | "DELETE") => {
       const response = await this.#request(
         method,
@@ -634,6 +695,7 @@ export class DataPlaneClient {
     };
     while (true) {
       signal.throwIfAborted();
+      const used = this.#fetch;
       try {
         const state = await ask("GET");
         const verdict = watch.observe(state);
@@ -653,6 +715,7 @@ export class DataPlaneClient {
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof UploadLostError) throw error;
+        this.#doubt(used);
         logger.debug("Could not check an upload: {error}", {
           error: error instanceof Error ? error.message : String(error),
         });
@@ -840,9 +903,11 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 /** a fetch with connections of its own, which the shared default never has */
 export function createFreshDataPlaneFetch(
   caCerts: string[] | undefined,
-): typeof fetch {
+): DataPlaneFetch {
   const client = createTlsHttpClient(caCerts?.length ? { caCerts } : {});
-  return (input, init) => fetch(input, { ...init, client });
+  const onClient: typeof fetch = (input, init) =>
+    fetch(input, { ...init, client });
+  return Object.assign(onClient, { close: () => client.close() });
 }
 
 function routeUrl(baseUrl: string, route: string): URL {

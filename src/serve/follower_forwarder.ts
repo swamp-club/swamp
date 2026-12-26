@@ -241,6 +241,7 @@ export class FollowerForwarder {
       opened = this.#link.openSocket(
         this.#credential.pathAndQuery,
         this.#credential.headers,
+        () => this.#leaderChanged(),
       );
     } catch (error) {
       logger.info`Opening a socket to the leader failed: ${error}`;
@@ -326,6 +327,23 @@ export class FollowerForwarder {
       return;
     }
     sendSerialized(this.#client, data, frameHeader(frame));
+  }
+
+  /** the old leader may be frozen, so its close event may never come */
+  #leaderChanged(): void {
+    const upstream = this.#upstream;
+    if (upstream === undefined) return;
+    // a late event of this socket must not fail requests on a newer one
+    upstream.socket.onopen = null;
+    upstream.socket.onmessage = null;
+    upstream.socket.onerror = null;
+    upstream.socket.onclose = null;
+    try {
+      upstream.socket.close();
+    } catch {
+      // Already closing.
+    }
+    this.#leaderClosed(upstream, new CloseEvent("close", { code: 1006 }));
   }
 
   #leaderClosed(upstream: Upstream, event: CloseEvent): void {
