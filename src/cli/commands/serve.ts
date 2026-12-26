@@ -2286,7 +2286,7 @@ export const serveCommand = new Command()
   )
   .option(
     "--ws-idle-timeout <duration:string>",
-    "WebSocket idle timeout — how long the server waits for a pong before closing the connection (env: SWAMP_WS_IDLE_TIMEOUT). " +
+    "WebSocket idle timeout — how long the server waits for a pong before closing a client's or worker's connection (env: SWAMP_WS_IDLE_TIMEOUT). " +
       "Accepts seconds (30), explicit units (2m, 5m), or 0 to disable. Default: 30s",
   )
   .option(

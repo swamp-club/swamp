@@ -672,6 +672,8 @@ export function updateCollectivesForPrincipal(
   for (const streams of [...tokenStreams.values()]) {
     for (const stream of [...streams]) {
       if (stream.binding.principalId !== principalId) continue;
+      // a membership change closes no worker's socket, so it ends no hold either
+      if (stream.held) continue;
       if ((stream.binding.borrowed !== undefined) !== minted) continue;
       unregisterStream(stream);
       closeStream(
@@ -747,18 +749,22 @@ export function closeConnectionsForPrincipal(principalId: string): void {
   }
 }
 
-const connectionTeardowns = new WeakMap<WebSocket, () => void>();
+/** `resumable`: the session may come back for the work a worker holds */
+export type ConnectionTeardown = (resumable?: boolean) => void;
+
+const connectionTeardowns = new WeakMap<WebSocket, ConnectionTeardown>();
 
 export function setConnectionTeardown(
   socket: WebSocket,
-  teardown: () => void,
+  teardown: ConnectionTeardown,
 ): void {
   connectionTeardowns.set(socket, teardown);
 }
 
 /**
  * stop the session's work now: the close event waits for the peer's close
- * handshake, which a peer ignoring the close frame could withhold indefinitely
+ * handshake, which a peer ignoring the close frame could withhold indefinitely.
+ * The work ends for good: only a socket that closes by itself may resume it.
  */
 export function closeSession(
   socket: WebSocket,
@@ -866,6 +872,8 @@ export interface StreamSessionHandle {
 interface StreamSession {
   readonly binding: StreamSessionBinding;
   readonly handle: StreamSessionHandle;
+  /** a dropped worker's, not a stream a client opened, so no stream limit counts it */
+  readonly held?: true;
 }
 
 /** the token count spans every mint of the name, so rotating does not reset it */
@@ -874,7 +882,8 @@ export function registerStreamSession(
   handle: StreamSessionHandle,
 ): (() => void) | null {
   let streams = tokenStreams.get(binding.name);
-  if (streams && streams.size >= MAX_STREAM_SESSIONS_PER_TOKEN) return null;
+  const opened = [...(streams ?? [])].filter((stream) => !stream.held).length;
+  if (opened >= MAX_STREAM_SESSIONS_PER_TOKEN) return null;
   if (
     principalStreamCount(binding.principalId) >=
       MAX_STREAM_SESSIONS_PER_PRINCIPAL
@@ -890,11 +899,26 @@ export function registerStreamSession(
   return () => unregisterStream(session);
 }
 
+/**
+ * keeps a dropped worker's session listed while serve holds its dispatches, so
+ * whatever would have closed the socket ends the hold instead
+ */
+export function registerHeldSession(
+  binding: StreamSessionBinding,
+  handle: StreamSessionHandle,
+): () => void {
+  const session: StreamSession = { binding, handle, held: true };
+  const streams = tokenStreams.get(binding.name) ?? new Set();
+  streams.add(session);
+  tokenStreams.set(binding.name, streams);
+  return () => unregisterStream(session);
+}
+
 function principalStreamCount(principalId: string): number {
   let count = 0;
   for (const streams of tokenStreams.values()) {
     for (const stream of streams) {
-      if (stream.binding.principalId === principalId) count++;
+      if (!stream.held && stream.binding.principalId === principalId) count++;
     }
   }
   return count;
@@ -927,6 +951,12 @@ export function setConnectionToken(
     tokenSockets.set(binding.name, sockets);
   }
   sockets.add(socket);
+}
+
+export function getConnectionToken(
+  socket: WebSocket,
+): TokenSessionBinding | undefined {
+  return connectionTokens.get(socket);
 }
 
 export function listTokenSessions(): {

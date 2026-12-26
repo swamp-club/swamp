@@ -173,6 +173,8 @@ export const RemoteMethod = {
   enroll: "worker.enroll",
   sessionRefresh: "worker.session.refresh",
   drain: "worker.drain",
+  /** answered at once: how a worker notices a connection that died without closing */
+  ping: "worker.ping",
 
   getData: "capability.getData",
   queryData: "capability.queryData",
@@ -189,6 +191,10 @@ export const RemoteMethod = {
 export const WorkerMethod = {
   dispatch: "worker.dispatch",
   rotateToken: "worker.token.rotate",
+  /** picks a dispatch held across a dropped socket up on the new one */
+  resumeDispatch: "worker.dispatch.resume",
+  /** serve is done with a dispatch: the worker forgets its result, and stops it if it still runs */
+  settleDispatch: "worker.dispatch.settled",
 } as const;
 
 /**
@@ -199,7 +205,22 @@ export const WorkerCapability = {
   tokenRotate: "token.rotate",
   /** not a verb: the worker waits out an ENROLL_BUSY refusal instead of counting it as a failure */
   enrollBusy: "enroll.busy",
+  /** a dispatch outlives its socket: the worker answers resumeDispatch and settleDispatch */
+  dispatchResume: "dispatch.resume",
 } as const;
+
+/** the worker holds no such dispatch, so its attempt is lost */
+export const DISPATCH_UNKNOWN = "dispatch_unknown";
+
+export const ResumeDispatchParamsSchema = z.object({
+  dispatchId: z.string().min(1).max(256),
+  /** the last event sequence serve received; 0 for none */
+  afterSeq: z.number().int().nonnegative(),
+});
+
+export const SettleDispatchParamsSchema = z.object({
+  dispatchId: z.string().min(1).max(256),
+});
 
 /** retryable: details match EnrollBusyDetailsSchema; sent only to a worker that declares enroll.busy */
 export const ENROLL_BUSY = "enroll_busy";
@@ -282,6 +303,12 @@ export interface EnrollResult {
    * them, so a worker offers none of them
    */
   capabilities?: string[];
+  /**
+   * the dispatches serve still waits for, which the worker keeps running; sent
+   * only to a worker that declares dispatch.resume, and absent from a serve
+   * that cannot resume one, so the worker then holds nothing
+   */
+  resumableDispatchIds?: string[];
 }
 
 export interface SessionRefreshResult {

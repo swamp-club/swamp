@@ -586,3 +586,53 @@ Deno.test("buildRunnerBootstrapParams: carries the data plane capabilities serve
   });
   assertEquals("dataPlaneCapabilities" in none, false);
 });
+
+Deno.test("registerDispatchHandler: a drain keeps the connection until serve has settled each result", async () => {
+  const { worker, orchestrator } = channelPair();
+  const handle = registerDispatchHandler({
+    channel: worker,
+    sessionCredential: () => "test-cred",
+    dataPlaneUrl: () => "http://localhost:0",
+    cacheDirPath: "/unused",
+    capacity: 1,
+    connection: { channel: worker, resumable: true },
+    onDispatch: () => {
+      throw new Error("stop before spawning a runner");
+    },
+  });
+  const params = dispatchParams();
+  await orchestrator.call(WorkerMethod.dispatch, params).catch(() => {});
+  let drained = false;
+  const drain = handle.drain().then(() => drained = true);
+  // each round trip outlasts whatever a premature drain would need
+  for (let i = 0; i < 5; i++) {
+    await orchestrator.call(WorkerMethod.settleDispatch, {
+      dispatchId: "another",
+    });
+  }
+  assertEquals(drained, false);
+  await orchestrator.call(WorkerMethod.settleDispatch, {
+    dispatchId: params.dispatchId,
+  });
+  await drain;
+});
+
+Deno.test("registerDispatchHandler: a probe, which serve never settles, does not hold up a drain", async () => {
+  const { worker, orchestrator } = channelPair();
+  const handle = registerDispatchHandler({
+    channel: worker,
+    sessionCredential: () => "test-cred",
+    dataPlaneUrl: () => "http://localhost:0",
+    cacheDirPath: "/unused",
+    capacity: 1,
+    connection: { channel: worker, resumable: true },
+    onDispatch: () => {
+      throw new Error("stop before spawning a runner");
+    },
+  });
+  await orchestrator.call(WorkerMethod.dispatch, {
+    ...dispatchParams(),
+    probeMarker: "probe",
+  }).catch(() => {});
+  await handle.drain();
+});

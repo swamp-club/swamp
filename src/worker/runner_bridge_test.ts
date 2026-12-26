@@ -17,14 +17,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
+  DEFAULT_CALL_TIMEOUT_MS,
   type RpcCallOptions,
   RpcChannel,
   RpcError,
 } from "../domain/remote/rpc_channel.ts";
 import { RemoteMethod } from "../domain/remote/protocol.ts";
-import { bridgeCapabilityVerbs, BRIDGED_VERBS } from "./runner_bridge.ts";
+import {
+  bridgeCapabilityVerbs,
+  BRIDGED_VERBS,
+  RESUMABLE_CALL_TIMEOUT_MS,
+  RUNNER_CALL_TIMEOUT_MS,
+} from "./runner_bridge.ts";
+import { PING_INTERVAL_MS, PING_TIMEOUT_MS } from "./connect.ts";
+import { DISPATCH_HOLD_MS } from "./running_dispatches.ts";
 
 function channelPair(): { a: RpcChannel; b: RpcChannel } {
   const a: RpcChannel = new RpcChannel({
@@ -228,7 +236,7 @@ Deno.test("bridgeCapabilityVerbs: bridge timeout rejects when orchestrator never
     signal: AbortSignal.timeout(300_000),
   });
 
-  // Caller-side timeout (200ms) verifies calls don't hang; bridge's own 180s timeout is too slow for tests.
+  // Caller-side timeout (200ms) verifies calls don't hang; bridge's own timeout is too slow for tests.
   const error = await assertRejects(
     () =>
       runnerPair.a.call(RemoteMethod.queryData, { predicate: "true" }, {
@@ -286,4 +294,73 @@ Deno.test("bridgeCapabilityVerbs: only runModel is bridged without a deadline", 
   });
   for (const verb of BRIDGED_VERBS) await runnerPair.a.call(verb, {});
   assertEquals(unbounded, [RemoteMethod.runModel]);
+});
+
+Deno.test("bridgeCapabilityVerbs: a drop repeats a read on the next channel, and never a call that changes serve's state", async () => {
+  for (const verb of BRIDGED_VERBS) {
+    const runner = channelPair();
+    const before = channelPair();
+    const after = channelPair();
+    const got = Promise.withResolvers<void>();
+    let repeats = 0;
+    before.b.register(verb, () => {
+      got.resolve();
+      return new Promise(() => {});
+    });
+    after.b.register(verb, () => {
+      repeats++;
+      return Promise.resolve({ ok: true });
+    });
+    bridgeCapabilityVerbs({
+      childChannel: runner.b,
+      orchestratorChannel: before.a,
+      reattached: () => Promise.resolve(before.a.closed ? after.a : before.a),
+      dispatchId: "d-1",
+      signal: new AbortController().signal,
+    });
+    const call = runner.a.call(verb, {});
+    call.catch(() => {});
+    await got.promise;
+    before.a.close("dropped");
+    const changes = [
+      RemoteMethod.deleteData,
+      RemoteMethod.putSecret,
+      RemoteMethod.runModel,
+    ] as string[];
+    if (changes.includes(verb)) {
+      await assertRejects(() => call, RpcError, "it was not sent again");
+      assertEquals(repeats, 0, verb);
+    } else {
+      assertEquals(await call, { ok: true });
+      assertEquals(repeats, 1, verb);
+    }
+  }
+});
+
+Deno.test("bridgeCapabilityVerbs: a call that can wait out a drop outlasts the pings that find it, and an older serve's keeps the default limit", async () => {
+  for (const resumable of [true, false]) {
+    const runner = channelPair();
+    const limits = new Set<number | null | undefined>();
+    const orchestratorChannel = {
+      call: (method: string, _params: unknown, options?: RpcCallOptions) => {
+        if (method !== RemoteMethod.runModel) limits.add(options?.timeoutMs);
+        return Promise.resolve({});
+      },
+    } as unknown as RpcChannel;
+    bridgeCapabilityVerbs({
+      childChannel: runner.b,
+      orchestratorChannel,
+      reattached: resumable
+        ? () => Promise.resolve(orchestratorChannel)
+        : undefined,
+      dispatchId: "d-1",
+      signal: new AbortController().signal,
+    });
+    for (const verb of BRIDGED_VERBS) await runner.a.call(verb, {});
+    assertEquals([...limits], [
+      resumable ? RESUMABLE_CALL_TIMEOUT_MS : DEFAULT_CALL_TIMEOUT_MS,
+    ]);
+  }
+  assert(RESUMABLE_CALL_TIMEOUT_MS > PING_INTERVAL_MS + PING_TIMEOUT_MS);
+  assert(RUNNER_CALL_TIMEOUT_MS > RESUMABLE_CALL_TIMEOUT_MS + DISPATCH_HOLD_MS);
 });

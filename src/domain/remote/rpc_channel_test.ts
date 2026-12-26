@@ -414,3 +414,12 @@ Deno.test("RpcChannel: a refused frame logs its type, method and size but not it
     assert(!JSON.stringify(refusal.properties).includes(marker));
   });
 });
+
+Deno.test("RpcChannel: a channel's own call limit applies to a call that names none", async () => {
+  const channel = new RpcChannel({ send: () => {} }, { callTimeoutMs: 5 });
+  const error = await assertRejects(
+    () => channel.call("unanswered", {}),
+    DOMException,
+  );
+  assertEquals(error.name, "TimeoutError");
+});

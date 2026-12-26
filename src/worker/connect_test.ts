@@ -335,6 +335,7 @@ Deno.test("runWorker: a reconnect after a rotation presents the successor token"
   assertEquals(enrollments[0].capabilities, [
     WorkerCapability.tokenRotate,
     WorkerCapability.enrollBusy,
+    WorkerCapability.dispatchResume,
   ]);
 });
 

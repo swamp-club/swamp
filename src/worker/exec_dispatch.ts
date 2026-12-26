@@ -50,6 +50,7 @@ import {
 } from "./data_plane_client.ts";
 import { WorkerBundleCache } from "./bundle_cache.ts";
 import { mergeExtensionMembers } from "./extension_merge.ts";
+import { RUNNER_CALL_TIMEOUT_MS } from "./runner_bridge.ts";
 import {
   createRemoteMethodContext,
   dispatchSecretLoader,
@@ -123,7 +124,9 @@ export async function runDispatchRunner(
   options: { retainRedactorUntilExit?: boolean } = {},
 ): Promise<void> {
   const transport = new StdioTransport(stdout);
-  const channel = new RpcChannel(transport);
+  const channel = new RpcChannel(transport, {
+    callTimeoutMs: RUNNER_CALL_TIMEOUT_MS,
+  });
   const cancelController = new AbortController();
 
   let bootstrapParams: RunnerBootstrapParams | null = null;

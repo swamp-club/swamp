@@ -305,21 +305,26 @@ import {
   confirmRequest,
   connectionActorIdentity,
   type ConnectionContext,
+  type ConnectionTeardown,
   emitRunCancelAudit,
   getConnectionClient,
+  getConnectionDelegation,
   getConnectionLoginIdentity,
   getConnectionSourceIp,
+  getConnectionToken,
   isAuthorized,
   isRestrictedCommand,
   MAX_CANCEL_REASON_LENGTH,
   MAX_PREDICATE_LENGTH,
   MAX_QUERY_RESULTS,
+  registerHeldSession,
   sanitizeErrorForClient,
   send,
   sendError,
   sendUnownedError,
   setConnectionTeardown,
   subscribeUntilDetach,
+  type TokenSessionBinding,
   withGcMutex,
 } from "./handlers/shared.ts";
 import { findActiveRunByRunId } from "./active_run_tracker.ts";
@@ -333,6 +338,7 @@ export {
 import { runStreamFor } from "./handlers/run_data_attributes.ts";
 import { followerRefusal } from "./follower_requests.ts";
 import { isPeerSocket, PEER_REQUESTS } from "./peer_auth.ts";
+import type { HoldAuthority, WorkerAttachment } from "./worker_gateway.ts";
 import {
   handleCommitsHead,
   handleCommitsSubscribe,
@@ -2291,8 +2297,13 @@ export function handleConnection(
     forwardedPrefix,
   );
 
+  // read now: the binding is gone by the time the close event runs teardown
+  const binding = getConnectionToken(socket);
+  const delegated = getConnectionDelegation(socket) !== undefined;
   const sessionTimeout = principal
     ? setTimeout(() => {
+      // a worker's token is revalidated for as long as its socket is open
+      if (workerAttachment?.enrolled && binding && !delegated) return;
       closeSession(
         socket,
         4002,
@@ -2308,6 +2319,7 @@ export function handleConnection(
     subscriptionTimers,
     sessionTimeout,
     workerAttachment,
+    holdAuthority: holdAuthorityOf(socket, principal, binding, delegated),
   });
   // A server-initiated close stops the session's work at once, instead of
   // when the peer completes the close handshake (which it may never do).
@@ -2360,7 +2372,7 @@ export function handleConnection(
     );
   };
 
-  socket.onclose = teardown;
+  socket.onclose = () => teardown(true);
 
   socket.onerror = (event) => {
     logger.warn("WebSocket error: {error}", {
@@ -2375,7 +2387,27 @@ export interface ConnectionTeardownState {
   readonly activeSubscriptions: Set<string>;
   readonly subscriptionTimers: Map<string, ReturnType<typeof setInterval>>;
   readonly sessionTimeout: ReturnType<typeof setTimeout> | null;
-  readonly workerAttachment?: { closed(): void };
+  readonly workerAttachment?: Pick<WorkerAttachment, "closed">;
+  readonly holdAuthority?: HoldAuthority;
+}
+
+/**
+ * absent when nothing would end the hold for the credential: a delegated token,
+ * or a principal with no token bound
+ */
+export function holdAuthorityOf(
+  socket: WebSocket,
+  principal: Principal | null,
+  binding: TokenSessionBinding | undefined,
+  delegated: boolean,
+): HoldAuthority | undefined {
+  if (principal === null) return () => () => {};
+  if (binding === undefined || delegated) return undefined;
+  return (abandon) =>
+    registerHeldSession(
+      { ...binding, client: getConnectionClient(socket) },
+      { sourceIp: getConnectionSourceIp(socket), close: () => abandon() },
+    );
 }
 
 /**
@@ -2384,13 +2416,15 @@ export interface ConnectionTeardownState {
  */
 export function createConnectionTeardown(
   state: ConnectionTeardownState,
-): () => void {
+): ConnectionTeardown {
   let done = false;
-  return () => {
+  return (resumable = false) => {
     if (done) return;
     done = true;
     if (state.sessionTimeout) clearTimeout(state.sessionTimeout);
-    state.workerAttachment?.closed();
+    state.workerAttachment?.closed(
+      resumable ? state.holdAuthority : undefined,
+    );
     for (const controller of state.activeRequests.values()) {
       controller.abort();
     }

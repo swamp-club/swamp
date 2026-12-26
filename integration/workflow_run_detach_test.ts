@@ -73,7 +73,7 @@ function serveConnections(ctx: ConnectionContext) {
       const activeRequests = new Map<string, AbortController>();
       socket.onmessage = (event) =>
         handleMessage(socket, ctx, activeRequests, event);
-      socket.onclose = createConnectionTeardown({
+      const teardown = createConnectionTeardown({
         ctx,
         activeRequests,
         activeSubscriptions: new Set(),
@@ -81,6 +81,7 @@ function serveConnections(ctx: ConnectionContext) {
         sessionTimeout: null,
         workerAttachment: undefined,
       });
+      socket.onclose = () => teardown(true);
       return response;
     },
   );
