@@ -5157,6 +5157,7 @@ Deno.test("WorkerGateway: enrollment tells the worker its data plane stamps log 
   assertEquals(result.capabilities, [
     DataPlaneCapability.contentRef,
     DataPlaneCapability.runModel,
+    DataPlaneCapability.writeOnce,
   ]);
 });
 

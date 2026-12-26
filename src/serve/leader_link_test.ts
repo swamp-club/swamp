@@ -838,3 +838,49 @@ Deno.test("notLeaderResponse: an unnamed refusal in flight says the request may 
   assertEquals(refused.inFlight, undefined);
   assertStringIncludes(refused.message, "try again");
 });
+
+Deno.test("LeaderLink.renewClients: the next forward opens a fresh connection, and one in flight keeps its own (swamp-club#6430)", async () => {
+  const made: Deno.HttpClient[] = [];
+  const closed: Deno.HttpClient[] = [];
+  const used: unknown[] = [];
+  const first = Promise.withResolvers<Response>();
+  const forwarder = new LeaderLink({
+    leader: () => LEADER,
+    createClient: () => {
+      const client = Deno.createHttpClient({});
+      const close = client.close.bind(client);
+      client.close = () => {
+        closed.push(client);
+        close();
+      };
+      made.push(client);
+      return client;
+    },
+    fetch: (_input, init) => {
+      used.push((init as { client?: unknown }).client);
+      return used.length === 1
+        ? first.promise
+        : Promise.resolve(new Response("ok"));
+    },
+  });
+  try {
+    const url = "https://node-b.internal:9090/data/resource";
+    const send = () =>
+      forwarder.forward(new Request(url, { method: "POST", body: "{}" }));
+    const inFlight = send();
+    await waitFor(() => used.length === 1, "the first forward was sent");
+    forwarder.renewClients();
+    assertEquals(await (await send()).text(), "ok");
+    assertEquals(used, made);
+    assertEquals(made.length, 2);
+    assertEquals(closed, []);
+    first.resolve(new Response("first"));
+    assertEquals(await (await inFlight).text(), "first");
+    await waitFor(() => closed.length === 1, "the replaced client closed");
+    assertEquals(closed[0], made[0]);
+    forwarder.renewClients();
+    assertEquals(closed, made);
+  } finally {
+    forwarder.close();
+  }
+});

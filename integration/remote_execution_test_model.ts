@@ -64,8 +64,12 @@ defineModel({
           "fail-before-write",
           "gated",
           "gated-write-last",
+          "gated-op",
         ])
           .default("normal"),
+        /** what gated-op does once its gate opens, as its only request then */
+        op: z.enum(["resource", "delete", "line", "finalize", "upload"])
+          .default("resource"),
         /** gated modes add a file here per start, and end once `open` exists */
         gateDir: z.string().default(""),
       }),
@@ -79,14 +83,20 @@ defineModel({
             | "fail"
             | "fail-before-write"
             | "gated"
-            | "gated-write-last";
+            | "gated-write-last"
+            | "gated-op";
+          op: "resource" | "delete" | "line" | "finalize" | "upload";
           gateDir: string;
         };
-        if (input.mode === "gated" || input.mode === "gated-write-last") {
-          if (input.mode === "gated") {
+        if (input.mode.startsWith("gated")) {
+          if (input.mode !== "gated-write-last") {
             await context.writeResource!("result", "gated-first", {
               echo: "before the gate",
             });
+          }
+          const log = context.createFileWriter!("log", "gated-log");
+          if (input.op === "line" || input.op === "finalize") {
+            await log.writeLine("before the gate");
           }
           await Deno.writeTextFile(
             join(input.gateDir, `start-${crypto.randomUUID()}`),
@@ -101,6 +111,26 @@ defineModel({
               if (!(error instanceof Deno.errors.NotFound)) throw error;
             }
             await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          if (input.mode === "gated-op") {
+            switch (input.op) {
+              case "delete":
+                await context.deleteResource!("gated-first");
+                return { dataHandles: [] };
+              case "line":
+                await log.writeLine("after the gate");
+                return { dataHandles: [await log.finalize()] };
+              case "finalize":
+                return { dataHandles: [await log.finalize()] };
+              case "upload":
+                return {
+                  dataHandles: [
+                    await log.writeStream(
+                      ReadableStream.from([new Uint8Array(1024)]),
+                    ),
+                  ],
+                };
+            }
           }
           // the write needs no control socket, where the read waits for one
           const prior = input.mode === "gated"

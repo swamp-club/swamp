@@ -45,6 +45,8 @@ import {
 import {
   CONTENT_REF_STAMPED,
   MAX_WORKER_READ_BODY_BYTES,
+  WRITE_OPEN_FROM_HEADER,
+  WRITE_SEQ_HEADER,
 } from "../domain/remote/protocol.ts";
 import {
   CONTENT_REF_KIND_SHELL_STDOUT,
@@ -2689,4 +2691,243 @@ Deno.test("DataPlane: the spec-change warning a write raises returns on the resp
       await Deno.remove(dir, { recursive: true });
     }
   }
+});
+
+function numbered(
+  seq: number,
+  path: string,
+  init: RequestInit & { openFrom?: number },
+): Request {
+  return request(path, {
+    ...init,
+    headers: {
+      [WRITE_SEQ_HEADER]: String(seq),
+      [WRITE_OPEN_FROM_HEADER]: String(init.openFrom ?? 1),
+    },
+  });
+}
+
+const resourceBody = (value: string) =>
+  JSON.stringify({ specName: "result", name: "out", data: { value } });
+
+function countSaves(h: Harness): () => number {
+  let saves = 0;
+  const save = h.repo.save.bind(h.repo);
+  h.repo.save = ((...args: Parameters<typeof save>) => {
+    saves++;
+    return save(...args);
+  }) as typeof h.repo.save;
+  const allocate = h.repo.allocateVersion.bind(h.repo);
+  h.repo.allocateVersion = ((...args: Parameters<typeof allocate>) => {
+    saves++;
+    return allocate(...args);
+  }) as typeof h.repo.allocateVersion;
+  return () => saves;
+}
+
+Deno.test("DataPlane: a numbered write sent again is saved once and answered the same (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const saves = countSaves(h);
+    const send = () =>
+      h.plane.handle(
+        numbered(1, "/data/resource", {
+          method: "POST",
+          body: resourceBody("a"),
+        }),
+      );
+    const [first, second] = await Promise.all([send(), send()]);
+    const third = await send();
+    const handles = await Promise.all(
+      [first, second, third].map((r) => r!.json()),
+    );
+    assertEquals([first, second, third].map((r) => r!.status), [200, 200, 200]);
+    assertEquals(handles[1], handles[0]);
+    assertEquals(handles[2], handles[0]);
+    assertEquals(saves(), 1);
+  });
+});
+
+Deno.test("DataPlane: an original stuck part-way through its body does not hold up its repeat, and is not saved when it lands (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const saves = countSaves(h);
+    const stuck = new TransformStream<Uint8Array, Uint8Array>();
+    const input = stuck.writable.getWriter();
+    const original = h.plane.handle(
+      numbered(1, "/data/resource", { method: "POST", body: stuck.readable }),
+    );
+    const repeat = await h.plane.handle(
+      numbered(1, "/data/resource", {
+        method: "POST",
+        body: resourceBody("a"),
+      }),
+    );
+    assertEquals(repeat!.status, 200);
+    await input.write(new TextEncoder().encode(resourceBody("a")));
+    await input.close();
+    assertEquals(await (await original)!.json(), await repeat!.json());
+    assertEquals(saves(), 1);
+  });
+});
+
+Deno.test("DataPlane: every unary write route runs a numbered write once (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const twice = async (seq: number, path: string, init: RequestInit) => {
+      const replies = [];
+      for (let i = 0; i < 2; i++) {
+        const reply = await h.plane.handle(
+          numbered(seq, path, { ...init, openFrom: seq }),
+        );
+        replies.push({ status: reply!.status, body: await reply!.text() });
+      }
+      assertEquals(replies[1], replies[0]);
+      return replies[0];
+    };
+    const opened = await twice(1, "/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log" }),
+    });
+    assertEquals(h.plane.openWriterCount, 1);
+    const { writerId } = JSON.parse(opened.body);
+    await twice(2, `/data/writers/${writerId}/line`, {
+      method: "POST",
+      body: "only once",
+    });
+    const finalized = await twice(3, `/data/writers/${writerId}/finalize`, {
+      method: "POST",
+    });
+    assertEquals(finalized.status, 200);
+    const { name } = JSON.parse(finalized.body);
+    const stored = h.stored.get(`${MODEL_TYPE.normalized}/m-1/${name}`);
+    assertEquals(new TextDecoder().decode(stored!.content), "only once\n");
+
+    let deletes = 0;
+    const remove = h.repo.delete.bind(h.repo);
+    h.repo.delete = ((...args: Parameters<typeof remove>) => {
+      deletes++;
+      return remove(...args);
+    }) as typeof h.repo.delete;
+    const deleted = await twice(4, "/data/resource", {
+      method: "DELETE",
+      body: JSON.stringify({ name }),
+    });
+    assertEquals([deleted.status, deletes], [204, 1]);
+  });
+});
+
+Deno.test("DataPlane: a malformed write number is refused, not run as an unnumbered write", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const saves = countSaves(h);
+    const headers: Record<string, string>[] = [
+      { [WRITE_SEQ_HEADER]: "0", [WRITE_OPEN_FROM_HEADER]: "1" },
+      { [WRITE_SEQ_HEADER]: "1e3", [WRITE_OPEN_FROM_HEADER]: "1" },
+      { [WRITE_SEQ_HEADER]: "9999999999999999", [WRITE_OPEN_FROM_HEADER]: "1" },
+      { [WRITE_SEQ_HEADER]: "1" },
+      { [WRITE_OPEN_FROM_HEADER]: "1" },
+    ];
+    for (const header of headers) {
+      const reply = await h.plane.handle(
+        request("/data/resource", {
+          method: "POST",
+          headers: header,
+          body: resourceBody("a"),
+        }),
+      );
+      assertEquals(reply!.status, 400);
+      await reply!.body?.cancel();
+    }
+    assertEquals(saves(), 0);
+  });
+});
+
+Deno.test("DataPlane: write numbers belong to one dispatch, and end with it", async () => {
+  await withHarness(async (h) => {
+    const saves = countSaves(h);
+    const send = () =>
+      h.plane.handle(
+        numbered(1, "/data/resource", {
+          method: "POST",
+          body: resourceBody("a"),
+        }),
+      );
+    h.dispatches.register(activeDispatch());
+    assertEquals((await send())!.status, 200);
+    h.dispatches.unregister("w1", "d-1");
+    h.plane.releaseDispatch("d-1");
+    assertEquals((await send())!.status, 400);
+    h.dispatches.register({ ...activeDispatch(), dispatchId: "d-2" });
+    assertEquals((await send())!.status, 200);
+    assertEquals(saves(), 2);
+  });
+});
+
+async function openLog(h: Harness): Promise<string> {
+  const open = await h.plane.handle(
+    request("/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log" }),
+    }),
+  );
+  return (await open!.json()).writerId;
+}
+
+Deno.test("DataPlane: an upload reports its progress, and its saved file after the reply is gone (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const writerId = await openLog(h);
+    const state = async () =>
+      await (await h.plane.handle(request(`/data/writers/${writerId}`)))!
+        .json();
+    assertEquals(await state(), { state: "unknown", receivedBytes: 0 });
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const input = source.writable.getWriter();
+    const upload = h.plane.handle(
+      request(`/data/writers/${writerId}/content`, {
+        method: "POST",
+        body: source.readable,
+      }),
+    );
+    await input.write(new Uint8Array(5));
+    assertEquals((await state()).receivedBytes, 5);
+    await input.close();
+    const handle = await (await upload)!.json();
+    assertEquals(await state(), { state: "saved", receivedBytes: 5, handle });
+  });
+});
+
+Deno.test("DataPlane: a discarded upload saves nothing, even if its bytes land later (swamp-club#6430)", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const discard = async (writerId: string) =>
+      await (await h.plane.handle(
+        request(`/data/writers/${writerId}`, { method: "DELETE" }),
+      ))!.json();
+
+    const cutOff = await openLog(h);
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const upload = h.plane.handle(
+      request(`/data/writers/${cutOff}/content`, {
+        method: "POST",
+        body: source.readable,
+      }),
+    );
+    await source.writable.getWriter().write(new Uint8Array(5));
+    assertEquals((await discard(cutOff)).state, "failed");
+    assertEquals((await upload)!.status, 500);
+
+    const neverArrived = await openLog(h);
+    assertEquals((await discard(neverArrived)).state, "unknown");
+    const late = await h.plane.handle(
+      request(`/data/writers/${neverArrived}/content`, {
+        method: "POST",
+        body: "late",
+      }),
+    );
+    assertEquals(late!.status, 404);
+    assertEquals(h.plane.openWriterCount, 0);
+    assertEquals(h.stored.size, 0);
+  });
 });

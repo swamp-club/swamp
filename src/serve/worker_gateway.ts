@@ -2134,6 +2134,7 @@ export class WorkerGateway {
                 capabilities: [
                   DataPlaneCapability.contentRef,
                   DataPlaneCapability.runModel,
+                  DataPlaneCapability.writeOnce,
                 ],
                 ...(params.capabilities?.includes(
                     WorkerCapability.dispatchResume,

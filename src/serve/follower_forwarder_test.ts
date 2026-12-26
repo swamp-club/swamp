@@ -206,3 +206,28 @@ Deno.test("FollowerForwarder: a socket to the leader that fails logs why, tells 
     await initializeLogging({ _reset: true });
   }
 });
+
+Deno.test("FollowerForwarder: a relayed worker's end renews the connections to the leader, and a client's does not (swamp-club#6430)", () => {
+  for (const relayed of [true, false]) {
+    let renewed = 0;
+    const link = {
+      openSocket: () => ({
+        socket: { readyState: WebSocket.OPEN, send: () => {}, close: () => {} },
+        leader: {},
+      }),
+      renewClients: () => renewed++,
+    } as unknown as LeaderLink;
+    const client = Object.assign(new EventTarget(), {
+      readyState: WebSocket.OPEN,
+      send: () => {},
+    });
+    const forwarder = new FollowerForwarder(
+      client as unknown as WebSocket,
+      link,
+      { headers: {}, pathAndQuery: "/" },
+    );
+    if (relayed) forwarder.relay("{}");
+    client.dispatchEvent(new Event("close"));
+    assertEquals(renewed, relayed ? 1 : 0);
+  }
+});

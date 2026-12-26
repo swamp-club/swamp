@@ -1874,10 +1874,10 @@ Request deadlines (`src/worker/data_plane_client.ts`): unary reads give up after
 writer open, line append, finalize) after 15 minutes
 (`DATA_PLANE_WRITE_TIMEOUT_MS`). Bulk content uploads and bundle fetches are
 unbounded. Writes wait longer because serve saves a write it has accepted even
-after the worker stops waiting, and the write routes are not idempotent (each
-creates a version or appends a line), so a write is never retried: giving up on
-a briefly stalled serve would fail a step whose data was saved
-(swamp-club#3519). A request that passes its deadline fails with a message
+after the worker stops waiting: giving up on a briefly stalled serve would fail a
+step whose data was saved (swamp-club#3519). The write routes are not idempotent
+(each creates a version or appends a line), so a write is sent again only under a
+write number; see "Requests on a dead connection". A request that passes its deadline fails with a message
 naming the route, and for a write that serve may still have saved it. Dispatch
 cancel aborts any request at once. A proxy in front of serve with its own,
 shorter upstream timeout can still end a write the same way; the client deadline
@@ -2296,13 +2296,46 @@ worker.
   limits each attempt (`RESUMABLE_CALL_TIMEOUT_MS`, longer than its pings take to
   find a dead connection), and the runner's own limit covers an attempt, the hold
   and another attempt.
-- A data-plane write, if the drop's cause also killed its HTTP connection. A
-  write is never sent again, so on a connection that died without closing the
-  step waits out `DATA_PLANE_WRITE_TIMEOUT_MS`, or for content the operating
-  system's own limit, before it fails.
+- A data-plane request whose connection was reset fails at once. One whose
+  connection died without closing is recovered; see below.
 - The rest of an affinity group: a step pinned to a worker that is disconnected
   when it starts still fails.
 - An enrollment probe, which the reconnect starts afresh.
+
+### Requests on a dead connection
+
+A connection that dies without closing leaves the runner's data-plane requests
+waiting on it, with nothing to say so. The worker's pings find it out for the
+control socket, so on every resume the supervisor sends the runner
+`runner.reconnected`, and `DataPlaneClient` stops relying on its old connections:
+
+- It takes a new HTTP client, as a pooled connection may be dead and HTTP/2 puts
+  every request on one. A follower does the same for its leader when a relayed
+  worker leaves (`LeaderLink.renewClients`).
+- It sends every request still without a reply again. The first reply wins. The
+  original is kept, since after an ordinary drop its connection may be healthy.
+  The request's own deadline still covers all attempts.
+
+**A write takes effect once.** The runner numbers its unary writes within the
+dispatch (`WRITE_SEQ_HEADER`), and serve's `DispatchWrites`
+(`src/serve/dispatch_writes.ts`) runs each number once. A repeat waits for the
+first one's reply or is given it, so a stalled serve is still waited out. Serve
+takes a number only once the whole body is in, so an original stuck half-way
+cannot block its repeat. `WRITE_OPEN_FROM_HEADER` names the lowest number still
+unanswered, which lets serve drop older replies and refuse a late original. Past
+its limits serve forgets the oldest replies, and a repeat of one is refused, never
+run. The register lives in memory and ends with the dispatch.
+
+**A file's content cannot be sent twice,** so after a resume the runner asks serve
+about the upload every 10 s (`GET /data/writers/<id>`). It takes the saved file if
+there is one, and waits while bytes move, serve is saving, or the method has
+nothing to send yet. When neither end has moved for 40 s of answered checks, it
+discards the upload (`DELETE`), which rolls it back, and the step fails saying the
+file was not saved.
+
+A serve without the `data.writeOnce` capability gets no write twice, so there a
+write on a dead connection still waits out its deadline. A reply cut off after its
+headers is not asked for again.
 
 ### Write-bearing classification
 

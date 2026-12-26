@@ -164,6 +164,9 @@ export interface ForwardOptions {
 export class LeaderLink {
   readonly #options: LeaderLinkOptions;
   readonly #clients = new Map<string, Deno.HttpClient | undefined>();
+  // clients replaced while in use; each closes when its last user is done
+  readonly #retired = new Set<Deno.HttpClient>();
+  readonly #uses = new Map<Deno.HttpClient, number>();
   readonly #closed = new AbortController();
   // writes until their reply is relayed; a GET may stream for as long as its caller reads
   readonly #inFlight = new Set<Promise<void>>();
@@ -214,13 +217,20 @@ export class LeaderLink {
     if (req.method !== "GET" && req.method !== "HEAD") {
       this.#inFlight.add(relayed.promise);
     }
+    let releaseClient = () => {};
     const settle = () => {
       this.#inFlight.delete(relayed.promise);
       relayed.resolve();
+      releaseClient();
     };
     let streaming = false;
     try {
-      const reply = await this.#forward(req, options, settle);
+      const reply = await this.#forward(
+        req,
+        options,
+        settle,
+        (client) => releaseClient = this.#use(client),
+      );
       streaming = reply.streaming;
       return reply.response;
     } finally {
@@ -232,6 +242,7 @@ export class LeaderLink {
     req: Request,
     options: ForwardOptions,
     onRelayed: () => void,
+    onClient: (client: Deno.HttpClient | undefined) => void,
   ): Promise<{ response: Response; streaming: boolean }> {
     const leader = this.#options.leader();
     const address = leader?.address;
@@ -270,6 +281,7 @@ export class LeaderLink {
       options.body,
     );
     const client = this.client(address);
+    onClient(client);
     const admitted = this.#admit(key, responseMs, lockWaitMs);
     if (admitted === "refuse") {
       return {
@@ -488,6 +500,34 @@ export class LeaderLink {
     };
   }
 
+  /** new forwards open their own connection; those in flight keep the old one */
+  renewClients(): void {
+    for (const client of this.#clients.values()) {
+      if (client === undefined) continue;
+      if (this.#uses.has(client)) this.#retired.add(client);
+      else closeClient(client);
+    }
+    this.#clients.clear();
+  }
+
+  /** returns what ends the use; calling it again does nothing */
+  #use(client: Deno.HttpClient | undefined): () => void {
+    if (client === undefined) return () => {};
+    this.#uses.set(client, (this.#uses.get(client) ?? 0) + 1);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const left = (this.#uses.get(client) ?? 1) - 1;
+      if (left > 0) {
+        this.#uses.set(client, left);
+        return;
+      }
+      this.#uses.delete(client);
+      if (this.#retired.delete(client)) closeClient(client);
+    };
+  }
+
   #dropClient(address: string): void {
     const client = this.#clients.get(address);
     if (!this.#clients.delete(address)) return;
@@ -521,6 +561,7 @@ export class LeaderLink {
         : { ...headers, [TEAM_PEER_HEADER]: peer },
       ...(client !== undefined ? { client } : {}),
     } as unknown as string[]);
+    socket.addEventListener("close", this.#use(client), { once: true });
     return { socket, leader };
   }
 
@@ -555,6 +596,16 @@ export class LeaderLink {
       }
     }
     this.#clients.clear();
+    for (const client of this.#retired) closeClient(client);
+    this.#retired.clear();
+  }
+}
+
+function closeClient(client: Deno.HttpClient): void {
+  try {
+    client.close();
+  } catch {
+    // Already closed.
   }
 }
 
