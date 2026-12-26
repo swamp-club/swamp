@@ -54,7 +54,8 @@ export class DispatchWrites {
   readonly #maxReplies: number;
   readonly #maxBytes: number;
   #answeredBelow = 1;
-  #forgottenUpTo = 0;
+  // not a range: writes arrive out of order, and one not yet run may be lower
+  readonly #forgotten = new Set<number>();
   #bytes = 0;
 
   constructor(options: { maxReplies?: number; maxBytes?: number } = {}) {
@@ -79,7 +80,7 @@ export class DispatchWrites {
     const known = this.#writes.get(seq);
     if (known !== undefined) return known.reply;
     this.#forgetAnswered(Math.min(openFrom, seq));
-    if (seq < this.#answeredBelow || seq <= this.#forgottenUpTo) {
+    if (seq < this.#answeredBelow || this.#forgotten.has(seq)) {
       return Promise.reject(new WriteOutcomeUnknownError(seq));
     }
     const entry: NumberedWrite = {
@@ -131,6 +132,9 @@ export class DispatchWrites {
     for (const [seq, entry] of this.#writes) {
       if (seq < openFrom) this.#drop(seq, entry);
     }
+    for (const seq of this.#forgotten) {
+      if (seq < openFrom) this.#forgotten.delete(seq);
+    }
   }
 
   #trim(): void {
@@ -140,7 +144,7 @@ export class DispatchWrites {
     for (const [seq, entry] of this.#writes) {
       if (!entry.settled) continue;
       this.#drop(seq, entry);
-      this.#forgottenUpTo = Math.max(this.#forgottenUpTo, seq);
+      this.#forgotten.add(seq);
       if (
         this.#writes.size <= this.#maxReplies && this.#bytes <= this.#maxBytes
       ) return;

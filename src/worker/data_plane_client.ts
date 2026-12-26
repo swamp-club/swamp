@@ -176,7 +176,7 @@ function combineSignals(
   return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 }
 
-/** the file is known not to be saved */
+/** the upload can no longer give the step a file */
 class UploadLostError extends Error {
   constructor(message: string) {
     super(message);
@@ -619,8 +619,17 @@ export class DataPlaneClient {
       const response = await this.#request(
         method,
         `/data/writers/${writerId}`,
-        { signal },
+        { signal, refusalsToCaller: true },
       );
+      if (response.status === 404) {
+        await response.body?.cancel();
+        throw new UploadLostError(
+          "Serve no longer knows of the file's upload, so whether it was saved is unknown",
+        );
+      }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+      }
       return await response.json() as DataPlaneUploadState;
     };
     while (true) {

@@ -1036,3 +1036,13 @@ Deno.test("DataPlaneClient: a cancel ends an upload being checked with the calle
   cancel.abort(new DOMException("step cancelled", "AbortError"));
   await assertRejects(() => upload, DOMException, "step cancelled");
 });
+
+Deno.test("DataPlaneClient: an upload serve no longer knows of ends instead of being checked for good (swamp-club#6430)", async () => {
+  const { client, requests } = heldClient({ uploadCheckMs: 1 });
+  const upload = client.writeContent("w", "content");
+  upload.catch(() => {});
+  client.reconnected();
+  requests[1].reply(new Response("Unknown writer 'w'", { status: 404 }));
+  await assertRejects(() => upload, Error, "whether it was saved is unknown");
+  assertEquals(requests.length, 2);
+});

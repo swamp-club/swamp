@@ -148,3 +148,21 @@ Deno.test("DispatchWrites: a writer takes one upload, and another only after a f
   second!.settle({ reply: reply("{}") });
   assertEquals(writes.beginUpload("w"), undefined);
 });
+
+Deno.test("DispatchWrites: a write that arrives after a higher number was dropped still runs", async () => {
+  const writes = new DispatchWrites({ maxReplies: 1 });
+  const reply = { status: 200, body: "{}" };
+  for (const seq of [3, 4]) {
+    await writes.run(seq, 1, () => Promise.resolve(reply));
+  }
+  await assertRejects(
+    () => writes.run(3, 1, () => Promise.resolve(reply)),
+    WriteOutcomeUnknownError,
+  );
+  let ran = 0;
+  await writes.run(2, 1, () => {
+    ran++;
+    return Promise.resolve(reply);
+  });
+  assertEquals(ran, 1);
+});
