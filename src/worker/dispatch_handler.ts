@@ -64,6 +64,7 @@ import type { RunnerBootstrapParams } from "./runner_protocol.ts";
 import {
   RUNNER_ARGUMENTS_VALIDATED,
   RUNNER_CANCEL_GRACE_MS,
+  RUNNER_RECONNECTED,
 } from "./runner_protocol.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 
@@ -484,6 +485,13 @@ async function runDispatch(
     }, RUNNER_CANCEL_GRACE_MS);
   };
   run.signal.addEventListener("abort", onCancel, { once: true });
+  run.onResumed(() => {
+    childChannel.call(RUNNER_RECONNECTED, {}).catch((error: unknown) => {
+      logger.debug("Could not tell the runner of the reconnect: {error}", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  });
 
   try {
     const status = await child.status;

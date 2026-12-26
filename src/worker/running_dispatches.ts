@@ -49,6 +49,8 @@ export interface RunningDispatch {
   orchestrator(signal: AbortSignal): Promise<RpcChannel>;
   /** whether a call cut off by a drop may be sent again */
   readonly resumable: boolean;
+  /** called each time serve resumes the dispatch on a new connection */
+  onResumed(listener: () => void): void;
 }
 
 interface BufferedEvent {
@@ -71,6 +73,7 @@ interface DispatchRecord {
   validatedSeq: number | null;
   holdTimer?: ReturnType<typeof setTimeout>;
   waiters: Set<() => void>;
+  readonly resumed: (() => void)[];
 }
 
 export interface RunningDispatchesOptions {
@@ -137,6 +140,7 @@ export class RunningDispatches {
       bufferedBytes: 0,
       validatedSeq: null,
       waiters: new Set(),
+      resumed: [],
     };
     this.#records.set(id, record);
     this.#running++;
@@ -174,6 +178,7 @@ export class RunningDispatches {
     record.send = ctx.stream;
     this.#replay(record, afterSeq);
     this.#wake(record);
+    if (record.running) { for (const listener of record.resumed) listener(); }
     return await this.#follow(record, connection, ctx);
   }
 
@@ -220,6 +225,7 @@ export class RunningDispatches {
       resumable: record.resumable,
       stream: (event) => this.#stream(record, event),
       orchestrator: (signal) => this.#orchestrator(record, signal),
+      onResumed: (listener) => void record.resumed.push(listener),
     };
   }
 

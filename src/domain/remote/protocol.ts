@@ -235,7 +235,27 @@ export const DataPlaneCapability = {
   contentRef: "data.contentRef",
   /** serve answers capability.runModel for a dispatched step */
   runModel: "run.model",
+  /** a numbered write takes effect once, and an upload reports its progress */
+  writeOnce: "data.writeOnce",
 } as const;
+
+/** a write's number within its dispatch, counted from 1 */
+export const WRITE_SEQ_HEADER = "x-swamp-write-seq";
+
+/** the lowest write number the worker still has no reply to */
+export const WRITE_OPEN_FROM_HEADER = "x-swamp-write-open-from";
+
+export interface DataPlaneUploadState {
+  /**
+   * receiving: serve is waiting for more of the body; unknown: no body has
+   * reached it
+   */
+  state: "receiving" | "saving" | "saved" | "failed" | "unknown";
+  receivedBytes: number;
+  /** the saved file, as the upload itself would have answered */
+  handle?: unknown;
+  error?: string;
+}
 
 /** openWriter's acknowledgement that it stamped the requested reference */
 export const CONTENT_REF_STAMPED = "stamped";

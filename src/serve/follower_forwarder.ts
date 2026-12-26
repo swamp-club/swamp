@@ -219,6 +219,9 @@ export class FollowerForwarder {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    // a worker also leaves when this node's way to the leader is dead, and what
+    // it sends again must not go out on that connection
+    if (this.#relaying) this.#link.renewClients();
     const upstream = this.#upstream;
     this.#upstream = undefined;
     if (upstream !== undefined && upstream.socket.readyState <= 1) {

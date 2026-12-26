@@ -32,6 +32,7 @@ import type { DataHandle } from "../domain/models/model.ts";
 import { withConsoleGuard } from "../domain/models/console_guard.ts";
 import { wordedError, wordedText } from "../domain/behavior_wording.ts";
 import {
+  DataPlaneCapability,
   dispatchErrorCode,
   dispatchErrorPaths,
   type DispatchExecution,
@@ -45,6 +46,7 @@ import {
 } from "../domain/remote/stdio_transport.ts";
 import {
   createDataPlaneFetch,
+  createFreshDataPlaneFetch,
   DataPlaneClient,
   resolveDataPlaneTimeoutMs,
 } from "./data_plane_client.ts";
@@ -58,6 +60,7 @@ import {
 import { SecretRedactor } from "../domain/secrets/mod.ts";
 import {
   RUNNER_ARGUMENTS_VALIDATED,
+  RUNNER_RECONNECTED,
   type RunnerBootstrapParams,
   RunnerBootstrapParamsSchema,
 } from "./runner_protocol.ts";
@@ -168,6 +171,12 @@ export async function runDispatchRunner(
     return Promise.resolve({});
   });
 
+  let client: DataPlaneClient | undefined;
+  channel.register(RUNNER_RECONNECTED, () => {
+    client?.reconnected();
+    return Promise.resolve({});
+  });
+
   await bootstrapReady;
   const params = bootstrapParams!;
   const dispatch = params.dispatch;
@@ -195,14 +204,21 @@ export async function runDispatchRunner(
   try {
     // Built inside the try so a TLS client failure fails this dispatch
     // instead of crashing the runner before it reports a result.
-    const client = new DataPlaneClient({
+    const dataPlane = client = new DataPlaneClient({
       baseUrl: params.dataPlaneUrl,
       credential: () => params.sessionCredential,
       extraHeaders: resolveExtraHeaders(),
       fetchImpl: createDataPlaneFetch(params.caCerts),
+      freshFetch: () => createFreshDataPlaneFetch(params.caCerts),
+      writeOnce: params.dataPlaneCapabilities?.includes(
+        DataPlaneCapability.writeOnce,
+      ),
       timeoutMs: resolveDataPlaneTimeoutMs(),
     });
-    const bundleCache = new WorkerBundleCache(params.cacheDirPath, client);
+    const bundleCache = new WorkerBundleCache(
+      params.cacheDirPath,
+      dataPlane,
+    );
 
     const { modelDef, filesDir, withheldAssets } = await observeExecutionWork(
       "worker.prepare",
@@ -251,7 +267,7 @@ export async function runDispatchRunner(
 
     const remote = createRemoteMethodContext({
       channel,
-      client,
+      client: dataPlane,
       dispatch,
       scratchDir,
       extensionFilesDir: filesDir ?? modelDef.extensionFilesRoot,
@@ -280,7 +296,7 @@ export async function runDispatchRunner(
         execution.methodName,
         remote.context,
         {
-          secretLoader: dispatchSecretLoader(client, redactor, signal),
+          secretLoader: dispatchSecretLoader(dataPlane, redactor, signal),
           onArgumentsValidated: () => reportArgumentsValidated(channel, signal),
         },
       );

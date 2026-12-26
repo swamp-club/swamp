@@ -45,3 +45,6 @@ export type RunnerBootstrapParams = z.infer<
 export const RUNNER_CANCEL_GRACE_MS = 10_000;
 
 export const RUNNER_ARGUMENTS_VALIDATED = "runner.argumentsValidated";
+
+/** the worker is back on a new connection, so older ones may be dead */
+export const RUNNER_RECONNECTED = "runner.reconnected";

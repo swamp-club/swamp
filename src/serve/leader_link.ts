@@ -488,6 +488,11 @@ export class LeaderLink {
     };
   }
 
+  /** new forwards open their own connection; those in flight keep the old one */
+  renewClients(): void {
+    this.#clients.clear();
+  }
+
   #dropClient(address: string): void {
     const client = this.#clients.get(address);
     if (!this.#clients.delete(address)) return;

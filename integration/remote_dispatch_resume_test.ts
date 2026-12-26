@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
@@ -26,6 +26,7 @@ import {
   type WorkerStatusEvent,
 } from "../src/worker/connect.ts";
 import type { WorkerGateway } from "../src/serve/worker_gateway.ts";
+import { type CutProxy, startCutProxy } from "./cut_proxy.ts";
 import {
   type ConnectionContext,
   handleConnection,
@@ -44,7 +45,7 @@ import { dataPlaneOnFollower } from "../src/serve/follower_http_routes.ts";
 import { LeaderLink } from "../src/serve/leader_link.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import "../src/domain/models/models.ts";
-import "./remote_execution_test_model.ts";
+import { IT_DEFINITION_ID, IT_TYPE } from "./remote_execution_test_model.ts";
 import {
   type Orchestrator,
   remoteStepRequest,
@@ -493,12 +494,15 @@ function team() {
         ALICE,
       );
     },
-    through: (orchestrator: Orchestrator) => {
+    through: (
+      orchestrator: Orchestrator,
+      leaderUrl = orchestrator.serverUrl,
+    ) => {
       const leader = {
         instanceId: "leader",
         fence: 1,
         since: "2026-01-01T00:00:00.000Z",
-        address: orchestrator.serverUrl.replace("ws:", "http:"),
+        address: leaderUrl.replace("ws:", "http:"),
       };
       const link = new LeaderLink({ leader: () => leader });
       const ctx = {
@@ -629,4 +633,127 @@ resumeTest(
       assertEquals((await result).outputs.length, 1);
       assertEquals(f.starts(), 1);
     }),
+);
+
+// pings that find a cut connection only after the step's request is lost in it
+const PINGS = { pingIntervalMs: 1_000, pingTimeoutMs: 1_000 };
+
+type GatedOp = "resource" | "delete" | "line" | "finalize" | "upload";
+
+/** cuts the connection under one request of a running step, which must succeed */
+async function surviveCut(
+  f: Fixture,
+  proxy: CutProxy,
+  op: GatedOp,
+  lost: "request" | "reply",
+  cut = () => proxy.cut(lost),
+): Promise<void> {
+  const result = f.orchestrator.dispatchService.executeRemote(
+    remoteStepRequest({
+      methodArgs: { echo: "once", mode: "gated-op", op, gateDir: f.gateDir },
+    }),
+  );
+  result.catch(() => {});
+  await waitFor(() => f.starts() === 1, "step started", { timeoutMs: 20_000 });
+  cut();
+  await f.open();
+  const { outputs } = await result;
+  assert(proxy.lostRequests() > 0, "the step sent nothing into the cut");
+  assertEquals(f.starts(), 1);
+
+  const repo = f.orchestrator.repoContext.unifiedDataRepo;
+  const versions = (name: string) =>
+    repo.listVersions(IT_TYPE, IT_DEFINITION_ID, name);
+  if (op === "delete") {
+    assertEquals(
+      await repo.findByName(IT_TYPE, IT_DEFINITION_ID, "gated-first"),
+      null,
+    );
+    return;
+  }
+  const name = op === "resource" ? "gated-last" : "gated-log";
+  assertEquals(outputs.map((o) => o.name), [name]);
+  assertEquals(await versions(name), [1]);
+  if (op === "line" || op === "finalize") {
+    const content = await repo.getContent(IT_TYPE, IT_DEFINITION_ID, name);
+    assertEquals(
+      new TextDecoder().decode(content!),
+      op === "line" ? "before the gate\nafter the gate\n" : "before the gate\n",
+    );
+  }
+}
+
+function withCut(
+  fn: (f: Fixture, proxy: CutProxy) => Promise<void>,
+): Promise<void> {
+  let proxy: CutProxy;
+  return withFixture({
+    worker: PINGS,
+    through: (orchestrator) => proxy = startCutProxy(orchestrator.serverUrl),
+  }, (f) => fn(f, proxy));
+}
+
+for (
+  const [op, lost] of [
+    ["resource", "request"],
+    ["resource", "reply"],
+    ["delete", "request"],
+    ["line", "request"],
+    ["line", "reply"],
+    ["finalize", "request"],
+    ["finalize", "reply"],
+    ["upload", "reply"],
+  ] as const
+) {
+  resumeTest(
+    `dispatch resume: a ${op} whose ${lost} was lost on a connection that died silently takes effect once, and the step succeeds (swamp-club#6430)`,
+    () => withCut((f, proxy) => surviveCut(f, proxy, op, lost)),
+  );
+}
+
+resumeTest(
+  "dispatch resume: a write survives a second silent death that takes its repeat too (swamp-club#6430)",
+  () =>
+    withCut(async (f, proxy) => {
+      const cutRepeat = async () => {
+        await waitFor(
+          () => proxy.lostRequests() >= 2,
+          "the repeat was lost as well",
+          { timeoutMs: 20_000 },
+        );
+        proxy.loseNewRequests = false;
+        proxy.cut("reply");
+      };
+      await Promise.all([
+        surviveCut(f, proxy, "resource", "reply", () => {
+          proxy.cut("reply");
+          proxy.loseNewRequests = true;
+        }),
+        cutRepeat(),
+      ]);
+      assertEquals(f.events.filter((e) => e.kind === "enrolled").length, 3);
+    }),
+);
+
+resumeTest(
+  "dispatch resume: a write lost on a follower's own connection to the leader is sent again on a new one (swamp-club#6430)",
+  () => {
+    const nodes = team();
+    let proxy: CutProxy;
+    return withFixture({
+      worker: PINGS,
+      acceptSocket: nodes.acceptSocket,
+      through: (orchestrator) => {
+        proxy = startCutProxy(orchestrator.serverUrl);
+        const follower = nodes.through(orchestrator, proxy.url);
+        return {
+          url: follower.url,
+          close: async () => {
+            await proxy.close();
+            await follower.close();
+          },
+        };
+      },
+    }, (f) => surviveCut(f, proxy, "resource", "request"));
+  },
 );
