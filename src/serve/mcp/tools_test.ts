@@ -34,8 +34,8 @@ import {
   type McpRequestType,
   type McpToolDeps,
   NO_DATA_TEXT,
-  type ServeReply,
 } from "./tools.ts";
+import type { ServeReply } from "../request_dispatch.ts";
 
 const CALLER: HttpCaller = {
   access: {
@@ -43,6 +43,7 @@ const CALLER: HttpCaller = {
     collectives: [],
     groups: [],
     sourceIp: "127.0.0.1",
+    agent: undefined,
   },
   principal: "user:alice",
 };
