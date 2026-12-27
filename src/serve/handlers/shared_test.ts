@@ -100,6 +100,7 @@ import {
   sendSerialized,
   sendTraced,
   servedRepoPath,
+  setConnectionAgent,
   setConnectionClient,
   setConnectionCollectives,
   setConnectionCompression,
@@ -3235,6 +3236,24 @@ Deno.test("decideSubjectAccess: refuses a token whose person is no longer admitt
   assertEquals(
     await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
     true,
+  );
+});
+
+Deno.test("decideSubjectAccess: a decision captured on an agent's connection keeps the agent's ceiling", async () => {
+  const ctx = withTokenRecord(makeCtx([approveDeploy]), {});
+  const subject = subjectOn();
+  assertEquals(
+    await decideSubjectAccess(ctx, subject, "approve", deployWorkflow),
+    true,
+  );
+  const socket = makeSocket();
+  setConnectionToken(socket, subject.token!);
+  setConnectionAgent(socket, "helper");
+  const captured = captureDecisionSubject(socket, subject.principal);
+  assertEquals(captured.agent, "helper");
+  assertEquals(
+    await decideSubjectAccess(ctx, captured, "approve", deployWorkflow),
+    false,
   );
 });
 

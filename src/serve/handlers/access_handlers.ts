@@ -121,6 +121,7 @@ import {
 import {
   authorizeOrReject,
   type ConnectionContext,
+  getConnectionAgent,
   getConnectionClient,
   getConnectionCollectives,
   getConnectionDelegation,
@@ -556,6 +557,7 @@ export async function handleAccessCheck(
       // another subject is explained as direct: a request cannot name a client
       client: isSelfCheck ? getConnectionClient(socket) : undefined,
       delegation: isSelfCheck ? getConnectionDelegation(socket) : undefined,
+      agent: isSelfCheck ? getConnectionAgent(socket) : undefined,
     };
     const decisions = service.explain(
       targetAccessPrincipal,
@@ -633,6 +635,7 @@ export async function handleAccessCanI(
       groups,
       client: getConnectionClient(socket),
       delegation: getConnectionDelegation(socket),
+      agent: getConnectionAgent(socket),
     };
     const principalStr = principalToString(principal);
 

@@ -100,7 +100,13 @@ export async function authenticateHttpCaller(
 ): Promise<HttpCaller | Response> {
   if (deps.authMode === "none") {
     return {
-      access: { principal: null, collectives: [], groups: [], sourceIp },
+      access: {
+        principal: null,
+        collectives: [],
+        groups: [],
+        sourceIp,
+        agent: undefined,
+      },
       principal: ANONYMOUS_PRINCIPAL,
     };
   }
@@ -211,6 +217,7 @@ function authenticatedCaller(
       loginIdentity: auth.oauthIdentity,
       client: auth.client,
       delegation: auth.delegation,
+      agent: undefined,
     },
     principal: auth.principalId,
     token: {

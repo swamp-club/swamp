@@ -36,6 +36,11 @@ export interface AccessPrincipal {
    * site that drops it fails closed
    */
   readonly delegation: string | undefined;
+  /**
+   * the agent acting for this principal, whose ceiling narrows every decision;
+   * required so no site can drop it and hand an agent its caller's full rights
+   */
+  readonly agent: string | undefined;
 }
 
 export interface AccessResource {

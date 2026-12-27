@@ -601,6 +601,7 @@ const connectionSourceIp = new WeakMap<WebSocket, string>();
 const connectionLoginIdentity = new WeakMap<WebSocket, ActorIdentity>();
 const connectionClient = new WeakMap<WebSocket, string>();
 const connectionDelegation = new WeakMap<WebSocket, string>();
+const connectionAgent = new WeakMap<WebSocket, string>();
 const connectionTokenExpiresAt = new WeakMap<WebSocket, string>();
 const connectionCompression = new WeakMap<WebSocket, ConnectionCompression>();
 const principalSockets = new Map<string, Set<WebSocket>>();
@@ -1222,6 +1223,15 @@ export function getConnectionDelegation(
   return connectionDelegation.get(socket);
 }
 
+/** only the agent runtime sets this: no request, token or header may name an agent */
+export function setConnectionAgent(socket: WebSocket, agent: string): void {
+  connectionAgent.set(socket, agent);
+}
+
+export function getConnectionAgent(socket: WebSocket): string | undefined {
+  return connectionAgent.get(socket);
+}
+
 export function setConnectionTokenExpiresAt(
   socket: WebSocket,
   expiresAt: string | undefined,
@@ -1332,6 +1342,8 @@ export interface AccessCaller {
   readonly client?: string;
   /** set with an integration client; one without it is refused */
   readonly delegation?: string;
+  /** required so a caller built from an agent's connection keeps its ceiling */
+  readonly agent: string | undefined;
 }
 
 type DenialOrigin = Pick<AccessCaller, "sourceIp" | "loginIdentity" | "client">;
@@ -1348,6 +1360,7 @@ export function accessCallerOf(
     loginIdentity: connectionLoginIdentity.get(socket),
     client: connectionClient.get(socket),
     delegation: connectionDelegation.get(socket),
+    agent: connectionAgent.get(socket),
   };
 }
 
@@ -1391,6 +1404,7 @@ function decideForCaller(
     groups,
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
   const decision = every
     ? service.decideAll(accessPrincipal, action, resource.kind)
@@ -1423,6 +1437,7 @@ function decideForCaller(
 export interface DecisionSubject {
   readonly principal: Principal | null;
   readonly token?: TokenSessionBinding;
+  readonly agent?: string;
 }
 
 export function captureDecisionSubject(
@@ -1430,7 +1445,12 @@ export function captureDecisionSubject(
   principal: Principal | null,
 ): DecisionSubject {
   const token = connectionTokens.get(socket);
-  return { principal, ...(token ? { token: { ...token } } : {}) };
+  const agent = connectionAgent.get(socket);
+  return {
+    principal,
+    ...(token ? { token: { ...token } } : {}),
+    ...(agent === undefined ? {} : { agent }),
+  };
 }
 
 /**
@@ -1458,6 +1478,7 @@ export async function decideSubjectAccess(
         groups: [],
         client: undefined,
         delegation: undefined,
+        agent: subject.agent,
       },
       action,
       resource,
@@ -1500,6 +1521,7 @@ export async function decideSubjectAccess(
     client: record.client,
     // a server-token record never carries a delegation
     delegation: undefined,
+    agent: subject.agent,
   };
   return subjectAllowed(
     loader.decisionService,
@@ -1551,6 +1573,7 @@ function decideDelegatedSubject(
       groups: person.groups,
       client: integrationClient(record.integrationId),
       delegation: delegationId,
+      agent: subject.agent,
     },
     action,
     resource,
@@ -2201,6 +2224,7 @@ export function callerResourceDecider(
     groups: [...caller.groups],
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
   const adminDecision = service.decide(
     accessPrincipal,
@@ -2303,6 +2327,7 @@ export function authorizeAnyOrReject(
     groups,
     client: connectionClient.get(socket),
     delegation: connectionDelegation.get(socket),
+    agent: connectionAgent.get(socket),
   };
 
   if (
@@ -2390,6 +2415,7 @@ function accessPrincipalOf(
     groups: [...caller.groups],
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
 }
 

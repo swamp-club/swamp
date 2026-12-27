@@ -162,6 +162,7 @@ function allowed(
       groups: [],
       client: undefined,
       delegation: undefined,
+      agent: undefined,
     },
     "read",
     { kind: "workflow", name, fields: { name, tags: {}, collective: "" } },

@@ -36,6 +36,7 @@ const BOT: AccessPrincipal = {
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 
 const noConditions = () => false;

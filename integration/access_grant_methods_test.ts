@@ -51,6 +51,7 @@ function makePrincipal(id: string): AccessPrincipal {
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
 }
 

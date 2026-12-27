@@ -1,0 +1,84 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals } from "@std/assert";
+import {
+  assertPinnedSet,
+  productionSourceFiles,
+  repoRelative,
+  SRC_DIR,
+} from "./arch_fitness_helpers.ts";
+
+async function sites(pattern: RegExp): Promise<string[]> {
+  const found: string[] = [];
+  for await (const filePath of productionSourceFiles(SRC_DIR)) {
+    const rel = repoRelative(filePath);
+    const source = await Deno.readTextFile(filePath);
+    let site = 0;
+    for (const _ of source.matchAll(pattern)) found.push(`${rel}#${++site}`);
+  }
+  return found.sort();
+}
+
+Deno.test("agent rules: only the agent runtime names a connection's agent", async () => {
+  // the declaration; the runtime joins this list when it is built
+  assertPinnedSet(
+    await sites(/\bsetConnectionAgent\(/g),
+    ["src/serve/handlers/shared.ts#1"],
+    "calls that set a connection's agent",
+    "an agent set from anything a client sends lets that client choose its ceiling",
+  );
+});
+
+Deno.test("agent rules: no request names an agent for its own connection", async () => {
+  assertEquals(await sites(/payload\??\.agent\b/g), []);
+});
+
+// Each authenticates a person or serve itself, or explains one: no agent runs
+// behind it. A decision on an agent's connection must carry that agent instead.
+const AGENT_LEFT_UNDEFINED = [
+  "src/cli/commands/access_check.ts#1",
+  "src/cli/commands/serve.ts#1",
+  "src/cli/commands/serve.ts#2",
+  "src/cli/commands/serve.ts#3",
+  "src/domain/access/grant_based_access_decision_service.ts#1",
+  "src/libswamp/extensions/doctor_signal_triggers.ts#1",
+  "src/serve/admin_auth.ts#1",
+  "src/serve/admin_auth.ts#2",
+  "src/serve/datastore_api.ts#1",
+  "src/serve/http_caller_auth.ts#1",
+  "src/serve/http_caller_auth.ts#2",
+  "src/serve/run_vault_access_policy.ts#1",
+  "src/serve/run_vault_access_policy.ts#2",
+  "src/serve/run_vault_access_policy.ts#3",
+  "src/serve/run_vault_access_policy.ts#4",
+  "src/serve/signal_http.ts#1",
+  "src/serve/signal_http.ts#2",
+  "src/serve/signal_sender.ts#1",
+  "src/serve/trigger_authorizer.ts#1",
+];
+
+Deno.test("agent rules: only a person's or serve's own caller leaves the agent undefined", async () => {
+  assertPinnedSet(
+    await sites(/\bagent:\s*undefined\b/g),
+    AGENT_LEFT_UNDEFINED,
+    "callers with the agent left undefined",
+    "a decision for an agent without its name gets the caller's full rights",
+  );
+});

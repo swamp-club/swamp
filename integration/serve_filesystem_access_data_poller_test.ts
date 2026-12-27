@@ -69,6 +69,7 @@ const GRANTEE: AccessPrincipal = {
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 const RESOURCE = { kind: "model" as const, name: "granted-model", fields: {} };
 
@@ -480,6 +481,7 @@ function decisionFor(loader: PolicySnapshotLoader, id: string): string {
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   return loader.decisionService.decide(principal, "read", RESOURCE)?.effect ??
     "deny";

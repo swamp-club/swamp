@@ -1039,6 +1039,7 @@ function grantAuthority(grants: Partial<Grant>[]): CallerAuthority {
           groups: [],
           client: undefined,
           delegation: undefined,
+          agent: undefined,
         },
         action,
         resource,

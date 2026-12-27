@@ -48,8 +48,12 @@ import {
   ServeRunVaultPolicy,
   serviceRunVaultScope,
 } from "./run_vault_access_policy.ts";
+import { captureRunPrincipal } from "./run_vault_access_policy.ts";
 import type { TokenAdmissionChecker } from "./token_admission.ts";
-import type { ConnectionContext } from "./handlers/shared.ts";
+import {
+  type ConnectionContext,
+  setConnectionAgent,
+} from "./handlers/shared.ts";
 
 function grant(overrides: Partial<Grant> = {}): Grant {
   return {
@@ -91,6 +95,7 @@ function user(id = "bot", groups: string[] = []): AccessPrincipal {
     groups,
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
 }
 
@@ -1413,4 +1418,16 @@ Deno.test("ServeRunVaultPolicy: a minted token's run is judged with the membersh
   });
   const decision = await policy.decide("roomcontrol", "read", "get");
   assertEquals(decision.allowed, false);
+});
+
+Deno.test("captureRunPrincipal: a run from an agent's connection has no principal to act as, so its scope refuses", () => {
+  const socket = {} as WebSocket;
+  const alice = { kind: "user" as const, id: "alice" };
+  assertEquals(captureRunPrincipal(socket, alice)?.source, "session");
+  setConnectionAgent(socket, "helper");
+  assertEquals(captureRunPrincipal(socket, alice), {
+    source: "missing",
+    label: "the agent helper",
+  });
+  assertEquals(captureRunPrincipal(socket, null)?.source, "missing");
 });

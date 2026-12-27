@@ -59,6 +59,7 @@ import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   captureDecisionSubject,
   type ConnectionContext,
+  getConnectionAgent,
   getConnectionClient,
   getConnectionCollectives,
   getConnectionDelegation,
@@ -435,6 +436,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         collectives: inputs.collectives,
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       });
     }
     const now = (this.#deps.now ?? Date.now)();
@@ -471,6 +473,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         collectives: inputs.collectives,
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       };
     }
     let record: ServerToken;
@@ -503,6 +506,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         collectives: memberships.collectives,
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       };
     }
     return {
@@ -511,6 +515,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
       collectives: inputs.collectives,
       client: undefined,
       delegation: undefined,
+      agent: undefined,
     };
   }
 }
@@ -571,6 +576,12 @@ export function captureRunPrincipal(
   socket: WebSocket,
   principal: Principal | null,
 ): RunPrincipalInputs | null {
+  // a run's record names no agent, so its steps would act with the caller's
+  // rights; a missing principal is refused, where null would go unchecked
+  const agent = getConnectionAgent(socket);
+  if (agent !== undefined) {
+    return { source: "missing", label: `the agent ${agent}` };
+  }
   if (!principal) return null;
   const idpGroups = [...getConnectionGroups(socket)];
   const collectives = [...getConnectionCollectives(socket)];

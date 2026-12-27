@@ -391,6 +391,7 @@ const GRANTEE: AccessPrincipal = {
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 const GRANTED_RESOURCE: AccessResource = {
   kind: "model",
