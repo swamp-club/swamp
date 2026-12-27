@@ -697,3 +697,55 @@ Deno.test("parseLineageStarted: reads a lower follows fence, and drops one that 
   assertEquals(read({ ...base, follows: "3" })?.follows, undefined);
   assertEquals(read(base), base);
 });
+
+Deno.test("decideLocalCopy: a booting follower's copy that is a prefix of the lineage trails; anything else restores (swamp-club#6449)", () => {
+  // The head acknowledges cursor 9, written under fence 3.
+  const lineages = [published(3, { confirmed: 2, head: 9 })];
+  const copy = { replicaRoot: ROOT, lineageFence: 3, txid: txid(5) };
+  const marked = head(3, 9).mark.commit!;
+  const local = { copy, held: 7, writerFence: 3 };
+  const decide = (
+    changed: Partial<NonNullable<Parameters<typeof decideLocalCopy>[0]>>,
+    options = { following: true, mayTrail: true },
+  ) =>
+    decideLocalCopy(
+      { ...local, ...changed },
+      lineages,
+      ReplicaRoot.of(ROOT),
+      options,
+    ).kind;
+
+  assertEquals(decide({}), "trailing");
+  assertEquals(decide({ lineage: own(2) }), "trailing", "led long before");
+  assertEquals(decide({ held: 9, heldCommit: marked }), "trailing");
+
+  assertEquals(decide({}, { following: true, mayTrail: false }), "behind");
+  assertEquals(decide({}, { following: false, mayTrail: true }), "behind");
+  assertEquals(decide({ held: 10 }), "behind", "past the mark");
+  assertEquals(decide({ held: undefined }), "behind", "unreadable");
+  assertEquals(decide({ held: 0 }), "behind", "holds nothing");
+  assertEquals(decide({ held: 9 }), "behind", "the mark's commit is unknown");
+  for (
+    const other of [
+      { namespace: "x" },
+      { partition: "data/b" },
+      { seq: 8 },
+      { txnId: "other" },
+    ]
+  ) {
+    assertEquals(
+      decide({ held: 9, heldCommit: { ...marked, ...other } }),
+      "behind",
+      "another commit at the mark",
+    );
+  }
+  assertEquals(decide({ writerFence: 2 }), "behind", "the writer changed");
+  assertEquals(decide({ writerFence: undefined }), "behind");
+  assertEquals(decide({ lineage: own(3) }), "behind", "it wrote this lineage");
+  assertEquals(decide({ lineage: own(4) }), "behind", "it wrote one since");
+  assertEquals(
+    decide({ copy: { ...copy, lineageFence: 2 } }),
+    "foreign",
+    "another lineage",
+  );
+});

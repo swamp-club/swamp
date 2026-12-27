@@ -429,6 +429,7 @@ interface RepoContextState {
    * leader's feed is followed from them
    */
   readonly unrestoredFollowerCopies: Set<string>;
+  readonly trailingFollowerCopies: Set<string>;
   /**
    * kept across teardowns, so a later lease in the process still finds its copy's
    * lineage
@@ -529,6 +530,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   restoredCopies: new Set(),
   repairOwed: new Map(),
   unrestoredFollowerCopies: new Set(),
+  trailingFollowerCopies: new Set(),
   copiesByDatastore: new Map(),
   releases: [],
   markedCheckouts: new Map(),
@@ -753,6 +755,14 @@ export async function refreshV3FollowerCopy(
   await repoState().opened.get(key)?.catchUp();
 }
 
+/** the copy's datastore when this process has it open */
+export function openV3DatastoreAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): V3Datastore | undefined {
+  return repoState().opened.get(handleKey(repoDir, config));
+}
+
 export interface V3ReadModelStanding {
   readonly settling: boolean;
   readonly cause: ReadModelSettlingCause | "copy-not-current" | undefined;
@@ -793,6 +803,14 @@ export function v3FollowerCopyUnrestored(
   config: V3DatastoreConfig,
 ): boolean {
   return repoState().unrestoredFollowerCopies.has(handleKey(repoDir, config));
+}
+
+/** a following boot restored nothing and left the gap to the leader's feed */
+export function v3FollowerCopyTrails(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): boolean {
+  return repoState().trailingFollowerCopies.has(handleKey(repoDir, config));
 }
 
 /**
@@ -1171,6 +1189,8 @@ interface EnsureV3CopyOptions {
   readonly stillCurrent?: () => boolean;
   /** see decideLocalCopy: only a serve follower's boot and refresh */
   readonly following?: boolean;
+  /** see decideLocalCopy: only a serve follower's boot */
+  readonly mayTrail?: boolean;
   /** honoured until the restore is installed; the rebuild after it completes */
   readonly signal?: AbortSignal;
 }
@@ -1197,6 +1217,7 @@ async function ensureV3CopyCurrentNow(
         lockWaitMs: resolveLockTimeoutMs(),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
         ...(options.following === true ? { following: true } : {}),
+        ...(options.mayTrail === true ? { mayTrail: true } : {}),
         ...(options.recheck === true ? { mustBeCurrent: true } : {}),
       },
     );
@@ -1212,6 +1233,11 @@ async function ensureV3CopyCurrentNow(
       repoState().unrestoredFollowerCopies.add(key);
     } else {
       repoState().unrestoredFollowerCopies.delete(key);
+    }
+    if (refresh.trailing === true) {
+      repoState().trailingFollowerCopies.add(key);
+    } else {
+      repoState().trailingFollowerCopies.delete(key);
     }
   }
   const datastore = resolve(config.path);
@@ -2250,6 +2276,8 @@ async function followV3Datastore(
   // boots; its feed is not followed until a tick's refresh restores it
   await ensureV3CopyCurrent(repoDir, config, "read", {
     following: true,
+    // later follows are a tick's, whose refresh restores
+    mayTrail: !repoState().serveTeams.has(resolve(config.path)),
     ...(signal === undefined ? {} : { signal }),
   });
   const handle = v3DatastoreFor(repoDir, config);
@@ -4899,6 +4927,9 @@ function isBudgetAbort(error: unknown, reason: unknown): boolean {
 
 export const SERVE_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
 
+/** small, since a batch holds the lock a follower applies the leader's commits under */
+export const FOLLOWER_SYNC_BATCH = 10;
+
 const SERVE_CHUNK_GC_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
@@ -5042,14 +5073,18 @@ export async function v3RetentionHistory(
 }
 
 /** the next tick retries, and the reboot check still covers the files */
-export async function syncUnsyncedQuietly(handle: V3Datastore): Promise<void> {
+export async function syncUnsyncedQuietly(
+  handle: V3Datastore,
+  options: { readonly signal?: AbortSignal; readonly batch?: number } = {},
+): Promise<void> {
   try {
-    const synced = await handle.readModel.syncUnsyncedFiles();
+    const synced = await handle.readModel.syncUnsyncedFiles(options);
     if (synced > 0) {
       logger
         .debug`Synced ${synced} files the read model of the v3 datastore at ${handle.datastorePath} wrote unsynced`;
     }
   } catch (error) {
+    if (options.signal?.aborted && error === options.signal.reason) return;
     logger
       .warn`Syncing the read model's unsynced files of the v3 datastore at ${handle.datastorePath} failed; the next tick retries: ${error}`;
   }
@@ -5060,43 +5095,74 @@ export async function syncUnsyncedQuietly(handle: V3Datastore): Promise<void> {
  * runs never overlap, and stop aborts the one in flight and waits for it
  */
 export class V3MaintenanceTimer {
+  #handle: V3Datastore;
   #timer: ReturnType<typeof setInterval> | undefined;
+  /** apart from #timer, which says this node does the leader's work */
+  #followTimer: ReturnType<typeof setInterval> | undefined;
   #running: Promise<void> | undefined;
   #stopping = new AbortController();
 
   constructor(
-    private readonly handle: V3Datastore,
+    handle: V3Datastore,
     private readonly intervalMs: number = SERVE_MAINTENANCE_INTERVAL_MS,
-  ) {}
+  ) {
+    this.#handle = handle;
+  }
 
-  start(): void {
+  /** a node that followed passes its handle: a failed restore replaces it */
+  start(handle: V3Datastore = this.#handle): void {
     if (this.#timer !== undefined) return;
-    this.handle.foldBehindReadModel?.();
+    this.#handle = handle;
+    clearInterval(this.#followTimer);
+    this.#followTimer = undefined;
+    this.#handle.foldBehindReadModel?.();
     this.#timer = setInterval(() => this.tick(), this.intervalMs);
     Deno.unrefTimer(this.#timer);
     // Files an earlier serve left unsynced are made durable at once, not an
     // interval later.
-    this.#running ??= syncUnsyncedQuietly(this.handle).finally(() => {
+    this.#running ??= syncUnsyncedQuietly(this.#handle).finally(() => {
       this.#running = undefined;
     });
+  }
+
+  /**
+   * only syncs what the read model wrote, now and every interval: the leader
+   * compacts and sweeps. current is asked each time, and names none while a
+   * failed restore left the copy closed
+   */
+  startFollowing(current: () => V3Datastore | undefined): void {
+    if (this.#timer !== undefined || this.#followTimer !== undefined) return;
+    const sync = () => {
+      const handle = current();
+      if (this.#running !== undefined || handle === undefined) return;
+      this.#running = syncUnsyncedQuietly(handle, {
+        signal: this.#stopping.signal,
+        batch: FOLLOWER_SYNC_BATCH,
+      }).finally(() => {
+        this.#running = undefined;
+      });
+    };
+    this.#followTimer = setInterval(sync, this.intervalMs);
+    Deno.unrefTimer(this.#followTimer);
+    sync();
   }
 
   tick(): void {
     if (this.#running !== undefined) return;
     const stop = this.#stopping.signal;
     this.#running = (async () => {
-      await compactQuietly(this.handle, SERVE_COMPACTION_TIMEOUT_MS, stop);
+      await compactQuietly(this.#handle, SERVE_COMPACTION_TIMEOUT_MS, stop);
       if (stop.aborted) return;
       await collectChunksQuietly(
-        this.handle,
+        this.#handle,
         SERVE_CHUNK_GC_TIMEOUT_MS,
         // only storage that quarantines a damaged chunk is verified: the
         // filesystem's own _blobs/
-        isChunkQuarantine(this.handle.storage) ? SERVE_CHUNK_VERIFY_BYTES : 0,
+        isChunkQuarantine(this.#handle.storage) ? SERVE_CHUNK_VERIFY_BYTES : 0,
         stop,
       );
       if (stop.aborted) return;
-      await syncUnsyncedQuietly(this.handle);
+      await syncUnsyncedQuietly(this.#handle);
     })().finally(() => {
       this.#running = undefined;
     });
@@ -5135,7 +5201,8 @@ export class V3MaintenanceTimer {
     waitMs: number = SERVE_HISTORY_COMPACT_WAIT_MS,
   ): Promise<HistoryCompactionOutcome> {
     if (
-      this.#timer === undefined || !holdsV3WriterLock(this.handle.datastorePath)
+      this.#timer === undefined ||
+      !holdsV3WriterLock(this.#handle.datastorePath)
     ) {
       throw new V3MaintenanceNotLeadingError();
     }
@@ -5145,7 +5212,7 @@ export class V3MaintenanceTimer {
     const outcome = await this.runExclusive(
       () => {
         ran = true;
-        return compactHistoryReporting(this.handle, budgetMs, stopOrCancel);
+        return compactHistoryReporting(this.#handle, budgetMs, stopOrCancel);
       },
       AbortSignal.any([stopOrCancel, AbortSignal.timeout(waitMs)]),
     );
@@ -5157,6 +5224,8 @@ export class V3MaintenanceTimer {
   async stop(): Promise<void> {
     if (this.#timer !== undefined) clearInterval(this.#timer);
     this.#timer = undefined;
+    clearInterval(this.#followTimer);
+    this.#followTimer = undefined;
     const stopping = this.#stopping;
     stopping.abort();
     try {

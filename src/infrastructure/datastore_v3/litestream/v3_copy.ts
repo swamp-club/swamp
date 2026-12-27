@@ -69,7 +69,7 @@ import { readModelStateDir } from "../record_path_guard.ts";
 import { ReadModelState } from "../read_model_state.ts";
 import {
   migrateCommitsDatabase,
-  peekHighWaterCursor,
+  peekCopy,
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
 import { type GatedDatabase, openGatedDatabase } from "../commits_db_gate.ts";
@@ -337,6 +337,8 @@ export interface V3CopyRefresh {
    * one a full disk never wrote, so no feed is followed from it
    */
   readonly followRestoreSkipped?: string;
+  /** nothing was restored: the copy lacks commits only the feed will bring */
+  readonly trailing?: true;
 }
 
 /**
@@ -385,6 +387,8 @@ export interface V3CopyRefreshOptions {
   readonly signal?: AbortSignal;
   /** the copy follows another writer's lineage: see decideLocalCopy */
   readonly following?: boolean;
+  /** see decideLocalCopy: only a serve follower's boot */
+  readonly mayTrail?: boolean;
   /** a read that cannot be brought up to date fails instead of reading the last restore */
   readonly mustBeCurrent?: boolean;
 }
@@ -441,12 +445,14 @@ async function makeV3CopyCurrentNow(
   const published = await readLineages(registry, copy.datastorePath, root);
   refuseForeignLineage(copy, published, root);
   const following = options.following === true;
+  const mayTrail = options.mayTrail === true;
   const first = decideLocalCopy(
     await localState(paths, following),
     published,
     root,
-    { following },
+    { following, mayTrail },
   );
+  if (first.kind === "trailing") return trailingCopy(copy);
   // a copy restored or seeded from here on is no longer what was read
   if (first.kind !== "current") dropLineageSnapshots(copy.datastorePath);
   if (first.kind === "none") {
@@ -487,8 +493,12 @@ async function makeV3CopyCurrentNow(
     const local = await localState(paths, following);
     const lineagesNow = await registry.read(root);
     refuseForeignLineage(copy, lineagesNow, root);
-    const decision = decideLocalCopy(local, lineagesNow, root, { following });
+    const decision = decideLocalCopy(local, lineagesNow, root, {
+      following,
+      mayTrail,
+    });
     if (decision.kind === "none" || decision.kind === "current") return {};
+    if (decision.kind === "trailing") return trailingCopy(copy);
     const neverRestored = copyNeverRestored(local);
     signal?.throwIfAborted();
     try {
@@ -943,12 +953,24 @@ async function localState(paths: ReplicationPaths, withHeld = false) {
   if (!await exists(paths.commitsDb)) return undefined;
   const copy = await readCopyState(paths);
   const lineage = await readLineage(paths);
-  const held = withHeld ? peekHighWaterCursor(paths.commitsDb) : undefined;
+  const held = withHeld ? peekCopy(paths.commitsDb) : undefined;
   return {
     ...(copy !== undefined ? { copy } : {}),
     ...(lineage !== undefined ? { lineage } : {}),
-    ...(held !== undefined ? { held } : {}),
+    ...(held !== undefined ? { held: held.mark.cursor } : {}),
+    ...(held?.mark.commit !== undefined
+      ? { heldCommit: held.mark.commit }
+      : {}),
+    ...(held?.writerFence !== undefined
+      ? { writerFence: held.writerFence }
+      : {}),
   };
+}
+
+function trailingCopy(copy: V3Copy): V3CopyRefresh {
+  logger
+    .info`This checkout's copy of the v3 datastore at ${copy.datastorePath} is on the current replication lineage, so nothing is restored: the leader's commit feed brings what it lacks`;
+  return { trailing: true };
 }
 
 function skippedWhileFollowing(

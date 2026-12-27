@@ -4686,9 +4686,14 @@ under the grant `scripts/compile.ts` names, so a change to that grant is
 tested too.
 
 The cost moves to the first open after a reboot: it hashes every file
-written since the list was last cleared, holding the read model's lock. The
-list is bounded by the checkout's keys, but a long-running `serve` can
-leave most of its cache on it. A listed file the state shows present with no
+written since the list was last cleared, holding the read model's lock. A
+running serve therefore syncs the listed files and clears them
+(`syncUnsyncedFiles`), at its start and every hour. A team follower does so too
+(`V3MaintenanceTimer.startFollowing`, swamp-club#6449), since it writes as many
+files as its leader and a pod that moves to another node has another boot id. It
+works in batches of 10 rather than 500: a batch holds the lock the leader's
+commits are applied under, and 500 files on a slow disk can hold it as long as a
+read waits for the feed. Files written in the last hour are still hashed. A listed file the state shows present with no
 live record for its owner cannot be checked, so it resets the state; it is
 logged as such. A key the writer had already overwritten is written twice,
 still cheaper than a reset.
@@ -4703,8 +4708,8 @@ exclusive section, so an index read (`liveRecords`, `chunksInUse`) before
 the first catch-up of a new boot is not covered by it. Serve's
 `syncUnsyncedFiles` opens such a section too, so its reboot check runs
 without the `anotherProcessWritesCheckout` gate a catch-up has; the window is
-narrow, since serve holds the writer lock then and the check runs once per
-boot. A commit whose apply
+narrow: a leader holds the writer lock then, a follower's boot catch-up has
+already run the check, and it runs once per boot. A commit whose apply
 fails is not recorded, so the files it wrote before failing are not listed:
 until its retry rewrites them, a reboot can leave one torn. `commits.db` keeps
 `synchronous=FULL` and stays the source of truth. On macOS that is a plain
@@ -6874,7 +6879,8 @@ v2 datastore it reports that chunk GC applies only to v3. A writing CLI
 command compacts by `DEFAULT_COMPACTION_POLICY` at teardown, while it still
 holds the lock. Serve, which holds the lock for its lifetime so the CLI's
 `datastore gc` cannot run beside it, compacts and then sweeps chunks every
-hour (`V3MaintenanceTimer`). `datastore status` reports the format
+hour (`V3MaintenanceTimer`). A team follower's timer does neither: it only
+syncs the files its read model wrote. `datastore status` reports the format
 and the commit log (commits stored, compacted through, and the head cursor:
 the larger of the compaction point and the commits table's `sqlite_sequence`,
 which outlives a truncation, so it never decreases within one store file; only
@@ -11277,8 +11283,9 @@ datastore, and the writer lease elects the leader.
 runs work and keeps the leader's timers. The others follow. Serve asks for
 its hold with `followV3Lease`: `holdV3Writer` (`follow: true`) tries the
 lease once, without the lock timeout, and a busy lease leaves the node
-following, its copy made current for reads (`followV3Datastore`). Nothing is
-recovered, marked or replicated by a follower.
+following, its copy made current for reads (`followV3Datastore`), or left
+trailing for the commit feed to complete (below). Nothing is recovered, marked
+or replicated by a follower.
 
 - `ServeLeadership` (`src/serve/serve_leadership.ts`) tracks the role. On
   every tick (10 s, or just after the holder's lease expires when that is
@@ -11561,8 +11568,8 @@ commits it pages:
   effects, the bounded feed and this gate for serve.
 
 **The leader's work.** Retention, server token GC, the continuation sweep,
-v3 maintenance and the Litestream sidecar upkeep start only on the leader; a
-follower starts them when it first leads. Grant config (`admins` and the
+v3 compaction and chunk sweeps, and the Litestream sidecar upkeep start only on
+the leader; a follower starts them when it first leads. Grant config (`admins` and the
 grant files) is applied only by the node that leads: at boot, and when it
 takes the lead, where it re-reads its grant sources as they are then
 (`GrantsDirectoryPoller.reconcileNow`), never its boot snapshot, which
@@ -11660,7 +11667,7 @@ waits (`datastore_claimed`).
   finish on the worker; its result reaches the old leader, which cannot
   commit it, and the new leader settles the run `interrupted`. Forwarding
   results to the new leader is not done yet.
-- A follower whose commit feed is down restores its whole copy when the
+- A running follower whose commit feed is down restores its whole copy when the
   published head moved (about 4.5 s per GB). Litestream follow mode as a
   warm standby is a later step.
 - A team runs one build on every node. A follower restores the leader's
@@ -11858,7 +11865,23 @@ says why. A follower never
 subscribes from commits of its own that no head acknowledged: its boot and
 every refresh restore them away, and a copy whose restore of them failed opens
 no feed. The 30 s
-staleness bound stays. Before a forwarded write's last reply goes back, the
+staleness bound stays.
+
+**A restart follows from its own copy** (swamp-club#6449). The feed appends the
+leader's commits to the copy, so the position its last restore recorded is
+older than the head after any write, and a restart used to restore the whole
+database even when it lacked nothing. A booting follower now keeps a copy that
+is a prefix of the current lineage (`trailing`, in `decideLocalCopy`; the
+conditions are in `datastore-litestream.md`) and follows the feed from the
+copy's own cursor. Until the first frame applies the node is stale, and the
+startup gate keeps it out of rotation and its credentials unchecked until it
+holds the leader's head. With no feed, or a leader that names no trusted
+address, `ServeLeadership.start` restores at once. A feed that fails, or a
+leader that compacted past the cursor, leaves it to the next tick, which
+restores as before. Only the boot does this: a running follower that loses its
+feed still restores.
+
+ Before a forwarded write's last reply goes back, the
 follower waits (at most 5 s, and not at all while its feed is down) until its
 copy holds the leader's head, so the caller reads its own write from that node
 next.

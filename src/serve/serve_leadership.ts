@@ -145,6 +145,8 @@ export interface ServeLeadershipDeps {
   readonly store: ControlPlaneStore;
   /** signal aborts only when serve stops; honoured until a restore is installed */
   refreshCopy(signal: AbortSignal): Promise<void>;
+  /** the copy at boot lacks commits only the feed will bring */
+  readonly copyTrails?: () => boolean;
   /**
    * a follower applies it instead of restoring every tick, and restores only
    * when it is not current. Absent, every tick restores.
@@ -344,9 +346,15 @@ export class ServeLeadership {
       await this.#writeRecord();
       await this.#deps.onLead(() => this.#stopped);
     } else {
-      this.#refreshedAt = this.#now();
+      const trails = this.#deps.copyTrails?.() === true;
+      // stale until a frame applies: nothing else has made it current
+      if (!trails) this.#refreshedAt = this.#now();
       await this.#readLeader();
       const leader = this.#leader;
+      if (
+        trails &&
+        (this.#deps.feed === undefined || leader?.address === undefined)
+      ) await this.#restoreTrailing();
       this.#deps.feed?.follow(leader);
       if (leader === undefined) {
         logger
@@ -548,6 +556,16 @@ export class ServeLeadership {
       return outcome;
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /** no feed will bring what the copy lacks; on a failure the next tick restores */
+  async #restoreTrailing(): Promise<void> {
+    try {
+      if (await this.#refresh()) this.#refreshedAt = this.#now();
+    } catch (error) {
+      logger
+        .warn`Restoring this node's copy before it follows the leader failed; the next tick retries: ${error}`;
     }
   }
 

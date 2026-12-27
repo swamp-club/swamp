@@ -1227,6 +1227,21 @@ a restore runs: a copy state a full disk never wrote can make a copy holding
 its own commits read as merely behind. A command or a writer keeps such
 commits: they replicate when the checkout's writer continues its lineage.
 
+A serve follower's boot, and nothing else, may keep a copy that is behind
+(swamp-club#6449). `decideLocalCopy` answers **trailing** instead of behind when
+the copy is a prefix of the current lineage, and the commit feed brings the
+rest. All of these must hold, or the copy is restored:
+
+- its last restore was of the current lineage;
+- its high-water cursor is above 0 and at or below the head's mark, and at the
+  mark it holds the mark's commit;
+- its stored writer fence is the head's, so no other writer has written since. A
+  claim moves only under a newer lease, and the feed does not carry claims;
+- it has led no lineage since that restore, so it holds no commits of its own.
+
+A page-level increment is not possible here: the feed writes the leader's
+commits into the copy as SQLite sees fit, so its pages are not the lineage's.
+
 **The restore** (`restoreV3Copy`) runs the hash-checked binary into a temp
 file beside the copy, with `-txid` set to the head:
 

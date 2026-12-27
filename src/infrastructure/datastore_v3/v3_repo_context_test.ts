@@ -66,6 +66,7 @@ import {
   compactRetentionQuietly,
   drainAllV3Owed,
   ensureV3CopyCurrent,
+  FOLLOWER_SYNC_BATCH,
   holdV3Writer,
   hydrateV3BehaviorPartition,
   hydrateV3RunPartitions,
@@ -81,6 +82,7 @@ import {
   v3CommandCommits,
   v3DatastoreFor,
   v3DirectControlPlaneAt,
+  V3MaintenanceNotLeadingError,
   V3MaintenanceTimer,
   v3RepositoryFactoryConfig,
   v3RetentionHistory,
@@ -2717,4 +2719,102 @@ Deno.test("v3RepositoryFactoryConfig: a solo checkout another live process write
     assertEquals(await Deno.readTextFile(viewFile), recorded);
     assertEquals(await caughtUp(repoDir), true);
   });
+});
+
+function followerHandle() {
+  const syncs: { signal?: AbortSignal; batch?: number }[] = [];
+  let calls = 0;
+  let release: () => void = () => {};
+  const handle = {
+    datastorePath: "/fake",
+    storage: {},
+    readModel: {
+      syncUnsyncedFiles: (
+        options: { signal?: AbortSignal; batch?: number },
+      ) => {
+        syncs.push(options);
+        return new Promise<number>((resolve, reject) => {
+          release = () => resolve(0);
+          options.signal?.addEventListener(
+            "abort",
+            () => reject(options.signal!.reason),
+          );
+        });
+      },
+    },
+    compactIfDue: () => {
+      calls++;
+      return Promise.resolve(undefined);
+    },
+    collectChunks: () => {
+      calls++;
+      return Promise.resolve({ deleted: 0, damaged: [] });
+    },
+  } as unknown as V3Datastore;
+  return { handle, syncs, leaderCalls: () => calls, finish: () => release() };
+}
+
+Deno.test("V3MaintenanceTimer.startFollowing: syncs at once and every interval in small batches, and never compacts or sweeps (swamp-club#6449)", async () => {
+  const fake = followerHandle();
+  const timer = new V3MaintenanceTimer(fake.handle, 1);
+  timer.startFollowing(() => fake.handle);
+  timer.startFollowing(() => fake.handle);
+  assertEquals(fake.syncs.length, 1);
+  assertEquals(fake.syncs[0].batch, FOLLOWER_SYNC_BATCH);
+  fake.finish();
+  await waitFor(() => fake.syncs.length === 2, "the interval's sync");
+  await timer.stop();
+  assertEquals(fake.leaderCalls(), 0);
+});
+
+Deno.test("V3MaintenanceTimer.startFollowing: each sync asks for the open handle, and one with none open waits for the next (swamp-club#6449)", async () => {
+  const first = followerHandle();
+  const second = followerHandle();
+  const open: { handle?: V3Datastore } = {};
+  const timer = new V3MaintenanceTimer(first.handle, 1);
+  timer.startFollowing(() => open.handle);
+  assertEquals(first.syncs.length, 0);
+  open.handle = second.handle;
+  await waitFor(() => second.syncs.length === 1, "a sync of the new handle");
+  assertEquals(first.syncs.length, 0);
+  await timer.stop();
+});
+
+Deno.test("V3MaintenanceTimer.stop: aborts a follower's sync in flight (swamp-club#6449)", async () => {
+  const fake = followerHandle();
+  const timer = new V3MaintenanceTimer(fake.handle, 60_000);
+  timer.startFollowing(() => fake.handle);
+  await timer.stop();
+  assert(fake.syncs[0].signal?.aborted);
+});
+
+Deno.test("V3MaintenanceTimer.start: a promotion ends the follower's timer, maintains the handle it is given, and startFollowing then does nothing (swamp-club#6449)", async () => {
+  const followed = followerHandle();
+  const leads = fakeHandle();
+  const timer = new V3MaintenanceTimer(followed.handle, 1);
+  timer.startFollowing(() => followed.handle);
+  followed.finish();
+  await timer.runExclusive(() => Promise.resolve());
+  const before = followed.syncs.length;
+  timer.start(leads.handle);
+  timer.startFollowing(() => followed.handle);
+  await waitFor(() => leads.calls() === 1, "the leader's compaction");
+  leads.finish();
+  await timer.stop();
+  assertEquals(followed.syncs.length, before);
+  assertEquals(followed.leaderCalls(), 0);
+});
+
+Deno.test("V3MaintenanceTimer.compactNow: refused on a node that only follows (swamp-club#6449)", async () => {
+  const fake = followerHandle();
+  const timer = new V3MaintenanceTimer(fake.handle, 60_000);
+  timer.startFollowing(() => fake.handle);
+  try {
+    await assertRejects(
+      () => timer.compactNow(1_000, new AbortController().signal),
+      V3MaintenanceNotLeadingError,
+    );
+  } finally {
+    await timer.stop();
+  }
 });
