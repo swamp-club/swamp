@@ -21,8 +21,9 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
   it needs. A voided or missing note keeps the gate shut.
 - Check more than `blocking == 0`: also `missingVerifiers == 0` and
   `errored == 0`, or name each check the stage relies on. The same goes for
-  workspace-git's `pushWhen`: an errored check counts in neither `blocking` nor
-  `missingVerifiers`, so without `errored == 0` its commit is pushed.
+  workspace-git's `pushWhen` and a decider rule that answers on clean findings:
+  an errored check counts in neither `blocking` nor `missingVerifiers`, so
+  without `errored == 0` its commit is pushed, or its item passes.
 - Name the outcome a gate needs (`== "yes"`); never `!= "no"`, which lets
   `needs_person` through.
 - Ask for fresh work by `judgedAt` (or `verifiedAt` per check), never by a
