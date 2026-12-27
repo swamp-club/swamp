@@ -991,7 +991,7 @@ questions:
       when:
         lines: { check: "inputs.lines <= 500", value: inputs.lines }
         clean:
-          check: "notes.findings.blocking == 0"
+          check: "notes.findings.blocking == 0 && notes.findings.missingVerifiers == 0 && notes.findings.errored == 0"
           value: notes.findings.blocking
 ```
 
@@ -1187,13 +1187,13 @@ works never needs the right to push.
 
 **Settings:**
 
-| Setting    | Default                | Notes                                                                    |
-| ---------- | ---------------------- | ------------------------------------------------------------------------ |
-| `lease`    | **refused without it** | the lease that names the folder (`workspace.path`)                       |
-| `remote`   | **refused without it** | https, ssh or a folder path; one carrying a password or token is refused |
-| `base`     | **refused without it** | read once, when the first workspace is made                              |
-| `branch`   | the item's name        | cannot be `base`                                                         |
-| `pushWhen` | **refused without it** | CEL over `subject`, `item`, `notes`; ask for clean findings at least     |
+| Setting    | Default                | Notes                                                                                                                                               |
+| ---------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lease`    | **refused without it** | the lease that names the folder (`workspace.path`)                                                                                                  |
+| `remote`   | **refused without it** | https, ssh or a folder path; one carrying a password or token is refused                                                                            |
+| `base`     | **refused without it** | read once, when the first workspace is made                                                                                                         |
+| `branch`   | the item's name        | cannot be `base`                                                                                                                                    |
+| `pushWhen` | **refused without it** | CEL over `subject`, `item`, `notes`; at least `notes.findings.blocking == 0 && notes.findings.missingVerifiers == 0 && notes.findings.errored == 0` |
 
 **Signing in:** git signs in as the machine running the step does (an SSH key or
 a credential helper); no setting takes a credential. `prepare` needs read

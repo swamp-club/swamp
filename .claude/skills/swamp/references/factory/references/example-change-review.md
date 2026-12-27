@@ -515,7 +515,7 @@ jobs:
                       "value": "item.fields.lines",
                     },
                     "clean": {
-                      "check": "notes.findings.blocking == 0",
+                      "check": "notes.findings.blocking == 0 && notes.findings.missingVerifiers == 0 && notes.findings.errored == 0",
                       "value": "notes.findings.blocking",
                     },
                   },
