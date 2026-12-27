@@ -238,8 +238,8 @@ needs_attention, rejected, done) and a conformance-check stage snippet.
   plan needs a person, and `export` won't repair it. The mark is no signature.
 - Give each item its own file. After a failed write the file is gone.
 - It compares step ids, never step content.
-- Keep the plan outside the worker's folder, and name it in the checker's
-  `expectedFiles`.
+- Keep the plan outside the worker's folder. Give it to a lens with
+  `documents: [plan]`, and to checker-command with `expectedFiles`.
 
 **Dependencies:** none.
 
@@ -890,19 +890,19 @@ prompt. It must answer with structured findings; anything else is an error.
 
 **Settings:**
 
-| Setting         | Default                       | Notes                                                                                                                                            |
-| --------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `verifier`      | **refused without it**        |                                                                                                                                                  |
-| `runner`        | **refused without it**        | `{settings:{version,auth,provider,...}}`, a runner name, or `{type, settings}` for another runner type. `apiKey` is refused; use `apiKeyEnvVar`. |
-| `prompt`        | **refused without it**        |                                                                                                                                                  |
-| `model`         | the runner's own              | **Required** when `runner` is `settings`.                                                                                                        |
-| `files`         | none                          |                                                                                                                                                  |
-| `effort`        | the agent's own               |                                                                                                                                                  |
-| `severities`    | `critical, high, medium, low` |                                                                                                                                                  |
-| `workingDir`    | the swamp repository          |                                                                                                                                                  |
-| `bind`          | `none`                        |                                                                                                                                                  |
-| `expectedFiles` | none                          | `{ <subject kind>: <file> }`: the file must be the item's current version of that kind (its digest is checked).                                  |
-| `documents`     | none                          | Ledger documents the lens reads into its task, such as `[plan]`, bound to the item's current version. Needed on a remote worker.                 |
+| Setting         | Default                       | Notes                                                                                                                                                                            |
+| --------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verifier`      | **refused without it**        |                                                                                                                                                                                  |
+| `runner`        | **refused without it**        | `{settings:{version,auth,provider,...}}`, a runner name, or `{type, settings}` for another runner type. `apiKey` is refused; use `apiKeyEnvVar`.                                 |
+| `prompt`        | **refused without it**        |                                                                                                                                                                                  |
+| `model`         | the runner's own              | **Required** when `runner` is `settings`.                                                                                                                                        |
+| `files`         | none                          |                                                                                                                                                                                  |
+| `effort`        | the agent's own               |                                                                                                                                                                                  |
+| `severities`    | `critical, high, medium, low` |                                                                                                                                                                                  |
+| `workingDir`    | the swamp repository          |                                                                                                                                                                                  |
+| `bind`          | `none`                        |                                                                                                                                                                                  |
+| `expectedFiles` | none                          | From 2026.12.27.3, a file outside `workingDir` is sent as text, checked against its digest; before, the sandboxed agent couldn't read it. For the plan, use `documents: [plan]`. |
+| `documents`     | none                          | Ledger documents the lens reads into its task, such as `[plan]`, bound to the item's current version. Needed on a remote worker.                                                 |
 
 **What it writes:** the same as checker-command. It creates `<lens>-runner`.
 
