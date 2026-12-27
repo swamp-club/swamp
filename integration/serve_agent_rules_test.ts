@@ -37,10 +37,10 @@ async function sites(pattern: RegExp): Promise<string[]> {
 }
 
 Deno.test("agent rules: only the agent runtime names a connection's agent", async () => {
-  // the declaration; the runtime joins this list when it is built
+  // the agent's own requester, and the declaration
   assertPinnedSet(
     await sites(/\bsetConnectionAgent\(/g),
-    ["src/serve/handlers/shared.ts#1"],
+    ["src/serve/agent/agent_request.ts#1", "src/serve/handlers/shared.ts#1"],
     "calls that set a connection's agent",
     "an agent set from anything a client sends lets that client choose its ceiling",
   );

@@ -226,6 +226,11 @@ export function createServeCtx(
   grants?: Grant[],
   options: ServeCtxOptions = {},
 ): ConnectionContext {
+  const snapshot = new PolicySnapshot(
+    grants ?? [],
+    [],
+    createConditionEvaluator(),
+  );
   const authConfig: ServeAuthConfig = {
     mode: grants ? options.authMode ?? "token" : "none",
     admins: [],
@@ -271,8 +276,9 @@ export function createServeCtx(
     ...(grants
       ? {
         policySnapshotLoader: {
+          snapshot,
           decisionService: new GrantBasedAccessDecisionService(
-            new PolicySnapshot(grants, [], createConditionEvaluator()),
+            snapshot,
             {
               writeImpliesTag: !authConfig.tagRequiresExplicitGrant,
               integrations: options.integrations ?? WIDEST_CEILING,

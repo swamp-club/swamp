@@ -60,6 +60,10 @@ export interface ServeRequestCall {
   readonly signal: AbortSignal;
   /** a write carries on past a disconnect or the deadline; a read is dropped */
   readonly writes: boolean;
+  /** false to be answered as the socket would, even for a type the action route reshapes */
+  readonly asAction?: boolean;
+  /** the agent runtime names its agent here, before anything is decided */
+  readonly prepare?: (socket: WebSocket) => void;
 }
 
 export async function withDeadline<T>(
@@ -89,8 +93,9 @@ interface Frame {
 function requestFrame(
   type: ServerRequestType,
   payload: Record<string, unknown>,
+  asAction: boolean,
 ): { id: string; text: string } | ServeReply {
-  if (HTTP_ACTION_TYPES.has(type)) {
+  if (asAction) {
     const parsed = parseActionRequest({ type, payload }, { anonymous: false });
     if (!parsed.ok) {
       return {
@@ -112,9 +117,10 @@ function settledBy(
   type: ServerRequestType,
   id: string,
   frame: Frame,
+  asAction: boolean,
 ): ServeReply | undefined {
   if (frame.id !== id) return undefined;
-  if (HTTP_ACTION_TYPES.has(type)) {
+  if (asAction) {
     const reply = actionReplyForFrame(
       type,
       frame as Parameters<typeof actionReplyForFrame>[1],
@@ -168,7 +174,8 @@ export async function dispatchServeRequest(
   type: ServerRequestType,
   payload: Record<string, unknown>,
 ): Promise<ServeReply> {
-  const request = requestFrame(type, payload);
+  const asAction = call.asAction !== false && HTTP_ACTION_TYPES.has(type);
+  const request = requestFrame(type, payload, asAction);
   if ("ok" in request) return request;
   const detached = DETACHED_TYPES.has(type);
   if (detached && !deps.ctx.activeRunRegistry) {
@@ -182,12 +189,18 @@ export async function dispatchServeRequest(
     caller,
     call.sourceIp,
   );
+  call.prepare?.(socket);
   let settle!: (answer: ServeReply) => void;
   const answer = new Promise<ServeReply>((resolve) => {
     settle = resolve;
   });
   reply.onFrame = (text) => {
-    const settled = settledBy(type, request.id, JSON.parse(text) as Frame);
+    const settled = settledBy(
+      type,
+      request.id,
+      JSON.parse(text) as Frame,
+      asAction,
+    );
     if (settled === undefined) return;
     settle(settled);
     // a detached run carries on: closing only stops listening, as --detach does
@@ -213,7 +226,7 @@ export async function dispatchServeRequest(
       });
     }).finally(() => {
       settle(
-        HTTP_ACTION_TYPES.has(type)
+        asAction
           ? fromActionReply(actionReplyForEnd(request.id))
           : { ok: false, code: "internal_error", message: SERVER_FAILURE_TEXT },
       );
