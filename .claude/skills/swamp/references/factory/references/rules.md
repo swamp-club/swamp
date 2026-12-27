@@ -23,7 +23,10 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
   `errored == 0`, or name each check the stage relies on. The same goes for
   workspace-git's `pushWhen` and a decider rule that answers on clean findings:
   an errored check counts in neither `blocking` nor `missingVerifiers`, so
-  without `errored == 0` its commit is pushed, or its item passes.
+  without `errored == 0` its commit is pushed, or its item passes. From
+  workspace-git 2026.12.27.2, `push` refuses a rule that reads the findings and
+  leaves out a count that isn't 0; a workspace keeps the rule it was opened
+  with, so change it with `repin`.
 - Name the outcome a gate needs (`== "yes"`); never `!= "no"`, which lets
   `needs_person` through.
 - Ask for fresh work by `judgedAt` (or `verifiedAt` per check), never by a
