@@ -635,7 +635,8 @@ export async function handleAccessCanI(
       groups,
       client: getConnectionClient(socket),
       delegation: getConnectionDelegation(socket),
-      agent: getConnectionAgent(socket),
+      // the question is what the caller may do, not what an agent asking for them may
+      agent: undefined,
     };
     const principalStr = principalToString(principal);
 

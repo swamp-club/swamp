@@ -1915,14 +1915,30 @@ export function isCallerAuthorizedForAll(
   );
 }
 
-/** decided rather than just refused, so the audit event names the ceiling */
+/**
+ * someone else's ceiling limits this caller: an app's, a delegation's or an
+ * agent's. Such a caller must never be given anything that outlives the ceiling
+ */
+export function isCeilinged(
+  caller: Pick<AccessCaller, "client" | "delegation" | "agent">,
+): boolean {
+  return isIntegrationClient(caller.client) ||
+    caller.delegation !== undefined || caller.agent !== undefined;
+}
+
+/**
+ * a surface no app or agent may use. Decided rather than just refused, so the
+ * audit event names the ceiling
+ */
 export function refuseIntegrationCaller(
   caller: AccessCaller,
   requestId: string,
   surface: string,
   ctx: ConnectionContext,
 ): boolean {
-  if (!isIntegrationClient(caller.client)) return false;
+  if (!isIntegrationClient(caller.client) && caller.agent === undefined) {
+    return false;
+  }
   isCallerAuthorized(
     caller,
     requestId,

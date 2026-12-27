@@ -682,7 +682,7 @@ Deno.test("serve workspace requests: sign-in tells no one which workspaces exist
   });
 });
 
-Deno.test("serve workspace requests: sign-in is refused to an integration, a worker, a socket with no token expiry, a none-mode root and a serve that is no root", async () => {
+Deno.test("serve workspace requests: sign-in is refused to an integration, an agent, a worker, a socket with no token expiry, a none-mode root and a serve that is no root", async () => {
   await withRoot(async (root) => {
     const ctx = root.ctx();
     await sendRequest(ctx, request("workspace.create", "edge-dns"), ALICE);
@@ -691,6 +691,13 @@ Deno.test("serve workspace requests: sign-in is refused to an integration, a wor
         SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
         sendRequest(ctx, request("workspace.sign-in", "edge-dns"), ALICE, {
           client: "integration:dash",
+          login: ALICE_LOGIN,
+        }),
+      ],
+      [
+        SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
+        sendRequest(ctx, request("workspace.sign-in", "edge-dns"), ALICE, {
+          agent: "helper",
           login: ALICE_LOGIN,
         }),
       ],

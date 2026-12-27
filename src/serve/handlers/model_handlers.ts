@@ -217,7 +217,6 @@ import { RegistryCapacityError } from "../active_run_registry.ts";
 import { RunEventBuffer } from "../run_event_buffer.ts";
 import { deleteActiveRun, writeActiveRun } from "../active_run_tracker.ts";
 import {
-  type AccessCaller,
   accessCallerOf,
   authorizeAnyOrReject,
   authorizeOrReject,
@@ -234,6 +233,7 @@ import {
   isAllowed,
   isAppRequestId,
   isAuthorized,
+  isCeilinged,
   LibSwampStreamError,
   lockTimeoutErrorForClient,
   pushChangedToRemote,
@@ -291,7 +291,6 @@ import {
 } from "../../domain/expressions/expression_references.ts";
 import { containsVaultExpression } from "../../domain/expressions/expression_evaluation_service.ts";
 import { extractExpressions } from "../../domain/expressions/expression_parser.ts";
-import { isIntegrationClient } from "../../domain/access/client.ts";
 import {
   authorizeExpressionReferences,
   authorizeRunInputExpressions,
@@ -939,10 +938,6 @@ async function rebuildPolicyAfterRun(ctx: ConnectionContext): Promise<void> {
   if (loader === undefined) return;
   if (ctx.followerGate?.role === "follower") await loader.narrowRelease();
   else await loader.load();
-}
-
-function isCeilinged(caller: AccessCaller): boolean {
-  return isIntegrationClient(caller.client) || caller.delegation !== undefined;
 }
 
 // a ceiling names behaviors, never types, so it cannot vouch for running a type

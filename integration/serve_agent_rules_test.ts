@@ -46,6 +46,21 @@ Deno.test("agent rules: only the agent runtime names a connection's agent", asyn
   );
 });
 
+Deno.test("agent rules: one predicate says whether a caller is under a ceiling", async () => {
+  // shared.ts: isCeilinged itself, and the surfaces a delegation may use but an app may not
+  assertPinnedSet(
+    (await sites(/\bisIntegrationClient\(\w+\.client\)/g)).filter((site) =>
+      site.startsWith("src/serve/")
+    ),
+    [
+      "src/serve/handlers/shared.ts#1",
+      "src/serve/handlers/shared.ts#2",
+    ],
+    "checks for an integration's caller",
+    "a check that forgets agents gives one what its ceiling refuses; use isCeilinged",
+  );
+});
+
 Deno.test("agent rules: no request names an agent for its own connection", async () => {
   assertEquals(await sites(/payload\??\.agent\b/g), []);
 });
@@ -62,6 +77,8 @@ const AGENT_LEFT_UNDEFINED = [
   "src/serve/admin_auth.ts#1",
   "src/serve/admin_auth.ts#2",
   "src/serve/datastore_api.ts#1",
+  // access.can-i answers what the caller may do
+  "src/serve/handlers/access_handlers.ts#1",
   "src/serve/http_caller_auth.ts#1",
   "src/serve/http_caller_auth.ts#2",
   "src/serve/run_vault_access_policy.ts#1",
