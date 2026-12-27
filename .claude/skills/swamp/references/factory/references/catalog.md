@@ -767,14 +767,16 @@ requiredEvidence:
   - Nothing pushes.
   - Run `tidy` when the item is done.
   - On a remote worker, give `work` and `verify` `labels` and `writes: true`,
-    and an absolute `workspace.path`. There is no `checker-lens` there.
+    and an absolute `workspace.path`. `checker-lens` works there too, from
+    2026.12.27.1.
 - Machine and sandbox:
   - No Windows.
   - The sandbox doesn't limit reading, and blocks network for commands.
   - No git hooks or filters run.
   - Up to 2× repo disk space per item.
   - No submodules or LFS.
-  - Case-only renames are refused.
+  - A name that differs only in case from another in the same commit is refused;
+    a folder renamed only by case is taken as git takes it.
   - A fully detached process can outlive the agent.
   - agent-runner's code is copied in.
 
@@ -794,21 +796,21 @@ findings. A missing, timed-out or killed command is an error.
 
 **Settings:**
 
-| Setting         | Default                       | Notes                                                       |
-| --------------- | ----------------------------- | ----------------------------------------------------------- |
-| `verifier`      | **refused without it**        |                                                             |
-| `command`       | **refused without it**        | argv list, no shell.                                        |
-| `workingDir`    | the swamp repository          | Must be absolute on a remote worker.                        |
-| `timeout`       | 600 s                         |                                                             |
-| `passCodes`     | `[0]`                         |                                                             |
-| `skipCodes`     | none                          |                                                             |
-| `severity`      | `high`                        |                                                             |
-| `pattern`       | see README                    | Named groups `message`, `file`, `line`, `severity`, `rule`. |
-| `severityMap`   | `severity` for all            |                                                             |
-| `severities`    | `critical, high, medium, low` |                                                             |
-| `env`           | none                          |                                                             |
-| `bind`          | `none`                        | Always `git` for a commit.                                  |
-| `expectedFiles` | none                          |                                                             |
+| Setting         | Default                       | Notes                                                                                                           |
+| --------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `verifier`      | **refused without it**        |                                                                                                                 |
+| `command`       | **refused without it**        | argv list, no shell.                                                                                            |
+| `workingDir`    | the swamp repository          | Must be absolute on a remote worker.                                                                            |
+| `timeout`       | 600 s                         |                                                                                                                 |
+| `passCodes`     | `[0]`                         |                                                                                                                 |
+| `skipCodes`     | none                          |                                                                                                                 |
+| `severity`      | `high`                        |                                                                                                                 |
+| `pattern`       | see README                    | Named groups `message`, `file`, `line`, `severity`, `rule`.                                                     |
+| `severityMap`   | `severity` for all            |                                                                                                                 |
+| `severities`    | `critical, high, medium, low` |                                                                                                                 |
+| `env`           | none                          |                                                                                                                 |
+| `bind`          | `none`                        | Always `git` for a commit.                                                                                      |
+| `expectedFiles` | none                          | `{ <subject kind>: <file> }`: the file must be the item's current version of that kind (its digest is checked). |
 
 **What it writes:** a run record with
 `evidence:{kind:check_run,name:<verifier>}`. Then findings `record` with a
@@ -835,6 +837,21 @@ pattern: '^(?<file>[^:]+):(?<line>\d+): (?<severity>\w+) (?<message>.*) \[(?<rul
 swamp access grant create --subject user:sam --allow run \
   --on behavior:acme-42-tests --methods check
 ```
+
+**A check of a commit runs in a fresh copy of that commit** (from 2026.12.26.3),
+in a private folder, removed afterwards. The copy is compared with the commit's
+whole tree, by type, after `setup` and after the command, so nothing in the
+workspace can make it pass on code that is not in the commit. The workspace only
+has to contain the commit. Paths in `workingDir` and `files` map into the copy
+as written, never through a link in the workspace.
+
+- `setup`: a command run in the copy before the check (`npm ci`, `deno cache`);
+  a failure is an error, not a fail. Checks that relied on the workspace's
+  `node_modules` or build output need it, and it runs at every check.
+- An argument exactly equal to an `expectedFiles` path becomes that file's full
+  path (not inside `sh -c`); the evidence keeps the command that ran.
+- A command comparing with a branch (a diff against `main`) trusts the branch as
+  the workspace has it.
 
 **Limits and warnings:**
 
@@ -884,7 +901,8 @@ prompt. It must answer with structured findings; anything else is an error.
 | `severities`    | `critical, high, medium, low` |                                                                                                                                                  |
 | `workingDir`    | the swamp repository          |                                                                                                                                                  |
 | `bind`          | `none`                        |                                                                                                                                                  |
-| `expectedFiles` | none                          |                                                                                                                                                  |
+| `expectedFiles` | none                          | `{ <subject kind>: <file> }`: the file must be the item's current version of that kind (its digest is checked).                                  |
+| `documents`     | none                          | Ledger documents the lens reads into its task, such as `[plan]`, bound to the item's current version. Needed on a remote worker.                 |
 
 **What it writes:** the same as checker-command. It creates `<lens>-runner`.
 
@@ -901,7 +919,7 @@ takes `prompt`, `readOnly`, `persistSession`, `workingDir`, `outputSchema` and
 swamp extension pull @swamp/factory/checker-lens
 swamp behavior create @swamp/factory/checker-lens acme-42-security \
   --global-arg verifier=security \
-  --global-arg 'runner:json={"settings":{"version":"2.1.222","auth":"cli","provider":"claude"}}' \
+  --global-arg 'runner:json={"settings":{"version":"2.1.358","auth":"cli","provider":"claude"}}' \
   --global-arg model=claude-opus-5-6 \
   --global-arg prompt="Look for ways someone could read data that is not theirs." \
   --global-arg 'files:json=["plan.md"]' \
@@ -909,9 +927,22 @@ swamp behavior create @swamp/factory/checker-lens acme-42-security \
 swamp behavior run acme-42-security check --input subject=plan:acme-42@v1#1
 ```
 
+**The agent always runs in its CLI's sandbox, without the project's or the
+user's own settings** (from 2026.12.26.3), so the code under review can't make
+the CLI run a program. That needs Claude Code 2.1.223 or later, and on Linux
+`bubblewrap` and `socat` (Claude) or user namespaces (Codex); without them the
+check is refused, naming what is missing. A runner of another type must accept
+`sandbox` and answer `sandboxed: true`. It reviews a fresh copy of the commit,
+as checker-command does.
+
 **Limits and warnings:**
 
-- **Does not run on a remote worker:** it ends as an error.
+- **On a remote worker** (from 2026.12.27.1) it reviews a fresh copy of the
+  commit there. It needs an absolute `workingDir`, `runner.settings` for
+  `@swamp/agent-runner` (a named runner or another type is refused), and
+  `documents: [plan]` for the plan's text, bound to the item's current plan (a
+  plan over about 128 KB is an error). No runner record is saved there; usage
+  and cost are in the check's details.
 - `runner_exists` means the runner was not made by this lens.
 - One runner per lens per item; waiting more than a minute is an error.
 - Prompt injection is possible. Also require a non-AI checker or a person where
@@ -1129,6 +1160,66 @@ The README also has a Discord bot config with `find`, and the `outputs`
 - Both workflows must `open` with the same settings.
 
 **Dependencies:** item, outputs.
+
+---
+
+### `@swamp/factory/workspace-git` (`workspace@1`)
+
+**What it is:** a slot filler that makes an item's own clone of your repository
+on whichever machine works on it, and gets the commit from there to a branch at
+your remote. The work outlives the machine, and the machine where the agent
+works never needs the right to push.
+
+**Methods** (one behavior per item, `<item>-workspace`):
+
+- `open`
+- `prepare`: takes `subject` (the plan the lease is held for) and optional
+  `abandon`. Makes the workspace at the base, or as it was last saved; leaves an
+  existing one exactly as it is.
+- `save`: takes `subject`. Puts the branch, and the worker's `refs/factory/`,
+  into swamp (at most 100 MB, counting only what the remote lacks; larger is
+  refused, never cut).
+- `push`: takes `subject` (the commit). Pushes the saved commit to its branch,
+  never forcing, and records evidence of kind `delivered`.
+- `tidy`: optional `abandon`. Removes the workspace; refused while the lease is
+  held or anything is unsaved.
+- `repin`
+
+**Settings:**
+
+| Setting    | Default                | Notes                                                                    |
+| ---------- | ---------------------- | ------------------------------------------------------------------------ |
+| `lease`    | **refused without it** | the lease that names the folder (`workspace.path`)                       |
+| `remote`   | **refused without it** | https, ssh or a folder path; one carrying a password or token is refused |
+| `base`     | **refused without it** | read once, when the first workspace is made                              |
+| `branch`   | the item's name        | cannot be `base`                                                         |
+| `pushWhen` | **refused without it** | CEL over `subject`, `item`, `notes`; ask for clean findings at least     |
+
+**Signing in:** git signs in as the machine running the step does (an SSH key or
+a credential helper); no setting takes a credential. `prepare` needs read
+access, `push` push access, `save` and `tidy` none. Give the agent's machine a
+read-only key.
+
+**In a process:** in the worker's stage, `prepare` after the lease is acquired,
+`save` after `work` and again after the checks and repairs, and only then the
+release. Delivery is a stage of its own: `push`, with no label so it runs at
+serve from what was saved. The evidence ledger requires kind `delivered` from
+this behavior for `commit`, so `done` waits for the push of that exact commit.
+Run `tidy` when the item is done or rejected. A pull request is an output
+(output-http has GitHub and Forgejo settings), not a step.
+
+**On another machine:** give `prepare`, `work`, both saves and `verify` the same
+label and `writes: true`, and the job `affinity: true`. If the next run lands
+elsewhere, `prepare` restores from the last save when that's certain to be
+complete; otherwise it refuses, naming the machine, until a person who knows it
+is gone runs `prepare` with the `abandon` id it gave.
+
+**Limits:** never resets, never forces, never rebases; no submodules or LFS;
+never reads the workspace's git settings; needs a private folder in the user's
+cache (`HOME`/`XDG_CACHE_HOME`); `push` fetches the base with history (slower in
+large repositories); on S3 or GCS, run it through `swamp serve`.
+
+**Dependencies:** item, lease, evidence.
 
 ---
 

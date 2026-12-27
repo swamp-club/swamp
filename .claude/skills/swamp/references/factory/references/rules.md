@@ -111,14 +111,17 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
 
 ## Datastores and remote workers
 
-- On S3 or GCS, one `swamp serve` takes in events and delivers outputs until
-  swamp fixes split items across clones (#6381) and writes invisible across
-  clones before acting outside (#6382).
+- On S3 or GCS, use team mode
+  ([../../serve/team-mode.md](../../serve/team-mode.md)), so only serve's leader
+  runs intake and outputs; clones writing the datastore directly can deliver
+  twice (#6382).
 - On S3 or GCS, run long methods (a worker's) through `swamp serve`; without it
   every other write waits.
 - On a remote worker: `checker-command` needs an absolute `workingDir`,
-  `checker-lens` refuses, and a plan ledger with a `file` refuses `write`. What
-  a remote step saves is by `unknown`, so let people act through serve.
+  `checker-lens` needs an absolute `workingDir`, `runner.settings` for
+  `@swamp/agent-runner` and `documents: [plan]`, and a plan ledger with a `file`
+  refuses `write`. What a remote step saves is by `unknown`, so let people act
+  through serve.
 
 ## Writing your own ledger or slot
 
