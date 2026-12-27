@@ -72,7 +72,10 @@ const model: ModelDefinition = {
       arguments: z.object({}),
       execute: async (_args, context) => {
         for (const id of ["a", "b", "c"]) {
-          await context.writeResource!("state", id, { status: "running" });
+          await context.writeResource!("state", id, {
+            status: "running",
+            ip: `10.0.0.${id}`,
+          });
         }
         await context.writeResource!("detail", "d", { status: "running" });
         return {};
@@ -235,12 +238,16 @@ Deno.test("delete: only the resources the method marked are deleted", async () =
   }
 });
 
-Deno.test("delete: a marked record says when and by what it was deleted", async () => {
+Deno.test("delete: a marked record keeps its last known state, and says when and by what it was deleted", async () => {
   await withRepo(async (run, _live, content) => {
     await run("list");
     await run("delete_a");
     const { deletedAt, ...rest } = await content("a");
-    assertEquals(rest, { status: "deleted", deletedByMethod: "delete_a" });
+    assertEquals(rest, {
+      ip: "10.0.0.a",
+      status: "deleted",
+      deletedByMethod: "delete_a",
+    });
     assertEquals(typeof deletedAt, "string");
   });
 });

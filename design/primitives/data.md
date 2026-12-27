@@ -324,7 +324,8 @@ expands the references and registers the values with the redactor
 for every declared resource: the last known attributes plus `deletedAt` /
 `deletedByMethod`. A definition may hold several resources, so a method can say
 which is gone: `writeResource(..., { lifecycle: "deleted" })` makes the record
-it writes the tombstone, and then nothing else is marked. The stored version
+it writes the tombstone, over the last known attributes without their secrets,
+and then nothing else is marked. The stored version
 decides that, not the handle, because a worker's handle does not carry the
 lifecycle. `data.latest()` still returns the final state, which keeps
 workflow re-runs idempotent, and `data query` returns the tombstone as the

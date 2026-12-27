@@ -98,6 +98,7 @@ import {
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
 import { logicalSizeOf } from "../data/log_content_ref.ts";
 import { StreamingJson } from "./streaming_json.ts";
+import { readLastKnownState } from "./last_known_state.ts";
 import { Utf8StreamDecoder } from "../utf8_stream_decoder.ts";
 import {
   isLongTextSource,
@@ -1424,6 +1425,36 @@ export function createResourceWriter(
     );
   });
 
+  // leaves out every field that holds a secret: its stored form is a vault
+  // reference, which this write would vault again as if it were the value
+  const lastPlainState = async (
+    instanceName: string,
+    specName: string,
+    hasSensitiveFields: boolean,
+  ): Promise<Record<string, unknown>> => {
+    const last = await repo.findByName(modelType, modelId, instanceName);
+    if (
+      !last || last.name !== instanceName || last.tags["specName"] !== specName
+    ) return {};
+    const places = parseSensitiveFieldsTag(last.tags);
+    if (
+      places === SENSITIVE_FIELDS_ALL || (places === null && hasSensitiveFields)
+    ) return {};
+    const secret = new Set(
+      (places ?? []).map((place) => String(placeKeysOf(place)[0])),
+    );
+    const state = await readLastKnownState(
+      repo,
+      modelType,
+      modelId,
+      last,
+      definitionName,
+    );
+    return Object.fromEntries(
+      Object.entries(state ?? {}).filter(([key]) => !secret.has(key)),
+    );
+  };
+
   const writeClaimedResource = async (
     specName: string,
     name: string,
@@ -1471,14 +1502,6 @@ export function createResourceWriter(
         instanceName: name,
         error: formattedError,
       });
-    }
-
-    if (overrides?.lifecycle === "deleted") {
-      data = {
-        deletedAt: new Date().toISOString(),
-        ...data,
-        ...(methodName ? { deletedByMethod: methodName } : {}),
-      };
     }
 
     if (typeof name !== "string" || name.trim() === "") {
@@ -1599,6 +1622,14 @@ export function createResourceWriter(
         `Cannot persist data: ${detail} but no vault is configured. ` +
           `Create a vault using: swamp vault create <type> <name>`,
       );
+    }
+    if (overrides?.lifecycle === "deleted") {
+      data = {
+        ...await lastPlainState(instanceName, specName, hasSensitiveFields),
+        deletedAt: new Date().toISOString(),
+        ...data,
+        ...(methodName ? { deletedByMethod: methodName } : {}),
+      };
     }
     let vaultedPaths: VaultedFields["paths"] = [];
     let sensitiveWrite: PreparedSensitiveResourceData | undefined;

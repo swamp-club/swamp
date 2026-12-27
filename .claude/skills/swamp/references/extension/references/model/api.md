@@ -216,7 +216,8 @@ await context.writeResource("state", server.id, finalState, {
   record you miss stays `active`.
 - Mark a record only after the provider confirms the item is gone, or that it
   never existed.
-- Swamp adds `deletedByMethod`, and `deletedAt` unless you set it.
+- Swamp keeps the record's last known fields under the ones you write, except
+  secrets, and adds `deletedByMethod`, and `deletedAt` unless you set it.
 - The option works in a method of any kind, for example a `sync` that finds the
   item gone. Older swamp versions ignore it.
 

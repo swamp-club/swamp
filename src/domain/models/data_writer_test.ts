@@ -7643,3 +7643,74 @@ Deno.test("createFileWriterFactory: a streamed write of another file spec that f
   );
   assertEquals(failed.warnings(), []);
 });
+
+Deno.test("createResourceWriter: a deletion marker keeps the last known state under what the method wrote", async () => {
+  const repo = createCapturingRepo();
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    { r: { ...testResources.item, schema: z.object({}).passthrough() } },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "delete",
+  );
+  await writeResource("r", "a", { ip: "10.0.0.1", status: "running" });
+  for (let run = 0; run < 2; run++) {
+    await writeResource("r", "a", { status: "deleted" }, {
+      lifecycle: "deleted",
+    });
+    const { deletedAt, ...rest } = JSON.parse(repo.persisted());
+    assertEquals(typeof deletedAt, "string");
+    assertEquals(rest, {
+      ip: "10.0.0.1",
+      status: "deleted",
+      deletedByMethod: "delete",
+    });
+  }
+});
+
+Deno.test("createResourceWriter: a deletion marker leaves out the secrets of the last known state", async () => {
+  const secretField = z.string().meta({ sensitive: true });
+  for (
+    const [spec, kept] of [
+      [
+        { schema: z.object({ ip: z.string(), token: secretField }) },
+        { ip: "10.0.0.1" },
+      ],
+      [{ schema: z.object({}).passthrough(), sensitiveOutput: true }, {}],
+    ] as const
+  ) {
+    const repo = createCapturingRepo();
+    const vaultService = createTestVaultService();
+    const { writeResource } = createResourceWriter(
+      repo,
+      modelType,
+      modelId,
+      {
+        r: {
+          lifetime: "infinite",
+          garbageCollection: 10,
+          description: "a thing",
+          ...spec,
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      vaultService,
+      "delete",
+    );
+    await writeResource("r", "a", { ip: "10.0.0.1", token: "s3cret" });
+    await writeResource("r", "a", {}, { lifecycle: "deleted" });
+    const stored = JSON.parse(repo.persisted());
+    assertEquals("token" in stored, false);
+    assertEquals(stored.ip, (kept as { ip?: string }).ip);
+  }
+});
