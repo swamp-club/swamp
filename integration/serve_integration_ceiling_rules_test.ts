@@ -54,8 +54,6 @@ const ACTIVE_RUN = "11111111-1111-4111-8111-222222222222";
 const NO_CEILING_DECISION: Readonly<Record<string, string>> = {
   "server.version":
     "the version handshake, which a client needs before it can do anything",
-  "access.can-i":
-    "explains the caller's own rights: both modes go through the ceiling, and it changes nothing",
   "audit.unsubscribe":
     "drops the caller's own subscription, which a ceiling refused opening",
   "cancel":
@@ -196,6 +194,11 @@ interface Limited {
   readonly asksAsTheCaller: Readonly<Record<string, string>>;
 }
 
+const ASKS_AS_THE_CALLER: Readonly<Record<string, string>> = {
+  "access.can-i":
+    "explains the caller's own rights to the caller, and changes nothing",
+};
+
 const LIMITED: readonly Limited[] = [
   {
     name: "ceiling rules: every request type reaches the ceiling",
@@ -218,11 +221,8 @@ const LIMITED: readonly Limited[] = [
       },
     },
     ceilingGrantId: AGENT_CEILING_GRANT_ID,
-    noDecision: NO_CEILING_DECISION,
-    asksAsTheCaller: {
-      "access.can-i":
-        "explains the caller's own rights to the caller, and changes nothing",
-    },
+    noDecision: { ...NO_CEILING_DECISION, ...ASKS_AS_THE_CALLER },
+    asksAsTheCaller: ASKS_AS_THE_CALLER,
   },
 ];
 
