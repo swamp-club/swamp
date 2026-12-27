@@ -38,6 +38,8 @@ export interface ExposedRequest<Field extends string = string> {
   readonly description: string;
   /** what each argument means, where its name does not say */
   readonly args?: { readonly [F in Field]?: string };
+  /** arguments the request leaves optional that an agent must give */
+  readonly required?: readonly Field[];
   /** arguments the model is not offered, and may not send */
   readonly leaveOut?: readonly Field[];
   /** sent whatever the model asks */
@@ -455,13 +457,14 @@ export const REQUEST_CATALOG: RequestCatalog = {
     access: "read",
     tool: "access_can_i",
     description:
-      "What the person asking may do, and the grant that says so. It covers that person only, never you or anyone else. Give action and resource to check one thing, or neither to list everything.",
+      "Whether the person asking may do one thing (callerMay), and whether you may do it for them (agentMay): yes, no, or depends when only the request itself can settle it. It covers no one else.",
     args: {
       action: "read, write, run, approve, signal, tag or admin.",
       resource:
         "What it is done to, as kind:name, such as workflow:deploy or data:*.",
       method: "With a behavior, the method to run.",
     },
+    required: ["action", "resource"],
   },
 
   "workflow.run": WRITES,

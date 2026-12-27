@@ -33,11 +33,15 @@ export function toolArguments(tool: CatalogTool): z.ZodObject {
     ...Object.keys(tool.fixed ?? {}),
   ]);
   const described = (tool.args ?? {}) as Record<string, string | undefined>;
+  const required = new Set<string>(tool.required ?? []);
   const fields = Object.entries(payloadShape(tool.request))
     .filter(([name]) => !hidden.has(name))
     .map(([name, schema]) => {
       const text = described[name];
-      return [name, text === undefined ? schema : schema.describe(text)];
+      const given = required.has(name) && schema instanceof z.ZodOptional
+        ? schema.unwrap() as z.ZodType
+        : schema;
+      return [name, text === undefined ? given : given.describe(text)];
     });
   // strict, so the model is told of an argument that would be ignored
   return z.strictObject(Object.fromEntries(fields));

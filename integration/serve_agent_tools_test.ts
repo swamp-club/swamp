@@ -118,6 +118,7 @@ Deno.test("agent tools: every tool the catalog offers answers from a real repo",
       data_list: { modelIdOrName: "api" },
       data_versions: { modelIdOrName: "api", dataName: "status" },
       behavior_get: { modelIdOrName: "api" },
+      access_can_i: { action: "read", resource: "model:api" },
       behavior_type_describe: { typeArg: repo.modelType.normalized },
       workflow_get: { workflowIdOrName: "deploy" },
       workflow_run_get: { workflowIdOrName: run.id },
@@ -211,22 +212,49 @@ Deno.test("agent tools: a caller who may read nothing gets an empty overview, no
   });
 });
 
-Deno.test("agent tools: access_can_i tells the person asking about their own rights, not the agent's", async () => {
+Deno.test("agent tools: access_can_i gives the person's verdict and the agent's, and nothing of any grant", async () => {
   await withServeRepo(async (repo) => {
     await saveWorkflow(repo, "deploy", await saveModel(repo, "api"));
-    const session = sessionOn(repo, [
+    const grants = [
       grant({
         actions: ["run"],
-        resource: { kind: "workflow", pattern: "deploy" },
+        resource: { kind: "workflow", pattern: "dep*" },
+        condition: 'name != "a-private-name"',
       }),
-    ], reading("workflow:*"));
-    const may = replyOf(
-      await session.call("access_can_i", {
-        action: "run",
+    ];
+    const session = sessionOn(repo, grants, reading("workflow:*"));
+    const ask = async (action: string, resource: string) =>
+      replyOf(await session.call("access_can_i", { action, resource }));
+    // the whole reply, so a field added to it fails here
+    assertEquals(await ask("run", "workflow:deploy"), {
+      action: "run",
+      resource: "workflow:deploy",
+      callerMay: "yes",
+      agentMay: "no",
+    });
+    assertEquals((await ask("approve", "vault:erp")).callerMay, "no");
+
+    const admin = sessionOn(repo, [ADMIN], reading("workflow:deploy"));
+    const read = replyOf(
+      await admin.call("access_can_i", {
+        action: "read",
         resource: "workflow:deploy",
       }),
     );
-    assertEquals(may.decisions[0].effect, "allow");
+    assertEquals([read.callerMay, read.agentMay], ["yes", "yes"]);
+
+    const list = await session.call("access_can_i", {});
+    assertEquals([list.ok, list.request], [false, undefined]);
+  });
+});
+
+Deno.test("agent tools: an agent's own connection is refused the list of grants, whatever tool sends it", async () => {
+  await withServeRepo(async (repo) => {
+    const request = requester(
+      createServeCtx(repo, [ADMIN], { agents: reading(...EVERYTHING) }),
+    );
+    const reply = await request("access.can-i", {});
+    assertEquals(reply.ok ? "" : reply.code, "invalid_request");
   });
 });
 
