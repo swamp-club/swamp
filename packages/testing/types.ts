@@ -68,6 +68,15 @@ export interface DataHandleMetadata {
   renamedTo?: string;
 }
 
+/** Options for one writeResource call. */
+export interface ResourceWriteOverrides {
+  /** The resource is gone: the record written is its deletion marker. */
+  lifecycle?: "deleted";
+  lifetime?: Lifetime;
+  garbageCollection?: number | string;
+  tags?: Record<string, string>;
+}
+
 /** Lightweight reference to data already written during method execution. */
 export interface DataHandle {
   /** Human-readable name of this data artifact. */
@@ -290,6 +299,7 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
     specName: string,
     name: string,
     data: Record<string, unknown>,
+    overrides?: ResourceWriteOverrides,
   ) => Promise<DataHandle>;
   /**
    * Read a previously stored resource by instance name.

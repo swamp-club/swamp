@@ -26,6 +26,7 @@ import type {
   LogLevel,
   MethodContext,
   MethodExecutionEvent,
+  ResourceWriteOverrides,
 } from "./types.ts";
 import { createExtensionCelEnvironment } from "./_cel_environment.ts";
 
@@ -34,6 +35,8 @@ export interface WrittenResource {
   specName: string;
   name: string;
   data: Record<string, unknown>;
+  /** The write options, when the method passed any. */
+  overrides?: ResourceWriteOverrides;
   handle: DataHandle;
 }
 
@@ -217,6 +220,7 @@ export function createModelTestContext<
     specName: string,
     name: string,
     data: Record<string, unknown>,
+    overrides?: ResourceWriteOverrides,
   ): Promise<DataHandle> => {
     const content = new TextEncoder().encode(JSON.stringify(data));
     const handle = makeHandle(
@@ -226,7 +230,13 @@ export function createModelTestContext<
       content.length,
       allocateDataId(),
     );
-    writtenResources.push({ specName, name, data, handle });
+    writtenResources.push({
+      specName,
+      name,
+      data,
+      ...(overrides ? { overrides } : {}),
+      handle,
+    });
     // Also store so subsequent readResource calls can find it
     storedResources.set(name, data);
     return Promise.resolve(handle);

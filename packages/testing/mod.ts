@@ -59,6 +59,7 @@ export type {
   MethodResult,
   OwnerDefinition,
   ReportedIssue,
+  ResourceWriteOverrides,
 } from "./types.ts";
 
 // --- Model authoring (escape hatch for strict-mode extensions) ---

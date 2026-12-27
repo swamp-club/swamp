@@ -743,6 +743,27 @@ Deno.test("DataPlane: a worker write keeps the behavior's modelName over one fro
   });
 });
 
+Deno.test("DataPlane: a worker can mark the resource it writes as deleted", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const response = await h.plane.handle(
+      request("/data/resource", {
+        method: "POST",
+        body: JSON.stringify({
+          specName: "result",
+          name: "result",
+          data: { value: "x" },
+          overrides: { lifecycle: "deleted" },
+        }),
+      }),
+    );
+    assertEquals(response?.status, 200);
+    await response?.body?.cancel();
+    const saved = h.stored.get(`${MODEL_TYPE.normalized}/m-1/result`)!.saved!;
+    assertEquals(saved.isDeleted, true);
+  });
+});
+
 Deno.test("DataPlane: a resource write without overrides keeps the spec defaults", async () => {
   await withHarness(async (h) => {
     h.dispatches.register(activeDispatch());
@@ -779,6 +800,7 @@ Deno.test("DataPlane: malformed resource overrides are refused before anything i
         "overrides.tags: Too many entries",
       ],
       [{ lifetime: "forever" }, "overrides.lifetime"],
+      [{ lifecycle: "active" }, "overrides.lifecycle"],
       [{ garbageCollection: -1 }, "overrides.garbageCollection"],
       ["7d", "overrides"],
     ] as const

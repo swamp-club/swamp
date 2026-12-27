@@ -198,6 +198,27 @@ await context.writeResource("repo", `repo-${repo}`, repoData);
 | `lifetime`          | Override lifetime (default from spec)          |
 | `garbageCollection` | Override version retention (default from spec) |
 | `tags`              | Additional tags                                |
+| `lifecycle`         | `"deleted"`: the resource is gone (see below)  |
+
+**Deleting one of several resources.** After a `delete` method succeeds, swamp
+marks every resource of the definition as deleted. When the definition can hold
+several, for example because `list` stores each item, say which one is gone:
+
+```typescript
+await context.writeResource("state", server.id, finalState, {
+  lifecycle: "deleted",
+});
+```
+
+- Swamp then marks nothing else, so mark every record of that item, including
+  one stored under another name and side records such as a credential.
+- Leave the option out when you cannot tell which records are the item's: a
+  record you miss stays `active`.
+- Mark a record only after the provider confirms the item is gone, or that it
+  never existed.
+- Swamp adds `deletedByMethod`, and `deletedAt` unless you set it.
+- The option works in a method of any kind, for example a `sync` that finds the
+  item gone. Older swamp versions ignore it.
 
 **Example:**
 

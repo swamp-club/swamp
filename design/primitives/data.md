@@ -322,7 +322,11 @@ expands the references and registers the values with the redactor
 **Deletion by a method.** When a `delete`-kind method succeeds,
 `method_execution_service.ts` writes a tombstone version (`lifecycle: deleted`)
 for every declared resource: the last known attributes plus `deletedAt` /
-`deletedByMethod`. `data.latest()` still returns the final state, which keeps
+`deletedByMethod`. A definition may hold several resources, so a method can say
+which is gone: `writeResource(..., { lifecycle: "deleted" })` makes the record
+it writes the tombstone, and then nothing else is marked. The stored version
+decides that, not the handle, because a worker's handle does not carry the
+lifecycle. `data.latest()` still returns the final state, which keeps
 workflow re-runs idempotent, and `data query` returns the tombstone as the
 name's latest record — on a rebuilt catalog too (see
 [data-query.md](../enablers/data-query.md#population-strategy)). Filter it out
