@@ -330,7 +330,7 @@ function serviceTriggerDefault(
   };
 }
 
-function budgetExceededSubject(accessPrincipal: AccessPrincipal): Subject {
+function refusedSubject(accessPrincipal: AccessPrincipal): Subject {
   return {
     kind: accessPrincipal.principal.kind === "service" ? "service" : "user",
     name: accessPrincipal.principal.id,
@@ -490,7 +490,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     const refuse = (grantId: string): AccessDecision => ({
       effect: "deny",
       grantId,
-      subject: budgetExceededSubject(principal),
+      subject: refusedSubject(principal),
     });
     if (integration.kind === "none") {
       return principal.delegation === undefined
@@ -537,7 +537,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     const refuse = (grantId: string): AccessDecision => ({
       effect: "deny",
       grantId,
-      subject: budgetExceededSubject(caller),
+      subject: refusedSubject(caller),
     });
     if (standing.kind === "unknown") return refuse(AGENT_UNKNOWN_GRANT_ID);
     if (!standing.ceiling.allows(action, resource)) {
@@ -720,7 +720,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
           return {
             effect: "deny",
             grantId: "aggregate-budget-exceeded",
-            subject: budgetExceededSubject(principal),
+            subject: refusedSubject(principal),
           };
         }
       }
@@ -750,7 +750,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
           return {
             effect: "deny",
             grantId: "aggregate-budget-exceeded",
-            subject: budgetExceededSubject(principal),
+            subject: refusedSubject(principal),
           };
         }
       }

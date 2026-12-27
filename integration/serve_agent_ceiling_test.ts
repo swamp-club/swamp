@@ -176,3 +176,31 @@ Deno.test("agent ceiling: an agent serve does not know reads nothing", async () 
     assertEquals(refused(frames), true);
   });
 });
+
+Deno.test("agent ceiling: a ceiling naming run gives an admin's agent no run through a handler's own admin fallback", async () => {
+  await withServeRepo(async (repo) => {
+    await saveWorkflow(repo, "flow", await saveModel(repo, "open-one"));
+    const ceiling = Ceiling.parse({
+      version: 1,
+      ceiling: [
+        {
+          actions: ["read", "run", "approve", "signal"],
+          resource: "workflow:*",
+        },
+        { actions: ["read", "run"], resource: "model:*" },
+      ],
+    });
+    const agents: AgentLookup = {
+      standingOf: () => ({ kind: "active", ceiling }),
+    };
+    for (
+      const [type, payload] of [
+        ["workflow.run", { workflowIdOrName: "flow" }],
+        ["model.method.run", { modelIdOrName: "open-one", methodName: "run" }],
+      ] as const
+    ) {
+      const frames = await ask(repo, [ADMIN], agents, type, payload);
+      assert(refused(frames), `${type}: ${JSON.stringify(frames)}`);
+    }
+  });
+});
