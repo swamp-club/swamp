@@ -258,6 +258,7 @@ async function startInstance(
         groups: [],
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       },
       action,
       action === "admin"

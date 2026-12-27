@@ -308,6 +308,7 @@ async function post(
     collectives: [],
     groups: [],
     sourceIp: "10.0.0.1",
+    agent: undefined,
     client: "direct:token",
   };
   const authorized = authorizeCancelRequest(
@@ -500,7 +501,13 @@ Deno.test({
   fn: () =>
     withHarness(async (h) => {
       const principal = user("alice");
-      const base = { principal, collectives: [], groups: [], sourceIp: "ip" };
+      const base = {
+        principal,
+        collectives: [],
+        groups: [],
+        sourceIp: "ip",
+        agent: undefined,
+      };
       for (
         const execution of [undefined, {
           type: "method-run" as const,

@@ -85,6 +85,7 @@ const PERSON: AccessCaller = {
   collectives: [],
   groups: [],
   sourceIp: "203.0.113.7",
+  agent: undefined,
 };
 
 function lifecycleModel(type: ModelType): ModelDefinition {
