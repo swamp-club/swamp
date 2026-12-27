@@ -796,21 +796,21 @@ findings. A missing, timed-out or killed command is an error.
 
 **Settings:**
 
-| Setting         | Default                       | Notes                                                                                                           |
-| --------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `verifier`      | **refused without it**        |                                                                                                                 |
-| `command`       | **refused without it**        | argv list, no shell.                                                                                            |
-| `workingDir`    | the swamp repository          | Must be absolute on a remote worker.                                                                            |
-| `timeout`       | 600 s                         |                                                                                                                 |
-| `passCodes`     | `[0]`                         |                                                                                                                 |
-| `skipCodes`     | none                          |                                                                                                                 |
-| `severity`      | `high`                        |                                                                                                                 |
-| `pattern`       | see README                    | Named groups `message`, `file`, `line`, `severity`, `rule`.                                                     |
-| `severityMap`   | `severity` for all            |                                                                                                                 |
-| `severities`    | `critical, high, medium, low` |                                                                                                                 |
-| `env`           | none                          |                                                                                                                 |
-| `bind`          | `none`                        | Always `git` for a commit.                                                                                      |
-| `expectedFiles` | none                          | `{ <subject kind>: <file> }`: the file must be the item's current version of that kind (its digest is checked). |
+| Setting         | Default                       | Notes                                                                                                                             |
+| --------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `verifier`      | **refused without it**        |                                                                                                                                   |
+| `command`       | **refused without it**        | argv list, no shell.                                                                                                              |
+| `workingDir`    | the swamp repository          | Must be absolute on a remote worker.                                                                                              |
+| `timeout`       | 600 s                         |                                                                                                                                   |
+| `passCodes`     | `[0]`                         |                                                                                                                                   |
+| `skipCodes`     | none                          |                                                                                                                                   |
+| `severity`      | `high`                        |                                                                                                                                   |
+| `pattern`       | see README                    | Named groups `message`, `file`, `line`, `severity`, `rule`.                                                                       |
+| `severityMap`   | `severity` for all            |                                                                                                                                   |
+| `severities`    | `critical, high, medium, low` |                                                                                                                                   |
+| `env`           | none                          |                                                                                                                                   |
+| `bind`          | `none`                        | Always `git` for a commit.                                                                                                        |
+| `expectedFiles` | none                          | `{ <subject kind>: <file> }`: the file must be the item's current version of that kind (its digest, `sha256:<hash>`, is checked). |
 
 **What it writes:** a run record with
 `evidence:{kind:check_run,name:<verifier>}`. Then findings `record` with a
