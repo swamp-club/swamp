@@ -123,6 +123,8 @@ export const FileOutputSpecSchema = z.object({
 });
 
 export interface ResourceWriteOverrides {
+  /** the resource is gone: the record written is its deletion marker */
+  lifecycle?: "deleted";
   lifetime?: Lifetime;
   garbageCollection?: GarbageCollectionPolicy;
   tags?: Record<string, string>;
@@ -141,6 +143,7 @@ export interface FileWriterOverrides {
  * with an older serve
  */
 export const ResourceWriteOverridesSchema = z.object({
+  lifecycle: z.literal("deleted").optional(),
   lifetime: LifetimeSchema.optional(),
   garbageCollection: GarbageCollectionSchema.optional(),
   tags: boundedRecord(z.string(), z.string()).optional(),
@@ -509,6 +512,7 @@ export interface ResolvedDataWriterOptions {
   streaming?: boolean;
   tags: Record<string, string>;
   ownerDefinition?: OwnerDefinition;
+  lifecycle?: "deleted";
 }
 
 export interface DataWriter {

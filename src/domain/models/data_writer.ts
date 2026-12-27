@@ -579,6 +579,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       streaming: this.options.streaming ?? false,
       tags: this.tags,
       ownerDefinition: this.ownerDefinition,
+      lifecycle: this.options.lifecycle,
     });
   }
 
@@ -603,6 +604,9 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
         streaming: this.options.streaming ?? false,
         tags: this.tags,
         ownerDefinition: { ...this.ownerDefinition },
+        ...(this.options.lifecycle
+          ? { lifecycle: this.options.lifecycle }
+          : {}),
       },
     };
   }
@@ -1469,6 +1473,14 @@ export function createResourceWriter(
       });
     }
 
+    if (overrides?.lifecycle === "deleted") {
+      data = {
+        deletedAt: new Date().toISOString(),
+        ...data,
+        ...(methodName ? { deletedByMethod: methodName } : {}),
+      };
+    }
+
     if (typeof name !== "string" || name.trim() === "") {
       throw wordedError(
         wordedText((w) =>
@@ -1710,6 +1722,7 @@ export function createResourceWriter(
       name: instanceName,
       specName,
       kind: "resource",
+      lifecycle: overrides?.lifecycle,
       contentType: "application/json",
       lifetime,
       garbageCollection,

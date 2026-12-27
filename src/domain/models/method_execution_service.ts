@@ -2884,7 +2884,16 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             existingData,
             resources,
           );
-          for (const data of resourceData) {
+          // a method that wrote its own markers has said which resources are
+          // gone; read from the store, as a worker's handles do not say
+          const methodMarked = resourceData.some((data) =>
+            data.isDeleted &&
+            currentHandles.some((handle) =>
+              handle.kind === "resource" && handle.name === data.name &&
+              handle.version === data.version
+            )
+          );
+          for (const data of methodMarked ? [] : resourceData) {
             if (!data.isDeleted) {
               let lastKnownState: Record<string, unknown> = {};
               if (data.contentType === "application/json") {
