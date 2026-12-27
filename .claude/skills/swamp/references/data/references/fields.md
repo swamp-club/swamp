@@ -46,12 +46,13 @@ garbageCollection == "30d"
 type(garbageCollection) != string && garbageCollection < 5
 ```
 
-A `kind: delete` method leaves a deletion marker as the resource's latest
-version, so queries return deleted resources unless they filter on `lifecycle`.
-It is per version and needs no disk read; match it instead of
-`attributes.deletedAt`. A renamed-away name has no row of its own, so
-`"deleted"` always means a deletion marker. `lifecycle != "deleted"` also keeps
-`""` rows pulled from older catalog exports:
+A `kind: delete` method leaves a deletion marker as the latest version of every
+resource of the definition, or of the ones it names as deleted, so queries
+return deleted resources unless they filter on `lifecycle`. It is per version
+and needs no disk read; match it instead of `attributes.deletedAt`. A
+renamed-away name has no row of its own, so `"deleted"` always means a deletion
+marker. `lifecycle != "deleted"` also keeps `""` rows pulled from older catalog
+exports:
 
 ```cel
 modelType == "@swamp/hetzner-cloud/servers" && lifecycle == "active"

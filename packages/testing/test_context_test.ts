@@ -149,6 +149,17 @@ Deno.test("createModelTestContext: writeResource captures data and returns handl
   assertEquals(resources[0].handle, handle);
 });
 
+Deno.test("createModelTestContext: writeResource captures the write options", async () => {
+  const { context, getWrittenResources } = createModelTestContext();
+  await context.writeResource("state", "a", { id: "1" });
+  await context.writeResource("state", "b", { id: "2" }, {
+    lifecycle: "deleted",
+  });
+  assertEquals(getWrittenResources().map((r) => r.overrides), [undefined, {
+    lifecycle: "deleted",
+  }]);
+});
+
 Deno.test("createModelTestContext: multiple writeResource calls accumulate", async () => {
   const { context, getWrittenResources } = createModelTestContext();
 
