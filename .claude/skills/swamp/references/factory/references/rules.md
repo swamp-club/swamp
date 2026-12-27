@@ -91,8 +91,11 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
 
 ## Workers and checks
 
-- Keep the plan outside the worker's workspace, and have the checkers verify it
-  with `expectedFiles`.
+- Keep the plan outside the worker's workspace, and give it to a lens with
+  `documents: [plan]`, which sends the plan's text bound to its version. Before
+  checker-lens 2026.12.27.3, a lens couldn't read an `expectedFiles` file
+  outside its `workingDir`, so such a review failed; from that version the
+  file's text is sent, checked against its digest.
 - One workspace path per item, held through a lease whose `term` is longer than
   the worker's `budget.minutes` plus 2.
 - The worker commits; the agent never does. Its `setupInputs` can't overlap its
