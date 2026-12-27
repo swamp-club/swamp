@@ -197,8 +197,9 @@ export const extension = {
 
 ## Opening a request
 
-The item's `digest` field is the SHA-256 of `requests/<item>.yaml`: it names the
-version under review. `open` starts the checking stage at once.
+The item's `digest` field is `sha256:` and the SHA-256 of
+`requests/<item>.yaml`: it names the version under review. A bare hash fails
+every check. `open` starts the checking stage at once.
 
 ```yaml
 name: change-request
@@ -231,7 +232,7 @@ jobs:
 ```
 
 ```sh
-d=$(shasum -a 256 requests/change-1.yaml | cut -d' ' -f1)
+d=sha256:$(shasum -a 256 requests/change-1.yaml | cut -d' ' -f1)
 swamp workflow run change-request --input item=change-1 \
   --input title="Raise billing retries" --input lines=3 --input digest=$d
 ```
@@ -654,8 +655,9 @@ jobs:
 
 ## Resuming after a fix
 
-After `needs_attention`, the person fixes the request and gives its new digest;
-the item goes back to `checking` and is checked again.
+After `needs_attention`, the person fixes the request and gives its new digest
+(`sha256:<hash>`, as when opening); the item goes back to `checking` and is
+checked again.
 
 ```yaml
 name: change-again
