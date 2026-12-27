@@ -130,6 +130,8 @@ function setup(
     feed?: FollowerCopyFeed;
     trust?: (leader: ServeLeader) => Promise<boolean>;
     prove?: (leader: ServeLeader) => Promise<string | undefined>;
+    copyTrails?: () => boolean;
+    refreshFails?: boolean;
   } = {},
 ) {
   const lease = new FakeLease();
@@ -142,8 +144,13 @@ function setup(
     store,
     refreshCopy: () => {
       events.push("refresh");
-      return Promise.resolve();
+      return options.refreshFails === true
+        ? Promise.reject(new Error("storage is down"))
+        : Promise.resolve();
     },
+    ...(options.copyTrails !== undefined
+      ? { copyTrails: options.copyTrails }
+      : {}),
     onLead: () => {
       events.push("lead");
       return Promise.resolve();
@@ -2974,6 +2981,93 @@ Deno.test("ServeLeadership: a follower names each leader it reads, and none whil
     await record("b", 2);
     await leadership.tick();
     assertEquals([...new Set(named)], ["b"]);
+  } finally {
+    await leadership.stop();
+  }
+});
+
+async function namesLeader(
+  store: ControlPlaneStore,
+  address?: string,
+): Promise<void> {
+  await store.put(
+    SERVE_LEADER_KEY,
+    serializeServeLeader({
+      instanceId: "other",
+      fence: 2,
+      since: new Date().toISOString(),
+      ...(address === undefined ? {} : { address }),
+    }),
+  );
+}
+
+Deno.test("ServeLeadership: a node booting on a trailing copy follows the feed without a restore, and is stale until a frame applies (swamp-club#6449)", async () => {
+  const feed = new FakeFeed();
+  const { lease, store, events, leadership } = setup({
+    feed,
+    copyTrails: () => true,
+    trust: () => Promise.resolve(true),
+  });
+  lease.current = 2;
+  await namesLeader(store, "http://10.0.0.2:9090");
+  await leadership.start("follower");
+  try {
+    assertEquals(events, []);
+    assertEquals(feed.followed, ["other"]);
+    assertEquals(leadership.isStale(), true);
+    leadership.markRefreshed();
+    assertEquals(leadership.isStale(), false);
+  } finally {
+    await leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a trailing copy whose feed never comes is restored by the next tick (swamp-club#6449)", async () => {
+  const feed = new FakeFeed();
+  const { lease, store, events, leadership } = setup({
+    feed,
+    copyTrails: () => true,
+    trust: () => Promise.resolve(true),
+  });
+  lease.current = 2;
+  await namesLeader(store, "http://10.0.0.2:9090");
+  await leadership.start("follower");
+  try {
+    await leadership.tick();
+    assertEquals(events, ["refresh"]);
+    assertEquals(leadership.isStale(), false);
+  } finally {
+    await leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a trailing copy is restored at boot when no feed can bring what it lacks (swamp-club#6449)", async () => {
+  const withoutFeed = setup({ copyTrails: () => true });
+  await namesLeader(withoutFeed.store, "http://10.0.0.2:9090");
+  const feed = new FakeFeed();
+  const withoutAddress = setup({ feed, copyTrails: () => true });
+  await namesLeader(withoutAddress.store);
+  for (const { events, leadership } of [withoutFeed, withoutAddress]) {
+    await leadership.start("follower");
+    try {
+      assertEquals(events, ["refresh"]);
+      assertEquals(leadership.isStale(), false);
+    } finally {
+      await leadership.stop();
+    }
+  }
+});
+
+Deno.test("ServeLeadership: a failed restore of a trailing copy leaves the node booted and stale (swamp-club#6449)", async () => {
+  const { store, events, leadership } = setup({
+    copyTrails: () => true,
+    refreshFails: true,
+  });
+  await namesLeader(store);
+  await leadership.start("follower");
+  try {
+    assertEquals(events, ["refresh"]);
+    assertEquals(leadership.isStale(), true);
   } finally {
     await leadership.stop();
   }

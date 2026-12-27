@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertNotEquals,
+  assertRejects,
+} from "@std/assert";
+import type { LeaderChange } from "../src/infrastructure/datastore_v3/serve_feed.ts";
+import type { MachineRequest } from "./datastore_v3_litestream_machine_worker.ts";
 import {
   ignore,
   MachineError,
@@ -444,6 +451,129 @@ Deno.test({
         "the dropped commit's file is removed",
       );
       assertEquals(files.length, 3, "the replicated commits' files stay");
+    });
+  },
+});
+
+/** machine a leads, and b followed it and went down holding its first commits */
+async function followerWentDown(
+  world: Parameters<Parameters<typeof withMachines>[0]>[0],
+) {
+  const a = await world.machine("a");
+  await a.send({ kind: "lease", ttlMs: 60_000 });
+  await a.send({ kind: "write", commits: 2, close: false });
+  await a.send({ kind: "confirm" });
+  const b = await world.machine("b");
+  assertEquals(await b.send({ kind: "followHold" }), "follower");
+  const held = await b.send({ kind: "feedCursor" }) as number;
+  assertEquals(held, await a.send({ kind: "highWater" }));
+  const restored = await b.send({ kind: "copyStateInode" });
+  await b.crash();
+  return { a, held, restored };
+}
+
+const changesFrom = async (
+  machine: { send(request: MachineRequest): Promise<unknown> },
+  since: number,
+) =>
+  await machine.send({ kind: "changes", since, open: true }) as LeaderChange[];
+
+Deno.test({
+  name:
+    "v3 restore: a follower that restarts some commits behind the same leader restores nothing and takes them from the feed; a refresh, as after a dead feed, still restores (swamp-club#6449)",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const { a, held, restored } = await followerWentDown(world);
+      await a.send({ kind: "write", commits: 2, close: false });
+      await a.send({ kind: "confirm" });
+      const head = await a.send({ kind: "highWater" }) as number;
+      const b = await world.machine("b2", { checkout: "b" });
+      assertEquals(await b.send({ kind: "followHold" }), "follower");
+      assertEquals(await b.send({ kind: "copyStateInode" }), restored);
+      assertEquals(await b.send({ kind: "feedCursor" }), held);
+      const missed = await changesFrom(a, held);
+      assertEquals(missed.length, 2);
+      await b.send({ kind: "follow", changes: missed });
+      assertEquals(await b.send({ kind: "feedCursor" }), head);
+      await a.send({ kind: "catchUp" });
+      assertEquals(
+        await b.send({ kind: "files" }),
+        await a.send({ kind: "files" }),
+      );
+      await b.send({ kind: "refresh" });
+      assertNotEquals(await b.send({ kind: "copyStateInode" }), restored);
+      assertEquals(await b.send({ kind: "feedCursor" }), head);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 restore: a follower that restarts holding every commit restores nothing, though its recorded restore is older than the head (swamp-club#6449)",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const { a, held, restored } = await followerWentDown(world);
+      await a.send({ kind: "write", commits: 1, close: false });
+      await a.send({ kind: "confirm" });
+      const b = await world.machine("b2", { checkout: "b" });
+      await b.send({ kind: "followHold" });
+      await b.send({ kind: "follow", changes: await changesFrom(a, held) });
+      await b.crash();
+      const again = await world.machine("b3", { checkout: "b" });
+      await again.send({ kind: "followHold" });
+      assertEquals(await again.send({ kind: "copyStateInode" }), restored);
+      assertEquals(
+        await again.send({ kind: "feedCursor" }),
+        await a.send({ kind: "highWater" }),
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 restore: a follower that restarts after another node took the lead restores (swamp-club#6449)",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const { a, restored } = await followerWentDown(world);
+      await a.send({ kind: "close" });
+      const c = await world.machine("c");
+      await c.send({ kind: "write", commits: 1, close: true });
+      await c.send({ kind: "lease", ttlMs: 60_000 });
+      const b = await world.machine("b2", { checkout: "b" });
+      assertEquals(await b.send({ kind: "followHold" }), "follower");
+      assertNotEquals(await b.send({ kind: "copyStateInode" }), restored);
+      assertEquals((await read(b)).commits, 3);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 restore: a follower that restarts after its leader's checkout wrote under a new lease restores, though the lineage goes on (swamp-club#6449)",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const { a, restored } = await followerWentDown(world);
+      const lineage = JSON.parse(
+        await a.send({ kind: "copyState" }) as string,
+      ).lineageFence;
+      await a.send({ kind: "close" });
+      const again = await world.machine("a2", { checkout: "a" });
+      await again.send({ kind: "write", commits: 1, close: true });
+      await again.send({ kind: "lease", ttlMs: 60_000 });
+      assertEquals(
+        JSON.parse(await again.send({ kind: "copyState" }) as string)
+          .lineageFence,
+        lineage,
+        "the same checkout continues its lineage",
+      );
+      const b = await world.machine("b2", { checkout: "b" });
+      assertEquals(await b.send({ kind: "followHold" }), "follower");
+      assertNotEquals(await b.send({ kind: "copyStateInode" }), restored);
     });
   },
 });

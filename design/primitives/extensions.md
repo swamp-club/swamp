@@ -3212,6 +3212,10 @@ now serves. Integrity checks apply only to lockfile-restore flows.
 
 ### Restore Reconciliation
 
+The command opens the datastore only with managed config, which keeps the
+lockfile there; otherwise it reads the checkout's own files alone, since opening
+a replicated datastore can restore the whole copy.
+
 `swamp extension install` decides per entry whether the disk already matches the
 lockfile. File presence is not enough: another version's files may occupy the
 per-extension subtree, left by an earlier pull or by `doctor extensions`

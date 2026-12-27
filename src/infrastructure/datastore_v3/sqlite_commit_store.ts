@@ -665,6 +665,19 @@ export function readDatastoreOwnerStrict(
  * open as a store (a restored replica); undefined when it cannot be read
  */
 export function peekHighWaterCursor(path: string): number | undefined {
+  return peekCopy(path)?.mark.cursor;
+}
+
+export interface PeekedCopy {
+  readonly mark: HighWaterMark;
+  readonly writerFence?: number;
+}
+
+/**
+ * highWaterMark() and writerFence() of a file this process does not open as a
+ * store, read together; undefined when it cannot be read
+ */
+export function peekCopy(path: string): PeekedCopy | undefined {
   let connection: GatedDatabase;
   try {
     connection = openGatedDatabase(path, { readOnly: true });
@@ -676,12 +689,34 @@ export function peekHighWaterCursor(path: string): number | undefined {
     db.exec("BEGIN");
     try {
       const row = db.prepare(
-        "SELECT cursor FROM commits ORDER BY cursor DESC LIMIT 1",
-      ).get() as { cursor: number } | undefined;
-      if (row !== undefined) return row.cursor;
-      return (db.prepare("SELECT point FROM compaction WHERE id = 1").get() as
-        | { point: number }
-        | undefined)?.point ?? 0;
+        "SELECT cursor, namespace, partition, seq, txn_id FROM commits ORDER BY cursor DESC LIMIT 1",
+      ).get() as Omit<CommitRow, "body"> | undefined;
+      const point = row !== undefined
+        ? undefined
+        : db.prepare("SELECT point FROM compaction WHERE id = 1").get() as
+          | { point: number }
+          | undefined;
+      // a replica an older swamp wrote may have no such table
+      const fenced = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'writer_fence'",
+      ).get() !== undefined;
+      const fence = fenced
+        ? db.prepare("SELECT fence FROM writer_fence WHERE id = 1").get() as
+          | { fence: number }
+          | undefined
+        : undefined;
+      return {
+        mark: row === undefined ? { cursor: point?.point ?? 0 } : {
+          cursor: row.cursor,
+          commit: {
+            namespace: row.namespace,
+            partition: row.partition,
+            seq: row.seq,
+            txnId: row.txn_id,
+          },
+        },
+        ...(fence === undefined ? {} : { writerFence: fence.fence }),
+      };
     } finally {
       db.exec("COMMIT");
     }

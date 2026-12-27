@@ -5122,18 +5122,26 @@ export class SqliteReadModel implements ReadModel {
    * other commands back; in a batch each file is synced, then directories
    * deepest first
    */
-  async syncUnsyncedFiles(): Promise<number> {
+  async syncUnsyncedFiles(
+    options: { readonly signal?: AbortSignal; readonly batch?: number } = {},
+  ): Promise<number> {
+    const { signal, batch: size = UNSYNCED_SYNC_BATCH } = options;
+    const batches = Math.ceil(
+      MAX_UNSYNCED_SYNC_BATCHES * UNSYNCED_SYNC_BATCH / size,
+    );
     let synced = 0;
     // Bounded: entries that keep arriving wait for the next tick.
-    for (let batch = 0; batch < MAX_UNSYNCED_SYNC_BATCHES; batch++) {
-      const { listed, forgotten } = await this.#exclusive(() =>
-        this.#syncUnsyncedBatch()
+    for (let batch = 0; batch < batches; batch++) {
+      if (signal?.aborted) break;
+      const { listed, forgotten } = await this.#exclusive(
+        () => this.#syncUnsyncedBatch(size),
+        signal,
       );
       synced += forgotten;
       // A short batch was the last; one that forgot nothing holds only
       // files that could not be synced, which stay listed for the reboot
       // check.
-      if (listed < UNSYNCED_SYNC_BATCH || forgotten === 0) break;
+      if (listed < size || forgotten === 0) break;
     }
     return synced;
   }
@@ -5142,8 +5150,10 @@ export class SqliteReadModel implements ReadModel {
    * a file that cannot be synced stays listed, so the reboot check still covers
    * it
    */
-  async #syncUnsyncedBatch(): Promise<{ listed: number; forgotten: number }> {
-    const keys = this.#state.unsyncedKeys(UNSYNCED_SYNC_BATCH);
+  async #syncUnsyncedBatch(
+    size: number,
+  ): Promise<{ listed: number; forgotten: number }> {
+    const keys = this.#state.unsyncedKeys(size);
     const dirs = new Set<string>();
     const done: typeof keys = [];
     for (const key of keys) {

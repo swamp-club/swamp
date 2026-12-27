@@ -17,13 +17,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { withMockedFetch } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import { UserError } from "../../domain/errors.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoService } from "../../domain/repo/repo_service.ts";
+import {
+  type RepoMarkerData,
+  RepoMarkerRepository,
+} from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 
@@ -75,6 +80,9 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
 
 async function runLocalInstall(
   lockfile: Record<string, unknown>,
+  datastore?: (
+    repoDir: string,
+  ) => Promise<NonNullable<RepoMarkerData["datastore"]>>,
 ): Promise<{ report: InstallReport; exitCode: number }> {
   let result: { report: InstallReport; exitCode: number } | undefined;
   await withTempDir(async (dir) => {
@@ -92,6 +100,14 @@ async function runLocalInstall(
       join(repoDir, "extensions", "models", "upstream_extensions.json"),
       JSON.stringify(lockfile),
     );
+    if (datastore !== undefined) {
+      const markers = new RepoMarkerRepository();
+      const path = RepoPath.create(repoDir);
+      await markers.write(path, {
+        ...(await markers.read(path))!,
+        datastore: await datastore(repoDir),
+      });
+    }
     await withMockedEnv(
       {
         SWAMP_CLUB_URL: "https://swamp-club.invalid",
@@ -134,4 +150,24 @@ Deno.test("extensionInstallCommand: leaves exit code 0 for an empty lockfile", a
   const { report, exitCode } = await runLocalInstall({});
   assertEquals(exitCode, 0);
   assertEquals(report.failed, 0);
+});
+
+// a datastore path that is a file fails the moment the datastore is opened
+const unopenable = (managedConfig: boolean) => async (repoDir: string) => {
+  const path = join(repoDir, "not-a-directory");
+  await Deno.writeTextFile(path, "");
+  return { type: "filesystem", path, managedConfig };
+};
+
+Deno.test("extensionInstallCommand: opens no datastore when the lockfile is the checkout's own (swamp-club#6449)", async () => {
+  const { exitCode } = await runLocalInstall({}, unopenable(false));
+  assertEquals(exitCode, 0);
+});
+
+Deno.test("extensionInstallCommand: opens the datastore when managed config keeps the lockfile there (swamp-club#6449)", async () => {
+  await assertRejects(
+    () => runLocalInstall({}, unopenable(true)),
+    UserError,
+    "Datastore path is not a directory",
+  );
 });

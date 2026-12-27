@@ -640,3 +640,44 @@ Deno.test("decideLocalCopy: a following copy past the head's mark, or of unknown
     ),
   );
 });
+
+Deno.test("decideLocalCopy: a copy trails only within the head's mark, under the head's writer and with no newer lineage of its own (swamp-club#6449)", () => {
+  let trailed = 0;
+  fc.assert(
+    fc.property(
+      arbHeadedLineages,
+      fc.integer({ min: -50, max: 50 }),
+      fc.constantFrom(-1, 0, 0, 0, 1),
+      fc.boolean(),
+      ({ lineages, lineage, current }, offset, fenceOffset, mayTrail) => {
+        const mark = current.head.mark.cursor;
+        const held = Math.max(0, mark + offset);
+        const writerFence = current.head.writerFence + fenceOffset;
+        const decision = decideLocalCopy(
+          {
+            copy: {
+              replicaRoot: ROOT,
+              lineageFence: current.fence,
+              txid: txidOf(0),
+            },
+            held,
+            writerFence,
+            ...(lineage ? { lineage } : {}),
+          },
+          lineages,
+          ReplicaRoot.of(ROOT),
+          { following: true, mayTrail },
+        );
+        const prefix = held > 0 && held <= mark && fenceOffset === 0 &&
+          lineage === undefined;
+        if (decision.kind === "trailing") trailed++;
+        assertEquals(
+          decision.kind,
+          mayTrail && prefix ? "trailing" : "behind",
+        );
+      },
+    ),
+    { numRuns: 500 },
+  );
+  assert(trailed > 0, "no case trailed");
+});

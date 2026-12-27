@@ -965,6 +965,7 @@ import {
   holdV3Writer,
   keepV3WriterMarkers,
   onV3CommitOutcome,
+  openV3DatastoreAt,
   peekV3DatastoreOwner,
   refreshV3FollowerCopy,
   startV3ReplicationUpkeep,
@@ -974,6 +975,7 @@ import {
   type V3DatastoreConfig,
   v3DatastoreConfigOf,
   v3DatastoreFor,
+  v3FollowerCopyTrails,
   V3MaintenanceTimer,
   v3ReadModelStanding,
   v3ReplicatesAt,
@@ -2907,7 +2909,7 @@ export const serveCommand = new Command()
     const v3Maintenance = v3Location !== undefined
       ? new V3MaintenanceTimer(v3DatastoreFor(resolvedRepoDir, v3Location))
       : undefined;
-    // only the leader writes, so only the leader maintains
+    // only the leader compacts and sweeps; a follower syncs its own files
     const v3Follows = v3Role === "follower";
     let serveLeadership: ServeLeadership | undefined;
     let stopCommitHealth: (() => void) | undefined;
@@ -10570,6 +10572,7 @@ export const serveCommand = new Command()
           await refreshV3FollowerCopy(resolvedRepoDir, location, signal);
           serveCommitEffects?.poke();
         },
+        copyTrails: () => v3FollowerCopyTrails(resolvedRepoDir, location),
         onLead: async (stopped) => {
           // a leader never folds a head base, nor waits on a fold's copy in flight
           if (serveHeadBase !== undefined) {
@@ -10597,7 +10600,7 @@ export const serveCommand = new Command()
           if (stopped()) return;
           // armed detached so the leader's timers never join the takeover's trace
           runDetached(() => {
-            v3Maintenance?.start();
+            v3Maintenance?.start(openV3DatastoreAt(resolvedRepoDir, location));
             v3Replication ??= startV3ReplicationUpkeep(
               resolvedRepoDir,
               location,
@@ -10705,6 +10708,11 @@ export const serveCommand = new Command()
       await ensureV3BaseFilesOwnerIndexAt(resolvedRepoDir, location);
       await leadership.start(v3Follows ? "follower" : "writer");
       if (leadership.role === "follower") {
+        if (!shuttingDown) {
+          v3Maintenance?.startFollowing(() =>
+            openV3DatastoreAt(resolvedRepoDir, location)
+          );
+        }
         // boot read the latest grants; the leader's release replaces them
         await followerPolicy.effects.adoptLeaderRelease().catch((error) => {
           logger.warn`Enforcing the leader's policy release failed: ${error}`;

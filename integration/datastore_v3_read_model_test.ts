@@ -1107,6 +1107,46 @@ Deno.test("read model: syncUnsyncedFiles makes the listed files durable and clea
   });
 });
 
+Deno.test("read model: syncUnsyncedFiles in small batches clears the whole list, lets a catch-up in between two of them, and keeps the rest listed when aborted (swamp-club#6449)", async () => {
+  await withV3Env(async (env) => {
+    const last = await appendScenario(env);
+    const model = env.openReadModel({
+      bootIdentity: () => Promise.resolve("boot-id:1"),
+    });
+    try {
+      await model.catchUp(signal());
+      const listed = unsyncedCount(env);
+      assert(listed > 2, "too few unsynced files to batch");
+
+      const aborted = new AbortController();
+      aborted.abort();
+      assertEquals(
+        await model.syncUnsyncedFiles({ signal: aborted.signal, batch: 1 }),
+        0,
+      );
+      assertEquals(unsyncedCount(env), listed);
+
+      await env.store.append(
+        commitOf({
+          seq: last + 1,
+          partition: PARTITION,
+          namespace: "",
+          ops: [await savePut("c", 1), versionOp("c", 1)],
+        }),
+      );
+      const order: string[] = [];
+      await Promise.all([
+        model.syncUnsyncedFiles({ batch: 1 }).then(() => order.push("sync")),
+        model.catchUp(signal()).then(() => order.push("catch-up")),
+      ]);
+      assertEquals(order, ["catch-up", "sync"]);
+      assertEquals(unsyncedCount(env), 0);
+    } finally {
+      await model.close();
+    }
+  });
+});
+
 Deno.test({
   name:
     "read model: syncUnsyncedFiles syncs a read-only file too, so one cannot stall the list (swamp-club#3416)",

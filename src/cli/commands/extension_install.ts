@@ -24,10 +24,11 @@ import {
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
-import { requireInitializedRepoReadOnly } from "../repo_context.ts";
+import {
+  requireInitializedRepoReadOnly,
+  requireRepoMarker,
+} from "../repo_context.ts";
 import { createManagedLockfileTransaction } from "../managed_config_sync.ts";
-import { RepoPath } from "../../domain/repo/repo_path.ts";
-import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -112,18 +113,21 @@ export const extensionInstallCommand = withRemoteOptions(
   // unresolved managed config base reports managed_config_unresolved rather
   // than a raw unknown datastore type.
   const deps = await createExtensionInstallDeps(repoDir, cliCtx.logger);
-  await requireInitializedRepoReadOnly({
-    repoDir,
-    outputMode: cliCtx.outputMode,
-  });
+  const { marker } = await requireRepoMarker(repoDir);
+  // only managed config keeps the lockfile in the datastore, and opening one
+  // may restore the whole copy
+  if (marker?.datastore?.managedConfig === true) {
+    await requireInitializedRepoReadOnly({
+      repoDir,
+      outputMode: cliCtx.outputMode,
+    });
+  }
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
   const renderer = createExtensionInstallRenderer(cliCtx.outputMode);
   const handlers = renderer.handlers();
   let failed = 0;
 
-  const markerRepo = new RepoMarkerRepository();
-  const marker = await markerRepo.read(RepoPath.create(repoDir));
   // restores what the datastore's lockfile pins, publishing only an entry that
   // did not match; the guard already refused an unresolved base.
   const transaction = createManagedLockfileTransaction(repoDir, marker, {
