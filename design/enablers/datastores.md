@@ -6013,8 +6013,14 @@ or below that seq. **There's no local fold and no local partition rebuild.**
      and `compacted_partitions`;
   2. adjust `chunk_refs` and `chunk_partitions` per row, and release a chunk
      whose count reaches zero, as a fold does;
-  3. write file ownership with its mark **rebased** below the partition's
-     lowest local cursor above the new seq;
+  3. write file ownership with its mark **rebased** to where the partition's
+     last commit at or below the new seq stands in the copy, which may lack the
+     one at that seq when serve left it out. When the copy holds none of them,
+     it stays where the partition's files stood, never below. Serve folds the
+     feed in order, so a put its base does not show, of any partition, is later
+     than that, and one its base has passed over is earlier. A mark past it
+     would hide another partition's newer put of the key, as after a rename,
+     from a read model built from the copy (swamp-club#6482);
   4. remove the commits it folds, **recording the txnIds of the commits it
      removes** in `compacted_txns`, as a fold does;
   5. move the copy's compaction point to just below its oldest commit not yet
@@ -6033,9 +6039,13 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     partition's history, so even a replay of them over the base would be
     idempotent; the filter saves the work.
 - **The compaction point** moves only past commits that are in the base, so a
-  fresh read model loads the base and replays what follows it. An install never
-  folds a commit the live read model has not applied, so the point never passes
-  the live read model and never forces it to reload the base.
+  fresh read model loads the base and replays what follows it. While another
+  partition's older commit holds the point at 0, the feed refuses nothing, and a
+  member's read model, which allows for commits serve left out, would build
+  without the folded ones. So a read model at cursor 0 looks for a partition
+  folded past what it applied and loads the base for one (swamp-club#6483). An
+  install never folds a commit the live read model has not applied, so the point
+  never passes the live read model and never forces it to reload the base.
 - **Refusals that fall back to the full base load:**
   - a touched chunk's `chunk_partitions` counts sum above its `chunk_refs`
     (they may sum below it: an index row can be missing and fails closed);

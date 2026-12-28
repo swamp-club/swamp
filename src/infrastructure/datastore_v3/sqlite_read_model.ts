@@ -2566,7 +2566,6 @@ export class SqliteReadModel implements ReadModel {
     base: PartitionBase,
     point: number,
   ): Promise<KeptKey> {
-    if (point === 0) return { record: null, file: undefined };
     const owner = partition.toString();
     const read = this.#commitStore.baseFileOwnership;
     if (read === undefined) {
@@ -4107,16 +4106,50 @@ export class SqliteReadModel implements ReadModel {
     }
   }
 
+  /**
+   * an install can fold a partition while an older commit of another holds the
+   * point at 0, where the feed skips the folded commits without refusing
+   */
+  async #refuseFoldedAtPointZero(): Promise<void> {
+    let after: string | undefined;
+    do {
+      const page = await this.#commitStore.readCompactedBase(
+        after,
+        this.#pageSize,
+      );
+      if (page.point !== 0) return;
+      for (const entry of page.entries) {
+        if (entry.kind !== "partition") return;
+        const applied = this.#state.appliedSeq(
+          entry.namespace,
+          entry.partition,
+        );
+        if (applied < entry.seq) {
+          throw new CommitsCompactedError(
+            0,
+            `Partition ${entry.partition} is folded through ${entry.seq} and applied through ${applied}`,
+          );
+        }
+      }
+      after = page.next;
+    } while (after !== undefined);
+  }
+
   async #catchUpFeedRun(signal: AbortSignal): Promise<CatchUpResult> {
     const wasComplete = this.#state.isComplete();
     let applied = 0;
     let loadedBase: number | undefined;
     const slice = new TimeSlice(signal, this.#recoverySliceMs);
+    let checksBase = this.#state.cursor() === 0;
     for (;;) {
       signal.throwIfAborted();
       if (slice.over) await slice.next();
       let page;
       try {
+        if (checksBase) {
+          checksBase = false;
+          await this.#refuseFoldedAtPointZero();
+        }
         page = this.#readAhead.shift() ?? await this.#time(
           "feed",
           () =>
