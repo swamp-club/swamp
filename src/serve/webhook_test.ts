@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { AcceptedRunOutcome } from "../domain/workflows/accepted_run.ts";
+import { PendingRunEntries } from "./pending_run_entries.ts";
 import { LeaderLink } from "./leader_link.ts";
 import { ServeAdmission } from "./serve_admission.ts";
 import {
@@ -1059,58 +1061,37 @@ Deno.test("handleRequest: a follower still refuses an unverified delivery as unv
   await service.stop();
 });
 
-Deno.test("WebhookService.drain: waits for dropped entries' control-plane writes and starts no dequeued run", async () => {
-  const type = registerExtension({});
+Deno.test("WebhookService.drain: a delivery whose entry is still being written is refused, and drain waits until the entry is gone", async () => {
   const putGate = Promise.withResolvers<void>();
-  const puts: string[] = [];
-  const remoteDeletes: string[] = [];
+  const order: string[] = [];
   const localDeletes: string[] = [];
-  const service = new WebhookService({
-    repoDir: "/tmp/fake",
-    syncGate: undefined,
-    repoContext: {} as unknown as RepositoryContext,
-    datastoreConfig: {} as unknown as DatastoreConfig,
-    endpoints: [{
-      route: "/hooks/ext",
-      workflowIdOrName: "wf",
-      secret: "s3cret",
-      verifier: { scheme: type, config: {} },
-    }],
-    runTracker: {
-      enqueuePendingRun: () => {},
-      deletePendingRun: (id: string) => localDeletes.push(id),
-    } as unknown as RunTrackerStore,
-    controlPlaneStore: {
-      put: (key: string) => {
-        puts.push(key);
-        return putGate.promise;
-      },
-      delete: (key: string) => {
-        remoteDeletes.push(key);
-        return Promise.resolve();
-      },
-    } as unknown as ControlPlaneStore,
+  const service = entryService({
+    localDeletes,
+    put: () => putGate.promise,
+    delete: () => {
+      order.push("withdrawn");
+      return Promise.resolve();
+    },
   });
 
-  for (let i = 0; i < 2; i++) {
-    const res = await service.handleRequest(extensionRequest("s3cret"));
-    assertEquals(res?.status, 200);
+  const answers = [1, 2].map(() =>
+    service.handleRequest(extensionRequest("s3cret"))
+  );
+  await waitFor(() => service.pendingWrites() === 2, "two entries written");
+  const drain = service.drain(0).then(() => order.push("drained"));
+  putGate.resolve();
+  for (const answer of answers) {
+    const res = await answer;
+    assertEquals(res?.status, 503);
+    assertEquals(res?.headers.get("retry-after") !== null, true);
     await res?.body?.cancel();
   }
-  assertEquals(puts.length, 2);
-
-  const order: string[] = [];
-  const drain = service.drain(0).then(() => order.push("drained"));
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  order.push("released");
-  putGate.resolve();
   await drain;
   await service.stop();
 
-  assertEquals(order, ["released", "drained"]);
-  assertEquals(localDeletes, []);
-  assertEquals(remoteDeletes, []);
-  assertEquals(service.queueStatus("/hooks/ext").active, 0);
+  assertEquals(order, ["withdrawn", "withdrawn", "drained"]);
+  assertEquals(new Set(localDeletes).size, 2);
+  assertEquals(service.runs, 0);
 });
 
 Deno.test("handleRequest: extension hooks never run when verification fails", async () => {
@@ -3152,37 +3133,15 @@ Deno.test("handleRequest: a follower holds a delivery a leader still starting tu
   await service.stop();
 });
 
-Deno.test("WebhookService.drain: a leader handing over drops the local copy of a queued run the control plane holds, and keeps one it does not", async () => {
-  const type = registerExtension({});
-  const gate = Promise.withResolvers<void>();
-  let puts = 0;
+Deno.test("WebhookService.drain: a leader handing over drops the local copies of queued runs, which the control plane holds", async () => {
   const localDeletes: string[] = [];
   let handingOver = false;
-  const service = new WebhookService({
+  const hold = Promise.withResolvers<void>();
+  const service = entryService({
+    localDeletes,
     queuesForNextLeader: () => handingOver,
-    repoDir: "/tmp/fake",
-    syncGate: undefined,
-    repoContext: {} as unknown as RepositoryContext,
-    datastoreConfig: {} as unknown as DatastoreConfig,
-    endpoints: [{
-      route: "/hooks/ext",
-      workflowIdOrName: "wf",
-      secret: "s3cret",
-      verifier: { scheme: type, config: {} },
-    }],
-    runTracker: {
-      enqueuePendingRun: () => {},
-      deletePendingRun: (id: string) => localDeletes.push(id),
-    } as unknown as RunTrackerStore,
-    controlPlaneStore: {
-      // the first starts at once; of the two left queued, one write lands
-      put: () =>
-        ++puts < 3
-          ? gate.promise
-          : gate.promise.then(() => Promise.reject(new Error("bucket down"))),
-      delete: () => Promise.resolve(),
-    } as unknown as ControlPlaneStore,
-    maxConcurrentRuns: 1,
+    keepsUntilSaved: true,
+    execute: () => hold.promise,
   });
   const ids: string[] = [];
   for (let i = 0; i < 3; i++) {
@@ -3191,11 +3150,11 @@ Deno.test("WebhookService.drain: a leader handing over drops the local copy of a
     await res?.body?.cancel();
   }
   handingOver = true;
-  const draining = service.drain(0);
-  gate.resolve();
-  await draining;
+  await service.drain(0);
+  hold.resolve();
   await service.stop();
-  assertEquals(localDeletes, [ids[1]]);
+  // the first is running, and its entry goes once its run is saved
+  assertEquals(localDeletes, ids.slice(1));
 });
 
 function fakeClock(): {
@@ -3370,7 +3329,7 @@ Deno.test("WebhookService: a delivery refused before queueing records nothing, s
   await service.stop();
 });
 
-Deno.test("WebhookService: a claim is released when queueing the run throws, so the retry is not a duplicate", async () => {
+Deno.test("WebhookService: an entry the disk refuses is answered 503 and its claim released, so the retry is not a duplicate", async () => {
   const { store, claims } = claimStore();
   let failEnqueue = true;
   const { service, calls } = await rejectingRepeats({
@@ -3382,9 +3341,8 @@ Deno.test("WebhookService: a claim is released when queueing the run throws, so 
       deletePendingRun: () => {},
     } as unknown as RunTrackerStore,
   });
-  await assertRejects(async () =>
-    await service.handleRequest(await signedDelivery('{"n":1}'))
-  );
+  const refused = await service.handleRequest(await signedDelivery('{"n":1}'));
+  assertEquals(refused?.status, 503);
   assertEquals(claims(), []);
   failEnqueue = false;
   const retry = await service.handleRequest(await signedDelivery('{"n":1}'));
@@ -3565,4 +3523,225 @@ Deno.test("WebhookService: a queue that fills while the claim is written release
   );
   for (const run of runs) run.release();
   await service.stop();
+});
+
+interface EntryServiceOptions {
+  localDeletes?: string[];
+  remoteDeletes?: string[];
+  put?: (key: string) => Promise<void>;
+  delete?: (key: string) => Promise<void>;
+  queuesForNextLeader?: () => boolean;
+  acceptsRuns?: () => boolean;
+  keepsUntilSaved?: boolean;
+  writeTimeoutMs?: number;
+  authorized?: boolean;
+  execute?: (
+    input: { runId?: string; runIdRequired?: boolean },
+    accepted: (outcome: AcceptedRunOutcome) => void,
+  ) => Promise<void>;
+}
+
+/** a webhook service whose queue entries go to a fake tracker and control plane */
+function entryService(options: EntryServiceOptions): WebhookService & {
+  readonly runs: number;
+  readonly entries: PendingRunEntries;
+  pendingWrites(): number;
+} {
+  let runs = 0;
+  let writes = 0;
+  const type = registerExtension({});
+  const runTracker = {
+    enqueuePendingRun: () => {},
+    deletePendingRun: (id: string) => options.localDeletes?.push(id),
+  } as unknown as RunTrackerStore;
+  const controlPlaneStore = {
+    put: (key: string) => {
+      writes++;
+      return options.put?.(key) ?? Promise.resolve();
+    },
+    delete: (key: string) => {
+      options.remoteDeletes?.push(key);
+      return options.delete?.(key) ?? Promise.resolve();
+    },
+  } as unknown as ControlPlaneStore;
+  const entries = new PendingRunEntries({
+    runTracker,
+    controlPlaneStore,
+    ...(options.writeTimeoutMs !== undefined
+      ? { writeTimeoutMs: options.writeTimeoutMs }
+      : {}),
+  });
+  const service = new WebhookService({
+    repoDir: "/tmp/fake",
+    syncGate: undefined,
+    repoContext: {} as unknown as RepositoryContext,
+    datastoreConfig: {} as unknown as DatastoreConfig,
+    endpoints: [{
+      route: "/hooks/ext",
+      workflowIdOrName: "wf",
+      secret: "s3cret",
+      verifier: { scheme: type, config: {} },
+    }],
+    runTracker,
+    controlPlaneStore,
+    pendingRuns: entries,
+    keepsUntilSaved: options.keepsUntilSaved,
+    ...(options.queuesForNextLeader
+      ? { queuesForNextLeader: options.queuesForNextLeader }
+      : {}),
+    ...(options.acceptsRuns ? { acceptsRuns: options.acceptsRuns } : {}),
+    ...(options.authorized === false
+      ? {
+        authorizeRun: () =>
+          Promise.resolve({ allowed: false, workflowIdOrName: "wf" }),
+      }
+      : {}),
+    executeWorkflow: ((...args: unknown[]) => {
+      runs++;
+      return options.execute?.(
+        args[3] as { runId?: string; runIdRequired?: boolean },
+        (outcome) =>
+          (args[8] as {
+            onAccepted?: (outcome: AcceptedRunOutcome) => void;
+          }).onAccepted?.(outcome),
+      ) ?? Promise.resolve();
+    }) as unknown as NonNullable<WebhookServiceDeps["executeWorkflow"]>,
+  });
+  return Object.defineProperties(service, {
+    runs: { get: () => runs },
+    entries: { value: entries },
+    pendingWrites: { value: () => writes },
+  }) as ReturnType<typeof entryService>;
+}
+
+Deno.test("handleRequest: a delivery is answered 200, and its run started, only once its entry is written", async () => {
+  const written = Promise.withResolvers<void>();
+  const service = entryService({ put: () => written.promise });
+  let answered: Response | null | undefined;
+  const answer = service.handleRequest(extensionRequest("s3cret")).then(
+    (response) => {
+      answered = response;
+    },
+  );
+  await waitFor(() => service.pendingWrites() === 1, "the entry's write");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assertEquals(answered, undefined);
+  assertEquals(service.runs, 0);
+  written.resolve();
+  await answer;
+  assertEquals(answered?.status, 200);
+  await answered?.body?.cancel();
+  await service.stop();
+  assertEquals(service.runs, 1);
+});
+
+Deno.test("handleRequest: a delivery whose entry cannot be written is answered 503 with Retry-After, and nothing is left queued", async () => {
+  const localDeletes: string[] = [];
+  const remoteDeletes: string[] = [];
+  const service = entryService({
+    localDeletes,
+    remoteDeletes,
+    put: () => Promise.reject(new Error("bucket down")),
+  });
+  const res = await service.handleRequest(extensionRequest("s3cret"));
+  assertEquals(res?.status, 503);
+  assertEquals(res?.headers.has("retry-after"), true);
+  assertEquals(res?.headers.has(RUN_ID_HEADER), false);
+  await res?.body?.cancel();
+  await service.entries.settled();
+  await service.stop();
+  assertEquals(service.runs, 0);
+  assertEquals(new Set(localDeletes).size, 1);
+  // the failed write may have landed
+  assertEquals(remoteDeletes.length, 1);
+  assertEquals(service.entries.held.size, 0);
+});
+
+Deno.test("handleRequest: a write slower than the limit is answered 503, and the entry is deleted once the write lands", async () => {
+  const written = Promise.withResolvers<void>();
+  const remoteDeletes: string[] = [];
+  const service = entryService({
+    remoteDeletes,
+    put: () => written.promise,
+    writeTimeoutMs: 20,
+  });
+  const res = await service.handleRequest(extensionRequest("s3cret"));
+  assertEquals(res?.status, 503);
+  await res?.body?.cancel();
+  // held, so a replay that lists the late entry leaves it alone
+  assertEquals(service.entries.held.size, 1);
+  assertEquals(remoteDeletes, []);
+  written.resolve();
+  await waitFor(() => service.entries.held.size === 0, "the withdrawal");
+  assertEquals(remoteDeletes.length, 1);
+  await service.stop();
+  assertEquals(service.runs, 0);
+});
+
+Deno.test("handleRequest: a lead lost while the entry is written refuses the delivery and takes the entry back", async () => {
+  const written = Promise.withResolvers<void>();
+  const remoteDeletes: string[] = [];
+  let leads = true;
+  const service = entryService({
+    remoteDeletes,
+    put: () => written.promise,
+    acceptsRuns: () => leads,
+  });
+  const answer = service.handleRequest(extensionRequest("s3cret"));
+  await waitFor(() => service.pendingWrites() === 1, "the entry's write");
+  leads = false;
+  written.resolve();
+  const res = await answer;
+  assertEquals(res?.status, 503);
+  await res?.body?.cancel();
+  await service.entries.settled();
+  assertEquals(remoteDeletes.length, 1);
+  await service.stop();
+  assertEquals(service.runs, 0);
+});
+
+Deno.test("WebhookService: an entry is kept until its run is saved, under the id its sender was told", async () => {
+  for (const outcome of ["saved", "over", undefined] as const) {
+    const remoteDeletes: string[] = [];
+    const inputs: { runId?: string; runIdRequired?: boolean }[] = [];
+    let deletedBefore = -1;
+    const service = entryService({
+      remoteDeletes,
+      keepsUntilSaved: true,
+      execute: (input, accepted) => {
+        inputs.push(input);
+        deletedBefore = remoteDeletes.length;
+        if (outcome !== undefined) accepted(outcome);
+        return Promise.resolve();
+      },
+    });
+    const res = await service.handleRequest(extensionRequest("s3cret"));
+    await res?.body?.cancel();
+    await waitFor(() => service.entries.held.size === 0, "the run's end");
+    await service.stop();
+    assertEquals(deletedBefore, 0);
+    assertEquals(remoteDeletes.length, outcome === undefined ? 0 : 1);
+    assertEquals(
+      inputs.map(({ runId, runIdRequired }) => [
+        runId,
+        runIdRequired,
+      ]),
+      [[res?.headers.get(RUN_ID_HEADER), true]],
+    );
+  }
+});
+
+Deno.test("WebhookService: a refused run's entry is deleted, or every start would refuse it again", async () => {
+  const remoteDeletes: string[] = [];
+  const service = entryService({
+    remoteDeletes,
+    keepsUntilSaved: true,
+    authorized: false,
+  });
+  const res = await service.handleRequest(extensionRequest("s3cret"));
+  await res?.body?.cancel();
+  await waitFor(() => service.entries.held.size === 0, "the refusal");
+  await service.stop();
+  assertEquals(service.runs, 0);
+  assertEquals(remoteDeletes.length, 1);
 });

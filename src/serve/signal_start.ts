@@ -154,9 +154,15 @@ export function signalTriggerStartDeps(
     startRun,
     onDropped: heldSignalDropAudit(ctx),
     ...(ctx.signalStartOwner ? { owner: ctx.signalStartOwner } : {}),
-    isSettled: async (start) =>
-      await recordOf(ctx, start) !== null ||
-      await wasCancelled(ctx, start.runId),
+    isSettled: async (start) => {
+      if (await recordOf(ctx, start) === null) {
+        return await wasCancelled(ctx, start.runId);
+      }
+      // a record only this process has is lost with it; a failure keeps the
+      // payload for the next sweep
+      await ctx.confirmReplicated?.();
+      return true;
+    },
     onRestarted: (start) =>
       emitSystemAuditEvent(
         ctx,
@@ -276,7 +282,12 @@ function startSignalRun(
   }
   inFlight.add(runId);
 
-  let recorded: Promise<void> | undefined;
+  // elsewhere a missing record does not show that the run never started
+  const waits = ctx.repoContext.signalWaits;
+  const keepsUntilSaved = waits?.supported === true &&
+    waits.localRunAbsenceIsAuthoritative === true;
+  /** set from when the run is continued, never started again */
+  let settled: Promise<void> | undefined;
   const launch = async (): Promise<void> => {
     try {
       await executeWorkflowWithLocks(
@@ -291,6 +302,7 @@ function startSignalRun(
           byId: true,
           expectedName: start.workflowName,
           runId,
+          ...(keepsUntilSaved ? { runIdRequired: true } : {}),
           noSupersede: true,
           initiatedBy,
           instanceId: ctx.instanceId,
@@ -310,9 +322,11 @@ function startSignalRun(
           if (event.kind === "started" && event.parentRunId !== undefined) {
             registry?.addNestedRun(runId, event.runId);
           }
-          if (event.kind === "started" && event.parentRunId === undefined) {
-            // from its record on, a run is continued, never started again
-            recorded ??= dropPayloadOf(ctx, start);
+          if (
+            !keepsUntilSaved && event.kind === "started" &&
+            event.parentRunId === undefined
+          ) {
+            settled ??= dropPayloadOf(ctx, start);
           }
           if (!isWireEvent(event)) return;
           buffer.push(
@@ -335,6 +349,10 @@ function startSignalRun(
           onCompletedRun: (run) => {
             completedRun.run = run;
           },
+          // one that is over without a record is a failed launch, tried again
+          onAccepted: (outcome) => {
+            if (outcome === "saved") settled ??= dropPayloadOf(ctx, start);
+          },
         },
       );
       const unconfirmed = await confirmRunReplicated(
@@ -352,7 +370,7 @@ function startSignalRun(
         ...runFailureForClient(error, "workflow_execution_failed"),
       });
     } finally {
-      await recorded;
+      await settled;
       registry?.deregister(runId);
       inFlight.delete(runId);
       if (ctx.controlPlaneStore && ctx.instanceId) {
@@ -364,7 +382,7 @@ function startSignalRun(
       const deps = signalTriggerStartDeps(ctx, self);
       if (deps) {
         await releaseAfterLaunch(ctx, deps, start, {
-          started: recorded !== undefined,
+          started: settled !== undefined,
           cancelled: controller.signal.aborted &&
             !isInterruption(controller.signal),
         });
@@ -511,6 +529,7 @@ class SignalStartPass {
   readonly #open: SignalStart[] = [];
   /** items a lost run still waits to be started again for */
   readonly #lost = new Set<string>();
+  #saved: Promise<void> | undefined;
 
   constructor(
     readonly ctx: ConnectionContext,
@@ -617,7 +636,13 @@ class SignalStartPass {
         const kept = await this.store.findSignalStartPayload(at);
         if (kept.kind !== "found") continue;
         if (kept.record.lost) await this.#restart(kept.record);
-        else if (await payloadIsSpent(this.ctx, kept.record.start)) {
+        else if (
+          await payloadIsSpent(
+            this.ctx,
+            kept.record.start,
+            () => this.#confirmSaved(),
+          )
+        ) {
           await this.store.removeSignalStartPayload(at);
         }
       } catch (error) {
@@ -683,10 +708,17 @@ class SignalStartPass {
     return true;
   }
 
+  /** once a pass: the bucket is asked again by the next one */
+  #confirmSaved(): Promise<void> {
+    return this.#saved ??= this.ctx.confirmReplicated?.() ?? Promise.resolve();
+  }
+
   async #release(
     start: SignalStart,
     holds: "ended" | "absent" | WorkflowRun,
   ): Promise<boolean> {
+    // the release counts at once, and a run whose end is lost goes on
+    if (holds !== "absent") await this.#confirmSaved();
     const released = holds === "absent"
       ? await releaseUnrecordedSignalStart(this.store, start, this.now, {
         notStarted: false,
@@ -781,9 +813,12 @@ function warnUnswept(runId: string, error: unknown): void {
 async function payloadIsSpent(
   ctx: ConnectionContext,
   start: SignalStart,
+  confirmSaved: () => Promise<void>,
 ): Promise<boolean> {
   const waits = ctx.repoContext.signalWaits;
   if (!waits?.supported) return false;
+  // its own launch removes it once the run is saved
+  if (signalRunsInFlight().has(start.runId)) return false;
   const current = await currentSignalStart(waits.store, start);
   if (current.kind === "unreadable") return false;
   if (current.kind === "free" || current.start.runId !== start.runId) {
@@ -792,7 +827,9 @@ async function payloadIsSpent(
     const kept = await waits.store.findSignalStartPayload(start);
     return !(kept.kind === "found" && kept.record.lost);
   }
-  return await recordOf(ctx, start) !== null;
+  if (await recordOf(ctx, start) === null) return false;
+  await confirmSaved();
+  return true;
 }
 
 /** a user's cancel is recorded apart from the run, so it can outlive serve */
@@ -873,8 +910,8 @@ export async function signalRunRecorded(
 
 /**
  * read from the run record, since a run that suspends or parks returns here
- * too and keeps its item. A missing record means no run only if none was
- * reported started: one that ran must never be started again
+ * too and keeps its item. A missing record means no run only while the launch
+ * did not count as started: one that ran must never be started again
  */
 async function releaseAfterLaunch(
   ctx: ConnectionContext,
@@ -896,6 +933,11 @@ async function releaseAfterLaunch(
   }
   if (
     run !== null && (!isEndedRunStatus(run.status) || cancelledByShutdown(run))
+  ) return;
+  // both count at once; unconfirmed, the sweep does them later
+  if (
+    run !== null &&
+    await confirmRunReplicated(ctx, "workflow_execution_failed") !== undefined
   ) return;
   if (!launch.started) await dropPayloadOf(ctx, start);
   await releaseSignalStart(deps, start, { unrecorded: run === null });

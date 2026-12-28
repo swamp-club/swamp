@@ -515,6 +515,15 @@ export class RunTrackerStore implements RunTrackerRepository {
 
   register(run: ActiveRun): void {
     const data = run.toData();
+    // serve starts a lost run again under its id, so an earlier launch's row is
+    // replaced; one another live process of this host runs still conflicts
+    const earlier = this.findById(data.id);
+    if (
+      earlier !== null &&
+      (earlier.status !== "running" || earlier.hostname !== hostname() ||
+        earlier.pid === this.process.pid ||
+        trackerOwnerGone(earlier, undefined, this.process))
+    ) this.db.prepare("DELETE FROM active_runs WHERE id = ?").run(data.id);
     this.db.prepare(`
       INSERT INTO active_runs
         (id, run_kind, model_type, method_name, workflow_name,

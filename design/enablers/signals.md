@@ -399,15 +399,17 @@ about line 270); serve's `startRun` where it builds its signal deps
   is accepted first, whether started, held or taken by a wait, removes that
   payload, so the signal runs once. With no kept payload the run is given up on,
   audited as `workflow.signal.start_dropped` with `reason=payload_not_kept`. A run
-  that was reported started is never started again, even when its record is
-  missing, and a run whose first save failed but which was then saved as `failed`
+  that was saved, or whose step may have worked, is never started again, even when
+  its record is missing, and a run whose first save failed but which was then saved as `failed`
   is a start like any other. If the release cannot be written either, the next
   sweep makes it.
 - **A run its serve lost.** Each start records the serve that claimed the item
   (`owner`: instance, pid and host). Once the item is claimed, the signal's
   payload is kept under `signal-start-payloads/`
-  (`src/domain/workflows/signal_start_payload.ts`), and it is removed as soon as
-  the run is recorded. When a sweep finds a start with no run record whose owner
+  (`src/domain/workflows/signal_start_payload.ts`), and it is removed once the run
+  is saved: on S3 and GCS, once a published head covers its record. A record only
+  this serve has is lost with it (swamp-club#6532), so the sweep confirms a record
+  before it removes a payload, and a run's end before it releases the item. When a sweep finds a start with no run record whose owner
   is gone, it reads the record once more, releases the item and starts the run
   again under the same run ID (`restartLostStart`). The sender's run ID stays
   true, and a signal held for the run is still taken by it. The owner is judged

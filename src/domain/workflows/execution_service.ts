@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AssignedRunIdError } from "./accepted_run.ts";
 import { definitionSecrets } from "../models/definition_approval.ts";
 import type { Workflow } from "./workflow.ts";
 import type { Job } from "./job.ts";
@@ -4060,6 +4061,8 @@ export class WorkflowExecutionService {
       signalItem?: SignalItem;
       /** an id the caller handed out before the run existed */
       runId?: string;
+      /** refuses the run rather than starting it under another id */
+      runIdRequired?: boolean;
       instanceId?: string;
       triggerSource?: string;
       references?: Record<string, string>;
@@ -4414,7 +4417,11 @@ export class WorkflowExecutionService {
           options?.initiatedBy,
           options?.triggerSource,
           options?.client,
-          await this.assignableRunId(workflow.id, options?.runId),
+          await this.assignableRunId(
+            workflow.id,
+            options?.runId,
+            options?.runIdRequired === true,
+          ),
           { initiatedByUsername: options?.initiatedByUsername },
         );
         if (options?.startKey) run.recordStartKey(options.startKey);
@@ -4906,10 +4913,11 @@ export class WorkflowExecutionService {
     }
   }
 
-  // an unusable id falls back to a fresh one rather than failing the run
+  // an unusable id falls back to a fresh one, unless the caller requires it
   private async assignableRunId(
     workflowId: WorkflowId,
     requested: string | undefined,
+    required: boolean,
   ): Promise<string | undefined> {
     if (requested === undefined) return undefined;
     const logger = getSwampLogger(["workflow", "run"]);
@@ -4924,12 +4932,24 @@ export class WorkflowExecutionService {
         createWorkflowRunId(requested),
       );
     } catch (error) {
+      if (required) {
+        throw new AssignedRunIdError(
+          requested,
+          `its record could not be read: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { cause: error },
+        );
+      }
       logger.warn`Could not check run ${requested}; starting under a new id: ${
         error instanceof Error ? error.message : String(error)
       }`;
       return undefined;
     }
     if (existing) {
+      if (required) {
+        throw new AssignedRunIdError(requested, "it is already recorded");
+      }
       logger.warn`Run ${requested} already exists; starting under a new id`;
       return undefined;
     }

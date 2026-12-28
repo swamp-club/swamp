@@ -897,3 +897,47 @@ Deno.test("signalRunRecorded: a repository that knows of commits decides, and on
   assertEquals(await answers(() => Promise.reject(new Error("x"))), false);
   assertEquals(await answers(undefined), true);
 });
+
+Deno.test("sweepSignalStarts: an ended run frees its item, and a recorded one its payload, only once the record is saved", async () => {
+  for (const status of ["succeeded", "running"]) {
+    const f = sharedFixture();
+    assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+    const { start } = f.started[0];
+    f.runStatus.set(start.runId, status);
+    let down = true;
+    Object.assign(f.ctx, {
+      confirmReplicated: () =>
+        down ? Promise.reject(new Error("bucket down")) : Promise.resolve(),
+    });
+    const kept = async () =>
+      (await f.waits.findSignalStartPayload(start)).kind === "found";
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), true);
+    assertEquals((await currentSignalStart(f.waits, item(f))).kind, "held");
+    down = false;
+    await sweepWith(f, SOON, thereGone);
+    assertEquals(await kept(), false);
+    assertEquals(
+      (await currentSignalStart(f.waits, item(f))).kind,
+      status === "succeeded" ? "free" : "held",
+    );
+    assertEquals(f.started.length, 1);
+  }
+});
+
+Deno.test("sweepSignalStarts: a lost run whose record cannot be read keeps its payload, then is started once it can be", async () => {
+  const f = sharedFixture();
+  assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+  const { start } = f.started[0];
+  const repo = f.ctx.repoContext.workflowRunRepo as unknown as {
+    findById: (workflowId: string, runId: string) => Promise<unknown>;
+  };
+  const read = repo.findById;
+  repo.findById = () => Promise.reject(new Error("record unreadable"));
+  for (let pass = 0; pass < 2; pass++) await sweepWith(f, SOON, thereGone);
+  assertEquals(f.started.length, 1);
+  assertEquals((await f.waits.findSignalStartPayload(start)).kind, "found");
+  repo.findById = read;
+  for (let pass = 0; pass < 2; pass++) await sweepWith(f, SOON, thereGone);
+  assertEquals(f.started.map((s) => s.start.runId), [start.runId, start.runId]);
+});

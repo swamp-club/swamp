@@ -468,6 +468,8 @@ export interface WorkflowRunInput {
   signalItem?: SignalItem;
   /** serve-internal: the id a webhook delivery was told; never set from a client */
   runId?: string;
+  /** serve-internal: refuses the run rather than starting it under another id */
+  runIdRequired?: boolean;
   instanceId?: string;
   triggerSource?: string;
   noSupersede?: boolean;
@@ -1319,6 +1321,7 @@ export async function* workflowRun(
                   startKey: resolvedInput.startKey,
                   signalItem: resolvedInput.signalItem,
                   runId: resolvedInput.runId,
+                  runIdRequired: resolvedInput.runIdRequired,
                   instanceId: resolvedInput.instanceId,
                   triggerSource: resolvedInput.triggerSource,
                 }),

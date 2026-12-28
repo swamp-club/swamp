@@ -2199,3 +2199,29 @@ Deno.test("RunTrackerStore: v11 migration adds what triggered a method run to a 
     store.close();
   }
 });
+
+Deno.test("RunTrackerStore.register: a run started again under its id replaces the row of a launch that ended, never another process's running one", () => {
+  using tempDb = makeTempDb();
+  const store = new RunTrackerStore(tempDb.path);
+  try {
+    const row = (pid: number, initiatedBy: string) =>
+      ActiveRun.createWorkflowRun({
+        id: "same-run",
+        workflowName: "flow",
+        pid,
+        hostname: hostname(),
+        initiatedBy,
+      });
+    store.register(row(Deno.pid, "first"));
+    store.register(row(Deno.pid, "second"));
+    assertEquals(store.findById("same-run")?.initiatedBy, "second");
+    store.complete("same-run", "failed");
+    // no process has this id: it is above every platform's highest
+    store.register(row(2 ** 30, "gone"));
+    store.register(row(Deno.ppid, "live"));
+    assertEquals(store.findById("same-run")?.initiatedBy, "live");
+    assertThrows(() => store.register(row(Deno.pid, "beside it")));
+  } finally {
+    store.close();
+  }
+});

@@ -1112,12 +1112,13 @@ async function publishedRun(
   repo: YamlWorkflowRunRepository,
   run: WorkflowRun,
   answer: () => Promise<OpenUnitAppend> = () => Promise.resolve("committed"),
+  onSaved?: () => void,
 ) {
   const commitLog = journalEngine(answer);
   const publisher = heldPublisher(() => commitLog.appended.length);
   const checkpointer = new WorkflowRunCheckpointer(
     { commitLog, workflowRunRepo: repo },
-    { intervalMs: 60_000, now: () => 0, publisher },
+    { intervalMs: 60_000, now: () => 0, publisher, onSaved },
   );
   const save = async () => {
     await repo.save(createWorkflowId(run.workflowId), run);
@@ -1343,4 +1344,51 @@ Deno.test("WorkflowRunCheckpointer: with a publisher, the end of a step whose re
       await checkpointer.close();
     });
   }
+});
+
+Deno.test("WorkflowRunCheckpointer: onSaved is told once, when a publish covers the run, and never when the publish is refused", async () => {
+  for (const refused of [false, true]) {
+    await withRunRepo(async (repo) => {
+      const run = twoStepRun();
+      let saved = 0;
+      const { publisher, checkpointer, save } = await publishedRun(
+        repo,
+        run,
+        undefined,
+        () => saved++,
+      );
+      assertEquals(saved, 0);
+      run.jobs[0].steps[0].start(new Date(1_000));
+      const start = save();
+      await waitFor(() => publisher.waiting.length === 1, "the publish");
+      assertEquals(saved, 0);
+      if (refused) {
+        publisher.waiting[0].reject(new Error("the lease is lost"));
+        await assertRejects(() => start, StepStartUnrecordedError);
+        assertEquals(saved, 0);
+      } else {
+        publisher.waiting[0].resolve();
+        await start;
+        await save();
+        assertEquals(saved, 1);
+      }
+      await checkpointer.close();
+    });
+  }
+});
+
+Deno.test("WorkflowRunCheckpointer: with nothing to publish, onSaved is told once the run's record is committed", async () => {
+  await withRunRepo(async (repo) => {
+    const run = twoStepRun();
+    let saved = 0;
+    const checkpointer = new WorkflowRunCheckpointer({
+      commitLog: journalEngine(() => Promise.resolve("committed")),
+      workflowRunRepo: repo,
+    }, { intervalMs: 60_000, now: () => 0, onSaved: () => saved++ });
+    run.start();
+    await repo.save(createWorkflowId(run.workflowId), run);
+    await checkpointer.checkpoint(run);
+    assertEquals(saved, 1);
+    await checkpointer.close();
+  });
 });

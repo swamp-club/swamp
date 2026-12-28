@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { PendingRunEntries } from "./pending_run_entries.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import { STEP_LEASE_MODEL_TYPE } from "../domain/models/worker/step_lease_model.ts";
@@ -413,6 +414,16 @@ export interface ReplayPendingRunsDeps {
   ownCronOnly?: boolean;
   /** with ownCronOnly: a run queued from then on is the live scheduler's own */
   createdBefore?: string;
+  /** the entries this process queues, runs or has forgotten, which are left alone */
+  pendingRuns?: PendingRunEntries;
+  /**
+   * whether an entry's run is recorded, in which case recovery continues it;
+   * absent where a missing record does not show that it never started. Rejects
+   * when that cannot be read
+   */
+  isRecorded?: (entry: PendingRunEntry) => Promise<boolean>;
+  /** resolves once a takeover finds what is recorded here; absent where it does at once */
+  confirmSaved?: () => Promise<void>;
   /** shutdown: stops the control-plane reads and every later write, leaving the runs pending */
   signal?: AbortSignal;
 }
@@ -547,9 +558,52 @@ export async function replayPendingRuns(
     }
   };
 
+  let confirming: Promise<void> | undefined;
+  const judge = async (
+    entry: PendingRunEntry,
+  ): Promise<"recorded" | "missing" | "unknown"> => {
+    if (deps.isRecorded === undefined) return "missing";
+    try {
+      if (!await deps.isRecorded(entry)) return "missing";
+      // once per pass: a record only this process has is lost with it
+      await (confirming ??= deps.confirmSaved?.());
+      return "recorded";
+    } catch (error) {
+      logger.warn(
+        "Pending run {id} for {workflow} is kept and judged again later: whether it started could not be told: {error}",
+        {
+          id: entry.id,
+          workflow: entry.workflowIdOrName,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+      return "unknown";
+    }
+  };
+  const isStillPending = async (entry: PendingRunEntry): Promise<boolean> => {
+    const key = remoteSourceKeys.get(entry.id);
+    return key === undefined
+      ? deps.runTracker.findAllPendingRuns().some(({ id }) => id === entry.id)
+      : await deps.controlPlaneStore?.get(key).catch(() => null) != null;
+  };
+
   let replayed = 0;
   for (const entry of pending) {
     if (deps.signal?.aborted) break;
+    if (deps.pendingRuns?.held.has(entry.id)) continue;
+    if (deps.pendingRuns?.isOwed(entry.id)) {
+      if (deps.readRemote !== false) {
+        await deps.pendingRuns.forget(entry.id, remoteSourceKeys.get(entry.id));
+      }
+      continue;
+    }
+    // this process's own, whose run ended before it was saved
+    const again = !deps.ownCronOnly && deps.pendingRuns !== undefined &&
+      deps.isRecorded !== undefined &&
+      (deps.replayedRuns?.has(entry.id) === true ||
+        (deps.claimAs !== undefined &&
+          entry.owner?.instanceId === deps.claimAs.instanceId));
+    if (again && deps.readRemote === false) continue;
     const ownCron = entry.source === "cron" &&
       deps.claimAs !== undefined &&
       entry.owner?.instanceId === deps.claimAs.instanceId;
@@ -563,22 +617,36 @@ export async function replayPendingRuns(
     if (
       entry.source === "cron" && !deps.scheduledExecution && deps.keepCronRuns
     ) continue;
-    if (!deps.ownCronOnly && deps.replayedRuns?.has(entry.id)) continue;
+    if (!deps.ownCronOnly && !again && deps.replayedRuns?.has(entry.id)) {
+      continue;
+    }
     if (deps.sweep && entry.owner === undefined) continue;
     // a run this process already owns is in its queue, or failed to start
     if (
-      !deps.ownCronOnly &&
+      !deps.ownCronOnly && !again &&
       deps.claimAs !== undefined &&
       entry.owner?.instanceId === deps.claimAs.instanceId
     ) continue;
     if (
-      !deps.ownCronOnly && entry.owner && deps.ownerAlive &&
+      !deps.ownCronOnly && !again && entry.owner && deps.ownerAlive &&
       await deps.ownerAlive(entry.owner)
     ) {
       deps.deferred?.add(entry.id);
       continue;
     }
-    if (deps.claimAs && !deps.ownCronOnly) {
+    const found = await judge(entry);
+    if (found === "unknown") continue;
+    if (found === "recorded") {
+      const key = remoteSourceKeys.get(entry.id);
+      if (deps.pendingRuns) await deps.pendingRuns.forget(entry.id, key);
+      logger
+        .debug`Pending run ${entry.id} is recorded already, so it is not started again`;
+      continue;
+    }
+    // it may have been settled, or queued, since it was listed
+    if (again && !await isStillPending(entry)) continue;
+    if (deps.pendingRuns?.held.has(entry.id)) continue;
+    if (deps.claimAs && !deps.ownCronOnly && !again) {
       let claimed: boolean;
       try {
         claimed = await claimPendingRun(
