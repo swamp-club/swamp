@@ -878,39 +878,31 @@ for (
     fn: () =>
       withIsolatedGroups(() =>
         withPidFile(async (pidFile, readPid) => {
-          const shPidFile = `${pidFile}.sh`;
-          try {
-            const controller = new AbortController();
-            // The backgrounded sleep keeps stdout open, so the executor is
-            // still draining pipes after sh exits.
-            const run = executeProcess({
-              command: "sh",
-              args: [
-                "-c",
-                `sleep 30 & echo $! > '${pidFile}'; echo $$ > '${shPidFile}'; exit 0`,
-              ],
-              logger: silentLogger,
-              signal: controller.signal,
-              timeoutMs,
-              terminateProcessTree: true,
-            });
-            await waitFor(() => pidWritten(readPid), "grandchild pid file");
-            // sh writes its own pid after the grandchild's, so wait for it too.
-            const readShPid = async () =>
-              Number((await Deno.readTextFile(shPidFile)).trim());
-            await waitFor(() => pidWritten(readShPid), "sh pid file");
-            const shPid = await readShPid();
-            await waitFor(() => !isProcessAlive(shPid), "sh to exit");
-            controller.abort();
+          const controller = new AbortController();
+          const { attachJob, events } = recordingJobs();
+          // The backgrounded sleep keeps stdout open, so the executor is
+          // still draining pipes after sh exits.
+          const run = executeProcess({
+            command: "sh",
+            args: ["-c", `sleep 30 & echo $! > '${pidFile}'; exit 0`],
+            logger: silentLogger,
+            signal: controller.signal,
+            timeoutMs,
+            terminateProcessTree: true,
+            attachJob,
+          });
+          // The pid can be gone before the executor hears of the exit.
+          await waitFor(
+            () => events.includes("release"),
+            "the executor to see sh exit",
+          );
+          controller.abort();
 
-            await run.catch(() => {});
-            assert(
-              isProcessAlive(await readPid()),
-              "a command that exited on its own must not have its group signalled",
-            );
-          } finally {
-            await Deno.remove(shPidFile).catch(() => {});
-          }
+          await run.catch(() => {});
+          assert(
+            isProcessAlive(await readPid()),
+            "a command that exited on its own must not have its group signalled",
+          );
         })
       ),
   });
