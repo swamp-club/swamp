@@ -2015,7 +2015,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       partition,
       Math.min(seq, latest?.seq ?? 0),
     );
-    const mark = this.#markBelowLater(namespace, partition, seq);
+    const mark = this.#lastFolded(namespace, partition, seq);
     const rows = this.#stagedRows();
     const compacted = this.#compactedSeq(namespace, partition);
 
@@ -2261,7 +2261,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       through = Math.min(seq, latest?.seq ?? 0);
     }
     const removing = await this.#foldable(namespace, partition, through);
-    const mark = this.#markBelowLater(namespace, partition, seq);
+    const mark = this.#lastFolded(namespace, partition, seq);
     return { install, key, compacted, snapshot, removing, mark };
   }
 
@@ -2445,15 +2445,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     return { rows, commits };
   }
 
-  /** below every later write of the partition, which alone compare against it */
-  #markBelowLater(namespace: string, partition: string, seq: number): number {
-    const after = this.#db.prepare(
-      "SELECT MIN(cursor) AS cursor FROM commits WHERE namespace = ? AND partition = ? AND seq > ?",
+  /**
+   * where the last commit an install folds stands in this copy: serve folds the
+   * feed in order, so a put its base does not show, of any partition, is later.
+   * With none left here, where the partition's files already stood
+   */
+  #lastFolded(namespace: string, partition: string, seq: number): number {
+    const held = this.#db.prepare(
+      "SELECT MAX(cursor) AS cursor FROM commits WHERE namespace = ? AND partition = ? AND seq <= ?",
     ).get(namespace, partition, seq) as { cursor: number | null };
-    const last = (this.#db.prepare(
-      "SELECT seq FROM sqlite_sequence WHERE name = 'commits'",
-    ).get() as { seq: number } | undefined)?.seq ?? 0;
-    return after.cursor === null ? last : after.cursor - 1;
+    if (held.cursor !== null) return held.cursor;
+    const stood = this.#db.prepare(
+      "SELECT MAX(mark) AS mark FROM base_files WHERE +namespace = ? AND owner = ?",
+    ).get(namespace, partition) as { mark: number | null };
+    return Math.max(stood.mark ?? 0, this.#point());
   }
 
   #finishInstall(
