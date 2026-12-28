@@ -256,10 +256,11 @@ Deno.test({
       const storage = new StatStorage(env.storage.inner);
       await catchUp(env, writer.dir, { chunkStore: new ChunkStore(storage) });
       assert((await Deno.stat(exec)).ino !== before);
-      assertEquals(
-        await modesIn(writer.root, dataDirOf),
-        await expectedModes(env),
-      );
+      // the kept plain file stays as its writer made it, whatever the umask
+      assertEquals(await modesIn(writer.root, dataDirOf), {
+        ...await expectedModes(env),
+        plain: MODES.plain.toString(8),
+      });
     });
   },
 });

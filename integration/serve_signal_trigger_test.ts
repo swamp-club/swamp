@@ -1341,9 +1341,13 @@ Deno.test({
       const started = replyOf(
         await signalByKey(ctx, workflow.name, "PR-7", { title: "Hidden" }),
       ).started as Record<string, unknown>;
-      await released(repo, workflow, "PR-7");
-      const [release] = detailsOf(audit, "workflow.signal.start_released");
-      assertStringIncludes(release ?? "", "reason=launch_failed");
+      // the item is released before the release is audited
+      let releases: string[] = [];
+      await waitFor(() => {
+        releases = detailsOf(audit, "workflow.signal.start_released");
+        return releases.length > 0;
+      }, "the release to be audited");
+      assertStringIncludes(releases[0], "reason=launch_failed");
 
       saves.broken = false;
       await sweepSignalStarts(ctx, new Date(), { ownerAlive });

@@ -119,6 +119,22 @@ const RENAMED_HISTORY: V2StoreStep[] = [
   { kind: "rename", model: 0, name: 0, to: 1 },
 ];
 
+// a second rename of an old name can leave a version holding another name's
+// metadata, which the migration refuses
+const RENAMED_TWICE_THEN_SAVED: V2StoreStep[] = [
+  { kind: "save", model: 1, name: 3, bytes: 10, keep: 9 },
+  { kind: "rename", model: 1, name: 3, to: 1 },
+  { kind: "rename", model: 1, name: 3, to: 0 },
+  { kind: "save", model: 0, name: 0, bytes: 10, keep: 9 },
+];
+
+const RENAMED_TWICE_THEN_COLLECTED: V2StoreStep[] = [
+  { kind: "save", model: 0, name: 0, bytes: 10, keep: 9 },
+  { kind: "rename", model: 0, name: 0, to: 2 },
+  { kind: "rename", model: 0, name: 0, to: 1 },
+  { kind: "gc", model: 0 },
+];
+
 async function migrateAndVerify(
   steps: readonly V2StoreStep[],
   mutation: Mutation | undefined,
@@ -243,7 +259,14 @@ Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipp
         coverage.refusals++;
       },
     ),
-    { numRuns: 30, examples: [[RENAMED_HISTORY, "delete_v2_version", 0]] },
+    {
+      numRuns: 32,
+      examples: [
+        [RENAMED_HISTORY, "delete_v2_version", 0],
+        [RENAMED_TWICE_THEN_SAVED, "delete_v2_version", 0],
+        [RENAMED_TWICE_THEN_COLLECTED, "delete_v2_version", 0],
+      ],
+    },
   );
   assert(coverage.renames > 0, "no history held a rename that happened");
   console.error(`migration verify coverage: ${JSON.stringify(coverage)}`);

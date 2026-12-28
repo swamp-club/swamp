@@ -346,6 +346,9 @@ function replicated(
   });
 }
 
+/** longer than any run, and odd enough to tell a sync deadline's timer by */
+const EXPIRED_BY_HAND_MS = 600_007;
+
 const V1 = { version: 1, content: '{"n":1}' };
 const V2 = { version: 2, content: '{"n":2}' };
 
@@ -519,12 +522,16 @@ for (
 setV3ReplicationForTesting({
   privateRoot: PRIVATE_ROOT,
   timings: TIMINGS,
-}, { syncDeadlineMs: 2_000 });
+}, { syncDeadlineMs: ${EXPIRED_BY_HAND_MS} });
+let expire = () => {};
+const { setTimeout: startTimer } = globalThis;
+globalThis.setTimeout = (done, ms, ...args) => {
+  if (ms === ${EXPIRED_BY_HAND_MS}) expire = () => done(...args);
+  return startTimer(done, ms, ...args);
+};
 const { readFile } = Deno;
 Deno.readFile = async (path, options) => {
-  if (String(path).endsWith("metadata.yaml")) {
-    await new Promise((done) => setTimeout(done, 2_500));
-  }
+  if (String(path).endsWith("metadata.yaml")) expire();
   return await readFile(path, options);
 };
 `,
@@ -554,7 +561,8 @@ setV3CopyRefreshForTesting(async (copy, options) => {
       await killWriter(fixture, `await save("a", { n: 1 });`);
       const cut = await read(fixture, repoA, ["a"], fault);
       assertEquals(cut.found.a, V1, cut.stderr);
-      assert((cut.stderr + cut.stdout).includes(said), cut.stderr);
+      const output = cut.stderr + cut.stdout;
+      assert(output.includes(said), `no "${said}" in:\n${output}`);
       assert(finishedRows(repoA) > 0);
 
       assertEquals((await read(fixture, repoA, ["a"])).found.a, V1);

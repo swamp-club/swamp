@@ -25,6 +25,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { dirname, join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
 import "../src/domain/models/models.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
@@ -58,6 +59,7 @@ import {
   restoredCopy,
   SEED_ID,
   withWorld,
+  type World,
 } from "./datastore_v3_bucket_seed_helpers.ts";
 
 await initializeLogging({});
@@ -781,6 +783,16 @@ Deno.test({
   },
 });
 
+/**
+ * a killed sidecar frees its lock before its pid is gone; the wait stays below
+ * the tests' idleMs, past which a sidecar nothing stopped would exit by itself
+ */
+async function sidecarsGone(world: World, what: string): Promise<void> {
+  await waitFor(() => world.liveSidecars().length === 0, what, {
+    timeoutMs: 30_000,
+  });
+}
+
 Deno.test({
   name:
     "seedV3BucketDatastore: no Litestream sidecar of the seed outlives it, so a revert or another cutover right after is not refused as another swamp",
@@ -788,7 +800,7 @@ Deno.test({
   async fn() {
     await withWorld(async (world) => {
       await world.seed();
-      assert(world.liveSidecars().length === 0, "a seed sidecar still runs");
+      await sidecarsGone(world, "the seed's sidecars to be gone");
     }, { idleMs: 60_000 });
   },
 });
@@ -809,10 +821,7 @@ Deno.test({
       );
       assert(held.release !== undefined, "the writer lease was not kept");
       await held.release();
-      assert(
-        world.liveSidecars().length === 0,
-        "the inspected copy's sidecar still runs",
-      );
+      await sidecarsGone(world, "the inspected copy's sidecar to be gone");
     }, { idleMs: 60_000 });
   },
 });
