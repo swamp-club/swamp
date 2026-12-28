@@ -1344,12 +1344,12 @@ Deno.test({
   },
 });
 
-/** serve's hold, renewed several times a second as serve renews every 5 s */
+/** renews faster than serve's 5 s, so the tests stay short */
 function holdAsServe(datastorePath: string): Promise<V3WriterLockRelease> {
   return acquireV3WriterLock(datastorePath, { role: "serve", ttlMs: 900 });
 }
 
-/** how long the writer has asked to sleep for the lease so far */
+/** summed, in ms */
 async function leaseWaited(writer: Writer): Promise<number> {
   const answers = () => writer.messages.filter((m) => "leaseWaits" in m);
   const before = answers().length;

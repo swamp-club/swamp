@@ -1014,7 +1014,7 @@ Deno.test("acquireV3WriterLock: a wait for serve warns that it waits for swamp s
               acquireV3WriterLock(dir, {
                 maxWaitMs: 60_000,
                 poll: COMMIT_SECTION_LEASE_POLL,
-                serveGraceMs: 1_200,
+                serveGraceMs: 4_000,
               }),
             V3WriterBusyError,
           )
