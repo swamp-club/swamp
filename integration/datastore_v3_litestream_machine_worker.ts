@@ -32,7 +32,14 @@ import { SpanRecorder } from "../src/infrastructure/tracing/span_test_helpers.ts
 import { dirname, join } from "@std/path";
 import { LOCK_TIMEOUT_ENV_VAR } from "../src/domain/datastore/datastore_config.ts";
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
-import { setV3ReplicationForTesting } from "../src/infrastructure/datastore_v3/litestream/v3_replication.ts";
+import {
+  setV3ReplicationForTesting,
+  setV3SidecarOwner,
+} from "../src/infrastructure/datastore_v3/litestream/v3_replication.ts";
+import {
+  localProcess,
+  probeProcess,
+} from "../src/infrastructure/datastore_v3/process_identity.ts";
 import { hostLitestreamProcesses } from "../src/infrastructure/datastore_v3/litestream/litestream_processes.ts";
 import {
   closeV3Datastores,
@@ -106,6 +113,8 @@ export type MachineRequest =
     readonly data?: { readonly model: string; readonly name: string };
   }
   | { readonly kind: "close" }
+  /** sidecars started from here on are owned by this pid, or by nobody */
+  | { readonly kind: "ownSidecars"; readonly pid?: number }
   | { readonly kind: "claim"; readonly address: string }
   | { readonly kind: "release" }
   | { readonly kind: "plantOutboxEntry" }
@@ -462,6 +471,21 @@ async function handle(request: MachineRequest): Promise<unknown> {
       await upkeep?.stop();
       upkeep = undefined;
       return undefined;
+    case "ownSidecars": {
+      if (request.pid === undefined) {
+        setV3SidecarOwner(undefined);
+        return;
+      }
+      const startTime = probeProcess(request.pid).startTime;
+      setV3SidecarOwner({
+        pid: request.pid,
+        process: {
+          ...(await localProcess()).identity,
+          ...(startTime !== undefined ? { startTime } : {}),
+        },
+      });
+      return;
+    }
     case "pids":
       return [...launched];
     case "tryCommit":

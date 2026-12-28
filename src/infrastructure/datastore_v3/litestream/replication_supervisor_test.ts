@@ -887,6 +887,56 @@ Deno.test({
   },
 });
 
+for (
+  const { held, releasedAt } of [
+    { held: "within the idle timeout", releasedAt: 900 },
+    { held: "past the idle timeout", releasedAt: 3_000 },
+  ]
+) {
+  Deno.test({
+    name:
+      `runReplicationSupervisor: an owned sidecar a command holds ${held} outlives its owner, and is SIGKILLed within a tick of the release`,
+    ignore: !UNIX,
+    async fn() {
+      await withTempDir(async (dir) => {
+        const { options, paths } = await setup(dir);
+        const h = harness();
+        let probe = ALIVE;
+        let use: Deno.FsFile | undefined;
+        let signalsWhileHeld: Deno.Signal[] | undefined;
+        let presentWhileHeld = false;
+        let freedAt = 0;
+        h.at(300, async () => {
+          use = await Deno.open(paths.useLock, { read: true, write: true });
+          await use.lock(false);
+        });
+        h.at(500, () => {
+          probe = EXITED;
+        });
+        h.at(releasedAt, async () => {
+          signalsWhileHeld = [...h.child.signals];
+          presentWhileHeld = (await readPresence(paths)).kind === "found";
+          freedAt = h.now();
+          use!.close();
+        });
+        assertEquals(
+          await runReplicationSupervisor(
+            { ...options, owner: OWNER },
+            { ...h.deps, judgeProcess: ownerJudge(() => probe).judge },
+          ),
+          "owner-gone",
+        );
+        assertEquals(signalsWhileHeld, []);
+        assert(presentWhileHeld);
+        assert(h.now() - freedAt <= options.tickMs);
+        // never the idle exit's SIGTERM, which would make a final upload
+        assertEquals(h.child.signals, ["SIGKILL"]);
+        assertEquals(await readPresence(paths), { kind: "missing" });
+      });
+    },
+  });
+}
+
 Deno.test({
   name:
     "runReplicationSupervisor: an owner whose pid now names another process is gone",
