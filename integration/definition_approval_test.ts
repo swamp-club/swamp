@@ -416,6 +416,7 @@ Deno.test("definition approval: a cached evaluation never runs in its place", as
     await bobRuns();
     const reply = await bobRuns({ lastEvaluated: true });
     assertStringIncludes(reply, "a cached evaluation of it is not checked");
+    assertStringIncludes(reply, "Run it again without --last-evaluated");
     assertEquals(given.length, 1);
   });
 });

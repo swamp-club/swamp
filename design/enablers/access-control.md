@@ -2887,6 +2887,9 @@ serve, the caller is whoever runs swamp, held only to the ceiling.
 What it does is audited under the caller, with the behavior's name: see
 `design/enablers/serve-audit.md`.
 
+Such a run is recorded like any other: what its method logs and saves is readable
+by whoever may read the behavior's runs and data, not only by the caller.
+
 Implementation: `src/domain/models/caller_access.ts`, `src/serve/agent/`.
 
 ## Expression references

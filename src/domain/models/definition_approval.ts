@@ -63,14 +63,15 @@ export async function definitionSecrets(
   definition: Definition,
   options: {
     /** set when something other than the stored definition is what will run */
-    readonly altered?: string;
+    readonly altered?: { readonly reason: string; readonly remedy: string };
   } = {},
 ): Promise<DefinitionSecrets> {
   if (modelDef.definedBy !== "admin") return undefined;
   const access = currentVaultAccess();
   if (access === undefined || access.policies.length === 0) return undefined;
   if (options.altered !== undefined) {
-    throw refused(definition, options.altered);
+    const { reason, remedy } = options.altered;
+    throw refused(definition, reason, remedy);
   }
   if (access.definitionApprovals === undefined) {
     throw refused(
@@ -140,10 +141,13 @@ export function refuseSaveInRun(
   );
 }
 
-function refused(definition: Definition, reason: string): UserError {
+function refused(
+  definition: Definition,
+  reason: string,
+  remedy = "An admin can review it and save it again through the server.",
+): UserError {
   return new UserError(
-    `'${definition.name}' did not run: only an admin may define a behavior of its type, and ${reason}. ` +
-      `An admin can review it and save it again through the server.`,
+    `'${definition.name}' did not run: only an admin may define a behavior of its type, and ${reason}. ${remedy}`,
     "definition_not_approved",
   );
 }

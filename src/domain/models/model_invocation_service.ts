@@ -559,7 +559,12 @@ export class ModelInvocationService {
         modelDef,
         definition,
         Object.keys(routedGlobalArgs).length > 0
-          ? { altered: "this call changes its settings" }
+          ? {
+            altered: {
+              reason: "this call changes its settings",
+              remedy: "Leave out the arguments that are its settings.",
+            },
+          }
           : {},
       );
     } catch (error) {

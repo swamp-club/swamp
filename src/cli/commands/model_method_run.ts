@@ -273,6 +273,8 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
                              come from a vault; --last-evaluated cannot replay it
     missing_deps             Required extension dependencies are not installed
     method_execution_failed  The method returned an error
+    definition_not_approved  Only an admin may define a ${syntax.surface} of this type, and this
+                             is not what an admin last saved
     wrong_state              The lifecycle state does not allow this method
     lifecycle_changed        The recorded state belongs to a lifecycle that no longer applies
     lifecycle_invalid        The lifecycle is not valid

@@ -898,7 +898,12 @@ export async function* modelMethodRun(
                 modelDef,
                 definition,
                 input.lastEvaluated
-                  ? { altered: "a cached evaluation of it is not checked" }
+                  ? {
+                    altered: {
+                      reason: "a cached evaluation of it is not checked",
+                      remedy: "Run it again without --last-evaluated.",
+                    },
+                  }
                   : {},
               );
             } catch (error) {

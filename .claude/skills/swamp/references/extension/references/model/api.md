@@ -654,6 +654,8 @@ const ran = await caller.runModel({ definition: "lookup-dns", method: "get" });
 - It is not set on a remote worker. It throws on a serve with no authentication,
   and in a run with no recorded starter.
 - With no serve, the caller is whoever runs swamp, held only to the ceiling.
+- The run is recorded like any other. Anyone who may read the behavior's runs
+  and data can read what the method logs and saves, not only the caller.
 
 ### definedBy — definitions only an admin may write
 
