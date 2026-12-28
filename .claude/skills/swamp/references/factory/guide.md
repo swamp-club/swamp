@@ -132,8 +132,10 @@ and update them all together.
 rules answer that a person must decide (as `needed` does in the change-review
 recipe), and let the people you name replace that answer with `approved` or
 `rejected` through `override`, with `overrideWhen` on `actor.initiatedBy` (they
-sign in to serve). A question needs at least one decider, so a question for a
-person alone is refused.
+sign in to serve). The answer names the version the person read, never the
+item's current one (see "A person's answer" in the change-review example). A
+question needs at least one decider, so a question for a person alone is
+refused.
 
 **Not in the kit yet:** attestation, messenger, learner, the stage template and
 intake workflows. Write these as small behaviors or workflows of your own. (A

@@ -148,7 +148,7 @@ export const extension = {
           when: '${{ !("state" in args) || args.state == lifecycle.state }}',
         },
       },
-      change_resume: { from: ["needs_attention"], to: "checking" },
+      change_resume: { from: ["needs_attention", "approving"], to: "checking" },
     },
     timers: workingStates.map((state) => ({
       in: state,
@@ -598,6 +598,17 @@ A person runs this through serve; `overrideWhen` admits only `user:ann`, so it
 must be signed in. The `now` and `override` steps never skip, since a person's
 answer is not safe to repeat by guessing.
 
+The answer names the version the person read: `subject` is the item's
+`subjects.request` from `summary`, read when they read the request. Never fill
+it from the item's current version inside the workflow: if the file was changed
+and resent after they read it, their answer would approve a version they never
+saw. `same` refuses an answer for an older version, or once the item has left
+`approving`, and the override is recorded on the version named, so a stale
+answer never moves the item. An answer approves the version in the record, not
+the file as it is now: whatever acts on an approved request uses the digest in
+the approved subject (the override's `subject`), not the item's `digest` field,
+and refuses a file whose hash differs.
+
 ```yaml
 name: change-answer
 version: 1
@@ -605,9 +616,10 @@ inputs:
   type: object
   properties:
     item: { type: string }
+    subject: { type: string }
     answer: { type: string, enum: [approved, rejected] }
     reason: { type: string }
-  required: [item, answer, reason]
+  required: [item, subject, answer, reason]
 jobs:
   - name: answer
     steps:
@@ -619,8 +631,16 @@ jobs:
           "methodName": "summary",
           "inputs": {},
         }
-      - name: override
+      - name: same
         dependsOn: [{ step: now, condition: { type: succeeded } }]
+        task: {
+          "type": "assert",
+          "expr": "data.lifecycleState(inputs.item) == 'approving' && steps.now.outputs.subjects.request == inputs.subject",
+          "message": "This answer is for a version that is no longer waiting: read the request again",
+          "severity": "high",
+        }
+      - name: override
+        dependsOn: [{ step: same, condition: { type: succeeded } }]
         guard: ${{ false }}
         task: {
           "type": "behavior",
@@ -630,7 +650,7 @@ jobs:
             "question": "review",
             "outcome": "${{ inputs.answer }}",
             "reason": "${{ inputs.reason }}",
-            "subject": "${{ steps.now.outputs.subjects.request }}",
+            "subject": "${{ inputs.subject }}",
           },
         }
       - name: approve
@@ -655,9 +675,11 @@ jobs:
 
 ## Resuming after a fix
 
-After `needs_attention`, the person fixes the request and gives its new digest
-(`sha256:<hash>`, as when opening); the item goes back to `checking` and is
-checked again.
+After `needs_attention`, or while it waits for Ann, the person fixes the request
+and gives its new digest (`sha256:<hash>`, as when opening); the item goes back
+to `checking` and is checked again, and an answer for the old version is
+refused. `waiting` refuses a resend from any other state before any field
+changes, so a finished item can't be resent.
 
 ```yaml
 name: change-again
@@ -671,7 +693,15 @@ inputs:
 jobs:
   - name: again
     steps:
+      - name: waiting
+        task: {
+          "type": "assert",
+          "expr": "data.lifecycleState(inputs.item) in ['approving', 'needs_attention']",
+          "message": "Only a request that waits for an answer or a fix can be sent again",
+          "severity": "high",
+        }
       - name: digest
+        dependsOn: [{ step: waiting, condition: { type: succeeded } }]
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
@@ -893,7 +923,7 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   starts.
 - The watcher's user needs `signal` on `workflow:change-*`.
 - People who answer need `run` on `workflow:change-answer` and
-  `workflow:change-again`.
+  `workflow:change-again`, and `read` on `data:change-*` to see the version.
 
 ## Running it
 
@@ -901,6 +931,13 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   `swamp workflow run change-checking --input item=change-1` and then
   `change-deciding`. Watch the moves with
   `swamp behavior lifecycle history change-1`.
+- Answering: read the request and its version first, then answer for that
+  version.
+  `swamp data query 'modelName == "change-1" && name == "subject-request"' --json`
+  shows it under `content.subject`:
+  `swamp workflow run change-answer --input item=change-1 --input subject=<that version> --input answer=approved --input reason="..."`.
+  Change the file and resend it, then answer with the old version: it is
+  refused.
 - Under serve: open the request through serve and the stages start themselves.
   Then kill serve during a check, restart it, and see the run go on.
 
