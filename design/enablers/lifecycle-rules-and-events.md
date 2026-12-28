@@ -870,8 +870,8 @@ interface SignalSender {
   may yet be lost. `started` is answered at once, so it is usually `false` then.
   A `duplicate` carries it when the earlier signal started a run. A sender that
   drops its own copy of an event on this answer drops it only when `recorded` is
-  `true`; until then it sends again under the same key, after a delay. A run whose
-  record was deleted since reads `false` too.
+  `true`; until then it sends again under the same key, after a delay and up to a
+  limit of its own, since a run whose record was deleted reads `false` for good.
   The lifecycle trigger service does not read it: serve starts a lost run again
   itself.
 - It must carry the chain id and depth onto the run it starts or wakes, and

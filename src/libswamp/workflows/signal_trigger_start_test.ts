@@ -52,6 +52,7 @@ import {
 import { scopedWaitKey } from "../../domain/workflows/wait_scope.ts";
 import { claimWaitKey } from "../../domain/workflows/wait_key_claim.ts";
 import {
+  claimSignalStart,
   currentSignalStart,
   endSignalStart,
   MAX_OPEN_SIGNAL_STARTS,
@@ -877,4 +878,35 @@ Deno.test("restartLostStart: a lost run whose signal was sent again and is held,
     assertEquals(h.started.length, before);
     assertEquals(await payloadKept(h, lost.start), false);
   }
+});
+
+Deno.test("workflowSignal: a retry whose own run is lost at once drops the earlier lost run and keeps its own to start again", async () => {
+  const h = harness(triggered());
+  const lost = await lostStart(h);
+  h.deps.startRun = async (request) => {
+    await releaseUnrecordedStart(h.waits, request.start, NOW, {
+      restart: true,
+    });
+    h.started.push(request);
+    return { kind: "started" };
+  };
+  assertEquals(
+    (await signal(h, { ...PR_1, idempotencyKey: "k-1" })).kind,
+    "started",
+  );
+  assertEquals(await payloadKept(h, lost.start), false);
+  assertEquals(await payloadKept(h, h.started[1].start), true);
+});
+
+Deno.test("workflowSignal: a retry answered as a duplicate of the run being started again leaves that run its payload", async () => {
+  const h = harness(triggered());
+  const lost = await lostStart(h);
+  const claimed = await claimSignalStart(h.waits, {
+    ...lost.start,
+    restarts: 1,
+  }, NOW);
+  assert(claimed.kind === "acquired", claimed.kind);
+  const retry = await signal(h, { ...PR_1, idempotencyKey: "k-1" });
+  assert(retry.kind === "started" && retry.data.duplicate === true);
+  assertEquals(await payloadKept(h, lost.start), true);
 });

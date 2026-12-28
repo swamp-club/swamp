@@ -119,9 +119,8 @@ export async function releaseSignalStart(
 }
 
 /**
- * a start whose run was never recorded counts as none, so a retry of its
- * signal starts a run; kept when its payload waits for the sweep to start the
- * run again, which restart false forbids
+ * a start whose run was never recorded counts as none, so a retry of its signal
+ * starts a run; kept when its payload is left for the sweep to restart it from
  */
 export async function releaseUnrecordedStart(
   store: SignalWaitStore,
@@ -138,29 +137,52 @@ export async function releaseUnrecordedStart(
   return "freed";
 }
 
-/**
- * a signal accepted again under its key replaces its lost run, which the sweep
- * would otherwise start beside it; restartLostStart checks again, so a failure
- * here is not the sender's
- */
-export async function dropReplacedStart(
+/** the sender's starts under this key whose lost runs wait to start again */
+export async function findLostStarts(
   store: SignalWaitStore,
   item: { workflowId: string; key: string; scope?: string },
   sent: { idempotencyKey: string; submittedBy: string },
-): Promise<void> {
+): Promise<SignalStart[]> {
+  const lost: SignalStart[] = [];
   try {
-    for (const lost of await findUnrecordedStarts(store, item, sentBy(sent))) {
-      const kept = await store.findSignalStartPayload(lost);
-      if (kept.kind === "found" && kept.record.lost) {
-        await dropStartPayload(store, lost);
-      }
+    for (const start of await findUnrecordedStarts(store, item, sentBy(sent))) {
+      if (await isWaitingToRestart(store, start)) lost.push(start);
     }
   } catch (error) {
+    // restartLostStart looks for the signal sent again, so this is not needed
     logger.debug(
-      "Could not look for a lost run that a signal sent again replaces: {error}",
+      "Could not look for the lost runs of a signal sent again: {error}",
       { error: error instanceof Error ? error.message : String(error) },
     );
   }
+  return lost;
+}
+
+/**
+ * a signal accepted again replaces its lost runs, which the sweep would
+ * otherwise start beside it; one the sweep has claimed since keeps its payload
+ */
+export async function dropLostStarts(
+  store: SignalWaitStore,
+  lost: readonly SignalStart[],
+): Promise<void> {
+  for (const start of lost) {
+    try {
+      if (!await isWaitingToRestart(store, start)) continue;
+    } catch {
+      continue;
+    }
+    await dropStartPayload(store, start);
+  }
+}
+
+async function isWaitingToRestart(
+  store: SignalWaitStore,
+  start: SignalStart,
+): Promise<boolean> {
+  const kept = await store.findSignalStartPayload(start);
+  return kept.kind === "found" && kept.record.lost === true &&
+    kept.record.start.generation === start.generation;
 }
 
 /**
@@ -329,7 +351,6 @@ export async function restartLostStart(
           (other.runId === start.runId ||
             other.receiptId === start.receiptId || again?.(other) === true),
       ) !== undefined ||
-    // sent again, and held for another run or taken by its wait
     (sent !== undefined &&
       await findSignalByIdempotencyKey(
           store,

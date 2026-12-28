@@ -49,8 +49,9 @@ import {
 import { signalTriggerInputs } from "../../domain/workflows/signal_trigger_inputs.ts";
 import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
-  dropReplacedStart,
+  dropLostStarts,
   dropStartPayload,
+  findLostStarts,
   keepStartPayload,
   type SignalRunStarter,
   type SignalTriggerStartDeps,
@@ -1063,7 +1064,6 @@ async function deliverByKey(
   input: KeyedSignalInput,
 ): Promise<KeyedAnswer> {
   // An unknown workflow and a key it does not declare are answered alike.
-  const named = namedByKey(input);
   const workflow = await deps.findWorkflow(input.workflow);
   const declared = workflow && declaredWaitKeyStep(workflow, input.key);
   const trigger = deps.startRun !== undefined &&
@@ -1142,21 +1142,40 @@ async function deliverByKey(
       );
     }
   }
-  const answer = await deliverUnanswered(deps, store, input, workflow, trigger);
-  if (
-    !("error" in answer) && input.idempotencyKey !== undefined &&
-    workflow.signalTrigger?.key === input.key
-  ) {
-    await dropReplacedStart(
+  // before delivery, so the run this signal starts is never among them, even
+  // when it is lost at once
+  const replaced = input.idempotencyKey !== undefined &&
+      workflow.signalTrigger?.key === input.key
+    ? await findLostStarts(
       store,
       { workflowId: workflow.id, key: input.key, scope: input.scope },
       {
         idempotencyKey: input.idempotencyKey,
         submittedBy: senderOf(input),
       },
-    );
+    )
+    : [];
+  const answer = await deliverUnanswered(
+    deps,
+    store,
+    input,
+    workflow,
+    trigger,
+    at,
+  );
+  if (!("error" in answer) && !isDuplicate(answer)) {
+    await dropLostStarts(store, replaced);
   }
   return answer;
+}
+
+function isDuplicate(answer: Exclude<KeyedAnswer, { error: SwampError }>) {
+  const received = "data" in answer
+    ? answer.data
+    : "pending" in answer
+    ? answer.pending
+    : answer.started;
+  return received.duplicate === true;
 }
 
 /** the signal was not received before, as far as its idempotency key tells */
@@ -1166,13 +1185,9 @@ async function deliverUnanswered(
   input: KeyedSignalInput,
   workflow: Workflow,
   trigger: SignalTrigger | undefined,
+  at: ScopedWaitKey,
 ): Promise<KeyedAnswer> {
   const named = namedByKey(input);
-  const at = scopedWaitKey({
-    workflowId: workflow.id,
-    key: input.key,
-    ...(input.scope !== undefined ? { scope: input.scope } : {}),
-  });
   const holder = await findKeyHolder(store, at);
   if (holder.kind === "unreadable") {
     return { error: unreadableRecord(`holding ${named}`) };

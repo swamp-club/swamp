@@ -95,8 +95,8 @@ export const DEFAULT_MAX_CONCURRENT_SIGNAL_RUNS = 20;
 const signalRunsInFlight = processRuntimeSlot(() => new Set<string>());
 
 /**
- * launches here that ended with no run recorded and whose item could not be
- * released, so the sweep need not wait out the grace period to release it
+ * launches here that ended with no run known to be recorded and still hold
+ * their item, which the sweep then releases without the grace period
  */
 const failedLaunches = processRuntimeSlot(() => new Set<string>());
 
@@ -570,7 +570,7 @@ export function signalStartSweeper(
 
 function recordOf(
   ctx: ConnectionContext,
-  start: SignalStart,
+  start: Pick<SignalStart, "workflowId" | "runId">,
 ): Promise<WorkflowRun | null> {
   return ctx.repoContext.workflowRunRepo.findById(
     createWorkflowId(start.workflowId),
@@ -584,10 +584,7 @@ export async function signalRunRecorded(
   run: { readonly workflowId: string; readonly runId: string },
 ): Promise<boolean> {
   try {
-    return await ctx.repoContext.workflowRunRepo.findById(
-      createWorkflowId(run.workflowId),
-      createWorkflowRunId(run.runId),
-    ) !== null;
+    return await recordOf(ctx, run) !== null;
   } catch {
     return false;
   }
@@ -688,7 +685,8 @@ async function runNoLongerHolds(
   if (signalRunsInFlight().has(start.runId)) return "holds";
   if (ctx.activeRunRegistry?.get(start.runId) !== undefined) return "holds";
   let run = await recordOf(ctx, start);
-  if (run === null && failedLaunches().has(launchOf(start))) return "lost";
+  if (run !== null) failedLaunches().delete(launchOf(start));
+  else if (failedLaunches().has(launchOf(start))) return "lost";
   const judged = run === null ? start.owner : undefined;
   let gone = false;
   if (judged !== undefined && ownerAlive !== undefined) {

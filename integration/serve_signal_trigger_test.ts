@@ -1128,7 +1128,6 @@ Deno.test({
   },
 });
 
-/** a run repository whose saves fail while failing says so */
 function failingSaves(
   repo: ServeRepo,
   failing: () => boolean = () => true,

@@ -395,10 +395,11 @@ about line 270); serve's `startRun` where it builds its signal deps
   serve lost, below, a signal that was held for a busy item included. A retry that
   is accepted first, whether started, held or taken by a wait, removes that
   payload, so the signal runs once. With no kept payload the run is given up on,
-  audited as `workflow.signal.start_dropped`. A run that was reported started is
-  never started again, even when its record is missing, and a run whose first save
-  failed but which was then saved as `failed` is a start like any other. If the
-  release cannot be written either, the next sweep makes it.
+  audited as `workflow.signal.start_dropped` with `reason=payload_not_kept`. A run
+  that was reported started is never started again, even when its record is
+  missing, and a run whose first save failed but which was then saved as `failed`
+  is a start like any other. If the release cannot be written either, the next
+  sweep makes it.
 - **A run its serve lost.** Each start records the serve that claimed the item
   (`owner`: instance, pid and host). Once the item is claimed, the signal's
   payload is kept under `signal-start-payloads/`
@@ -414,8 +415,7 @@ about line 270); serve's `startRun` where it builds its signal deps
   original sender. A run a user cancelled is not started again, nor is one whose
   signal was sent again under its idempotency key and was accepted. A run is
   started again three times at most, so a launch that ends serve, or that always
-  fails, cannot loop. A
-  server with no room tries again at a later sweep.
+  fails, cannot loop. A server with no room tries again at a later sweep.
 - **The kept payload is plaintext**, as a held signal's is, in the same store.
   It is never logged or audited.
 - **When the sweep looks.** On its first pass, then every ten minutes. While a
@@ -445,10 +445,10 @@ about line 270); serve's `startRun` where it builds its signal deps
   end. After a failed launch that restart waits for the next sweep, up to ten
   minutes, and a signal held for the lost run waits with it unless the item's next
   signal starts it sooner. A signal sent again without an idempotency key cannot be
-  matched to its lost run, so both run. A
-  serve on another host that is alive but writes no heartbeat for the
-  stale TTL counts as gone, so a run it has not recorded yet can start twice. With
-  the continuation sweep off (an interval of 0), nothing here runs.
+  matched to its lost run, so both run. A serve on another host that is alive but
+  writes no heartbeat for the stale TTL counts as gone, so a run it has not
+  recorded yet can start twice. With the continuation sweep off (an interval of
+  0), nothing here runs.
 
   A signal held for a run that ends elsewhere than its launch starts the next run
   at the next sweep or the item's next signal, not at once. Instances sharing a
@@ -583,8 +583,8 @@ interface SignalSender {
   may yet be lost. `started` is answered at once, so it is usually `false` then.
   A `duplicate` carries it when the earlier signal started a run. A sender that
   drops its own copy of an event on this answer drops it only when `recorded` is
-  `true`; until then it sends again under the same key, after a delay. A run whose
-  record was deleted since reads `false` too.
+  `true`; until then it sends again under the same key, after a delay and up to a
+  limit of its own, since a run whose record was deleted reads `false` for good.
 - It carries the chain onto the run it starts or wakes, and onto every method
   step that run executes after that.
 - `workflow` is passed as given. The delivery path resolves a name or an id and
