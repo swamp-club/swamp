@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { raiseSignalStartFloor } from "../../domain/workflows/signal_start_floor.ts";
 import {
   assert,
   assertEquals,
@@ -807,6 +808,23 @@ Deno.test("releaseUnrecordedStart: with no payload kept the item is freed, and a
     await releaseUnrecordedStart(h.waits, start, NOW, { restart: true }),
     "freed",
   );
+});
+
+Deno.test("releaseUnrecordedStart: only a caller that did not claim the start looks whether it held the item", async () => {
+  for (const claimant of [true, false]) {
+    const h = harness(triggered());
+    await signal(h, PR_1);
+    const { start } = h.started[0];
+    await raiseSignalStartFloor(h.waits, start.workflowId, 8);
+    assertEquals(
+      await releaseUnrecordedStart(h.waits, start, NOW, {
+        restart: false,
+        ...(claimant ? {} : { mayRemove: () => Promise.resolve(true) }),
+      }),
+      "freed",
+    );
+    assertEquals(h.waits.signalStartRecords.size, claimant ? 2 : 0);
+  }
 });
 
 Deno.test("workflowSignal: a signal accepted again under its key replaces its lost run, whether it starts a run or is held", async () => {

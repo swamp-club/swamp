@@ -642,3 +642,27 @@ Deno.test("releaseUnrecordedSignalStart: an item released meanwhile is left as i
   assert(current.kind === "held");
   assertEquals(current.start.runId, next.runId);
 });
+
+Deno.test("endSignalStart: an end its claimant writes late for a run nobody recorded does not count once another serve has removed the item", async () => {
+  for (const options of [{ notStarted: true }, { unrecorded: true }]) {
+    const store = new InMemorySignalWaitStore();
+    const start = await acquire(store, request());
+    await raiseSignalStartFloor(store, start.workflowId, 8);
+    const create = store.createSignalStartRecord.bind(store);
+    store.createSignalStartRecord = async (record) => {
+      store.createSignalStartRecord = create;
+      await releaseUnrecordedSignalStart(store, start, NOW, {
+        notStarted: true,
+        mayRemove: () => Promise.resolve(true),
+      });
+      assertEquals(store.signalStartRecords.size, 0);
+      return await create(record);
+    };
+    await endSignalStart(store, start, NOW, options);
+    assertEquals(store.signalStartRecords.size, 1);
+    assertEquals(
+      await signalStartHead(store, scopedWaitKey(start)),
+      { kind: "none" },
+    );
+  }
+});
