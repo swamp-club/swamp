@@ -199,7 +199,10 @@ export const extension = {
 
 The item's `digest` field is `sha256:` and the SHA-256 of
 `requests/<item>.yaml`: it names the version under review. A bare hash fails
-every check. `open` starts the checking stage at once.
+every check. The `measure` step reads the digest and the line count from one
+copy of the file, so the rules judge the version that is checked and the sender
+gives neither. `wc -l` counts newlines, so a file without a final newline counts
+one line short. `open` starts the checking stage at once.
 
 ```yaml
 name: change-request
@@ -209,13 +212,23 @@ inputs:
   properties:
     item: { type: string }
     title: { type: string }
-    lines: { type: integer }
-    digest: { type: string }
-  required: [item, title, lines, digest]
+  required: [item, title]
 jobs:
   - name: open
     steps:
+      - name: measure
+        task: {
+          "type": "behavior",
+          "behaviorType": "command/shell",
+          "behaviorName": "${{ inputs.item }}-measure",
+          "methodName": "execute",
+          "inputs": {
+            "run": "t=$(mktemp) && cp requests/${{ inputs.item }}.yaml $t && printf 'sha256:%s %s' $(shasum -a 256 $t | cut -c1-64) $(wc -l < $t | tr -d ' '); s=$?; rm -f $t; exit $s",
+            "workingDir": "/srv/change-review",
+          },
+        }
       - name: open
+        dependsOn: [{ step: measure, condition: { type: succeeded } }]
         task: {
           "type": "behavior",
           "behaviorType": "@swamp/factory/item",
@@ -224,17 +237,16 @@ jobs:
           "inputs": {
             "title": "${{ inputs.title }}",
             "fields": {
-              "lines": "${{ inputs.lines }}",
-              "digest": "${{ inputs.digest }}",
+              "lines": "${{ int(steps.measure.outputs.stdout.substring(72, size(steps.measure.outputs.stdout))) }}",
+              "digest": "${{ steps.measure.outputs.stdout.substring(0, 71) }}",
             },
           },
         }
 ```
 
 ```sh
-d=sha256:$(shasum -a 256 requests/change-1.yaml | cut -d' ' -f1)
 swamp workflow run change-request --input item=change-1 \
-  --input title="Raise billing retries" --input lines=3 --input digest=$d
+  --input title="Raise billing retries"
 ```
 
 ## The checking stage
@@ -243,8 +255,10 @@ Started by the lifecycle's signal on entering `checking`. The trigger has no
 `inputs`: swamp fills the scope input (`item`) from the signal. Every step's
 `guard` skips it once the item has left the state, so a run repeated after a
 crash does nothing twice. The `version` step makes the subject from the item's
-`digest` with `advance`; `verify` checks that subject. A run that fails reports
-itself through the `failed` job.
+`digest` with `advance`; `verify` checks that subject. The checkers'
+`expectedFiles` compare the file with that digest, so a file changed after
+`measure` fails the check instead of passing on an old line count. A run that
+fails reports itself through the `failed` job.
 
 ```yaml
 name: change-checking
@@ -676,10 +690,13 @@ jobs:
 ## Resuming after a fix
 
 After `needs_attention`, or while it waits for Ann, the person fixes the request
-and gives its new digest (`sha256:<hash>`, as when opening); the item goes back
-to `checking` and is checked again, and an answer for the old version is
-refused. `waiting` refuses a resend from any other state before any field
-changes, so a finished item can't be resent.
+and sends it again; the item goes back to `checking` and is checked again, and
+an answer for the old version is refused. `measure` reads the digest and the
+line count from the file again, as when opening, so the rules judge the new
+version's size. `waiting` refuses a resend from any other state before any field
+changes, so a finished item can't be resent. `resume` runs only once both fields
+are set: a resend that fails part way leaves the item waiting, and running it
+again is safe.
 
 ```yaml
 name: change-again
@@ -688,8 +705,7 @@ inputs:
   type: object
   properties:
     item: { type: string }
-    digest: { type: string }
-  required: [item, digest]
+  required: [item]
 jobs:
   - name: again
     steps:
@@ -700,16 +716,45 @@ jobs:
           "message": "Only a request that waits for an answer or a fix can be sent again",
           "severity": "high",
         }
-      - name: digest
+      - name: measure
         dependsOn: [{ step: waiting, condition: { type: succeeded } }]
+        task: {
+          "type": "behavior",
+          "behaviorType": "command/shell",
+          "behaviorName": "${{ inputs.item }}-measure",
+          "methodName": "execute",
+          "inputs": {
+            "run": "t=$(mktemp) && cp requests/${{ inputs.item }}.yaml $t && printf 'sha256:%s %s' $(shasum -a 256 $t | cut -c1-64) $(wc -l < $t | tr -d ' '); s=$?; rm -f $t; exit $s",
+            "workingDir": "/srv/change-review",
+          },
+        }
+      - name: digest
+        dependsOn: [{ step: measure, condition: { type: succeeded } }]
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
           "methodName": "set_field",
-          "inputs": { "name": "digest", "value": "${{ inputs.digest }}" },
+          "inputs": {
+            "name": "digest",
+            "value": "${{ steps.measure.outputs.stdout.substring(0, 71) }}",
+          },
+        }
+      - name: lines
+        dependsOn: [{ step: digest, condition: { type: succeeded } }]
+        task: {
+          "type": "behavior",
+          "behavior": "${{ inputs.item }}",
+          "methodName": "set_field",
+          "inputs": {
+            "name": "lines",
+            "value": "${{ int(steps.measure.outputs.stdout.substring(72, size(steps.measure.outputs.stdout))) }}",
+          },
         }
       - name: resume
-        dependsOn: [{ step: digest, condition: { type: succeeded } }]
+        dependsOn: [
+          { step: digest, condition: { type: succeeded } },
+          { step: lines, condition: { type: succeeded } },
+        ]
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
@@ -924,6 +969,8 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
 - The watcher's user needs `signal` on `workflow:change-*`.
 - People who answer need `run` on `workflow:change-answer` and
   `workflow:change-again`, and `read` on `data:change-*` to see the version.
+- With `auth.steps-require-explicit-grant` on, whoever runs `change-request` or
+  `change-again` also needs `run` on `behavior:change-*-measure`.
 
 ## Running it
 
@@ -936,8 +983,14 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   `swamp data query 'modelName == "change-1" && name == "subject-request"' --json`
   shows it under `content.subject`:
   `swamp workflow run change-answer --input item=change-1 --input subject=<that version> --input answer=approved --input reason="..."`.
-  Change the file and resend it, then answer with the old version: it is
-  refused.
+  Change the file, resend it with
+  `swamp workflow run change-again --input item=change-1`, then answer with the
+  old version: it is refused.
+- A request that grows must wait for a person: open a 3-line request that
+  contains `FORBIDDEN` and run `change-checking` (it stops in
+  `needs_attention`); replace the file with a clean 900-line one, run
+  `change-again`, then `change-checking` and `change-deciding`. The item must go
+  to `approving`, not `done`.
 - Under serve: open the request through serve and the stages start themselves.
   Then kill serve during a check, restart it, and see the run go on.
 

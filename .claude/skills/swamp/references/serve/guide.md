@@ -46,7 +46,7 @@ tokens, integration links and open sessions on the next request or within 30 s.
 Adding them back restores the same credentials. Reload applies a new
 allowed-user once the name resolves (needs `SWAMP_API_KEY` for a name serve has
 not seen) and reports a name that waits; changing `--admins` needs a restart.
-Tokens minted with `swamp access token create` are not subject to admission.
+Tokens minted with `swamp access token mint` are not subject to admission.
 
 At startup, serve skips any `admins` or `allowed-users` username the provider
 does not know and logs an ERROR for it. A name that resolved before keeps its
