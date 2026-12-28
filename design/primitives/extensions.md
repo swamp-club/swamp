@@ -4423,11 +4423,20 @@ free of infrastructure.
 loads every behavior type that an extension row targets, so extensions attach
 and collisions resolve. The report's `memberCollisions` array lists each
 collision with its winner (null when a base-behavior member wins) and its
-losers. Each warning keeps the category it was raised with
-(`TypeExtractionFailed`, `MemberCollision`, or `ExtensionAttachFailed`). Both
-are advisory and never change `overallStatus`. The CLI and the serve admin
+losers. Each warning keeps the category it was raised with:
+`TypeExtractionFailed`, `MemberCollision`, `ExtensionAttachFailed`, or
+`RebundleFailed` for a pulled source. Warnings and collisions are advisory and
+never change `overallStatus`. The CLI and the serve admin
 handler build these through the same helpers, `toDoctorWarnings` and
 `extensionMemberDoctorDeps`.
+
+**Kept bundles:** a local source that no longer bundles runs its previous build,
+and its row stays `Indexed`, since that bundle is in use. Doctor therefore reads
+the `RebundleFailed` load warnings, not the row state: each one becomes a
+`keptBundles` entry (`sourcePath`, `registry`, `error`) and fails its registry
+and `overallStatus`, as the same source does with no earlier bundle. JSON output
+always has the array. A pulled source's failure is an advisory warning. The CLI
+and the serve admin handler share `toDoctorKeptBundles`.
 
 **Missing pinned extensions:** the report's `missingExtensions` array, always
 present, lists every lockfile entry whose tracked source files are not on disk,
@@ -4534,6 +4543,21 @@ has been fully indexed.
        specifiers. `bundleWithCache` logs at debug and reconcile emits the one
        warning `Bundle could not be regenerated for <file> — source fingerprint
        preserved, will retry on next command`.
+
+     When a local source changed since it was indexed, the failure is also
+     recorded as a `RebundleFailed` load warning, which doctor reads, and the log
+     line carries `JSON_MODE_WARNING_PROPERTY`: JSON mode drops every other
+     warning but writes that one to stderr as `swamp-warning:`. A source that is
+     unchanged (a rebundle attempted offline, say) still matches its bundle, so
+     nothing is recorded.
+
+     The same rule holds outside the warm path: a fingerprint is stored only
+     beside the bundle built from that source. `ReconcileFromDiskService` leaves
+     an `Indexed` row as it is when the bundle was kept, and a row created while
+     the source is broken (a rebuilt catalog) stores `kept-<hash>`
+     (`keptBundleFingerprint`), which never equals a real fingerprint, so every
+     scan retries it. This covers local sources only; a pulled extension's
+     bundle ships in its archive.
 
      The fingerprint is kept the same way in all three cases. The reconcile log
      fires only when stored and new fingerprints differ, never on a normal

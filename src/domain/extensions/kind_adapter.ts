@@ -69,6 +69,8 @@ export interface BundleIndexResult {
   bundlePath: string;
   fingerprint: string;
   fromCache: boolean;
+  /** a local source that no longer bundles, indexed from its previous bundle */
+  bundleKept?: boolean;
 }
 
 export interface RegistrationContext {

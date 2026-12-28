@@ -145,6 +145,7 @@ import {
   type DoctorRegistryDeps,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "../../libswamp/extensions/doctor.ts";
 import type { SignalTriggerContext } from "../../libswamp/extensions/doctor_signal_triggers.ts";
@@ -2504,6 +2505,7 @@ export async function handleDoctorExtensions(
       },
       getRecentTransitions: () => reconcileTransitions,
       getWarnings: () => toDoctorWarnings(getExtensionLoadWarnings()),
+      getKeptBundles: () => toDoctorKeptBundles(getExtensionLoadWarnings()),
       resetWarnings: resetExtensionLoadWarnings,
       ...extensionMemberDoctorDeps(sharedCatalog!),
       openSignalTriggerContext: () =>

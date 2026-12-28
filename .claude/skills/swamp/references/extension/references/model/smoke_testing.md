@@ -180,10 +180,12 @@ fetch headers.
 **Symptom:** A source fix isn't reflected at runtime — the behavior acts as if
 the old code is still running.
 
-**Cause:** Swamp caches bundled behavior code in `.swamp/bundles/`. After
-editing the source, the stale cached bundle is still used.
+**Cause:** Usually the edited source no longer bundles, so swamp keeps running
+its previous build from `.swamp/bundles/`.
 
-**Fix:** Remove the specific bundle:
+**Fix:** Run `swamp doctor extensions --json`. If `keptBundles` names the
+source, fix the error it gives. Only if doctor passes and the old code still
+runs, remove the specific bundle:
 
 ```bash
 rm .swamp/bundles/<behavior-filename>.js

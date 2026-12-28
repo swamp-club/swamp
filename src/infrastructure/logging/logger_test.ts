@@ -21,6 +21,7 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import type { LogRecord } from "@logtape/logtape";
 import { join } from "@std/path";
 import {
+  bufferStartupWarnings,
   createRedactingSink,
   createStderrSink,
   endSystemPipeOutput,
@@ -32,6 +33,7 @@ import {
   RELAYED_LOG_CATEGORY,
   setSystemPipeWidth,
 } from "./logger.ts";
+import { JSON_MODE_WARNING_PROPERTY } from "./json_mode_warning.ts";
 import { interactiveFormatter } from "./log_format.ts";
 import { runFileSink } from "./run_file_sink.ts";
 import { SecretRedactor } from "../../domain/secrets/mod.ts";
@@ -819,5 +821,54 @@ Deno.test("initializeLogging: a relayed record reaches the local sink and is not
       await shutdownLogs();
       capture.restore();
     }
+  }
+});
+
+Deno.test("initializeLogging: json mode writes only a warning marked for it, to stderr, secrets masked", async () => {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("warning-secret-6502");
+  for (const quiet of [false, true]) {
+    const capture = captureStreams();
+    const handle = runFileSink.registerRedactor(redactor);
+    try {
+      await initializeLogging({
+        jsonMode: true,
+        quiet,
+        _reset: true,
+        _logsConfig: { exporterKind: "none" },
+      });
+      const logger = getSwampLogger(["swamp", "model", "loader"]);
+      logger.warn`dropped-warning`;
+      logger.with({
+        [JSON_MODE_WARNING_PROPERTY]: "/repo/a\n.ts: kept warning-secret-6502",
+      }).warn`a multi-line log message`;
+      assertEquals(capture.stdout, []);
+      assertEquals(
+        capture.stderr,
+        quiet ? [] : ["swamp-warning: /repo/a .ts: kept ***\n"],
+      );
+    } finally {
+      runFileSink.unregisterRedactor(handle);
+      capture.restore();
+    }
+  }
+});
+
+Deno.test("initializeLogging: json mode replays a marked warning logged before startup", async () => {
+  const capture = captureStreams();
+  try {
+    await bufferStartupWarnings({ _reset: true });
+    const logger = getSwampLogger(["swamp", "model", "loader"]);
+    logger.warn`dropped-warning`;
+    logger.with({ [JSON_MODE_WARNING_PROPERTY]: "/repo/a.ts: kept" })
+      .warn`marked`;
+    await initializeLogging({
+      jsonMode: true,
+      _logsConfig: { exporterKind: "none" },
+    });
+    assertEquals(capture.stdout, []);
+    assertEquals(capture.stderr, ["swamp-warning: /repo/a.ts: kept\n"]);
+  } finally {
+    capture.restore();
   }
 });

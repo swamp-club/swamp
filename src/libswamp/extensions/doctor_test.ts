@@ -35,6 +35,7 @@ import {
   type DoctorWarning,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "./doctor.ts";
 import type { DoctorAggregateReport } from "./doctor_aggregate.ts";
@@ -1286,4 +1287,50 @@ Deno.test("doctorExtensions: a signal trigger check that cannot run is a warning
       .map((w) => w.message),
     ["Cannot check lifecycle signal triggers: datastore unreachable"],
   );
+});
+
+Deno.test("doctorExtensions: a kept local bundle fails its registry, a pulled one is only a warning", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  deps.resetWarnings = resetExtensionLoadWarnings;
+  deps.getWarnings = () => toDoctorWarnings(getExtensionLoadWarnings());
+  deps.getKeptBundles = () => toDoctorKeptBundles(getExtensionLoadWarnings());
+  const run = async (
+    failures: Array<{ kind: "extension" | "vault"; pulled: boolean }>,
+  ) => {
+    (deps.registries as DoctorRegistryDeps[])[0] = {
+      ...deps.registries[0],
+      ensureLoaded: () => {
+        for (const { kind, pulled } of failures) {
+          emitExtensionLoadWarning({
+            kind,
+            file: `/repo/${kind}.ts`,
+            error: "kept",
+            category: "RebundleFailed",
+            pulled,
+          }, { quiet: true });
+        }
+        return Promise.resolve();
+      },
+    };
+    const events = await collect(doctorExtensions(deps));
+    const completed = events.find((e) => e.kind === "completed");
+    if (completed?.kind !== "completed") throw new Error("not completed");
+    return completed.report;
+  };
+
+  const local = await run([{ kind: "extension", pulled: false }]);
+  assertEquals(local.overallStatus, "fail");
+  assertEquals(local.registries.model.status, "fail");
+  assertEquals(local.registries.vault.status, "pass");
+  assertEquals(local.warnings, []);
+  assertEquals(local.keptBundles, [
+    { sourcePath: "/repo/extension.ts", registry: "model", error: "kept" },
+  ]);
+
+  const pulled = await run([{ kind: "vault", pulled: true }]);
+  assertEquals(pulled.overallStatus, "pass");
+  assertEquals(pulled.keptBundles, undefined);
+  assertEquals(pulled.warnings.map((w) => w.category), ["RebundleFailed"]);
+  resetExtensionLoadWarnings();
 });

@@ -435,6 +435,12 @@ export const DoctorExtensionsReplySchema = dataOf(
       reason: text,
       attachers: texts,
     })).nullish(),
+    // absent from an older serve
+    keptBundles: z.array(z.object({
+      sourcePath: text,
+      registry: text,
+      error: text,
+    })).nullish(),
     rescanSkipped: z.object({ reason: text }).nullish(),
     recentTransitions: z.array(z.object({
       source: z.object({ canonicalPath: text }),

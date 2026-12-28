@@ -19,6 +19,7 @@
 
 import { relative, resolve, SEPARATOR } from "@std/path";
 import { resolveLocalImports } from "../models/local_import_resolver.ts";
+import type { SourceFingerprint } from "./source_fingerprint.ts";
 import { isPulledExtensionPath } from "./extension_precedence.ts";
 
 /**
@@ -75,7 +76,42 @@ export type BundleResult =
     readonly fromCache: true;
     readonly cacheReason: "rebundle-failed";
     readonly expectedFailure: boolean;
+    /** false when the source is still the one the bundle was built from */
+    readonly outdated: boolean;
+    readonly warning: string;
   };
+
+/**
+ * recorded for a source whose bundle is older than it: never equal to a real
+ * fingerprint, so every scan retries it, and not empty, which reads as already
+ * recorded elsewhere
+ */
+export function keptBundleFingerprint(
+  sourceFingerprint: SourceFingerprint,
+): SourceFingerprint {
+  return `kept-${sourceFingerprint}`;
+}
+
+const BUNDLER_NOISE =
+  /^(?:⚠️\s*)?deno bundle is experimental|^error: bundling failed$|^[|~^\s]*$/;
+
+/** one line: the bundler's cause without its notices and source underlines */
+export function keptBundleWarning(
+  absolutePath: string,
+  bundleError: string,
+): string {
+  const cause = bundleError
+    .replace(`deno bundle failed for ${absolutePath}: `, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => !BUNDLER_NOISE.test(line))
+    .join(" ")
+    // deno-lint-ignore no-control-regex
+    .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
+  return `the source no longer bundles, so its previous build is still used: ${
+    cause || "the bundler gave no reason"
+  }`;
+}
 
 /**
  * dedups file hashing and dependency resolution within one buildIndex pass,

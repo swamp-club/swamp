@@ -35,6 +35,7 @@ import {
 import { RUN_ID_PROPERTY, runFileSink } from "./run_file_sink.ts";
 import { initLogs, type InitLogsConfig } from "../tracing/mod.ts";
 import { createOtelLogRecordSink } from "./otel_log_sink.ts";
+import { JSON_MODE_WARNING_PROPERTY } from "./json_mode_warning.ts";
 import { ONE_SHOT_WARNING_PROPERTY } from "./one_shot_warning.ts";
 import { writeUnguardedLine } from "./unguarded_line.ts";
 
@@ -283,12 +284,32 @@ export async function initializeLogging(
     });
   } else if (options.jsonMode) {
     // in JSON mode renderError is the single fatal emitter, so the root has no
-    // console sinks; with the otel sink on, lower the threshold and attach only
-    // it so logs export while stdout stays clean
+    // console sinks, only a stderr one for warnings marked for this mode; with
+    // the otel sink on, lower the threshold so logs export
+    const showsWarnings = !options.quiet && logLevel !== "error" &&
+      logLevel !== "fatal";
+    if (showsWarnings) {
+      localSinks.push("jsonWarnings");
+      const writeWarning = createStderrSink((record) => {
+        const line = String(record.properties[JSON_MODE_WARNING_PROPERTY])
+          // deno-lint-ignore no-control-regex
+          .replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
+        return `swamp-warning: ${line}\n`;
+      });
+      sinks["jsonWarnings"] = (record) => {
+        if (typeof record.properties[JSON_MODE_WARNING_PROPERTY] === "string") {
+          writeWarning(record);
+        }
+      };
+    }
     loggers.push({
       category: [],
-      lowestLevel: otelSinks.length > 0 ? logLevel : "fatal",
-      sinks: [...otelSinks],
+      lowestLevel: otelSinks.length > 0
+        ? logLevel
+        : showsWarnings
+        ? "warning"
+        : "fatal",
+      sinks: [...localSinks, ...otelSinks],
     });
   } else {
     localSinks.push(options.prettyOutput ? "pretty" : "console");

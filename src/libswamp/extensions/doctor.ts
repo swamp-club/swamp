@@ -133,6 +133,13 @@ export interface DoctorMemberCollision {
   losers: readonly string[];
 }
 
+/** a local source that no longer bundles, so an older build of it runs */
+export interface DoctorKeptBundle {
+  sourcePath: string;
+  registry: DoctorRegistryName;
+  error: string;
+}
+
 /**
  * set when the managed config base is unresolved: a rescan against the in-repo
  * guess would tombstone every team extension's rows, and repairs would write
@@ -162,6 +169,8 @@ export interface DoctorExtensionsReport {
   /** advisory only: overallStatus is unchanged by warnings */
   warnings: readonly DoctorWarning[];
   memberCollisions: readonly DoctorMemberCollision[];
+  /** any entry makes its registry and overallStatus fail */
+  keptBundles?: readonly DoctorKeptBundle[];
   /** any entry makes overallStatus fail: the type's mutating methods are refused */
   lifecycleRefusals?: readonly DoctorLifecycleRefusal[];
   /** advisory: overallStatus is unchanged by findings; absent when there are none */
@@ -209,6 +218,7 @@ export interface DoctorExtensionsDeps {
   ) => Promise<RepairReport>;
   getRecentTransitions?: () => readonly ReconcileTransition[];
   getWarnings?: () => readonly DoctorWarning[];
+  getKeptBundles?: () => readonly DoctorKeptBundle[];
   /**
    * called at the start of each doctor run so stale warnings from the CLI
    * bootstrap do not leak into the output
@@ -439,10 +449,12 @@ export async function* doctorExtensions(
     }
   }
 
+  const keptBundles = deps.getKeptBundles?.() ?? [];
   const results: DoctorRegistryResult[] = DOCTOR_REGISTRY_ORDER.map((name) => ({
     registry: name,
     status: (loaderErrors.has(name) ||
-        registryHasFailures(name, aggregateState))
+        registryHasFailures(name, aggregateState) ||
+        keptBundles.some((k) => k.registry === name))
       ? "fail" as const
       : "pass" as const,
   }));
@@ -469,6 +481,7 @@ export async function* doctorExtensions(
         : undefined,
       warnings,
       memberCollisions,
+      ...(keptBundles.length > 0 ? { keptBundles } : {}),
       ...(lifecycleRefusals.length > 0 ? { lifecycleRefusals } : {}),
       ...(findings.length > 0 ? { lifecycleFindings: findings } : {}),
     },
@@ -479,10 +492,24 @@ export async function* doctorExtensions(
 export function toDoctorWarnings(
   events: ReadonlyArray<ExtensionLoadWarningEvent>,
 ): DoctorWarning[] {
-  return events.map((w) => ({
+  return events.filter((w) => !isLocalRebundleFailure(w)).map((w) => ({
     sourcePath: w.file,
     category: w.category ?? "TypeExtractionFailed",
     message: w.error,
+  }));
+}
+
+function isLocalRebundleFailure(event: ExtensionLoadWarningEvent): boolean {
+  return event.category === "RebundleFailed" && !event.pulled;
+}
+
+export function toDoctorKeptBundles(
+  events: ReadonlyArray<ExtensionLoadWarningEvent>,
+): DoctorKeptBundle[] {
+  return events.filter(isLocalRebundleFailure).map((w) => ({
+    sourcePath: w.file,
+    registry: w.kind === "extension" ? "model" : w.kind,
+    error: w.error,
   }));
 }
 

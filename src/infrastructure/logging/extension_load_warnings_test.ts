@@ -202,3 +202,21 @@ Deno.test("emitExtensionLoadWarning: a model file in extensions/behaviors/ gets 
     "extensions/behaviors/ is auto-discovered",
   );
 });
+
+Deno.test("emitExtensionLoadWarning: records whether a failed rebundle was a pulled source", () => {
+  resetExtensionLoadWarnings();
+  for (const pulled of [true, false]) {
+    emitExtensionLoadWarning({
+      kind: "model",
+      file: `/repo/${pulled}.ts`,
+      error: "kept",
+      category: "RebundleFailed",
+      pulled,
+    }, { quiet: true });
+  }
+  assertEquals(getExtensionLoadWarnings().map((w) => w.pulled), [
+    true,
+    undefined,
+  ]);
+  resetExtensionLoadWarnings();
+});

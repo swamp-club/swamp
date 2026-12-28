@@ -51,6 +51,8 @@ import {
   createFreshnessCache,
   type FreshnessCache,
   type FreshnessScan,
+  keptBundleFingerprint,
+  keptBundleWarning,
   MAX_SOURCE_MODULES,
   removeUnseenCatalogRows,
   scanCatalogFreshness,
@@ -78,7 +80,11 @@ import {
   SWAMP_DATA_DIR,
 } from "../../infrastructure/persistence/paths.ts";
 import { assertSafePath } from "../../infrastructure/persistence/safe_path.ts";
-import { emitTypeExtractionFailure } from "../../infrastructure/logging/extension_load_warnings.ts";
+import {
+  emitExtensionLoadWarning,
+  emitTypeExtractionFailure,
+} from "../../infrastructure/logging/extension_load_warnings.ts";
+import { JSON_MODE_WARNING_PROPERTY } from "../../infrastructure/logging/json_mode_warning.ts";
 import { ONE_SHOT_WARNING_PROPERTY } from "../../infrastructure/logging/one_shot_warning.ts";
 import {
   canonicalizePath,
@@ -400,6 +406,9 @@ export class ExtensionLoader {
 
   /** Catalog source state last applied by this loader, not by another CLI. */
   private appliedSourceRows = new Map<string, ExtensionTypeRow>();
+
+  /** local sources whose last bundling failed, leaving an older bundle in use */
+  private readonly keptBundleSources = new Set<string>();
 
   constructor(
     denoRuntime: DenoRuntime,
@@ -1878,17 +1887,23 @@ export class ExtensionLoader {
       args.baseDir,
       { trustPulledCache: args.trustPulledCache },
     );
+    const bundleKept = this.keptBundleSources.has(
+      canonicalizePath(args.absolutePath),
+    );
     if (args.checkBundle && !fromCache) {
       await args.checkBundle(
         js,
         this.getBundlePath(args.relativePath, args.baseDir),
       );
     }
-    const fingerprint = await computeSourceFingerprint(
+    const sourceFingerprint = await computeSourceFingerprint(
       args.absolutePath,
       args.baseDir,
       this.sourceModules(),
     );
+    const fingerprint = bundleKept
+      ? keptBundleFingerprint(sourceFingerprint)
+      : sourceFingerprint;
     if (this.bundleProber) {
       const bundlePath = this.getBundlePath(args.relativePath, args.baseDir);
       const probed = await this.probeBundle(
@@ -1910,6 +1925,7 @@ export class ExtensionLoader {
         bundlePath,
         fingerprint,
         fromCache,
+        ...(bundleKept ? { bundleKept } : {}),
       };
     }
 
@@ -1937,6 +1953,7 @@ export class ExtensionLoader {
         bundlePath: this.getBundlePath(args.relativePath, args.baseDir),
         fingerprint,
         fromCache,
+        ...(bundleKept ? { bundleKept } : {}),
       };
     }
 
@@ -1962,6 +1979,7 @@ export class ExtensionLoader {
         bundlePath: this.getBundlePath(args.relativePath, args.baseDir),
         fingerprint,
         fromCache,
+        ...(bundleKept ? { bundleKept } : {}),
       };
     }
 
@@ -2456,6 +2474,16 @@ export class ExtensionLoader {
           continue;
         }
 
+        const kept = this.keptBundleSources.has(sourcePath);
+        // the row describes the bundle in use, which the edited source does not
+        if (
+          kept && indexed && existing.source_fingerprint &&
+          existing.source_path === sourcePath &&
+          existing.bundle_path === bundlePath
+        ) {
+          continue;
+        }
+
         const extracted = this.adapter.extractTypeFromSource(source);
         if (!extracted) {
           // a stale indexed row is refreshed by the next stale-file scan, so
@@ -2467,6 +2495,9 @@ export class ExtensionLoader {
           continue;
         }
         if (sourceFingerprint === undefined) continue;
+        const recordedFingerprint = kept
+          ? keptBundleFingerprint(sourceFingerprint)
+          : sourceFingerprint;
 
         catalog.upsert({
           type_normalized: extracted.typeNormalized,
@@ -2477,20 +2508,20 @@ export class ExtensionLoader {
           description: "",
           extends_type: extracted.extendsType,
           source_mtime: sourceStat.mtime?.toISOString() ?? "",
-          source_fingerprint: sourceFingerprint,
+          source_fingerprint: recordedFingerprint,
         });
         if (extracted.kind === "model" && this.adapter.declaresLifecycle) {
           catalog.setLifecycleDeclaration(
             sourcePath,
             this.adapter.declaresLifecycle(source),
-            sourceFingerprint,
+            recordedFingerprint,
           );
         }
         if (extracted.kind === "model" && this.adapter.declaresTimers) {
           catalog.setTimersDeclaration(
             sourcePath,
             this.adapter.declaresTimers(source),
-            sourceFingerprint,
+            recordedFingerprint,
           );
         }
       } catch {
@@ -2598,9 +2629,13 @@ export class ExtensionLoader {
 
     let effectiveFingerprint = sourceFingerprint;
     if (bundled.fromCache) {
-      const existing = catalog.findBySourcePath(absolutePath);
-      if (existing?.source_fingerprint) {
-        if (existing.source_fingerprint !== sourceFingerprint) {
+      const recorded =
+        catalog.findBySourcePath(absolutePath)?.source_fingerprint ||
+        (this.keptBundleSources.has(canonicalizePath(absolutePath))
+          ? keptBundleFingerprint(sourceFingerprint)
+          : undefined);
+      if (recorded) {
+        if (recorded !== sourceFingerprint) {
           // An unexpected rebundle failure was already warned about, with
           // its error, inside bundleWithCache. An expected one was only
           // logged at debug there, so this is its one warning.
@@ -2608,7 +2643,7 @@ export class ExtensionLoader {
             bundled.cacheReason === "rebundle-failed" &&
             bundled.expectedFailure
           ) {
-            this.logger
+            this.keptBundleLogger(absolutePath, bundled)
               .warn`Bundle could not be regenerated for ${relativePath} — source fingerprint preserved, will retry on next command`;
           } else if (bundled.cacheReason === "rebundle-failed") {
             this.logger
@@ -2618,7 +2653,7 @@ export class ExtensionLoader {
               .debug`Using trusted bundle for pulled extension ${relativePath} — source fingerprint preserved`;
           }
         }
-        effectiveFingerprint = existing.source_fingerprint;
+        effectiveFingerprint = recorded;
       }
     }
 
@@ -3005,6 +3040,37 @@ export class ExtensionLoader {
     return fingerprint === row.source_fingerprint;
   }
 
+  /**
+   * an unchanged source can fail to rebundle too, such as offline; its bundle
+   * is then current
+   */
+  private async sourceChangedSinceIndexed(
+    absolutePath: string,
+    boundaryDir: string,
+  ): Promise<boolean> {
+    const catalog = this.repository?.getCatalogStore();
+    if (!catalog) return true;
+    try {
+      const row = catalog.findBySourcePath(absolutePath);
+      if (!row || (row.state ?? "Indexed") !== "Indexed") return true;
+      return row.source_fingerprint !==
+        await computeSourceFingerprint(absolutePath, boundaryDir, catalog);
+    } catch {
+      return true;
+    }
+  }
+
+  private keptBundleLogger(
+    absolutePath: string,
+    kept: { outdated: boolean; warning: string },
+  ) {
+    return kept.outdated
+      ? this.logger.with({
+        [JSON_MODE_WARNING_PROPERTY]: `${absolutePath}: ${kept.warning}`,
+      })
+      : this.logger;
+  }
+
   private async bundleWithCache(
     absolutePath: string,
     relativePath: string,
@@ -3017,6 +3083,7 @@ export class ExtensionLoader {
     },
   ): Promise<BundleResult> {
     if (this.repoDir) {
+      this.keptBundleSources.delete(canonicalizePath(absolutePath));
       const bundlePath = this.resolveBundlePath(
         bundleNamespace(boundaryDir, this.repoDir),
         relativePath.replace(/\.ts$/, ".js"),
@@ -3085,6 +3152,10 @@ export class ExtensionLoader {
         await writeBundleFile(bundlePath, js);
         this.logger.debug`Wrote bundle cache: ${bundlePath}`;
       } catch (bundleError) {
+        const outdated = await this.sourceChangedSinceIndexed(
+          absolutePath,
+          boundaryDir,
+        );
         // A catalog error here must not replace the bundle error.
         await this.recordFallbackSourceModules(absolutePath, boundaryDir)
           .catch((error) => {
@@ -3102,6 +3173,27 @@ export class ExtensionLoader {
               absolutePath,
               this.repoDir,
             );
+            const kept = {
+              js: cached,
+              fromCache: true,
+              cacheReason: "rebundle-failed",
+              expectedFailure: expected,
+              outdated,
+              warning: keptBundleWarning(absolutePath, msg),
+            } as const;
+            if (outdated) {
+              if (!isPulled) {
+                this.keptBundleSources.add(canonicalizePath(absolutePath));
+              }
+              // recorded for doctor only; the log line below reports it
+              emitExtensionLoadWarning({
+                kind: this.adapter.kind,
+                file: absolutePath,
+                error: kept.warning,
+                category: "RebundleFailed",
+                pulled: isPulled,
+              }, { quiet: true });
+            }
             if (expected) {
               this.logger
                 .debug`Rebundle failed for ${relativePath}, using cached bundle: ${msg}`;
@@ -3110,15 +3202,10 @@ export class ExtensionLoader {
                 await Deno.utime(bundlePath, now, now);
               } catch { /* ignore — worst case we retry next load */ }
             } else {
-              this.logger
+              this.keptBundleLogger(absolutePath, kept)
                 .warn`Rebundle failed for ${relativePath}, using cached bundle: ${msg}`;
             }
-            return {
-              js: cached,
-              fromCache: true,
-              cacheReason: "rebundle-failed",
-              expectedFailure: expected,
-            };
+            return kept;
           } catch {
             // Cache file was removed between stat and read — treat as no cache.
           }
