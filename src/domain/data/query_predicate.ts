@@ -721,7 +721,7 @@ function typeCheckHint(reason: string): string {
   return "";
 }
 
-// these fail only where reached, skipping a predicate's row or nulling a select's value
+// unchecked, a type error fails only where reached: a predicate skips the row, a select yields null
 export function assertTypeChecks(
   env: Environment,
   expression: string,

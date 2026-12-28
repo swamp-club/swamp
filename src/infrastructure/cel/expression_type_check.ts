@@ -31,10 +31,8 @@ import {
 } from "./secret_diagnostics.ts";
 
 /**
- * cel-js type-checks a whole expression before evaluating it, so a refusal here
- * is one every run of the expression hits; a data.query() it holds is checked as
- * the query checks it. Text that does not parse, indirect vault use and secret
- * refusals are left to the checks that already report them.
+ * a refused data.query() counts even in a branch no run takes; text that does not
+ * parse, indirect vault use and secret refusals are left to their own checks
  */
 export function checkExpressionTypes(expression: string): string | undefined {
   return outerTypeRefusal(expression) ?? checkDataQueries(expression);

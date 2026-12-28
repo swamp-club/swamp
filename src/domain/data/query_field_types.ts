@@ -110,7 +110,7 @@ function canBeEqual(
     (!a.keyType || !b.keyType || canBeEqual(a.keyType, b.keyType, EQUAL_KEYS));
 }
 
-/** the refused node and an expression of the type it has on a record */
+/** typedAs is a sample expression whose type the refused node has on a record */
 function evaluatingRefusal(
   error: TypeCheckResult["error"],
 ): { node: CheckedNode; typedAs: string } | undefined {
