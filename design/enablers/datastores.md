@@ -6612,8 +6612,15 @@ sections. It replaced Phase 3's `FileLock` at `<datastore>/_control/writer.lock`
 `SWAMP_LOCK_TIMEOUT_MS` is refused with `V3WriterBusyError`, which names the
 holder and, when that is serve, says to run the command through serve
 (`--server <url>`). So a CLI write against a repository whose serve is running
-is refused on v3, unlike v2. How long a writer holds the lease depends on who
-it is:
+is refused on v3, unlike v2. A local filesystem writer's first section does not
+wait that long for serve: after `SERVE_HELD_GRACE_MS` (2 s) it is refused as
+soon as it has seen serve renew the lease, which serve does every 5 s. A renewal
+is the proof that serve stays, on this host or another; a serve that crashed or
+was stopped never renews, so its lease is waited for and taken over as before.
+Later sections keep the whole wait, since refusing one drops work the command
+has done, and so does a command with `SWAMP_LOCK_TIMEOUT_MS` set. An unqueued
+wait logs who it waits for after 1 s, then every 10 s. How long a writer holds
+the lease depends on who it is:
 
 - *A local filesystem writer holds it only to commit.* A writing CLI command
   (`requireInitializedRepo`, `requireInitializedRepoUnlocked`) on a

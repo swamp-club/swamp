@@ -38,6 +38,7 @@ import {
   WriterFencedError,
   WriterLease,
   WriterLeaseBusyError,
+  type WriterLeaseInspection,
   type WriterLeaseJudgement,
   type WriterLeaseStore,
 } from "./writer_lease.ts";
@@ -612,4 +613,125 @@ Deno.test("WriterLease.acquire: takes no fence until the work it waits for is do
   const hold = await taking;
   assertEquals(hold.fence, 2);
   assertEquals(takes(), ["putIfAbsent writer/fence-000000000002"]);
+});
+
+const SERVE_TTL = SERVE_WRITER_LEASE_TTL_MS;
+const GRACE = 2_000;
+
+/** a taker waiting on fence 4, whose holder acts as each delay passes */
+function waitingOn(
+  holder: Partial<FenceRecord>,
+  during: (store: RecordingLeaseStore, elapsed: number) => void,
+) {
+  const store = new RecordingLeaseStore();
+  store.seed(
+    fenceKey(4),
+    record({
+      fence: 4,
+      nonce: "nonce-4",
+      ttlMs: SERVE_TTL,
+      acquiredAt: new Date(NOW).toISOString(),
+      ...holder,
+    }),
+  );
+  renewAt(store, 0);
+  let elapsed = 0;
+  const lease = new WriterLease({
+    store,
+    holder: { holder: "test@host-b", hostname: "host-b", pid: 200 },
+    ttlMs: TTL,
+    now: () => NOW + elapsed,
+    delay: (ms) => {
+      elapsed += ms;
+      during(store, elapsed);
+      return Promise.resolve();
+    },
+    judgeHolder: () => "unknown",
+    nonce: () => crypto.randomUUID(),
+    retryMs: 100,
+    maxRetryMs: 100,
+  });
+  return { lease, elapsed: () => elapsed };
+}
+
+function renewAt(store: RecordingLeaseStore, elapsed: number): void {
+  store.seed(heartbeatKey(4), {
+    fence: 4,
+    nonce: "nonce-4",
+    renewedAt: new Date(NOW + elapsed).toISOString(),
+  });
+}
+
+function renewEvery(ms: number) {
+  return (store: RecordingLeaseStore, elapsed: number) => {
+    if (elapsed % ms === 0) renewAt(store, elapsed);
+  };
+}
+
+Deno.test("WriterLease.acquire: a serve seen renewing is given up on at its renewal, not at the whole wait", async () => {
+  const { lease } = waitingOn({ role: "serve" }, renewEvery(5_000));
+  const error = await assertRejects(
+    () => lease.acquire({ maxWaitMs: 60_000, serveGraceMs: GRACE }),
+    WriterLeaseBusyError,
+  );
+  assertEquals(error.waitedMs, 5_000);
+  assertEquals(error.inspection.record?.role, "serve");
+});
+
+Deno.test("WriterLease.acquire: a serve that renews at once is still given the grace, and one that releases within it is followed", async () => {
+  const staying = waitingOn({ role: "serve" }, renewEvery(500));
+  const error = await assertRejects(
+    () => staying.lease.acquire({ maxWaitMs: 60_000, serveGraceMs: GRACE }),
+    WriterLeaseBusyError,
+  );
+  assertEquals(error.waitedMs, GRACE);
+
+  const stopping = waitingOn({ role: "serve" }, (store, elapsed) => {
+    renewEvery(500)(store, elapsed);
+    if (elapsed === 1_500) store.seed(releasedKey(4), { fence: 4 });
+  });
+  const hold = await stopping.lease.acquire({
+    maxWaitMs: 60_000,
+    serveGraceMs: GRACE,
+  });
+  assertEquals(hold.fence, 5);
+  assertEquals(stopping.elapsed(), 1_500);
+});
+
+Deno.test("WriterLease.acquire: a serve that never renews is waited for and taken over once its lease lapses", async () => {
+  const { lease, elapsed } = waitingOn({ role: "serve" }, () => {});
+  const hold = await lease.acquire({ maxWaitMs: 60_000, serveGraceMs: GRACE });
+  assertEquals(hold.fence, 5);
+  assertEquals(elapsed(), SERVE_TTL + WRITER_LEASE_CLOCK_SKEW_MS + 100);
+});
+
+Deno.test("WriterLease.acquire: a renewing holder that is not serve, or a caller without a grace, keeps the whole wait", async () => {
+  for (
+    const [holder, options] of [
+      [{}, { serveGraceMs: GRACE }],
+      [{ role: "serve" as const }, {}],
+    ] as const
+  ) {
+    const { lease } = waitingOn(holder, renewEvery(5_000));
+    const error = await assertRejects(
+      () => lease.acquire({ maxWaitMs: 60_000, ...options }),
+      WriterLeaseBusyError,
+    );
+    assertEquals(error.waitedMs, 60_000);
+  }
+});
+
+Deno.test("WriterLease.acquire: a wait tells who holds the lease after a second, then every ten", async () => {
+  const { lease } = waitingOn({}, renewEvery(5_000));
+  const told: [WriterLeaseInspection, number][] = [];
+  await assertRejects(
+    () =>
+      lease.acquire({
+        maxWaitMs: 25_000,
+        onBusy: (inspection, waited) => told.push([inspection, waited]),
+      }),
+    WriterLeaseBusyError,
+  );
+  assertEquals(told.map(([, waited]) => waited), [1_000, 11_000, 21_000]);
+  assertEquals(told[0][0].record?.holder, "test@host-a");
 });

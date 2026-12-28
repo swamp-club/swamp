@@ -1454,6 +1454,9 @@ export async function holdV3Writer(
   return role;
 }
 
+/** covers a serve that is just stopping */
+const SERVE_HELD_GRACE_MS = 2_000;
+
 interface SectionedWriter {
   readonly config: V3DatastoreConfig;
   readonly repoDir: string;
@@ -1524,7 +1527,7 @@ async function enterCommitSections(
           .warn`Removing the v3 writer marker of ${repoDir} failed; the next command will run an unnecessary recovery: ${error}`;
       }
     });
-  }, claimHint);
+  }, { first: true, ...(claimHint === undefined ? {} : { claimHint }) });
   repoState().sectionedWriters.set(key, writer);
   return "writer";
 }
@@ -1536,12 +1539,16 @@ async function enterCommitSections(
 async function runCommitSection<T>(
   writer: SectionedWriter,
   land: () => Promise<T>,
-  claimHint?: Error,
+  options: { readonly first?: boolean; readonly claimHint?: Error } = {},
 ): Promise<T> {
   const { config, repoDir } = writer;
+  const { claimHint } = options;
   let release;
   try {
-    release = await takeCommitSection(writer, claimHint === undefined);
+    release = await takeCommitSection(writer, {
+      wait: claimHint === undefined,
+      first: options.first === true,
+    });
   } catch (error) {
     if (claimHint !== undefined && error instanceof V3WriterBusyError) {
       throw claimHint;
@@ -1562,12 +1569,16 @@ async function runCommitSection<T>(
 
 function takeCommitSection(
   writer: SectionedWriter,
-  wait: boolean,
+  options: { readonly wait: boolean; readonly first: boolean },
 ): Promise<V3WriterLockRelease> {
   const { config, repoDir } = writer;
   return acquireV3WriterLock(config.path, {
     poll: COMMIT_SECTION_LEASE_POLL,
-    maxWaitMs: wait ? resolveLockTimeoutMs() : 0,
+    maxWaitMs: options.wait ? resolveLockTimeoutMs() : 0,
+    // a later section refused early would drop work the command has done
+    ...(options.first && explicitLockTimeoutMs() === undefined
+      ? { serveGraceMs: SERVE_HELD_GRACE_MS }
+      : {}),
     fenceStore: {
       writerFence: () =>
         v3DatastoreFor(repoDir, config).commitStore.writerFence(),

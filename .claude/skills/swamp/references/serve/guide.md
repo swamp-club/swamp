@@ -430,10 +430,13 @@ swamp access reload [--server wss://...]
 Grants from grant files (`grants/`, `--grants-dir`, `--grants-file`), `--admins`
 and extensions are refused by `grant revoke` and `grant create`, even for an
 `access:*` admin: edit the file or `--admins` instead. A grant created or a
-reload run with `--server` is in force when the command returns; one created
-without it reaches a running serve at its next datastore poll (default 30 s) in
-either `--grant-reload` mode, and `access reload` without `--server` reloads
-only the CLI's own copy.
+reload run with `--server` is in force when the command returns. Without
+`--server`, a checkout that writes a v3 datastore directly is refused while
+serve runs, since serve is then its only writer: pass `--server`, or do it
+before serve starts. On a v2 datastore a grant created without it reaches a
+running serve at its next datastore poll (default 30 s) in either
+`--grant-reload` mode. `access reload` without `--server` reloads only the CLI's
+own copy.
 
 ## Integrations
 
