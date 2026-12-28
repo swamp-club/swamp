@@ -108,7 +108,6 @@ interface Fixture {
   askInWorkflow(grants: Grant[]): Promise<Frame[]>;
 }
 
-/** a behavior named asker that acts as its caller, and one named tool to run */
 async function withAskerIn(
   { act, ceiling = EVERYTHING, tool = () => Promise.resolve() }: Setup,
   fn: (fixture: Fixture) => Promise<void>,
@@ -244,7 +243,6 @@ function withAsker(...args: Parameters<typeof withAskerIn>): Promise<void> {
   return runOutsideAmbientContext(() => withAskerIn(...args));
 }
 
-/** names every plain object answers to */
 const INHERITED = ["constructor", "__proto__", "toString", "hasOwnProperty"];
 
 const RUN_TOOL = { definition: "tool", method: "look" };
@@ -584,7 +582,6 @@ const recordedRun = (idpGroups: string[] = []) => ({
   },
 });
 
-/** what a run held to the scope could see, or why it could see nothing */
 async function seenWithin(
   grants: Grant[],
   scopeOf: (ctx: RunVaultScopeContext) => ServeRunVaultScope | undefined,

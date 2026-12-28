@@ -177,7 +177,6 @@ function openAccess(
     readonly ceiling: Ceiling;
     readonly signal: AbortSignal;
     readonly runId: string;
-    /** throws once the caller's token is no longer valid */
     readonly standing: () => Promise<unknown>;
   },
 ): CallerAccess {

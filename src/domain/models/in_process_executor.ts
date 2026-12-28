@@ -28,8 +28,7 @@ import {
 } from "./caller_access.ts";
 import { confineContext } from "./confined_context.ts";
 import { runWithVaultAccess } from "../vaults/run_vault_access.ts";
-import { UserError } from "../errors.ts";
-import { errorPaths, userErrorCode } from "../errors.ts";
+import { errorPaths, UserError, userErrorCode } from "../errors.ts";
 import type { Logger } from "@logtape/logtape";
 import type {
   ExecutionRequest,
@@ -217,7 +216,6 @@ function trackedDataWriter(
   });
 }
 
-/** the callers' rights one method holds, all given back when it ends */
 interface HeldAccess {
   readonly open: Set<CallerAccess>;
   ended: boolean;

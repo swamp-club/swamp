@@ -21,7 +21,6 @@ import type { ServeReply } from "../request_dispatch.ts";
 import type { AgentRequester } from "./agent_request.ts";
 import { fitJson, jsonBytes } from "./reply_limit.ts";
 
-/** what a repo is made of, as the caller and the agent may both see it */
 export interface FoundBehavior {
   readonly name: string;
   readonly type: string;
@@ -41,7 +40,6 @@ export interface FoundInRepo {
   readonly workflows: readonly FoundWorkflow[];
   /** what could not be read, so its absence here means nothing */
   readonly notRead?: readonly RepoPart[];
-  /** present when more matched than are listed */
   readonly more?: { readonly behaviors: number; readonly workflows: number };
 }
 
@@ -73,7 +71,6 @@ export function matchScore(
   );
 }
 
-/** the behaviors, their methods and the workflows that fit some words */
 export async function searchRepo(
   request: AgentRequester,
   query: string,
@@ -117,7 +114,6 @@ export interface RepoOverview {
   readonly notRead?: readonly RepoPart[];
 }
 
-/** the repo's own names, small enough to start every run with */
 export async function repoOverview(
   request: AgentRequester,
   maxBytes: number = MAX_OVERVIEW_BYTES,

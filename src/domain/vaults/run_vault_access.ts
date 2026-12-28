@@ -382,7 +382,6 @@ export function currentVaultAccess(): RunVaultAccess | undefined {
   return ambientVaultAccess.getStore() ?? undefined;
 }
 
-/** runs fn held to the run's allow-lists but not to its principal */
 export function runForDefinition<T>(fn: () => T): T {
   const access = currentVaultAccess();
   return ambientVaultAccess.run(access?.withoutPrincipals() ?? null, fn);

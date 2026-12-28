@@ -41,9 +41,7 @@ export interface ToolDefinition {
 
 export interface ToolOutcome {
   readonly ok: boolean;
-  /** what the model is given: data from the repo, never instructions */
   readonly text: string;
-  /** the request sent, absent when none was */
   readonly request?: ServerRequestType;
   readonly truncated: boolean;
 }
@@ -68,7 +66,6 @@ const failed = (text: string): ToolOutcome => ({
   truncated: false,
 });
 
-/** one run's tools: which the model has loaded, and how each call is made */
 export class AgentToolSession {
   readonly #request: AgentRequester;
   /** in load order, so the tools a model was already sent keep their place */
@@ -82,7 +79,6 @@ export class AgentToolSession {
     }
   }
 
-  /** every tool's name, for the prompt; loading one gives its arguments */
   static names(): readonly string[] {
     return CATALOG_TOOLS.map((tool) => tool.tool);
   }

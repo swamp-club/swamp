@@ -32,7 +32,6 @@ export interface AsCallerOptions {
   readonly ceiling: readonly CeilingEntry[];
 }
 
-/** what a method may do as whoever started its run, within its own ceiling */
 export interface AsCaller {
   /** what the method it runs reads is held to the caller too */
   runModel(options: RunModelByDefinition): Promise<RunModelResult>;

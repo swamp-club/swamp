@@ -47,13 +47,11 @@ export interface SecretValueSource {
   read(reads: readonly SecretRead[]): Promise<ReadonlyMap<string, string>>;
 }
 
-/** which of a run's secrets are read in another vault scope than the run's own */
 export interface SecretScope {
   readonly within: <T>(fn: () => T) => T;
   holdsExpression(
     expression: { readonly path: string; readonly raw: string },
   ): boolean;
-  /** of the arguments a method is given, such as globalArguments, apiKey */
   holdsKeys(keys: readonly (string | number)[]): boolean;
 }
 
@@ -122,8 +120,15 @@ export class SecretLoader {
    * delivered to
    */
   scopedTo(scope: SecretScope | undefined): SecretLoader {
-    this.#scope = scope;
-    return this;
+    const loader = new SecretLoader(
+      this.#vaultService ??
+        (() => Promise.reject(new Error("This loader reads its source"))),
+      this.#redactor,
+    );
+    loader.#source = this.#source;
+    loader.#vaultService = this.#vaultService;
+    loader.#scope = scope;
+    return loader;
   }
 
   /**

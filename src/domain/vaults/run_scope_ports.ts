@@ -24,14 +24,12 @@ export type CallerReply =
   | { readonly ok: true; readonly payload: unknown }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
-/** whose data a record is */
 export interface DataOwner {
   readonly modelId: string;
   readonly modelType: string;
   readonly modelName: string;
 }
 
-/** one method's hold on its caller's rights, supplied by the host of the run */
 export interface CallerAccess {
   /** the key its decisions are made under, for the audit log to name it by */
   readonly agent: string;
@@ -41,7 +39,6 @@ export interface CallerAccess {
   /** what the caller may not read is left out, with nothing said of it */
   query(predicate: string, select?: string): Promise<unknown[]>;
   mayRead(owner: DataOwner): Promise<boolean>;
-  /** told how each run it started ended */
   ran(
     target: { readonly definition: string; readonly method: string },
     succeeded: boolean,

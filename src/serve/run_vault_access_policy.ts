@@ -535,7 +535,6 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
   }
 }
 
-/** what lets a run's methods act as whoever `inputs` names, while they stand */
 export type RunCallerAccess = (
   inputs: RunPrincipalInputs,
   standing: () => Promise<AccessPrincipal | null>,
@@ -795,7 +794,6 @@ function runStepPolicy(
   };
 }
 
-/** the method acting for the run's starter, when what is denied is its doing */
 function actingNow(): Partial<ActingAgent> {
   const key = currentConfinement()?.agent;
   return key === undefined ? {} : actingAgentOf(key);

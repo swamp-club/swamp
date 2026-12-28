@@ -27,7 +27,6 @@ import {
 } from "../request_dispatch.ts";
 import { type ExposedRequest, REQUEST_CATALOG } from "./request_catalog.ts";
 
-/** who an agent's requests are decided as: the caller, narrowed by the agent */
 export interface ActingFor {
   readonly agent: string;
   readonly caller: HttpCaller;
@@ -35,7 +34,6 @@ export interface ActingFor {
   readonly signal: AbortSignal;
 }
 
-/** sends one catalog request as the agent acting for its caller */
 export type AgentRequester = (
   type: ServerRequestType,
   payload: Record<string, unknown>,

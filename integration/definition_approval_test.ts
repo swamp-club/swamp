@@ -73,14 +73,12 @@ interface Fixture {
   readonly repo: ServeRepo;
   readonly type: ModelType;
   readonly given: { apiKey: string; baseUrl: string }[];
-  /** what each run of it was asked */
   readonly asked: unknown[];
   send(
     who: typeof BOB,
     type: string,
     payload: Record<string, unknown>,
   ): Promise<string>;
-  /** the reply to bob's run, all frames as text */
   bobRuns(more?: Record<string, unknown>): Promise<string>;
   adminSaves(baseUrl: string): Promise<string>;
   stored(name?: string): Promise<Definition | undefined>;
@@ -213,7 +211,6 @@ function withAgent(
   });
 }
 
-/** a write on no path that serve watches */
 async function writeRaw(
   { repo, type, stored }: Fixture,
   baseUrl: string,
@@ -388,7 +385,6 @@ Deno.test("definition approval: with no serve, whoever runs swamp owns the repo 
   });
 });
 
-/** each request that writes a definition, and the name it writes */
 const WRITES: Record<
   string,
   { name: string; send: (f: Fixture, who: typeof BOB) => Promise<string> }
@@ -638,7 +634,6 @@ for (const [route, ask] of Object.entries(SUPPLIED)) {
   });
 }
 
-/** an admin saves the agent with its definition's text changed */
 async function adminRewrites(
   { stored, send }: Fixture,
   change: (data: Record<string, Record<string, unknown>>) => void,

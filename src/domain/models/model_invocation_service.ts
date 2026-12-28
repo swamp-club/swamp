@@ -891,22 +891,20 @@ export class ModelInvocationService {
         rawProvenance.subtree("globalArguments"),
       ),
     });
-    const resolveRuntime = () =>
-      evaluationService
-        .resolveRuntimeExpressionsInDefinition(
-          executedDefinition,
-          redactor,
-          runtimeContext,
-          authoredExpressions,
-          {
-            secretScope: secretsOf,
-            secretBag: stepSecretBag,
-            rawGlobalArguments: evaluatedDefinition.globalArguments,
-            provenance: executedProvenance,
-            methodName,
-          },
-        );
-    const runtimeResult = await resolveRuntime();
+    const runtimeResult = await evaluationService
+      .resolveRuntimeExpressionsInDefinition(
+        executedDefinition,
+        redactor,
+        runtimeContext,
+        authoredExpressions,
+        {
+          secretScope: secretsOf,
+          secretBag: stepSecretBag,
+          rawGlobalArguments: evaluatedDefinition.globalArguments,
+          provenance: executedProvenance,
+          methodName,
+        },
+      );
     const resolvedDefinition = runtimeResult.definition;
     // Definition tags reach data artifacts and the catalog as they are, so a
     // sensitive value in one becomes its placeholder.

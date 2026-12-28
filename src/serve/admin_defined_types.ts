@@ -42,7 +42,6 @@ async function isAdminDefinedType(
   }
 }
 
-/** whether a type's behaviors are an admin's to define */
 export type AdminDefinedTypes = (type: string) => Promise<boolean>;
 
 /**

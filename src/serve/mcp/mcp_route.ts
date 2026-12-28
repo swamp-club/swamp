@@ -93,9 +93,7 @@ export interface McpRouteDeps {
   readonly workspace?: string;
   readonly hostAddress?: string;
   readonly now?: () => number;
-  /** handleMessage unless a test stands in for the request path */
   readonly dispatch?: typeof handleMessage;
-  /** ACTION_DEADLINE_MS unless a test shortens it */
   readonly deadlineMs?: number;
 }
 

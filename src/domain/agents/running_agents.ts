@@ -22,7 +22,6 @@ import type { Ceiling } from "../access/ceiling.ts";
 
 const RUN_KEY = /^(.+)@\d+\/([^/]+)\/[^/]+$/;
 
-/** the agent and run behind a decision's agent, for people to read */
 export interface ActingAgent {
   readonly agent: string;
   readonly agentRunId?: string;
@@ -41,7 +40,6 @@ export interface StartedAgent {
   readonly ceiling: Ceiling;
 }
 
-/** the name a running agent's decisions are made under, and how it is ended */
 export interface RunningAgent {
   readonly key: string;
   release(): void;

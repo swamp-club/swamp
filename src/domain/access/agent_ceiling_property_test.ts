@@ -78,7 +78,6 @@ const ADMIN: Grant = {
   createdAt: "2026-01-01T00:00:00Z",
 };
 
-/** half the callers are admins, the case the fallback rule exists for */
 const arbGrants = fc.tuple(fc.boolean(), fc.array(arbGrant, { maxLength: 6 }))
   .map(([admin, grants]) => admin ? [ADMIN, ...grants] : grants);
 

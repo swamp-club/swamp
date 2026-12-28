@@ -57,7 +57,6 @@ export interface HttpRequestRouteDeps {
   readonly now?: () => number;
   /** the dashboard's origin-bound session cookie; absent, bearer only */
   readonly dashboardSession?: HttpCallerSessionAuth;
-  /** handleMessage unless a test stands in for the request path */
   readonly dispatch?: typeof handleMessage;
 }
 

@@ -110,7 +110,6 @@ function withheld(name: string, kept: Record<string, unknown> = {}): unknown {
   });
 }
 
-/** the context of a method run through asCaller.runModel */
 export function confineContext(
   context: MethodContext,
   access: CallerAccess,

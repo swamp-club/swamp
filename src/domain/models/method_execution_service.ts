@@ -2282,13 +2282,13 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             context.modelType,
             definition.id,
           );
+          await context.definitionRepository.save(
+            context.modelType,
+            diskUpgrade.definition,
+          );
           await carryApproval(
             modelDef,
             originalDefinition,
-            diskUpgrade.definition,
-          );
-          await context.definitionRepository.save(
-            context.modelType,
             diskUpgrade.definition,
           );
           context.logger

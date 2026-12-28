@@ -49,9 +49,7 @@ export type ServeReply =
 
 export interface ServeRequestDeps {
   readonly ctx: ConnectionContext;
-  /** handleMessage unless a test stands in for the request path */
   readonly dispatch?: typeof handleMessage;
-  /** ACTION_DEADLINE_MS unless a test shortens it */
   readonly deadlineMs?: number;
 }
 

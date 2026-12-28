@@ -148,7 +148,6 @@ function refused(definition: Definition, reason: string): UserError {
   );
 }
 
-/** an installed type's own upgrade of approved content stays approved */
 export async function carryApproval(
   modelDef: ModelDefinition,
   before: Definition,

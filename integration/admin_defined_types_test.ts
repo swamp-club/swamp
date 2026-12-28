@@ -39,7 +39,6 @@ const ADMIN = [
   grant({ actions: ["admin"], resource: { kind: "access", pattern: "*" } }),
 ];
 
-/** a repo whose type says that only an admin defines its behaviors */
 function withAdminDefinedType(
   fn: (repo: ServeRepo) => Promise<void>,
 ): Promise<void> {
@@ -66,7 +65,6 @@ function outcome(frames: Frame[]): string {
     errorFrame(frames)?.error,
     ...frames.map((frame) => frame.event),
   ];
-  // a run reports its refusal as an event
   return /"code":"unauthorized"/.test(JSON.stringify(said))
     ? "refused"
     : "allowed";

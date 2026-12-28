@@ -37,7 +37,6 @@ async function sites(pattern: RegExp): Promise<string[]> {
 }
 
 Deno.test("agent rules: only the agent runtime names a connection's agent", async () => {
-  // a method acting as its caller, the requester, and the declaration
   assertPinnedSet(
     await sites(/\bsetConnectionAgent\(/g),
     [
@@ -74,7 +73,6 @@ Deno.test("agent rules: only asCaller.runModel lets an agent run on its caller's
     "admin fallbacks made for an agent",
     "a request that rests on it can run whatever the ceiling names",
   );
-  // the declaration, and the step policy of asCaller.runModel
   assertPinnedSet(
     await sites(/\btoolRunDecisions\(/g),
     [

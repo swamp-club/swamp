@@ -467,7 +467,6 @@ export interface ModelMethodRunInput {
     definition: Definition,
     created: boolean,
   ) => boolean | Promise<boolean>;
-  /** called once a save authorizeDefinitionSave allowed is written */
   definitionSaved?: (type: ModelType, definition: Definition) => Promise<void>;
   runtimeTags?: Record<string, string>;
   skipCheckNames?: string[];
@@ -1498,22 +1497,20 @@ export async function* modelMethodRun(
               // expressions are left as authored, neither checked, loaded nor
               // failed on, as its failed definition-pass expressions are never
               // asserted.
-              const resolveRuntime = () =>
-                evaluationService
-                  .resolveRuntimeExpressionsInDefinition(
-                    executedDefinition,
-                    redactor,
-                    runtimeContext,
-                    authoredExpressions,
-                    {
-                      secretScope: secretsOf,
-                      secretBag: stepSecretBag,
-                      rawGlobalArguments: evaluatedDefinition.globalArguments,
-                      provenance: placementProvenance,
-                      methodName: input.methodName,
-                    },
-                  );
-              const runtimeResult = await resolveRuntime();
+              const runtimeResult = await evaluationService
+                .resolveRuntimeExpressionsInDefinition(
+                  executedDefinition,
+                  redactor,
+                  runtimeContext,
+                  authoredExpressions,
+                  {
+                    secretScope: secretsOf,
+                    secretBag: stepSecretBag,
+                    rawGlobalArguments: evaluatedDefinition.globalArguments,
+                    provenance: placementProvenance,
+                    methodName: input.methodName,
+                  },
+                );
               evaluatedDefinition = runtimeResult.definition;
               // Definition tags reach data artifacts and the catalog as they
               // are, so a sensitive value in one becomes its placeholder.

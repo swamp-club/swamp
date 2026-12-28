@@ -25,7 +25,6 @@ import type { CatalogTool } from "./request_catalog.ts";
 /** how a client reads a long reply, which an agent's requester never needs */
 const TRANSPORT_FIELDS: ReadonlySet<string> = new Set(["inParts"]);
 
-/** the tool's arguments: the request's own payload schema, less what is left out */
 export function toolArguments(tool: CatalogTool): z.ZodObject {
   const hidden = new Set<string>([
     ...TRANSPORT_FIELDS,

@@ -128,7 +128,6 @@ export interface ContentCheckContext {
   readonly deps: ForwardedContentDeps;
   readonly authority: RequestAuthority;
   readonly adminDefined: AdminDefinedTypes;
-  /** once the commit has landed, and only then */
   whenLanded(fn: () => Promise<void>): void;
   bytesOf(op: PutOp): Promise<Uint8Array | ContentRefusal>;
   prior(partition: PartitionKey, key: string): Promise<PriorRecord>;
@@ -662,7 +661,6 @@ async function checkBehaviorDefinition(
     approved(context, after);
 }
 
-/** nothing to refuse, so an admin's content is recorded once it lands */
 function approved(context: ContentCheckContext, after: Definition): undefined {
   const { type } = declaredDefinition(after);
   if (type === undefined) return;

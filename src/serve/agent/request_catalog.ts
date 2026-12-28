@@ -31,20 +31,15 @@ type FieldOf<T extends ServerRequestType> = Extract<
   string
 >;
 
-/** a request an agent may send, and how the model is told about it */
 export interface ExposedRequest<Field extends string = string> {
   readonly access: "read";
   readonly tool: string;
   readonly description: string;
-  /** what each argument means, where its name does not say */
   readonly args?: { readonly [F in Field]?: string };
   /** arguments the request leaves optional that an agent must give */
   readonly required?: readonly Field[];
-  /** arguments the model is not offered, and may not send */
   readonly leaveOut?: readonly Field[];
-  /** sent whatever the model asks */
   readonly fixed?: { readonly [F in Field]?: unknown };
-  /** sent when the model leaves the argument out */
   readonly defaults?: { readonly [F in Field]?: unknown };
   /** reply fields that cost tokens and answer nothing; `*` is every list entry */
   readonly dropFromReply?: readonly string[];
@@ -621,7 +616,6 @@ export interface CatalogTool extends ExposedRequest {
   readonly request: ServerRequestType;
 }
 
-/** the tools the catalog offers, in the order it lists them */
 export const CATALOG_TOOLS: readonly CatalogTool[] = Object.entries(
   REQUEST_CATALOG as Readonly<
     Record<string, ExposedRequest | WithheldRequest>
