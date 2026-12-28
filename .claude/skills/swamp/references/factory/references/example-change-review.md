@@ -52,9 +52,13 @@ const states = [
   "rejected",
 ];
 export const workingStates = ["checking", "deciding"];
-const housekeeping = Object.fromEntries(
-  ["note", "link", "set_field", "advance"].map((m) => [m, { from: states }]),
-);
+const housekeeping = {
+  ...Object.fromEntries(
+    ["note", "link", "advance"].map((m) => [m, { from: states }]),
+  ),
+  // only where a resend is allowed, so a refused resend changes no field
+  set_field: { from: ["approving", "needs_attention"] },
+};
 const F = 'self.data["note-findings-request"]',
   E = 'self.data["note-evidence-request"]',
   D = 'self.data["note-decision-request"]';
@@ -148,7 +152,7 @@ export const extension = {
           when: '${{ !("state" in args) || args.state == lifecycle.state }}',
         },
       },
-      change_resume: { from: ["needs_attention"], to: "checking" },
+      change_resume: { from: ["needs_attention", "approving"], to: "checking" },
     },
     timers: workingStates.map((state) => ({
       in: state,
@@ -603,7 +607,10 @@ The answer names the version the person read: `subject` is the item's
 it from the item's current version inside the workflow: if the file was changed
 and resent after they read it, their answer would approve a version they never
 saw. `same` refuses an answer for an older version, and the override is recorded
-on the version named, so a stale answer never moves the item.
+on the version named, so a stale answer never moves the item. An answer approves
+the version in the record, not the file as it is now: whatever acts on an
+approved request uses the approved digest, and refuses a file whose hash
+differs.
 
 ```yaml
 name: change-answer
@@ -671,9 +678,10 @@ jobs:
 
 ## Resuming after a fix
 
-After `needs_attention`, the person fixes the request and gives its new digest
-(`sha256:<hash>`, as when opening); the item goes back to `checking` and is
-checked again.
+After `needs_attention`, or while it waits for Ann, the person fixes the request
+and gives its new digest (`sha256:<hash>`, as when opening); the item goes back
+to `checking` and is checked again, and an answer for the old version is
+refused. A finished item can't be resent.
 
 ```yaml
 name: change-again
@@ -909,7 +917,7 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   starts.
 - The watcher's user needs `signal` on `workflow:change-*`.
 - People who answer need `run` on `workflow:change-answer` and
-  `workflow:change-again`.
+  `workflow:change-again`, and `read` on `data:change-*` to see the version.
 
 ## Running it
 
@@ -918,8 +926,9 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   `change-deciding`. Watch the moves with
   `swamp behavior lifecycle history change-1`.
 - Answering: read the request and its version first, then answer for that
-  version. `swamp behavior run change-1 summary --json` shows it under
-  `subjects.request`:
+  version.
+  `swamp data query 'modelName == "change-1" && name == "subject-request"' --json`
+  shows it under `content.subject`:
   `swamp workflow run change-answer --input item=change-1 --input subject=<that version> --input answer=approved --input reason="..."`.
   Change the file and resend it, then answer with the old version: it is
   refused.
