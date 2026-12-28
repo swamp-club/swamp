@@ -33,7 +33,8 @@ went wrong: a false pass, a lost update, a stuck item, or a duplicate action.
   workflow's input and check it is still the one waiting. Never fill it from the
   item's current version, or a file changed and resent after they read it is
   approved unseen. Let a resend reach the state that waits for the answer, and
-  act only on the approved digest, never on the file as it is now.
+  act only on the digest in the approved subject, never on the item's `digest`
+  field or the file as it is now.
 - Ask for fresh work by `judgedAt` (or `verifiedAt` per check), never by a
   note's `createdAt`.
 - Never read a view (`outcome-main`, `has-main`, `view-main`) with

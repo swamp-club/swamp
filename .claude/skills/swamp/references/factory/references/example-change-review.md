@@ -609,7 +609,8 @@ and resent after they read it, their answer would approve a version they never
 saw. `same` refuses an answer for an older version, and the override is recorded
 on the version named, so a stale answer never moves the item. An answer approves
 the version in the record, not the file as it is now: whatever acts on an
-approved request uses the approved digest, and refuses a file whose hash
+approved request uses the digest in the approved subject (the override's
+`subject`), not the item's `digest` field, and refuses a file whose hash
 differs.
 
 ```yaml
