@@ -228,7 +228,13 @@ export async function v2StoreFixture(
           case "delete_name":
             await repo.delete(type, modelId, name);
             break;
-          case "rename":
+          case "rename": {
+            // v2 writes a second rename of a name under the wrong name
+            const own = await repo.ownLatestVersion(type, modelId, name);
+            if (
+              own !== null &&
+              (await repo.findByName(type, modelId, name, own))?.isRenamed
+            ) break;
             await repo.rename(
               type,
               modelId,
@@ -236,6 +242,7 @@ export async function v2StoreFixture(
               NAMES[step.to % NAMES.length],
             );
             break;
+          }
           case "gc":
             await repo.collectGarbage(type, modelId);
             break;

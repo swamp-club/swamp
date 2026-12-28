@@ -280,7 +280,15 @@ Deno.test("compaction: whichever partitions a copy has installed, forgetting del
         if (pruned.removed < kept.removed) forgotten++;
       },
     ),
-    { numRuns: 100 },
+    {
+      numRuns: 100,
+      // random histories seldom delete a file its own partition holds
+      examples: [[[
+        { kind: "edit", name: "old", key: 0, text: "a" },
+        { kind: "edit", name: "old", key: 0, text: undefined },
+        { kind: "compact" },
+      ]]],
+    },
   );
   assertGreater(forgotten, 0);
 });

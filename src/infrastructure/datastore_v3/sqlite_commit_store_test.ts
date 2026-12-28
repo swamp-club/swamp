@@ -2949,6 +2949,9 @@ Deno.test("SqliteCommitStore.compactHistory: pruning removals raises each partit
 
 const FUTURE = new Date(8_000_000_000_000);
 
+/** a loaded host outlasts the default budget, which leaves rows for the next fold */
+const UNHURRIED_MS = 600_000;
+
 const removedFiles = (path: string) =>
   rawRows(
     path,
@@ -2972,6 +2975,7 @@ Deno.test("SqliteCommitStore.compactHistory: a deleted file's row goes once its 
     await store.compactHistory(5, {
       clock: at(2_000),
       pruneRemovedBefore: new Date(500),
+      removedFilesSliceMs: UNHURRIED_MS,
     });
     assertEquals(removedFiles(path), [
       dataKey("a", 1).toString(),
@@ -2981,12 +2985,14 @@ Deno.test("SqliteCommitStore.compactHistory: a deleted file's row goes once its 
     await store.compactHistory(6, {
       clock: at(3_000),
       pruneRemovedBefore: new Date(1_500),
+      removedFilesSliceMs: UNHURRIED_MS,
     });
     assertEquals(removedFiles(path), [dataKey("a", 2).toString()]);
     await store.append(await save(7));
     await store.compactHistory(7, {
       clock: at(4_000),
       pruneRemovedBefore: new Date(2_500),
+      removedFilesSliceMs: UNHURRIED_MS,
     });
     assertEquals(removedFiles(path), []);
     assertEquals(
