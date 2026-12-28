@@ -867,6 +867,7 @@ const UserModelSchema = z.object({
   upgrades: z.array(UserUpgradeSchema).optional(),
   reports: z.array(z.string()).optional(),
   lifecycle: LifecycleDefinitionSchema.optional(),
+  definedBy: z.literal("admin").optional(),
 }).superRefine((model, ctx) => {
   if (!model.upgrades || model.upgrades.length === 0) return;
   const last = model.upgrades[model.upgrades.length - 1];
@@ -1108,6 +1109,7 @@ function convertToModelDefinition(
     ...(upgrades && upgrades.length > 0 ? { upgrades } : {}),
     ...(userModel.reports ? { reports: userModel.reports } : {}),
     ...(userModel.lifecycle ? { lifecycle: userModel.lifecycle } : {}),
+    ...(userModel.definedBy ? { definedBy: userModel.definedBy } : {}),
   };
 }
 

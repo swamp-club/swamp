@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { definitionWriteRestrictions } from "../admin_defined_types.ts";
 import { isPolicyModelType } from "../../domain/models/control_plane_types.ts";
 import {
   INTEGRATION_DATA_NAME,
@@ -807,7 +808,9 @@ function definitionSaveAllowed(
   ctx: ConnectionContext,
 ): boolean {
   const resource = modelAccessResource(found);
-  return isAdminOnlyModelType(
+  // the run has loaded the type it saves
+  const adminDefined = modelRegistry.get(found.type)?.definedBy === "admin";
+  return adminDefined || isAdminOnlyModelType(
       undefined,
       found.type.normalized,
       ctx.authConfig.restrictedModelTypes,
@@ -2100,7 +2103,10 @@ export async function handleModelCreate(
     isAdminOnlyModelType(
       payload.typeArg,
       undefined,
-      ctx.authConfig.restrictedModelTypes,
+      await definitionWriteRestrictions(
+        ctx.authConfig.restrictedModelTypes,
+        payload.typeArg,
+      ),
     )
   ) {
     if (
@@ -2232,7 +2238,10 @@ export async function handleModelDelete(
   const { action, resolution: target } = restrictedModelAuthorization(
     resolved,
     "write",
-    ctx.authConfig.restrictedModelTypes,
+    await definitionWriteRestrictions(
+      ctx.authConfig.restrictedModelTypes,
+      resolved.status === "found" ? resolved.modelType : undefined,
+    ),
   );
   if (
     !authorizeResolved(
@@ -3702,7 +3711,13 @@ export async function handleModelEdit(
     }
     : null;
   const authorization = current
-    ? modelEditAuthorization(current, ctx.authConfig.restrictedModelTypes)
+    ? modelEditAuthorization(
+      current,
+      await definitionWriteRestrictions(
+        ctx.authConfig.restrictedModelTypes,
+        current.modelType,
+      ),
+    )
     : {
       action: "write" as const,
       resource: unresolvedAccessResource("model", payload.modelIdOrName),
@@ -3766,7 +3781,10 @@ export async function handleModelEdit(
             authorizeUpdate: async (before, after) => {
               const { action, resource } = modelEditAuthorization(
                 after,
-                ctx.authConfig.restrictedModelTypes,
+                await definitionWriteRestrictions(
+                  ctx.authConfig.restrictedModelTypes,
+                  after.modelType,
+                ),
               );
               if (
                 !authorizeOrReject(

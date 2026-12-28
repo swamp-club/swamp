@@ -34,6 +34,7 @@ import { stringify as stringifyYaml } from "@std/yaml";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
+import { modelRegistry } from "../src/domain/models/model.ts";
 import {
   type PartitionKey,
   partitionOf,
@@ -203,6 +204,33 @@ Deno.test({
       forwarded: true,
     });
     assertEquals(await parity([writeModels], retag), {
+      webSocket: false,
+      forwarded: false,
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: a type that says so has its definitions pushed by an admin only",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const retag = (server: Server) => {
+      modelRegistry.get(server.modelType)!.definedBy = "admin";
+      return editedWeb(server, (data) => {
+        data.tags = { env: "prod" };
+      });
+    };
+    const admin = grant({
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    assertEquals(await parity([writeModels], retag), {
+      webSocket: true,
+      forwarded: true,
+    });
+    assertEquals(await parity([admin], retag), {
       webSocket: false,
       forwarded: false,
     });

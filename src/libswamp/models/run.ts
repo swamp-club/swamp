@@ -686,6 +686,7 @@ export async function* modelMethodRun(
                           throw new DefinitionSaveRefused(
                             definitionName,
                             created,
+                            resolvedModelDef.definedBy === "admin",
                           );
                         }
                         await save(type, definition);
@@ -2271,15 +2272,18 @@ export function definitionChangedUnderLock(idOrName: string): SwampError {
 // names the definition as the caller sent it: run does not imply read
 class DefinitionSaveRefused extends Error {
   readonly refusal: SwampError;
-  constructor(definitionName: string, created: boolean) {
+  constructor(definitionName: string, created: boolean, byAdmin: boolean) {
+    const needs = byAdmin
+      ? "which only an admin may do for its type"
+      : "which needs write on it";
     const refusal = wordedSwampError(
       "unauthorized",
       wordedText((w) =>
         created
           ? `Access denied: running a type directly would create ${w.noun} ` +
-            `${definitionName}, which needs write on it`
+            `${definitionName}, ${needs}`
           : `Access denied: running a type directly would change the global ` +
-            `arguments of ${w.noun} ${definitionName}, which needs write on it`
+            `arguments of ${w.noun} ${definitionName}, ${needs}`
       ),
     );
     super(refusal.message);

@@ -721,6 +721,12 @@ export interface ModelDefinition<
   upgrades?: VersionUpgrade[];
 
   /**
+   * "admin": under serve, only an admin may write a definition of this type,
+   * and it runs only as an admin last saved it. Running stays a `run` grant
+   */
+  definedBy?: "admin";
+
+  /**
    * lazily builds the bundle for out-of-process execution when a step
    * dispatches to a remote worker; memoized so one process bundles a model once
    */

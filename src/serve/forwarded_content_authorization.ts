@@ -23,6 +23,7 @@
  * digest so unchanged() detects moves under the lock
  */
 
+import { isAdminDefinedType } from "./admin_defined_types.ts";
 import { parse as parseYaml } from "@std/yaml";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
 import { modelTypeFields } from "../domain/access/access_resources.ts";
@@ -576,11 +577,12 @@ async function behaviorNameRefusal(
   // for a caller who could write that auto-definition: shadowing one of an
   // admin-only type would otherwise route its runs to the caller's behavior
   if (await definitionRepo.isAutoDefinition(holder.definition, holder.type)) {
-    const mayWriteHolder = isAdminOnlyModelType(
-        undefined,
-        holder.type.normalized,
-        ctx.authConfig.restrictedModelTypes,
-      )
+    const mayWriteHolder = await isAdminDefinedType(holder.type.normalized) ||
+        isAdminOnlyModelType(
+          undefined,
+          holder.type.normalized,
+          ctx.authConfig.restrictedModelTypes,
+        )
       ? context.authority.allows("admin", ADMIN_RESOURCE)
       : context.authority.allows("write", behaviorResource(holder.definition));
     if (mayWriteHolder) return undefined;
@@ -629,6 +631,14 @@ async function checkBehaviorDefinition(
   return await behaviorEditRefusal(context, op, after, before);
 }
 
+async function mayDefineType(
+  context: ContentCheckContext,
+  type: string,
+): Promise<boolean> {
+  return !await isAdminDefinedType(type) ||
+    context.authority.allows("admin", ADMIN_RESOURCE);
+}
+
 async function behaviorEditRefusal(
   context: ContentCheckContext,
   op: PutOp,
@@ -639,6 +649,9 @@ async function behaviorEditRefusal(
   const authority = context.authority;
   const type = declaredDefinition(after).type;
   if (type === undefined) return refused(op, "its type is not a behavior type");
+  if (!await mayDefineType(context, type)) {
+    return refused(op, `only an admin may define a behavior of type ${type}`);
+  }
   if (
     !isAdminOnlyModelType(undefined, type, ctx.authConfig.restrictedModelTypes)
   ) {
@@ -934,6 +947,9 @@ async function checkAutoDefinition(
   if (identity !== undefined) return refused(op, identity);
   const type = declared.type;
   if (type === undefined) return refused(op, "its type is not a behavior type");
+  if (!await mayDefineType(context, type)) {
+    return refused(op, `only an admin may define a behavior of type ${type}`);
+  }
   const { ctx } = context.deps;
   // an adoption copy of a named definition carries its id, since direct
   // execution with changed globals saves it here; the holder is named when its
