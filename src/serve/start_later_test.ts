@@ -21,11 +21,18 @@ import { assertEquals } from "@std/assert";
 import {
   AppendUnrecordedError,
   CommitUnreachableError,
-} from "../datastore_v3/commit_log_unit_of_work.ts";
-import { WriterFencedError } from "../datastore_v3/writer_lease.ts";
-import { UserError } from "../errors.ts";
-import { AssignedRunIdError, mayStartLater } from "./accepted_run.ts";
-import { StepStartUnrecordedError } from "./step_start.ts";
+} from "../domain/datastore_v3/commit_log_unit_of_work.ts";
+import {
+  V3StorageUnreachableError,
+  WriterFencedError,
+} from "../domain/datastore_v3/writer_lease.ts";
+import { UserError } from "../domain/errors.ts";
+import { AssignedRunIdError } from "../domain/workflows/accepted_run.ts";
+import { StepStartUnrecordedError } from "../domain/workflows/step_start.ts";
+import { ReadModelCatchUpUnreachableError } from "../domain/datastore_v3/read_model.ts";
+import { RunTrackedElsewhereError } from "../domain/models/run_tracker_repository.ts";
+import { ServeUnreachableError } from "../infrastructure/datastore_v3/serve_upstream_errors.ts";
+import { mayStartLater } from "./start_later.ts";
 
 const START = { workflowId: "w", workflowName: "flow", runId: "r" };
 
@@ -39,6 +46,10 @@ Deno.test("mayStartLater: true when the storage or the lead failed the run, fals
     new StepStartUnrecordedError(down, START),
     new StepStartUnrecordedError(new WriterFencedError(1, 2), START),
     new UserError("outer", "x"),
+    new V3StorageUnreachableError("/ds", down),
+    new ReadModelCatchUpUnreachableError(down),
+    new ServeUnreachableError("http://serve", "maybe", down),
+    new RunTrackedElsewhereError("r", 1),
   ];
   (later[6] as Error).cause = new CommitUnreachableError(down);
   for (const error of later) assertEquals(mayStartLater(error), true);

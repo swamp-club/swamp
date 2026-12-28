@@ -1626,6 +1626,7 @@ export class WebhookService {
     return Response.json({ error: "Internal server error" }, { status: 500 });
   }
 
+  /** false when nothing was queued: a service draining or a run already held */
   enqueueForReplay(entry: {
     receiptTrace?: TraceCarrier;
     createdAt?: string;
@@ -1635,9 +1636,10 @@ export class WebhookService {
     payload: WebhookPayload;
     traceparent?: string;
     tracestate?: string;
-  }): void {
+  }): boolean {
     // The pending entry stays in the run tracker for the next boot to replay.
-    if (this.draining) return;
+    if (this.draining) return false;
+    if (this.pendingRuns.held.has(entry.pendingRunId)) return false;
     this.pendingRuns.held.add(entry.pendingRunId);
     const original = typeof entry.createdAt === "string"
       ? Date.parse(entry.createdAt)
@@ -1657,6 +1659,7 @@ export class WebhookService {
       enqueuedAt: Number.isFinite(original) ? original : this.now(),
     });
     this.processQueue();
+    return true;
   }
 
   async drain(timeoutMs: number): Promise<void> {

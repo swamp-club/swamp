@@ -1392,3 +1392,83 @@ Deno.test("WorkflowRunCheckpointer: with nothing to publish, onSaved is told onc
     await checkpointer.close();
   });
 });
+
+/** serve takes no step starts, so each start commits the whole record */
+async function wholeRecordRun(
+  repo: YamlWorkflowRunRepository,
+  publishes: boolean,
+  answer: () => Promise<OpenUnitCheckpoint>,
+) {
+  let saved = 0;
+  const commitLog: CommitLogEngine = {
+    ...journalEngine(() => Promise.resolve("unsupported")),
+    checkpointOpenUnit: answer,
+  };
+  const checkpointer = new WorkflowRunCheckpointer(
+    { commitLog, workflowRunRepo: repo },
+    {
+      intervalMs: 60_000,
+      now: () => 0,
+      onSaved: () => saved++,
+      ...(publishes
+        ? { publisher: { published: () => Promise.resolve() } }
+        : {}),
+    },
+  );
+  const run = twoStepRun();
+  const save = async () => {
+    await repo.save(createWorkflowId(run.workflowId), run);
+    await checkpointer.checkpoint(run);
+  };
+  run.start();
+  await save();
+  run.jobs[0].start();
+  return { run, save, checkpointer, saved: () => saved };
+}
+
+for (const publishes of [true, false]) {
+  const where = publishes ? "with a publisher" : "with nothing to publish";
+
+  Deno.test(`WorkflowRunCheckpointer: ${where}, a step that goes on after a failed whole-record commit does not make the run saved, and the next committed start does`, async () => {
+    await withRunRepo(async (repo) => {
+      let failing = true;
+      const h = await wholeRecordRun(
+        repo,
+        publishes,
+        () =>
+          failing
+            ? Promise.reject(new Error("disk full"))
+            : Promise.resolve("committed"),
+      );
+      const [a, b] = h.run.jobs[0].steps;
+      a.start(new Date(1_000));
+      await h.save();
+      assertEquals([h.checkpointer.letStepWork(), h.saved()], [true, 0]);
+      failing = false;
+      a.succeed();
+      b.start(new Date(2_000));
+      await h.save();
+      assertEquals(h.saved(), 1);
+      await h.checkpointer.close();
+    });
+  });
+
+  Deno.test(`WorkflowRunCheckpointer: ${where}, neither a refused commit nor the saves that return early after it make the run saved`, async () => {
+    await withRunRepo(async (repo) => {
+      const h = await wholeRecordRun(
+        repo,
+        publishes,
+        () => Promise.resolve("refused"),
+      );
+      const [a, b] = h.run.jobs[0].steps;
+      a.start(new Date(1_000));
+      await h.save();
+      assertEquals(h.saved(), 0);
+      a.succeed();
+      b.start(new Date(2_000));
+      await h.save();
+      assertEquals([h.checkpointer.letStepWork(), h.saved()], [true, 0]);
+      await h.checkpointer.close();
+    });
+  });
+}

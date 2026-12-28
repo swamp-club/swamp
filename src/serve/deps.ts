@@ -17,10 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  type AcceptedRunOutcome,
-  mayStartLater,
-} from "../domain/workflows/accepted_run.ts";
+import type { AcceptedRunOutcome } from "../domain/workflows/accepted_run.ts";
+import { mayStartLater } from "./start_later.ts";
 import { isInterruption } from "../domain/workflows/run_interruption.ts";
 import { refuseSaveInRun } from "../domain/models/definition_approval.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../domain/workflows/signal_wait_store.ts";
@@ -759,6 +757,7 @@ export async function executeWorkflowWithLocks(
   };
   let failure: unknown;
   let unpublished = false;
+  let checkpointer: WorkflowRunCheckpointer | undefined;
   try {
     const ended = await executeLockedWorkflow(
       repoDir,
@@ -773,6 +772,7 @@ export async function executeWorkflowWithLocks(
       syncService,
       runTracker,
       options,
+      (created) => checkpointer = created,
       () => tell("saved"),
     );
     unpublished = ended === "unpublished";
@@ -784,7 +784,7 @@ export async function executeWorkflowWithLocks(
     if (
       cancelled ||
       (!signal.aborted && !unpublished && !mayStartLater(failure))
-    ) tell("over");
+    ) tell(checkpointer?.letStepWork() ? "over-after-work" : "over");
   }
 }
 
@@ -799,6 +799,7 @@ async function executeLockedWorkflow(
   syncService: DatastoreSyncService | undefined,
   runTracker: RunTrackerRepository | undefined,
   options: ExecuteWorkflowOptions,
+  onCheckpointer: (checkpointer: WorkflowRunCheckpointer) => void,
   onSaved: () => void,
 ): Promise<"unpublished" | void> {
   // Pre-lookup workflow for trigger.inputs resolution — by the same rule the
@@ -841,6 +842,7 @@ async function executeLockedWorkflow(
     publisher,
     onSaved,
   });
+  onCheckpointer(runCheckpointer);
   const deps = await createWorkflowRunDeps(
     repoDir,
     repoContext,

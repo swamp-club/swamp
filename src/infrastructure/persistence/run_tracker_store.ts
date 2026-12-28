@@ -48,7 +48,10 @@ import {
   type ActiveRunData,
   type ActiveRunStatus,
 } from "../../domain/models/active_run.ts";
-import type { RunTrackerRepository } from "../../domain/models/run_tracker_repository.ts";
+import {
+  RunTrackedElsewhereError,
+  type RunTrackerRepository,
+} from "../../domain/models/run_tracker_repository.ts";
 import type { OwnerLiveness } from "../../domain/workflows/orphaned_run_reaper.ts";
 import {
   type OwnerProbe,
@@ -229,6 +232,8 @@ export class RunTrackerStore implements RunTrackerRepository {
   private db: DatabaseSync;
   private readonly dbPath: string;
   private closed = false;
+  /** put back to running here after their launch ended, so none is live */
+  private readonly reopened = new Set<string>();
   private readonly removeObservationSource: () => void;
   private readonly process: TrackerProcess;
   private readonly whenRunCommits: NonNullable<
@@ -515,15 +520,19 @@ export class RunTrackerStore implements RunTrackerRepository {
 
   register(run: ActiveRun): void {
     const data = run.toData();
-    // serve starts a lost run again under its id, so an earlier launch's row is
-    // replaced; one another live process of this host runs still conflicts
+    // serve starts a lost run again under its id, so the row of a launch known
+    // to be over is replaced; one that may be live, here or in another process
+    // of this host, still conflicts
     const earlier = this.findById(data.id);
-    if (
-      earlier !== null &&
-      (earlier.status !== "running" || earlier.hostname !== hostname() ||
-        earlier.pid === this.process.pid ||
-        trackerOwnerGone(earlier, undefined, this.process))
-    ) this.db.prepare("DELETE FROM active_runs WHERE id = ?").run(data.id);
+    if (earlier !== null) {
+      const over = earlier.status !== "running" ||
+        earlier.hostname !== hostname() ||
+        this.reopened.has(data.id) ||
+        trackerOwnerGone(earlier, undefined, this.process);
+      if (!over) throw new RunTrackedElsewhereError(data.id, earlier.pid);
+      this.db.prepare("DELETE FROM active_runs WHERE id = ?").run(data.id);
+    }
+    this.reopened.delete(data.id);
     this.db.prepare(`
       INSERT INTO active_runs
         (id, run_kind, model_type, method_name, workflow_name,
@@ -627,7 +636,9 @@ export class RunTrackerStore implements RunTrackerRepository {
       WHERE id = ? AND pid = ? AND hostname = ? AND run_kind = 'workflow'
         AND status IN ('completed', 'failed', 'cancelled', 'suspended')
     `).run(runId, pid, hostname);
-    return Number(result.changes) > 0;
+    if (result.changes === 0) return false;
+    if (pid === this.process.pid) this.reopened.add(runId);
+    return true;
   }
 
   /** kept for the life of the row, so history shows it after the run ends */

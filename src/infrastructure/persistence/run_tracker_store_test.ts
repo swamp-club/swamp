@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunTrackedElsewhereError } from "../../domain/models/run_tracker_repository.ts";
 import { assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { hostname } from "node:os";
@@ -2200,7 +2201,7 @@ Deno.test("RunTrackerStore: v11 migration adds what triggered a method run to a 
   }
 });
 
-Deno.test("RunTrackerStore.register: a run started again under its id replaces the row of a launch that ended, never another process's running one", () => {
+Deno.test("RunTrackerStore.register: a run started again under its id replaces the row of a launch known to be over, never one that may be live, in this process or another", () => {
   using tempDb = makeTempDb();
   const store = new RunTrackerStore(tempDb.path);
   try {
@@ -2213,14 +2214,34 @@ Deno.test("RunTrackerStore.register: a run started again under its id replaces t
         initiatedBy,
       });
     store.register(row(Deno.pid, "first"));
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
+    assertEquals(store.findById("same-run")?.initiatedBy, "first");
+    store.complete("same-run", "failed");
     store.register(row(Deno.pid, "second"));
-    assertEquals(store.findById("same-run")?.initiatedBy, "second");
+    // its end was not committed, so its row runs again with no launch behind it
+    store.complete("same-run", "completed");
+    assertEquals(
+      store.reopenCompleted("same-run", Deno.pid, hostname()),
+      true,
+    );
+    store.register(row(Deno.pid, "third"));
+    assertEquals(store.findById("same-run")?.initiatedBy, "third");
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
     store.complete("same-run", "failed");
     // no process has this id: it is above every platform's highest
     store.register(row(2 ** 30, "gone"));
     store.register(row(Deno.ppid, "live"));
     assertEquals(store.findById("same-run")?.initiatedBy, "live");
-    assertThrows(() => store.register(row(Deno.pid, "beside it")));
+    assertThrows(
+      () => store.register(row(Deno.pid, "beside it")),
+      RunTrackedElsewhereError,
+    );
   } finally {
     store.close();
   }

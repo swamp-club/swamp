@@ -351,7 +351,7 @@ function startSignalRun(
           },
           // one that is over without a record is a failed launch, tried again
           onAccepted: (outcome) => {
-            if (outcome === "saved") settled ??= dropPayloadOf(ctx, start);
+            if (outcome !== "over") settled ??= dropPayloadOf(ctx, start);
           },
         },
       );

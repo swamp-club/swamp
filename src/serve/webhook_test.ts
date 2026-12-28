@@ -1645,14 +1645,18 @@ Deno.test("WebhookService: replayed deliveries are authorized as replayed", asyn
       });
     },
   });
-  service.enqueueForReplay({
+  const replay = {
     pendingRunId: "p-1",
     workflowIdOrName: "deploy",
     route: "/hooks/gh",
     payload: buildWebhookPayload(new Uint8Array(), new Headers(), "/hooks/gh"),
-  });
+  };
+  assertEquals(service.enqueueForReplay(replay), true);
+  // held from then on, so a second replay of it starts nothing
+  assertEquals(service.enqueueForReplay(replay), false);
   await waitFor(() => calls.length === 1, "replayed run executed");
   await service.stop();
+  assertEquals(calls.length, 1);
 
   assertEquals(requests, [{ replayed: true, sourceIp: undefined }]);
   const started = events.find((e) => e.kind === "webhook_started");
@@ -3701,7 +3705,9 @@ Deno.test("handleRequest: a lead lost while the entry is written refuses the del
 });
 
 Deno.test("WebhookService: an entry is kept until its run is saved, under the id its sender was told", async () => {
-  for (const outcome of ["saved", "over", undefined] as const) {
+  for (
+    const outcome of ["saved", "over", "over-after-work", undefined] as const
+  ) {
     const remoteDeletes: string[] = [];
     const inputs: { runId?: string; runIdRequired?: boolean }[] = [];
     let deletedBefore = -1;

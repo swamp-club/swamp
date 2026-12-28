@@ -399,8 +399,8 @@ about line 270); serve's `startRun` where it builds its signal deps
   is accepted first, whether started, held or taken by a wait, removes that
   payload, so the signal runs once. With no kept payload the run is given up on,
   audited as `workflow.signal.start_dropped` with `reason=payload_not_kept`. A run
-  that was saved, or whose step may have worked, is never started again, even when
-  its record is missing, and a run whose first save failed but which was then saved as `failed`
+  that was saved, or that failed here for good after a step may have worked, is
+  never started again, even when its record is missing, and a run whose first save failed but which was then saved as `failed`
   is a start like any other. If the release cannot be written either, the next
   sweep makes it.
 - **A run its serve lost.** Each start records the serve that claimed the item

@@ -2598,7 +2598,8 @@ queued webhook or cron entry, and a signal's payload. An entry is an object of
 its own in the control plane, so deleting it counts at once, while a run's
 record on S3 or GCS counts only under a published head. Deleting first left a
 crash in between with neither. Saved means that a published head covers the
-record, or that it is committed where nothing replicates;
+record, or that it is committed where nothing replicates. A commit that failed
+or was refused never counts, even when the run goes on without it.
 `WorkflowRunCheckpointer` reports it once and `executeWorkflowWithLocks` passes
 it on as `onAccepted`. A run that is refused, is cancelled by a user or fails
 before it has a record is over, and its entry goes too, or every start would
@@ -2612,10 +2613,14 @@ stopped keeps its entry.
   the entry's id. Starting it repeats nothing, since a run a takeover does not
   find never started a step (see "A workflow run serve executes publishes as it
   goes" in `design/enablers/datastore-litestream.md`). Unreadable: the entry is
-  kept, a warning names it and the error, and the next pass tries again.
+  kept, a warning names it and the error, and the next pass tries again. A run
+  whose commits failed while its steps went on is missing too, so if serve then
+  dies its steps are done again rather than lost.
 - **One set of held ids per process** (`PendingRunEntries`), shared by the
   webhook service, every scheduler a reload builds, and the replay. A held entry
-  is queued, in flight or being withdrawn, and no replay starts it. About once a
+  is queued, in flight or being withdrawn, and no replay starts it. Passes of the
+  replay can overlap, so each claims an entry in the process (`judge`) from its
+  first check until it is queued. About once a
   minute the sweep also judges this process's own entries that nothing holds.
 - **Where a missing record proves nothing,** on a datastore an extension syncs,
   an entry is still deleted before its run: replaying one there could do its work

@@ -590,7 +590,8 @@ export async function replayPendingRuns(
   let replayed = 0;
   for (const entry of pending) {
     if (deps.signal?.aborted) break;
-    if (deps.pendingRuns?.held.has(entry.id)) continue;
+    using judging = deps.pendingRuns?.judge(entry.id);
+    if (deps.pendingRuns !== undefined && judging === undefined) continue;
     if (deps.pendingRuns?.isOwed(entry.id)) {
       if (deps.readRemote !== false) {
         await deps.pendingRuns.forget(entry.id, remoteSourceKeys.get(entry.id));
@@ -643,9 +644,8 @@ export async function replayPendingRuns(
         .debug`Pending run ${entry.id} is recorded already, so it is not started again`;
       continue;
     }
-    // it may have been settled, or queued, since it was listed
-    if (again && !await isStillPending(entry)) continue;
-    if (deps.pendingRuns?.held.has(entry.id)) continue;
+    // another pass may have started and settled it since it was listed
+    if ((again || deps.ownCronOnly) && !await isStillPending(entry)) continue;
     if (deps.claimAs && !deps.ownCronOnly && !again) {
       let claimed: boolean;
       try {
@@ -701,7 +701,7 @@ export async function replayPendingRuns(
             redactedHeaders[name] = value;
           }
         }
-        deps.webhookService.enqueueForReplay({
+        const queued = deps.webhookService.enqueueForReplay({
           pendingRunId: entry.id,
           workflowIdOrName: entry.workflowIdOrName,
           route: entryRoute,
@@ -715,6 +715,8 @@ export async function replayPendingRuns(
           receiptTrace: entry.receiptTrace,
           createdAt: entry.createdAt,
         });
+        // a draining service leaves it pending; a held one is started already
+        if (!queued) continue;
         replayed++;
         logger
           .info`Replayed pending webhook run for ${entry.workflowIdOrName}`;

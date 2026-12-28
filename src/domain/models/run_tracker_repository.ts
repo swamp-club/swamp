@@ -17,9 +17,24 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../errors.ts";
 import type { ActiveRun, ActiveRunStatus } from "./active_run.ts";
 
+export const RUN_TRACKED_ELSEWHERE_CODE = "run_already_in_progress";
+
+/** a launch that may still be running has this id */
+export class RunTrackedElsewhereError extends UserError {
+  constructor(runId: string, pid: number) {
+    super(
+      `Run ${runId} was not started: process ${pid} is already running it.`,
+      RUN_TRACKED_ELSEWHERE_CODE,
+    );
+    this.name = "RunTrackedElsewhereError";
+  }
+}
+
 export interface RunTrackerRepository {
+  /** throws RunTrackedElsewhereError while a launch under this id may be live */
   register(run: ActiveRun): void;
 
   markAutoContinued?(runId: string, interruptReason: string): void;

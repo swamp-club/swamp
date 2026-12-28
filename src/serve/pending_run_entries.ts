@@ -51,6 +51,8 @@ export class PendingRunEntries {
   readonly held = new Set<string>();
   /** no longer wanted, and not known to be deleted in the control plane */
   readonly #owed = new Set<string>();
+  /** being judged and queued by a replay pass */
+  readonly #judging = new Set<string>();
   /** writes and withdrawals under way */
   readonly #underWay = new Set<Promise<unknown>>();
 
@@ -137,6 +139,17 @@ export class PendingRunEntries {
 
   get #timeoutMs(): number {
     return this.#deps.writeTimeoutMs ?? PENDING_RUN_WRITE_TIMEOUT_MS;
+  }
+
+  /**
+   * claims an entry for one replay pass, from its first check until it is
+   * queued; undefined when it is held or another pass has it. A claim in the
+   * control plane tells processes apart, not the passes of one
+   */
+  judge(id: string): Disposable | undefined {
+    if (this.held.has(id) || this.#judging.has(id)) return undefined;
+    this.#judging.add(id);
+    return { [Symbol.dispose]: () => this.#judging.delete(id) };
   }
 
   /** forgotten here, so it is not to be started even while it is listed */

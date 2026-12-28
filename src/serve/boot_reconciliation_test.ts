@@ -3951,3 +3951,51 @@ Deno.test("replayPendingRuns: an entry forgotten here whose delete failed is del
   assertEquals(deletes, ["pending-runs/a", "pending-runs/a"]);
   assertEquals(pendingRuns.isOwed("a"), false);
 });
+
+Deno.test("replayPendingRuns: two overlapping passes over one gone peer's remote entry start it once", async () => {
+  const entry = queued("a", { instanceId: "gone", pid: 9, host: "h" });
+  const pass = (
+    shared: ReturnType<typeof judged>,
+    store: ReturnType<typeof createInMemoryControlPlaneStore>,
+    sweep: boolean,
+  ) =>
+    replayPendingRuns({
+      ...shared.deps,
+      controlPlaneStore: store as unknown as ControlPlaneStore,
+      ownerAlive: () => Promise.resolve(false),
+      configuredWebhookWorkflows: new Set(["deploy"]),
+      configuredWebhookRoutes: new Set(["/hooks/deploy"]),
+      sweep,
+    });
+  // the second begins at each point the first waits on the store
+  for (let at = 0; at < 8; at++) {
+    const store = createInMemoryControlPlaneStore({ "pending-runs/a": entry });
+    const h = judged([], () => Promise.resolve(false));
+    // queues whatever it is offered, so only the passes keep a second out
+    h.deps.webhookService = {
+      enqueueForReplay: (replay: ReplayedWebhook) => {
+        h.pendingRuns.held.add(replay.pendingRunId);
+        h.webhookReplays.push(replay);
+        return true;
+      },
+    } as unknown as ReplayPendingRunsDeps["webhookService"];
+    let calls = 0;
+    let second: Promise<number> | undefined;
+    const beside =
+      <A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
+      async (...args: A): Promise<R> => {
+        if (calls++ === at) second ??= pass(h, store, true);
+        const result = await fn(...args);
+        await Promise.resolve();
+        return result;
+      };
+    store.get = beside(store.get);
+    store.put = beside(store.put);
+    store.putIfAbsent = beside(store.putIfAbsent!);
+    store.list = beside(store.list);
+    const first = await pass(h, store, false);
+    second ??= pass(h, store, true);
+    assertEquals(first + await second, 1, `second pass at call ${at}`);
+    assertEquals(h.webhookReplays.length, 1);
+  }
+});
