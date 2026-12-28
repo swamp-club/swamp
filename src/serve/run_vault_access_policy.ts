@@ -23,6 +23,11 @@
  * allow scopes the principal; data grants play no part
  */
 
+import {
+  type ActingAgent,
+  actingAgentOf,
+} from "../domain/agents/running_agents.ts";
+import { currentConfinement } from "../domain/models/caller_access.ts";
 import type { DefinitionApprovals } from "../domain/models/definition_approval.ts";
 import { definitionApprovals } from "./admin_defined_types.ts";
 import type { CallerAccessPort } from "../domain/models/caller_access.ts";
@@ -534,6 +539,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
 export type RunCallerAccess = (
   inputs: RunPrincipalInputs,
   standing: () => Promise<AccessPrincipal | null>,
+  runId: () => string | undefined,
 ) => CallerAccessPort;
 
 export interface RunVaultScopeContext extends RunVaultPolicyDeps {
@@ -673,6 +679,7 @@ export function createRunVaultScope(
     callerAccess: ctx.runCallerAccess?.(
       inputs,
       () => policy.accessPrincipal(),
+      () => scope.runId,
     ),
     ...runStepPolicy(ctx, policy, inputs, () => scope.runId),
   });
@@ -756,6 +763,7 @@ export function resumeRunVaultScope(
     callerAccess: ctx.runCallerAccess?.(
       actsAs,
       () => resumerPolicy.accessPrincipal(),
+      runId,
     ),
     ...runStepPolicy(ctx, runPolicy, runInputs, runId),
   }).narrowedBy(
@@ -785,6 +793,12 @@ function runStepPolicy(
     onStepDenied: (denial) =>
       emitRunStepDenial(ctx, inputs, principalOf.principal, denial, runId()),
   };
+}
+
+/** the method acting for the run's starter, when what is denied is its doing */
+function actingNow(): Partial<ActingAgent> {
+  const key = currentConfinement()?.agent;
+  return key === undefined ? {} : actingAgentOf(key);
 }
 
 /** audit must never break a run, so a failure is logged and dropped */
@@ -832,6 +846,7 @@ export function emitRunStepDenial(
         undefined,
       ),
       client: inputs.source === "missing" ? undefined : inputs.client,
+      ...actingNow(),
       sourceIp: "127.0.0.1",
       requestId: runId ?? crypto.randomUUID(),
       detail,
@@ -891,6 +906,7 @@ export function emitRunVaultDenial(
         undefined,
       ),
       client: inputs.source === "missing" ? undefined : inputs.client,
+      ...actingNow(),
       // As emitSystemAuditEvent and trigger denials: loopback, random id.
       sourceIp: "127.0.0.1",
       requestId: runId ?? crypto.randomUUID(),

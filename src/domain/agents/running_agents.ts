@@ -20,7 +20,7 @@
 import type { AgentLookup, AgentStanding } from "../access/agent_ceiling.ts";
 import type { Ceiling } from "../access/ceiling.ts";
 
-const RUN_KEY = /^([^@/]+)@\d+\/([^/]+)$/;
+const RUN_KEY = /^(.+)@\d+\/([^/]+)\/[^/]+$/;
 
 /** the agent and run behind a decision's agent, for people to read */
 export interface ActingAgent {
@@ -56,11 +56,9 @@ export class RunningAgents implements AgentLookup {
   readonly #running = new Map<string, AgentStanding>();
 
   start(definition: StartedAgent, runId: string): RunningAgent {
-    // keyed by run, since two runs can hold two versions of one agent
-    const key = `${definition.name}@${definition.version}/${runId}`;
-    if (this.#running.has(key)) {
-      throw new Error(`Agent run ${runId} is already running`);
-    }
+    // one run may act as its caller several times at once, so each has its own
+    const key =
+      `${definition.name}@${definition.version}/${runId}/${crypto.randomUUID()}`;
     this.#running.set(key, { kind: "active", ceiling: definition.ceiling });
     return { key, release: () => void this.#running.delete(key) };
   }

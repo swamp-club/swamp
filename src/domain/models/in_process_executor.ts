@@ -278,17 +278,19 @@ export class InProcessExecutor {
     const runModel = this.contextWithWriters?.runModel;
     return {
       request: (type, payload = {}) => access.request(type, payload),
-      runModel: (target) => {
+      runModel: async (target) => {
         if (runModel === undefined || !("definition" in target)) {
-          return Promise.resolve({
+          return {
             ok: false,
             error: { message: "asCaller.runModel runs an existing behavior" },
-          });
+          };
         }
-        return runConfined(
+        const result = await runConfined(
           access,
           () => runWithVaultAccess(access.runScope, () => runModel(target)),
         );
+        access.ran(target, result);
+        return result;
       },
       close: () => {
         held.open.delete(access);

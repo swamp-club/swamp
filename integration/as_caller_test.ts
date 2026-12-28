@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { runAsLocalCaller } from "../src/cli/local_caller_access.ts";
-import { createLibSwampContext, modelMethodRun } from "../src/libswamp/mod.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import { modelMethodRun } from "../src/libswamp/models/run.ts";
 import { createModelMethodRunDeps } from "../src/serve/deps.ts";
 import { runCallerAccess } from "../src/serve/agent/caller_access.ts";
 import {
@@ -52,7 +53,10 @@ import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { runOutsideAmbientContext } from "../src/infrastructure/runtime/ambient_context.ts";
 import "../src/domain/models/models.ts";
-import { createVault } from "./serve_run_vault_scope_harness.ts";
+import type { AuditEmitter } from "../src/domain/serve_audit/audit_emitter.ts";
+import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
+import type { ServerToken } from "../src/domain/models/access/server_token_model.ts";
+import { createVault, vaultRef } from "./serve_run_vault_scope_harness.ts";
 import {
   createServeCtx,
   type Frame,
@@ -91,6 +95,8 @@ interface Setup {
 
 interface Fixture {
   readonly repo: ServeRepo;
+  /** what serve's audit log was told */
+  readonly audit: AuditEvent[];
   readonly running: RunningAgents;
   ask(grants: Grant[] | undefined): Promise<Frame[]>;
   /** as swamp model method run does, with no serve */
@@ -149,9 +155,13 @@ async function withAskerIn(
       await definitionRepo.save(asker, Definition.create({ name: "asker" }));
       await definitionRepo.save(helper, Definition.create({ name: "tool" }));
       const running = new RunningAgents();
+      const audit: AuditEvent[] = [];
       const serve = (grants: Grant[] | undefined) => {
         const ctx = createServeCtx(repo, grants, { agents: running });
         ctx.runningAgents = running;
+        ctx.auditEmitter = {
+          emit: (event: AuditEvent) => audit.push(event),
+        } as unknown as AuditEmitter;
         ctx.runCallerAccess = runCallerAccess(ctx);
         return ctx;
       };
@@ -188,6 +198,7 @@ async function withAskerIn(
       };
       await fn({
         repo,
+        audit,
         running,
         askLocally: async () => {
           const run = await direct();
@@ -721,5 +732,121 @@ Deno.test("asCaller: a run started inside another's scope acts for its own start
       () => askWithin([...READS_OPEN, everything], (ctx) => run(ctx, "caller")),
     );
     assertSeesOnlyOpen(seen);
+  });
+});
+
+Deno.test("asCaller: a token revoked while the method runs ends its rights", async () => {
+  let state: ServerToken["state"] = "active";
+  const said: string[] = [];
+  let toolRan = 0;
+  await withAsker({
+    act: async (asCaller) => {
+      const both = async () => {
+        said.push(
+          text(await asCaller.request("data.query", { predicate: ALL })),
+          text(await asCaller.runModel(RUN_TOOL)),
+        );
+      };
+      await both();
+      state = "revoked";
+      await both();
+    },
+    tool: () => Promise.resolve(void toolRan++),
+  }, async ({ repo, askWithin }) => {
+    await saveTwo(repo);
+    const binding = {
+      name: "ci",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      principalId: "user:caller",
+    };
+    await askWithin(
+      [may("read", "data", "*"), may("run", "model", "tool")],
+      (ctx) =>
+        createRunVaultScope({
+          ...ctx,
+          tokenTtlMs: 0,
+          readTokenRecord: () =>
+            Promise.resolve({
+              ...binding,
+              state,
+              collectives: [],
+              groups: [],
+              expiresAt: "2099-01-01T00:00:00.000Z",
+              vaultName: "_token-secrets",
+              secretKey: "server-token-ci",
+            } as unknown as ServerToken),
+        }, {
+          source: "token",
+          principal: { kind: "user", id: "caller" },
+          tokenBinding: binding,
+          idpGroups: [],
+          collectives: [],
+        }),
+    );
+    assertStringIncludes(said[0], "open-item");
+    assertStringIncludes(said[1], '"ok":true');
+    assert(!said[2].includes("-item"), said[2]);
+    assertStringIncludes(said[2], "no longer valid");
+    assertStringIncludes(said[3], '"ok":false');
+    assertEquals(toolRan, 1);
+  });
+});
+
+Deno.test("asCaller: the audit log names the behavior that acted, and its run, for all it did", async () => {
+  await withAsker({
+    act: async (asCaller) => {
+      await asCaller.request("data.query", { predicate: ALL });
+      await asCaller.request("model.get", { modelIdOrName: "closed-one" });
+      await asCaller.runModel(RUN_TOOL);
+      await asCaller.runModel({ definition: "closed-one", method: "noop" });
+      await asCaller.runModel({ definition: "keyed", method: "look" });
+    },
+  }, async ({ repo, audit, ask }) => {
+    await saveTwo(repo);
+    await createVault(repo.repoDir, "erp", "made-up");
+    const { definitionRepo } = repo.repoContext;
+    const tool = (await definitionRepo.findByNameGlobal("tool"))!;
+    await definitionRepo.save(
+      tool.type,
+      Definition.create({
+        name: "keyed",
+        globalArguments: { address: vaultRef("erp") },
+      }),
+    );
+    const frames = await ask([
+      ASK,
+      may("run", "model", "tool"),
+      may("run", "model", "keyed"),
+      may("read", "data", "open-*"),
+      grant({
+        actions: ["read"],
+        resource: { kind: "vault", pattern: "theirs" },
+      }),
+    ]);
+    const told = audit.map((event) =>
+      `${event.action} ${event.resourceName} ${event.outcome} ${
+        event.agent ?? "-"
+      }`
+    );
+    for (
+      const line of [
+        "model.method.run asker success -",
+        "model.method.run tool success asker",
+        "model.method.run closed-one denied asker",
+        "model.method.run closed-one failure asker",
+        "model.method.run keyed failure asker",
+        "vault.read erp denied asker",
+        "read closed-one denied asker",
+      ]
+    ) assert(told.includes(line), `${line}\n${told.join("\n")}`);
+    assert(
+      told.some((line) => /^data\.query .* success asker$/.test(line)),
+      told.join("\n"),
+    );
+    const acted = audit.filter((event) => event.agent !== undefined);
+    assertEquals(new Set(acted.map((event) => event.agentRunId)).size, 1);
+    assertEquals(new Set(audit.map((event) => event.principalId)).size, 1);
+    // the id whoever started the run was given for it
+    assertStringIncludes(text(frames), acted[0].agentRunId!);
   });
 });

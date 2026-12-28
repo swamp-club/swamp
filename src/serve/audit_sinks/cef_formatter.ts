@@ -113,6 +113,16 @@ export function formatCefLine(
     extensions.push("cs4Label=client");
   }
 
+  if (event.agent) {
+    extensions.push(`cs5=${escapeExtension(event.agent)}`);
+    extensions.push("cs5Label=agent");
+  }
+
+  if (event.agentRunId) {
+    extensions.push(`cs6=${escapeExtension(event.agentRunId)}`);
+    extensions.push("cs6Label=agentRunId");
+  }
+
   if (event.sourceIp) {
     extensions.push(`src=${escapeExtension(event.sourceIp)}`);
   }

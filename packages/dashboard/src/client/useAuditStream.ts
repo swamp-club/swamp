@@ -47,6 +47,8 @@ export interface AuditEvent {
   principalUsername?: string;
   principalEmail?: string;
   client?: string;
+  agent?: string;
+  agentRunId?: string;
   sourceIp: string;
   requestId: string;
   methodName?: string;

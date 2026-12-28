@@ -252,3 +252,20 @@ Deno.test("renderAuditLogOlderServe: log mode says the events are the oldest, js
   );
   assertEquals(captureLogs(() => renderAuditLogOlderServe("json")), "");
 });
+
+Deno.test("renderAuditLog: log mode names the agent that acted under its own column", () => {
+  const output = stripAnsiCode(captureLogs(() =>
+    renderAuditLog({
+      ...sampleData,
+      events: [{
+        ...sampleData.events[0],
+        client: "direct:cli",
+        agent: "triage",
+      }],
+    }, "log")
+  ));
+  const lines = output.split("\n");
+  const header = lines.find((line) => line.includes("RESOURCE"))!;
+  const row = lines.find((line) => line.includes("model:hello"))!;
+  assertEquals(row.indexOf("triage"), header.indexOf("AGENT"));
+});

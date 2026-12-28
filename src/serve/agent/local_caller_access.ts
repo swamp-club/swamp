@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DIRECT_CLI_CLIENT } from "../../domain/access/client.ts";
 import type { Grant } from "../../domain/models/access/grant_model.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { createConditionEvaluator } from "../../domain/access/policy_snapshot_loader.ts";
@@ -93,6 +94,7 @@ export function localCallerAccessPort(repo: LocalRepo): CallerAccessPort {
       collectives: [],
       groups: [],
       sourceIp: "local",
+      client: DIRECT_CLI_CLIENT,
       agent: undefined,
     },
     principal: principalToString(OWNER),

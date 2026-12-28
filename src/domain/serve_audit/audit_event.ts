@@ -67,6 +67,9 @@ export interface AuditEvent {
   readonly client?: string;
   /** the delegation a linked person acted under; never a token */
   readonly delegation?: string;
+  /** the agent that acted for the principal, and its run */
+  readonly agent?: string;
+  readonly agentRunId?: string;
   readonly sourceIp: string;
   readonly requestId: string;
   readonly methodName?: string;

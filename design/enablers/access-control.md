@@ -2659,6 +2659,37 @@ entered on `AsyncLocalStorage` and checked by `VaultService` on every
 per-vault method), `src/domain/models/sensitive_output_vault.ts` (the one
 target-vault resolver), `src/serve/run_vault_access_policy.ts`.
 
+### Definitions only an admin writes
+
+A behavior type can declare `definedBy: "admin"`. Its definitions may name
+secrets that the people who run it may not read, so serve treats them
+differently from others in three ways.
+
+- **Writing.** Creating, editing, deleting, pushing, or saving one through a
+  direct run needs `admin` on `access:*`. Running one stays an ordinary `run`
+  grant.
+- **Approval.** When an admin writes one, serve records a digest of its content
+  in the control-plane store. A run is refused with `definition_not_approved`
+  when the content differs from the last one recorded, whatever changed it: a
+  file edited by hand, an older release, a push made before the type was
+  installed. Only the last recorded content counts, so **an admin who restores
+  an earlier definition must save it again through serve**. An installed type's
+  own upgrade of an approved definition stays approved.
+- **Secrets.** Its secrets resolve by that approval, not by the vault grants of
+  whoever runs it. A workflow's `vaults:` list still applies.
+
+A run from the last evaluated definition is refused, and so is a `runModel`
+call that changes its global arguments: neither is the content an admin saved.
+The rule is looked up once for each write, so its check and its record agree
+even when the type loads in between, and the record checks again that the writer
+is an admin.
+
+A serve with no authentication, and the CLI on a local repo, have no principal
+to hold the run to and check nothing.
+
+Implementation: `src/domain/models/definition_approval.ts`,
+`src/serve/definition_approval_store.ts`, `src/serve/admin_defined_types.ts`.
+
 ### Explaining vault decisions
 
 `access.can-i` and `access.check` resolve a concrete `vault:<name>` to the
@@ -2773,6 +2804,32 @@ chooses its inputs. An edit that changes the workflow's inputs or a step's
 those are what can retarget them; a retag or any other edit does not. Such a
 target placed in a step that did not hold it is checked there, since that step's
 `forEach` may differ.
+
+## Acting as the caller
+
+A method can call `context.asCaller({ ceiling })` to act as whoever started its
+run. Each decision is the caller's own grants and also the
+[ceiling](#the-ceiling) the method gives, so it never adds to either.
+
+- `request` sends one of serve's read requests, through the same handlers and
+  checks. A request that writes or shows a secret or token is `not_offered`.
+- `runModel` runs an existing behavior's method where the caller may run it and
+  the ceiling names it. An admin's right to run counts here. Reads inside that
+  run are the caller's too, and it gets no repository, vault or gate, no
+  `asCaller`, and no change to the target's global arguments.
+
+The rights end with the method. They end sooner when the caller's token is
+revoked, within the time serve takes to re-check a token in a run. A
+workflow's step acts for whoever started the workflow, a scheduled run for the
+scheduler, and a resumed run for its starter, unless someone else resumed it, in
+which case it is refused. So is a run with no recorded starter, one on a remote
+worker, and one on a serve with no authentication. Run by the CLI with no
+serve, the caller is whoever runs swamp, held only to the ceiling.
+
+What it does is audited under the caller, with the behavior's name: see
+`design/enablers/serve-audit.md`.
+
+Implementation: `src/domain/models/caller_access.ts`, `src/serve/agent/`.
 
 ## Expression references
 

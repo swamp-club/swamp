@@ -20,7 +20,7 @@
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 
 export const AUDIT_CSV_HEADER =
-  "id,timestamp,instanceId,category,action,stage,outcome,principalKind,principalId,initiatedBy,client,sourceIp,requestId,resourceKind,resourceName,decision.effect,decision.grantId,detail";
+  "id,timestamp,instanceId,category,action,stage,outcome,principalKind,principalId,initiatedBy,client,sourceIp,requestId,resourceKind,resourceName,decision.effect,decision.grantId,detail,agent,agentRunId";
 
 export function formatAuditCsvRow(e: AuditEvent): string {
   const fields = [
@@ -42,6 +42,9 @@ export function formatAuditCsvRow(e: AuditEvent): string {
     e.decision?.effect ?? "",
     e.decision?.grantId ?? "",
     e.detail ?? "",
+    // last, so a reader that goes by position still finds the others
+    e.agent ?? "",
+    e.agentRunId ?? "",
   ];
   return fields.map((f) => {
     let s = String(f);

@@ -23,7 +23,7 @@ import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type { AuditQueryResponse } from "../../serve/protocol.ts";
 import type { OutputMode } from "./output.ts";
 
-const COL_WIDTHS = [16, 9, 12, 30, 20, 30, 24];
+const COL_WIDTHS = [16, 9, 12, 30, 20, 30, 24, 20];
 const HEADERS = [
   "TIME",
   "OUTCOME",
@@ -32,6 +32,7 @@ const HEADERS = [
   "PRINCIPAL",
   "RESOURCE",
   "CLIENT",
+  "AGENT",
 ];
 
 function formatTimestamp(iso: string): string {
@@ -72,12 +73,15 @@ function formatEventRow(e: Record<string, string>): string {
     `${e.resourceKind ?? ""}:${e.resourceName ?? ""}`,
   );
   const client = escapeControlCharacters(e.client ?? "");
+  const agent = escapeControlCharacters(e.agent ?? "");
 
   return `${dim(time.padEnd(COL_WIDTHS[0]))}  ${
     outcome.padEnd(COL_WIDTHS[1] + (outcome.length - rawOutcome.length))
   }  ${category.padEnd(COL_WIDTHS[2])}  ${action.padEnd(COL_WIDTHS[3])}  ${
     principal.padEnd(COL_WIDTHS[4])
-  }  ${resource.padEnd(COL_WIDTHS[5])}  ${client}`.trimEnd();
+  }  ${resource.padEnd(COL_WIDTHS[5])}  ${
+    client.padEnd(COL_WIDTHS[6])
+  }  ${agent}`.trimEnd();
 }
 
 export function renderAuditLogHeader(mode: OutputMode): void {

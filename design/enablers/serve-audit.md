@@ -336,13 +336,21 @@ webhook, a worker's secret load, a login, or serve ending a token's sessions on
 its own, has none, and neither does a token
 issued before clients.
 
+What a method does through `context.asCaller` is recorded under the person who
+started its run, with `agent`, the name of the behavior acting for them, and
+`agentRunId`, the run it acted in. That covers its requests, the behaviors it
+runs, and what it was refused. A behavior it runs is a `model.method.run` event.
+The run's own event has neither, since the person asked for that run.
+
 These fields are added only when set, so the chain digest of an event without
 them is unchanged, and the digest covers them when they are set. JSON outputs (`swamp audit log --json`, JSON export,
 webhook, store and WebSocket sinks) carry them. Syslog, CEF, CSV export and the
 `swamp audit log` table keep their fixed fields for the username and email, but
 carry `client`: a `client=` key in syslog, `cs4` with `cs4Label=client` in CEF,
 a `client` column after `initiatedBy` in CSV, so consumers must parse CSV by its
-header, and a last `CLIENT` column in the table. The dashboard's Activity view
+header, and a `CLIENT` column in the table. They carry `agent` and `agentRunId`
+too: under those names in syslog, `cs5` and `cs6` with their labels in CEF, the
+last two columns in CSV, and a last `AGENT` column in the table. The dashboard's Activity view
 names the actor by username, email, or both, falling back to `initiatedBy`, and
 appends `via <client>` for a client that is not `direct:*`; the expanded event
 shows any client. Run detail does the same for who started the run and for each

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { actingAgentOf } from "../../domain/agents/running_agents.ts";
 import type { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { isConsentRefusal } from "../../domain/access/grant_based_access_decision_service.ts";
 import type { DelegationStore } from "../delegation_store.ts";
@@ -1351,7 +1352,10 @@ export interface AccessCaller {
   readonly agent: string | undefined;
 }
 
-type DenialOrigin = Pick<AccessCaller, "sourceIp" | "loginIdentity" | "client">;
+type DenialOrigin = Pick<
+  AccessCaller,
+  "sourceIp" | "loginIdentity" | "client" | "agent"
+>;
 
 export function accessCallerOf(
   socket: WebSocket,
@@ -2129,6 +2133,7 @@ function emitDenialFrom(
       origin.loginIdentity,
     ),
     client: origin.client,
+    ...(origin.agent === undefined ? {} : actingAgentOf(origin.agent)),
     sourceIp: origin.sourceIp,
     requestId,
     detail,

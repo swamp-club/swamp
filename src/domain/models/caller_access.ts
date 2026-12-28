@@ -50,6 +50,8 @@ export interface AsCaller {
 
 /** one method's hold on its caller's rights, supplied by the host of the run */
 export interface CallerAccess {
+  /** the key its decisions are made under, for the audit log to name it by */
+  readonly agent: string;
   /** holds every nested run to the caller's right to run it */
   readonly runScope: RunVaultAccess;
   request(type: string, payload: Record<string, unknown>): Promise<CallerReply>;
@@ -59,6 +61,8 @@ export interface CallerAccess {
     select?: string,
   ): Promise<DataRecord[] | unknown[]>;
   mayRead(record: DataRecord): Promise<boolean>;
+  /** told how each run it started ended */
+  ran(target: RunModelByDefinition, result: RunModelResult): void;
   close(): void;
 }
 

@@ -618,6 +618,56 @@ for (const r of [result, created]) {
   must both be new enough; an older serve returns `{ ok: false }` saying to
   upgrade it.
 
+### asCaller — act as whoever started the run
+
+`context.runModel` and `context.queryData` ignore who started the run. Use
+`context.asCaller` when a method picks its own targets for a person, as an AI
+agent does, so it reaches only what that person may reach:
+
+```typescript
+const caller = await context.asCaller!({
+  // the most this method may do; it never adds to the caller's rights
+  ceiling: [
+    { actions: ["read"], resource: "data:*" },
+    { actions: ["run"], resource: "model:lookup-*" },
+  ],
+});
+const found = await caller.request("data.query", { predicate: 'name != ""' });
+const ran = await caller.runModel({ definition: "lookup-dns", method: "get" });
+// Check both: a refusal is `{ ok: false }`, not an exception
+```
+
+- `request` sends a read request. One that writes, or shows a secret or token,
+  returns `{ ok: false, code: "not_offered" }`.
+- `runModel` takes an existing `definition`, never a new one, and cannot change
+  its global arguments. Its method reads as the caller too, and has no
+  `asCaller`, vault service, writable repository or gate.
+- The rights end when the method ends, or at `caller.close()`.
+- It is not set on a remote worker. It throws on a serve with no authentication,
+  and in a run with no recorded starter.
+- With no serve, the caller is whoever runs swamp, held only to the ceiling.
+
+### definedBy — definitions only an admin may write
+
+Set `definedBy: "admin"` on the behavior type when its definitions hold settings
+that the people who run it must not change, such as a vault reference beside the
+URL its secret is sent to:
+
+```typescript
+export const model = {
+  type: "@myorg/agent",
+  version: "2026.01.01.1",
+  definedBy: "admin",
+  // ...
+};
+```
+
+Under `swamp serve`, only an admin may create, edit, delete or push one, and
+running it needs only `run`. Its secrets resolve for whoever runs it. A run is
+refused when the definition is not what an admin last saved through serve, so
+after changing or restoring its file any other way, have an admin save it again
+with `swamp behavior edit --server`. Locally nothing is checked.
+
 ### calledBy — see which behavior called this method
 
 Swamp sets `context.calledBy` when another behavior's `runModel` started this
@@ -715,6 +765,7 @@ if (holder && holder.type.normalized !== "@myorg/helper") {
 | `findResource`         | Yes          | Yes                                                              | No           |
 | `definitionRepository` | Yes          | Lookups only, no `findAll`                                       | Yes          |
 | `runModel`             | Yes          | Yes — runs on serve; some targets refused (above)                | No           |
+| `asCaller`             | Yes          | No — always `undefined`                                          | No           |
 | `calledBy`             | Yes          | No — always `undefined`                                          | During a run |
 
 To run the target itself on a worker, make it a placed `model_method` step in a
