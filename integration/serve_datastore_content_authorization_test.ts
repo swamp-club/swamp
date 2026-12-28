@@ -2960,6 +2960,82 @@ Deno.test({
 
 Deno.test({
   name:
+    "forwarded content: pushing and deleting behaviors of an ordinary type never asks the store of approvals",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(
+      [grant({
+        actions: ["read", "write", "run", "tag"],
+        resource: { kind: "model", pattern: "*" },
+      })],
+      async (server) => {
+        const asked: string[] = [];
+        const refuse = (call: string) => (key: string) => {
+          // serve keeps other records here too
+          if (key.startsWith("definition-approvals/")) asked.push(call);
+          return Promise.reject(new Error("the store cannot be reached"));
+        };
+        server.ctx.controlPlaneStore = {
+          get: refuse("get"),
+          put: refuse("put"),
+          delete: refuse("delete"),
+          list: refuse("list"),
+        };
+        const type = server.modelType.normalized;
+        const made = (name: string) =>
+          Definition.create({ name, type, globalArguments: {} });
+        const auto = made("adhoc");
+        const autoDefinition = { id: auto.id };
+        const autoPartition = partitionOf({ kind: "definition", id: auto.id });
+        const autoKey = `auto-definitions/${type}/adhoc.yaml`;
+        const plain = { kind: "model" as const, name: "plain" };
+        const plainKey = `config/models/${type}/plain.yaml`;
+        const answers = [
+          await forward(server, behaviorPartition("plain"), [put(
+            { kind: "definition.create", definition: plain },
+            plainKey,
+            yaml(made("plain").toData()),
+          )]),
+          await forward(server, behaviorPartition("web"), [
+            webEdit(
+              server,
+              editedWeb(server, (data) => {
+                data.tags = { env: "pushed" };
+              }),
+            ),
+          ]),
+          await forward(server, autoPartition, [put(
+            { kind: "auto-definition.save", autoDefinition },
+            autoKey,
+            yaml(auto.toData()),
+          )]),
+          await forward(server, autoPartition, [{
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition },
+            key: autoKey,
+          }]),
+          await forward(server, behaviorPartition("plain"), [{
+            kind: "tombstone",
+            intent: { kind: "definition.delete", definition: plain },
+            key: plainKey,
+          }]),
+        ];
+        assertEquals(
+          answers.map((answer) => answer.status),
+          [200, 200, 200, 200, 200],
+          JSON.stringify(answers),
+        );
+        assertEquals(asked, []);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
     "forwarded content: an approval left by a deleted auto-definition is no use to someone who pushes it again while its type cannot be loaded",
   sanitizeOps: false,
   sanitizeResources: false,

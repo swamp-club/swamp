@@ -28,7 +28,7 @@ import {
   type AdminDefinedTypes,
   adminDefinedTypes,
   approveAdminDefinition,
-  definitionApprovals,
+  endApproval,
 } from "./admin_defined_types.ts";
 import { parse as parseYaml } from "@std/yaml";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
@@ -218,8 +218,8 @@ export class ForwardedContentAuthority implements ContentAuthority {
     const named = auto ? await namedHolderOf(context, id) : null;
     if (named?.type.normalized === declared) return;
     // first, so a commit that also saves the definition keeps its approval
-    this.#whenLanded.unshift(async () =>
-      await definitionApprovals(this.#deps.ctx)?.revoke({ type: declared, id })
+    this.#whenLanded.unshift(() =>
+      endApproval(this.#deps.ctx, { type: declared, id }, this.#adminDefined)
     );
   }
 
@@ -719,12 +719,9 @@ async function approved(
     );
     if (holder?.type.normalized !== type) {
       // an approval can outlive its definition, and is not for whoever puts it
-      // back. Whatever the type: one that cannot be loaded says nothing here
-      context.whenLanded(async () =>
-        await definitionApprovals(ctx)?.revoke({
-          type,
-          id: after.id,
-        })
+      // back
+      context.whenLanded(() =>
+        endApproval(ctx, { type, id: after.id }, context.adminDefined)
       );
       return;
     }

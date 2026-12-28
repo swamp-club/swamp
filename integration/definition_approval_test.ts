@@ -33,6 +33,7 @@ import { Step } from "../src/domain/workflows/step.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
 import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import type { ControlPlaneStore } from "../src/domain/datastore/control_plane_store.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { runOutsideAmbientContext } from "../src/infrastructure/runtime/ambient_context.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
@@ -215,6 +216,22 @@ function withAgent(
       modelRegistry.invalidateType(caller);
     }
   });
+}
+
+/** what serve asked of it, and it answers nothing */
+function unreachableStore() {
+  const asked: string[] = [];
+  const refuse = (call: string) => (key: string) => {
+    asked.push(`${call} ${key}`);
+    return Promise.reject(new Error("the store cannot be reached"));
+  };
+  const store: ControlPlaneStore = {
+    get: refuse("get"),
+    put: refuse("put"),
+    delete: refuse("delete"),
+    list: refuse("list"),
+  };
+  return { asked, store };
 }
 
 async function writeRaw(
@@ -777,6 +794,64 @@ Deno.test("definition approval: a deleted definition put back unchanged is refus
     const reply = await fixture.bobRuns();
     assertEquals(given, [ours], reply);
   });
+});
+
+Deno.test("definition approval: creating, changing, running and deleting a behavior of an ordinary type never asks the store of approvals", async () => {
+  await withAgent(async ({ repo, type }) => {
+    const { asked, store } = unreachableStore();
+    const send = async (kind: string, payload: Record<string, unknown>) => {
+      const ctx = createServeCtx(repo, GRANTS);
+      ctx.controlPlaneStore = store;
+      return JSON.stringify(
+        await sendRequest(
+          ctx,
+          { type: kind, id: crypto.randomUUID(), payload },
+          EVE,
+          { timeoutMs: 60_000 },
+        ),
+      );
+    };
+    const find = async (name: string) =>
+      (await repo.repoContext.definitionRepo.findByNameGlobal(name))
+        ?.definition;
+    const globalArguments = {
+      apiKey: vaultRef("agents"),
+      baseUrl: "https://a",
+    };
+    const replies = [
+      await send("model.create", {
+        typeArg: type.normalized,
+        name: "plain",
+        globalArguments,
+      }),
+    ];
+    const data = JSON.parse(JSON.stringify((await find("plain"))!.toData()));
+    data.globalArguments.baseUrl = "https://b";
+    replies.push(
+      await send("model.edit", {
+        modelIdOrName: "plain",
+        content: stringifyYaml(data),
+      }),
+      await send("model.method.run", {
+        modelIdOrName: "plain",
+        methodName: "ask",
+      }),
+      await send("model.method.run", {
+        modelIdOrName: type.normalized,
+        typeArg: type.normalized,
+        definitionName: "direct",
+        methodName: "ask",
+        inputs: globalArguments,
+      }),
+      await send("model.delete", { modelIdOrName: "plain", force: true }),
+    );
+    assertEquals(
+      replies.filter((reply) => reply.includes('"type":"error"')),
+      [],
+    );
+    assertEquals(await find("plain"), undefined);
+    assertEquals(asked, []);
+  }, false);
 });
 
 Deno.test("definition approval: a runner's inputs cannot send the approved secret to an address of their own", async () => {

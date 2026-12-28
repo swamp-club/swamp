@@ -82,6 +82,26 @@ export function definitionApprovals(
     : new ControlPlaneDefinitionApprovals(ctx.controlPlaneStore);
 }
 
+/** loaded, and any writer may define it; one that cannot be loaded says nothing */
+async function isOrdinaryType(
+  type: string,
+  adminDefined: AdminDefinedTypes,
+): Promise<boolean> {
+  if (await adminDefined(type)) return false;
+  const loaded = modelRegistry.get(ModelType.create(type));
+  return loaded !== undefined && loaded.definedBy !== "admin";
+}
+
+/** an ordinary type has no approvals, so its writes never wait on the store */
+export async function endApproval(
+  ctx: Pick<ConnectionContext, "controlPlaneStore">,
+  definition: { readonly type: string; readonly id: string },
+  adminDefined: AdminDefinedTypes,
+): Promise<void> {
+  if (await isOrdinaryType(definition.type, adminDefined)) return;
+  await definitionApprovals(ctx)?.revoke(definition);
+}
+
 /**
  * records what an admin saves. It asks for itself whether the writer is one, so
  * no write path can forget to. With no authentication nobody is known to be.
@@ -102,9 +122,7 @@ export async function approveAdminDefinition(
     await approvals.approve(definitionContent(modelType, definition));
     return;
   }
-  const loaded = modelRegistry.get(modelType);
-  const ordinary = loaded !== undefined && loaded.definedBy !== "admin";
-  if (ordinary || copyOfNamed) return;
+  if (copyOfNamed || await isOrdinaryType(type, adminDefined)) return;
   const content = definitionContent(modelType, definition);
   if (!await approvals.isApproved(content)) await approvals.revoke(content);
 }
