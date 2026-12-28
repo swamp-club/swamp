@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import type { CommitLogUnitOfWork } from "../src/domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
@@ -44,10 +46,13 @@ const RECORD_BASE_BYTES = 1_500;
 const dir = await Deno.makeTempDir({ prefix: "swamp-v3-checkpoint-bench-" });
 const datastorePath = join(dir, "datastore");
 await initializeV3Datastore(datastorePath, "bench");
+// compaction keeps the last day, so what a day frees is measured a day on
+let daysOn = 0;
 const handle = openV3Datastore({
   repoDir: join(dir, "repo"),
   datastorePath,
   writerFence: () => 1,
+  clock: () => new Date(Date.now() + daysOn * 25 * 60 * 60 * 1000),
 });
 await handle.raiseWriterFence(1);
 const engine = handle.engineFor(() => Promise.resolve(), () => {
@@ -93,14 +98,15 @@ async function simulateRun(steps: number, checkpoint: boolean): Promise<void> {
   });
 }
 
-// WorkflowRunCheckpointer's pacing on a simulated clock; whole-record commits
-// the record at each step start, journal a StepStart instead.
-type StartMode = "paced" | "whole-record" | "journal";
+// WorkflowRunCheckpointer's pacing on a simulated clock; journal-ends also
+// journals each step's end
+type StartMode = "paced" | "whole-record" | "journal" | "journal-ends";
 
 async function simulatePacedRun(
   steps: number,
   stepMs: number,
   mode: StartMode,
+  onEnd: (key: string[]) => void = () => {},
 ): Promise<number> {
   const workflowId = crypto.randomUUID();
   const runId = crypto.randomUUID();
@@ -115,6 +121,18 @@ async function simulatePacedRun(
     const bytes = new Uint8Array(size).fill(size % 251);
     bytes.set(new TextEncoder().encode(runId).subarray(0, size));
     return bytes;
+  };
+  // Random, as the outputs of a real step do not repeat.
+  const stepEnd = (step: number) => {
+    const bytes = crypto.getRandomValues(new Uint8Array(RECORD_BYTES_PER_STEP));
+    bytes[0] = step % 251;
+    return bytes;
+  };
+  const endKey = (startFile: string) => {
+    const name = createHash("sha256").update(startFile).digest("hex");
+    const key = ["workflow-runs", workflowId, "starts", runId, `${name}.yaml`];
+    onEnd(key);
+    return key;
   };
   let checkpoints = 0;
   await engine.runRoot({}, async () => {
@@ -161,7 +179,7 @@ async function simulatePacedRun(
       for (let step = 0; step < steps; step++) {
         const size = RECORD_BASE_BYTES + step * RECORD_BYTES_PER_STEP;
         await save("run.update", size, now, mode === "whole-record");
-        if (mode === "journal") {
+        if (mode === "journal" || mode === "journal-ends") {
           const start = StepStart.create({
             workflowId,
             runId,
@@ -180,6 +198,10 @@ async function simulatePacedRun(
               ]),
               new TextEncoder().encode(start.toYaml()),
             ),
+            ...(mode === "journal-ends" && step > 0
+              ? [starts.write(recordKeyOf(endKey(start.fileName)), stepEnd(step),
+              )]
+              : []),
           ]);
         }
         const id = crypto.randomUUID();
@@ -257,6 +279,76 @@ for (const steps of [10, 50, 200, 1_000]) {
         `whole record at each start ${sizes[1]}; journal ${sizes[2]}`,
     );
   }
+}
+
+// What a published step start needs committed first: its own start and the end
+// of every step before it.
+for (const steps of [10, 100, 500]) {
+  for (const mode of ["journal", "whole-record", "journal-ends"] as const) {
+    const before = await stored();
+    const startedAt = performance.now();
+    await simulatePacedRun(steps, 0, mode);
+    const ms = (performance.now() - startedAt) / steps;
+    const after = await stored();
+    console.log(
+      `published starts, ${steps} steps, ${mode}: ` +
+        `${mib(after.chunks - before.chunks)} of chunks, log ` +
+        `${mib(after.log - before.log)}, ${ms.toFixed(1)} ms a step`,
+    );
+  }
+}
+
+/** what commits.db holds, without the pages it keeps for reuse */
+function usedBytes(): number {
+  using db = new DatabaseSync(join(datastorePath, "commits.db"), {
+    readOnly: true,
+  });
+  const read = (name: string) =>
+    Number(Object.values(db.prepare(`PRAGMA ${name}`).get()!)[0]);
+  return (read("page_count") - read("freelist_count")) * read("page_size");
+}
+
+/** the retention pass: the due one always keeps the newest 2,500 commits */
+async function compactADayOn(): Promise<void> {
+  daysOn++;
+  await handle.compactBefore(
+    new Date(Date.now() + daysOn * 25 * 60 * 60 * 1000),
+    AbortSignal.timeout(30_000),
+  );
+}
+
+// What a run's journalled ends leave behind: they are removed once its last
+// record is committed, and compaction folds their commits away.
+for (const mode of ["journal", "journal-ends"] as const) {
+  await compactADayOn();
+  await compactADayOn();
+  const before = usedBytes();
+  const ends: string[][] = [];
+  await simulatePacedRun(500, 0, mode, (key) => ends.push(key));
+  const run = usedBytes();
+  for (let at = 0; at < ends.length; at += 256) {
+    await engine.runRoot({}, async () => {
+      const unit = engine.openUnit() as unknown as CommitLogUnitOfWork;
+      const [, workflowId, , runId] = ends[at];
+      await appendNowFrom(
+        unit,
+        ends.slice(at, at + 256).map((key) =>
+          new RunStartChanges(workflowId, runId).remove(recordKeyOf(key))
+        ),
+      );
+      await unit.commit();
+    });
+  }
+  const removed = usedBytes();
+  await compactADayOn();
+  const folded = usedBytes();
+  await compactADayOn();
+  console.log(
+    `after a 500-step run, ${mode}: commits.db holds ${mib(run - before)} ` +
+      `more, ${mib(removed - before)} once ${ends.length} ends are removed, ` +
+      `${mib(folded - before)} a day later, ${mib(usedBytes() - before)} ` +
+      `the day after`,
+  );
 }
 
 for (const steps of [10, 50]) {

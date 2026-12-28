@@ -243,6 +243,7 @@ import {
   SWAMP_SUBDIRS,
 } from "../../infrastructure/persistence/paths.ts";
 import { runInRootUnitOfWork } from "../../infrastructure/persistence/repo_unit_of_work.ts";
+import { serveRunPublisher } from "../run_publisher.ts";
 import { WorkflowRunCheckpointer } from "../../infrastructure/persistence/workflow_run_checkpointer.ts";
 import {
   type ActiveRun,
@@ -3187,7 +3188,14 @@ export async function handleWorkflowResume(
   }
   const registry = ctx.activeRunRegistry;
   if (!registry) {
-    const runCheckpointer = new WorkflowRunCheckpointer(ctx.repoContext);
+    const runCheckpointer = new WorkflowRunCheckpointer(ctx.repoContext, {
+      publisher: await serveRunPublisher(
+        ctx.repoDir,
+        ctx.repoContext,
+        ctx.datastoreConfig,
+        controller.signal,
+      ),
+    });
     // The root's flush is the post-resume push, on every outcome.
     await runInRootUnitOfWork(
       ctx.repoContext,

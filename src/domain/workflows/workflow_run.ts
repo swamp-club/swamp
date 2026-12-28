@@ -1296,6 +1296,16 @@ export class JobRun implements TriggerEvaluationContext {
     }
   }
 
+  /** puts a step's end, read from the run's journal, in the step's place */
+  recordStepEnd(ended: StepRun): void {
+    const at = this._steps.findIndex((step) =>
+      step.stepName === ended.stepName
+    );
+    if (at === -1) this._steps.push(ended);
+    else this._steps[at] = ended;
+    this._stepIndex = undefined;
+  }
+
   private stepIndex(): Map<string, StepRun> {
     if (this._stepIndex === undefined) {
       this._stepIndex = new Map();
@@ -2251,6 +2261,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
    */
   interruptOrphaned(reason: string, starts: readonly StepStart[]): void {
     if (this._status === "running") {
+      this.#applyStepEnds(starts);
       for (const { job, stepName } of this.#journalledStarts(starts)) {
         job.addExpandedStep(stepName);
         const step = job.getStep(stepName)!;
@@ -2282,6 +2293,7 @@ export class WorkflowRun implements TriggerEvaluationContext {
    */
   applyStepStarts(starts: readonly StepStart[]): void {
     if (this._status !== "running") return;
+    this.#applyStepEnds(starts);
     const attempt = this._resumedAt?.getTime() ?? Number.NEGATIVE_INFINITY;
     const latest = new Map<string, StepStart>();
     for (const start of starts) {
@@ -2345,6 +2357,40 @@ export class WorkflowRun implements TriggerEvaluationContext {
       }
     }
     return [...new Set(result)];
+  }
+
+  /** the attempt the run is in, as the journalled end of a step names it */
+  get attempt(): number {
+    return (this._resumedAt ?? this._startedAt)?.getTime() ?? 0;
+  }
+
+  /** an earlier attempt's end is ignored: a resume may have reset its step */
+  #applyStepEnds(starts: readonly StepStart[]): void {
+    const latest = new Map<string, StepStart>();
+    for (const start of starts) {
+      if (start.runId !== this.id) continue;
+      const key = JSON.stringify([start.jobName, start.stepName]);
+      const kept = latest.get(key);
+      if (
+        kept === undefined || kept.startedAt < start.startedAt ||
+        (kept.startedAt === start.startedAt && start.end !== undefined)
+      ) {
+        latest.set(key, start);
+      }
+    }
+    for (const { jobName, stepName, startedAt, end } of latest.values()) {
+      if (end === undefined || end.attempt !== this.attempt) continue;
+      const job = this._jobs.find((other) => other.jobName === jobName);
+      if (job === undefined) continue;
+      const step = job.getStep(stepName);
+      const recorded = step?.startedAt?.getTime() ?? Number.NEGATIVE_INFINITY;
+      const behind = step === undefined || step.status === "pending" ||
+        recorded < startedAt ||
+        (step.status === "running" && recorded === startedAt);
+      if (!behind) continue;
+      job.recordStepEnd(StepRun.fromData(end.step));
+      if (job.status === "pending") job.start(new Date(startedAt));
+    }
   }
 
   /** starts whose step the record shows pending, lacks, or holds from an older start */
