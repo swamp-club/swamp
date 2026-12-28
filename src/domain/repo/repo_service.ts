@@ -475,7 +475,9 @@ export class RepoService {
     let existingMarker: RepoMarkerData | null = null;
 
     if (isAlreadyInit) {
-      existingMarker = await this.markerRepo.read(repoPath);
+      existingMarker = options.force
+        ? await this.markerRepo.readUnlessEmpty(repoPath)
+        : await this.markerRepo.read(repoPath);
       const existingTools = existingMarker?.tools ?? [];
 
       if (!options.force) {

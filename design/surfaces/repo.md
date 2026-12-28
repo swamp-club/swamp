@@ -98,6 +98,13 @@ The `.swamp.yaml` marker migrates lazily: `RepoMarkerRepository.read()` turns th
 legacy `tool: <single>` shape into `tools: [<single>]` and drops the old field.
 The next marker write saves the new shape.
 
+A `.swamp.yaml` that holds no settings (empty, comments only, an empty mapping, a
+list or a scalar) is refused by `read()` with `EmptyRepoMarkerError`; only a
+missing file reads as null. Read as "no settings", it would put a repo on a
+shared datastore back on its local `.swamp`, where another checkout can take the
+same versions. Only `swamp repo init --force` accepts such a file, and writes a
+new marker over it. A marker that lost some keys but not all is not detected.
+
 `RepoMarkerSchema` (`src/domain/repo/repo_marker_schema.ts`) lists every
 `.swamp.yaml` key and every `datastore` key; a test pins it to `RepoMarkerData`
 and `DatastoreConfigData`. `read()` warns about a key the schema does not list,

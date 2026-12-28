@@ -70,6 +70,7 @@ import {
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
+  requireRepoMarker,
   resolveContinuationClaims,
   resolveDatastoreForRepo,
   resolveManagedConfigPaths,
@@ -691,6 +692,28 @@ Deno.test("resolveDatastoreForRepo - orphaned .swamp/ without marker reports dis
 
     assertStringIncludes(error.message, "Found a .swamp/ directory");
     assertStringIncludes(error.message, "no .swamp.yaml marker");
+  });
+});
+
+Deno.test("repo openers refuse a .swamp.yaml without settings instead of using the local datastore", async () => {
+  await withTempDir(async (dir) => {
+    await ensureDir(join(dir, ".swamp"));
+    const options = { repoDir: dir, outputMode: "json" as const };
+    for (const content of ["", "# nothing set\n", "{}\n", "- a\n"]) {
+      await Deno.writeTextFile(join(dir, ".swamp.yaml"), content);
+      for (
+        const open of [
+          () => resolveDatastoreForRepo(dir),
+          () => requireRepoMarker(dir),
+          () => requireInitializedRepo(options),
+          () => requireInitializedRepoReadOnly(options),
+          () => requireInitializedRepoUnlocked(options),
+        ]
+      ) {
+        const error = await assertRejects(open, UserError, "holds no settings");
+        assertStringIncludes(error.message, ".swamp.yaml");
+      }
+    }
   });
 });
 

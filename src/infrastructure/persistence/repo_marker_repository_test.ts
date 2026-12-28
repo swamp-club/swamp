@@ -27,6 +27,7 @@ import {
 } from "@logtape/logtape";
 import { ProcessRuntime } from "../runtime/process_runtime.ts";
 import {
+  EmptyRepoMarkerError,
   replayPendingMarkerWarnings,
   type RepoMarkerData,
   RepoMarkerRepository,
@@ -38,6 +39,7 @@ import type {
 } from "../../domain/repo/repo_marker_schema.ts";
 import type { DatastoreConfigData } from "../../domain/datastore/datastore_config.ts";
 import { ResourceSizePolicy } from "../../domain/data/resource_size_policy.ts";
+import { errorPaths } from "../../domain/errors.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { SwampVersion } from "../../domain/repo/swamp_version.ts";
 import { assertPathEquals } from "./path_test_helpers.ts";
@@ -112,6 +114,74 @@ Deno.test("RepoMarkerRepository.read returns null when marker does not exist", a
     const result = await repo.read(repoPath);
 
     assertEquals(result, null);
+  });
+});
+
+const CONTENTS_WITHOUT_SETTINGS = [
+  "",
+  "\n",
+  "# only a comment\n",
+  "---\n",
+  "null\n",
+  "{}\n",
+  "[]\n",
+  "- swampVersion\n",
+  "swampVersion\n",
+  "0\n",
+  "false\n",
+];
+
+Deno.test("RepoMarkerRepository.read refuses a marker without settings, naming the file", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(dir);
+    const markerPath = repo.getMarkerPath(repoPath);
+    for (const content of CONTENTS_WITHOUT_SETTINGS) {
+      await Deno.writeTextFile(markerPath, content);
+
+      const error = await assertRejects(
+        () => repo.read(repoPath),
+        EmptyRepoMarkerError,
+        "holds no settings",
+        JSON.stringify(content),
+      );
+
+      assertStringIncludes(error.message, markerPath);
+      assertEquals(errorPaths(error), [markerPath]);
+      assertEquals(await Deno.readTextFile(markerPath), content);
+    }
+  });
+});
+
+Deno.test("RepoMarkerRepository.read accepts a marker with a single key", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(dir);
+    await Deno.writeTextFile(repo.getMarkerPath(repoPath), "logLevel: debug\n");
+
+    assertEquals((await repo.read(repoPath))?.logLevel, "debug");
+  });
+});
+
+Deno.test("RepoMarkerRepository.readUnlessEmpty gives null for a missing marker or one without settings, and still refuses invalid YAML", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(dir);
+    const markerPath = repo.getMarkerPath(repoPath);
+    assertEquals(await repo.readUnlessEmpty(repoPath), null);
+    for (const content of CONTENTS_WITHOUT_SETTINGS) {
+      await Deno.writeTextFile(markerPath, content);
+      assertEquals(await repo.readUnlessEmpty(repoPath), null);
+    }
+
+    await Deno.writeTextFile(markerPath, "swampVersion: 0.1.0\n");
+    assertEquals(
+      (await repo.readUnlessEmpty(repoPath))?.swampVersion,
+      "0.1.0",
+    );
+
+    await Deno.writeTextFile(markerPath, "datastore: [\n");
+    await assertRejects(() => repo.readUnlessEmpty(repoPath));
   });
 });
 
