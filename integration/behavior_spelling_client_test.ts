@@ -509,6 +509,7 @@ Deno.test({
         [["models", "models"], ["models", "models"]],
         [["reports"], ["reports"]],
         [["audit-sinks", "webhooks"], ["auditSinks", "webhooks"]],
+        [["event-sources"], ["eventSources"]],
         [["skills", "apps"], ["skills", "apps"]],
       ]
     ) {

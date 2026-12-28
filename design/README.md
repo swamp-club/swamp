@@ -84,6 +84,7 @@ Write in plain English:
 | [lifecycle-state-search](./enablers/lifecycle-state-search.md)       | behaviors, serve                    | Proposed: behavior search --state, its read path and cost            |
 | [lifecycle-rules-and-events](./enablers/lifecycle-rules-and-events.md) | behaviors, workflows, serve         | Proposed: limits, conditions, signal triggers, reliable triggers, readable lifecycles |
 | [signals](./enablers/signals.md)                           | workflows, behaviors, serve         | Proposed: swamp sends signals, a signal starts a workflow, one waiting run per item |
+| [event-sources](./enablers/event-sources.md)               | extensions, serve                   | Extensions that emit an external system's events; not run by serve yet |
 | [input-pinning](./enablers/input-pinning.md)               | workflows                           | Write-once resume inputs, replay runs on the cache's inputs          |
 | [data-query](./enablers/data-query.md)                     | data                                | `data query`, catalog                                                |
 | [datastores](./enablers/datastores.md)                     | data                                | To be split: operator view / sync contract / locking                 |

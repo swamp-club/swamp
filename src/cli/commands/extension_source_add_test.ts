@@ -137,6 +137,7 @@ const KIND_DIR_ENV = {
   SWAMP_REPORTS_DIR: undefined,
   SWAMP_WEBHOOKS_DIR: undefined,
   SWAMP_AUDIT_SINKS_DIR: undefined,
+  SWAMP_EVENT_SOURCES_DIR: undefined,
   SWAMP_WORKFLOWS_DIR: undefined,
 };
 
@@ -147,6 +148,7 @@ const KIND_FILES: Record<ExtensionKind, readonly [string, string]> = {
   reports: ["x.ts", "export const report = {};"],
   webhooks: ["x.ts", "export const webhook = {};"],
   auditSinks: ["x.ts", "export const auditSink = {};"],
+  eventSources: ["x.ts", "export const eventSource = {};"],
   workflows: ["x.yaml", "name: x\njobs: []\n"],
 };
 

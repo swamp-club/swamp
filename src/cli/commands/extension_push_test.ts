@@ -427,6 +427,7 @@ Deno.test("lookupPublishedBaseline: a published version maps to its model versio
           reports: [],
           webhooks: [],
           auditSinks: [],
+          eventSources: [],
           skills: [],
         },
       });

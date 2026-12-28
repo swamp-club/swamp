@@ -48,17 +48,15 @@ import {
   type SignalTriggerContext,
 } from "./doctor_signal_triggers.ts";
 
-/**
- * extension is a sub-kind of the model loader and folds into the model row, so
- * only five registries are user-facing
- */
+/** extension is a sub-kind of the model loader and folds into the model row */
 export type DoctorRegistryName =
   | "model"
   | "vault"
   | "datastore"
   | "report"
   | "webhook"
-  | "auditSink";
+  | "auditSink"
+  | "eventSource";
 
 export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "model",
@@ -67,6 +65,7 @@ export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "report",
   "webhook",
   "auditSink",
+  "eventSource",
 ];
 
 export interface DoctorRegistryResult {

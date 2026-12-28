@@ -185,7 +185,7 @@ export async function* sourceAdd(
               `All ${cachedExpansions.length} matched path(s) lack ` +
               `'extensions/<kind>/' subdirectories, files declaring ` +
               `extension exports (model, vault, datastore, report, ` +
-              `webhook, auditSink, or workflow), or an app at ` +
+              `webhook, auditSink, eventSource, or workflow), or an app at ` +
               `'extensions/apps/<folder>/app.yaml'. Check the target paths or remove ` +
               `the source.`,
           ),
@@ -201,7 +201,7 @@ export async function* sourceAdd(
             `Expected one of: 'extensions/<kind>/' subdirectories (where ` +
             `<kind> is one of ${probed.join(", ")}), files declaring ` +
             `extension exports (model, vault, datastore, report, webhook, ` +
-            `auditSink) or workflow YAML directly in the path, or an app at ` +
+            `auditSink, eventSource) or workflow YAML directly in the path, or an app at ` +
             `'extensions/apps/<folder>/app.yaml'.`,
         ),
       };

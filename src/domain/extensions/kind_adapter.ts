@@ -46,7 +46,8 @@ export type LoaderKind =
   | "datastore"
   | "report"
   | "webhook"
-  | "auditSink";
+  | "auditSink"
+  | "eventSource";
 
 export type ValidationResult =
   | { success: true; data: Record<string, unknown> }

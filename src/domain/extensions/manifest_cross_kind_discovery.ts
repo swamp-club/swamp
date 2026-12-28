@@ -39,6 +39,7 @@ const MANIFEST_KIND_KEYS: readonly ExtensionKind[] = [
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
 ];
 
 /**

@@ -1199,6 +1199,102 @@ Deno.test("extractContentMetadata extracts audit sink type, name, and descriptio
   }
 });
 
+Deno.test("extractContentMetadata extracts event source type, name, and description", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const eventSourcesDir = join(tmpDir, "eventSources");
+    await Deno.mkdir(eventSourcesDir, { recursive: true });
+
+    const eventSourceFile = join(eventSourcesDir, "kafka.ts");
+    await Deno.writeTextFile(
+      eventSourceFile,
+      [
+        "export const eventSource = {",
+        '  type: "@myorg/kafka",',
+        '  name: "Kafka",',
+        '  description: "Kafka topic.",',
+        "  create(config: Record<string, unknown>) {",
+        "    return { run: () => Promise.resolve() };",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+    const notEventSource = join(eventSourcesDir, "other.ts");
+    await Deno.writeTextFile(
+      notEventSource,
+      'const create = () => {};\nexport const eventSource = { type: "@myorg/other" };',
+    );
+
+    const result = await extractContentMetadata(
+      [],
+      tmpDir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [eventSourceFile, notEventSource],
+      eventSourcesDir,
+    );
+    assertEquals(result.eventSources, [{
+      fileName: "kafka.ts",
+      type: "@myorg/kafka",
+      name: "Kafka",
+      description: "Kafka topic.",
+    }]);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata extracts an event source whose create is a trailing shorthand", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const file = join(dir, "queue.ts");
+    await Deno.writeTextFile(
+      file,
+      "const create = () => ({ run: () => Promise.resolve() });\n" +
+        'export const eventSource = { type: "@myorg/queue", name: "Queue", description: "", create };\n',
+    );
+    const result = await extractContentMetadata(
+      [],
+      dir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [file],
+      dir,
+    );
+    assertEquals(result.eventSources?.map((s) => s.type), ["@myorg/queue"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("extractContentMetadata lists no event sources when there are none", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const result = await extractContentMetadata([], tmpDir, []);
+    assertEquals("eventSources" in result, false);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
 Deno.test("extractContentMetadata extracts audit sink with a type annotation", async () => {
   const tmpDir = await Deno.makeTempDir();
   try {

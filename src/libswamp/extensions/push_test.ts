@@ -81,6 +81,7 @@ function makeManifest(
     reports: [],
     webhooks: [],
     auditSinks: [],
+    eventSources: [],
     skills: [],
     apps: [],
     include: [],
@@ -125,6 +126,7 @@ function makePrepareDeps(
         reports: [],
         webhooks: [],
         auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
     analyzeExtensionSafety: () => Promise.resolve({ errors: [], warnings: [] }),
@@ -185,6 +187,7 @@ function makeExecuteInput(
       reports: 0,
       webhooks: 0,
       auditSinks: 0,
+      eventSources: 0,
       skills: 0,
       apps: 0,
     },
@@ -3062,6 +3065,7 @@ function listingDeps(
         reports: [],
         webhooks: [],
         auditSinks: [],
+        eventSources: [],
         skills: [],
       }),
   });
@@ -4238,6 +4242,7 @@ Deno.test("extensionPushPrepare: a file the static check already reported is lis
             reports: [],
             webhooks: [],
             auditSinks: [],
+            eventSources: [],
             skills: [],
           }),
         indexArchive: archiveIndex([
@@ -4309,6 +4314,7 @@ Deno.test("extensionPushPrepare: a source that neither reads nor loads gets an u
             reports: [],
             webhooks: [],
             auditSinks: [],
+            eventSources: [],
             skills: [],
           }),
         indexArchive: archiveIndex([], [
@@ -4370,6 +4376,7 @@ Deno.test("extensionPushPrepare: an extension source shows the type it extends, 
             reports: [],
             webhooks: [],
             auditSinks: [],
+            eventSources: [],
             skills: [],
           }),
       }),
@@ -4462,6 +4469,7 @@ Deno.test("extensionPushPrepare: a file with a symlink on its path is refused by
           reports: [],
           webhooks: [],
           auditSinks: [],
+          eventSources: [],
           skills: [],
         });
       },
@@ -4668,7 +4676,7 @@ Deno.test("extensionPush: explicit public applied as public does not warn", asyn
   }
 });
 
-Deno.test("extensionPushPrepare: audit sinks need minSwampVersion in the manifest", async () => {
+Deno.test("extensionPushPrepare: audit sinks and event sources need minSwampVersion in the manifest", async () => {
   const gates = async (manifest: Partial<ExtensionManifest>) => {
     let gates: string[] = [];
     await withAcceptanceFixture({
@@ -4687,9 +4695,15 @@ Deno.test("extensionPushPrepare: audit sinks need minSwampVersion in the manifes
   };
   assertEquals(await gates({}), []);
   assertEquals(await gates({ auditSinks: ["s.ts"] }), ["min-swamp-version"]);
+  assertEquals(await gates({ eventSources: ["s.ts"] }), ["min-swamp-version"]);
+  assertEquals(
+    await gates({ auditSinks: ["s.ts"], eventSources: ["s.ts"] }),
+    ["min-swamp-version"],
+  );
   assertEquals(
     await gates({
       auditSinks: ["s.ts"],
+      eventSources: ["s.ts"],
       minSwampVersion: "20261223.000000.0",
     }),
     [],

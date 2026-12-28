@@ -298,6 +298,7 @@ export class RemoveExtensionService {
       ["reports", "report-bundles"],
       ["webhooks", "webhook-bundles"],
       ["auditSinks", "audit-sink-bundles"],
+      ["eventSources", "event-source-bundles"],
     ];
     let bundleDirsRemoved = 0;
     for (const [sourceKind, bundleKind] of BUNDLE_MAPPINGS) {

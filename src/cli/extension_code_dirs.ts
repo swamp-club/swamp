@@ -27,6 +27,7 @@ import { resolveReportsDir } from "./resolve_reports_dir.ts";
 import { resolveVaultsDir } from "./resolve_vaults_dir.ts";
 import { resolveWebhooksDir } from "./resolve_webhooks_dir.ts";
 import { resolveAuditSinksDir } from "./resolve_audit_sinks_dir.ts";
+import { resolveEventSourcesDir } from "./resolve_event_sources_dir.ts";
 import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 
 export interface ExtensionDirOptions {
@@ -72,6 +73,7 @@ export function ownExtensionDirs(
       ["reports", [resolveAbsoluteKindDir(resolveReportsDir)]],
       ["webhooks", [resolveAbsoluteKindDir(resolveWebhooksDir)]],
       ["auditSinks", [resolveAbsoluteKindDir(resolveAuditSinksDir)]],
+      ["eventSources", [resolveAbsoluteKindDir(resolveEventSourcesDir)]],
     ]),
   };
 }

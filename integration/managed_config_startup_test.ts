@@ -459,6 +459,7 @@ Deno.test("configureStartupExtensions: a failed datastore resolution is remember
           hotLoadDatastores: () => Promise.resolve(),
           hotLoadWebhooks: () => Promise.resolve(),
           hotLoadAuditSinks: () => Promise.resolve(),
+          hotLoadEventSources: () => Promise.resolve(),
           findFailedLocalSource: () => null,
           withInstallLock: (fn) => fn(),
           providesType: () => Promise.resolve(false),

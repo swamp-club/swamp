@@ -30,7 +30,8 @@ export type DuplicateTypeKind =
   | "datastore"
   | "report"
   | "webhook"
-  | "auditSink";
+  | "auditSink"
+  | "eventSource";
 
 export interface DuplicateTypeOccupant {
   readonly extensionName: string;

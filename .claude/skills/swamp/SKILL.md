@@ -45,7 +45,7 @@ no `attributes` or has `attributesOmitted: true`.
   expressions for idempotent execution and assert steps for validation.
 - **Vaults** — secret storage referenced by behaviors at runtime.
 - **Extensions** — TypeScript packages adding behavior types, vault backends,
-  datastores, reports, webhook handlers, and audit sinks.
+  datastores, reports, webhook handlers, audit sinks, and event sources.
 - **Grants** — authorization rules for swamp serve access control.
 - **Serve** — exposes the repo over the network with TLS and authentication.
 
@@ -62,7 +62,7 @@ Route to the right guide based on what the user needs.
 | Vaults — create, store/read secrets, expressions                                                        | [references/vault/guide.md](references/vault/guide.md)                                               |
 | Reports — run, configure, view, filter                                                                  | [references/report/guide.md](references/report/guide.md)                                             |
 | Repository — init, upgrade, datastores, migrate to v3, sources                                          | [references/repo/guide.md](references/repo/guide.md)                                                 |
-| Extensions — create behaviors/vaults/datastores/reports/webhooks/audit sinks, smoke test, quality score | [references/extension/guide.md](references/extension/guide.md)                                       |
+| Extensions — create behaviors/vaults/datastores/reports/webhooks/audit sinks/event sources, test, score | [references/extension/guide.md](references/extension/guide.md)                                       |
 | Publishing — push extensions to registry, deprecate                                                     | [references/extension-publish/guide.md](references/extension-publish/guide.md)                       |
 | Swamp apps — React apps, charts, capabilities, approval                                                 | [references/app/guide.md](references/app/guide.md)                                                   |
 | Swamp's own issues (swamp.club Lab) — file bugs, features, security reports about swamp                 | [references/issue/guide.md](references/issue/guide.md)                                               |

@@ -1,23 +1,26 @@
 # Swamp Extension
 
-Create TypeScript extensions that swamp loads at startup. Five extension types
+Create TypeScript extensions that swamp loads at startup. The extension types
 share the same workflow: implement an interface, register in a manifest, publish
 via the [extension-publish guide](../extension-publish/guide.md).
 
 ## Determine Extension Type
 
-| User intent                                     | Type       | Export                   | Location                         |
-| ----------------------------------------------- | ---------- | ------------------------ | -------------------------------- |
-| New data source, API integration, automation    | Behavior   | `export const behavior`  | `extensions/behaviors/*.ts`      |
-| Custom secret backend (HashiCorp Vault, 1P, …)  | Vault      | `export const vault`     | `extensions/vaults/*/mod.ts`     |
-| Custom storage backend (GCS, DB, …)             | Datastore  | `export const datastore` | `extensions/datastores/*/mod.ts` |
-| Repeatable analysis of behavior/workflow output | Report     | `export const report`    | `extensions/reports/*.ts`        |
-| Custom `swamp serve` webhook auth/response      | Webhook    | `export const webhook`   | `extensions/webhooks/*.ts`       |
-| Send `swamp serve` audit events to a SIEM/queue | Audit sink | `export const auditSink` | `extensions/auditSinks/*.ts`     |
+| User intent                                     | Type         | Export                     | Location                         |
+| ----------------------------------------------- | ------------ | -------------------------- | -------------------------------- |
+| New data source, API integration, automation    | Behavior     | `export const behavior`    | `extensions/behaviors/*.ts`      |
+| Custom secret backend (HashiCorp Vault, 1P, …)  | Vault        | `export const vault`       | `extensions/vaults/*/mod.ts`     |
+| Custom storage backend (GCS, DB, …)             | Datastore    | `export const datastore`   | `extensions/datastores/*/mod.ts` |
+| Repeatable analysis of behavior/workflow output | Report       | `export const report`      | `extensions/reports/*.ts`        |
+| Custom `swamp serve` webhook auth/response      | Webhook      | `export const webhook`     | `extensions/webhooks/*.ts`       |
+| Send `swamp serve` audit events to a SIEM/queue | Audit sink   | `export const auditSink`   | `extensions/auditSinks/*.ts`     |
+| Watch an external system and emit its events    | Event source | `export const eventSource` | `extensions/eventSources/*.ts`   |
 
 For webhook extensions, read
 [references/webhook/api.md](references/webhook/api.md). For audit sinks, read
-[references/audit-sink/api.md](references/audit-sink/api.md).
+[references/audit-sink/api.md](references/audit-sink/api.md). For event sources,
+read [references/event-source/api.md](references/event-source/api.md): they can
+be written, tested and published, but `swamp serve` does not run them yet.
 
 ## Add a Method to a Behavior Type You Already Have
 
@@ -97,11 +100,11 @@ so existing extensions need no change.
    ```
 
    Available filters: `--content-type` (models, workflows, vaults, datastores,
-   reports, webhooks, audit-sinks, skills, apps), `--label`, `--collective`, and
-   `--platform` — an OS/architecture id such as `linux-x86_64` or
-   `darwin-aarch64`, not a cloud provider. Add `--platform` only when the host's
-   platform matters: it drops extensions that declare no platforms. Prefer
-   `@swamp/*` official extensions first.
+   reports, webhooks, audit-sinks, event-sources, skills, apps), `--label`,
+   `--collective`, and `--platform` — an OS/architecture id such as
+   `linux-x86_64` or `darwin-aarch64`, not a cloud provider. Add `--platform`
+   only when the host's platform matters: it drops extensions that declare no
+   platforms. Prefer `@swamp/*` official extensions first.
 
 2. **Inspect before pulling.** Once you find a candidate, check its types and
    methods with `extension info` — don't pull until you confirm it has what you

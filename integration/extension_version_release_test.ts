@@ -23,6 +23,7 @@ import {
   releaseReplacedBundles,
 } from "../src/domain/extensions/bundle_module.ts";
 import { auditSinkKindAdapter } from "../src/domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../src/domain/extensions/event_source_kind_adapter.ts";
 import { datastoreKindAdapter } from "../src/domain/extensions/datastore_kind_adapter.ts";
 import { ExtensionLoader } from "../src/domain/extensions/extension_loader.ts";
 import type { KindAdapter } from "../src/domain/extensions/kind_adapter.ts";
@@ -39,6 +40,7 @@ import { modelRegistry } from "../src/domain/models/model.ts";
 import { reportRegistry } from "../src/domain/reports/report_registry.ts";
 import type { DenoRuntime } from "../src/domain/runtime/deno_runtime.ts";
 import { auditSinkTypeRegistry } from "../src/domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../src/domain/event_sources/event_source_type_registry.ts";
 import { vaultTypeRegistry } from "../src/domain/vaults/vault_type_registry.ts";
 import { webhookTypeRegistry } from "../src/domain/webhooks/webhook_type_registry.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -114,6 +116,12 @@ export const model = { type: "${type}", version: "2026.01.01.${version}",
     adapter: auditSinkKindAdapter,
     registry: auditSinkTypeRegistry,
     bundle: provider("auditSink", "createSink"),
+  },
+  {
+    name: "event source",
+    adapter: eventSourceKindAdapter,
+    registry: eventSourceTypeRegistry,
+    bundle: provider("eventSource", "create"),
   },
   {
     name: "report",

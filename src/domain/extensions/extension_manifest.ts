@@ -183,6 +183,7 @@ const ExtensionManifestSchemaV1 = z.object({
   reports: manifestList("reports", safePathString).optional(),
   webhooks: manifestList("webhooks", safePathString).optional(),
   auditSinks: manifestList("auditSinks", safePathString).optional(),
+  eventSources: manifestList("eventSources", safePathString).optional(),
   skills: manifestList("skills", safePathString).optional(),
   apps: manifestList("apps", safePathString).optional(),
   shares: manifestList("shares", ManifestShareSchema).refine(
@@ -215,11 +216,12 @@ const ExtensionManifestSchemaV1 = z.object({
     (data.reports && data.reports.length > 0) ||
     (data.webhooks && data.webhooks.length > 0) ||
     (data.auditSinks && data.auditSinks.length > 0) ||
+    (data.eventSources && data.eventSources.length > 0) ||
     (data.skills && data.skills.length > 0) ||
     (data.apps && data.apps.length > 0),
   {
     message:
-      "Extension must include at least one behavior, workflow, vault, datastore, report, webhook, audit sink, skill, or app",
+      "Extension must include at least one behavior, workflow, vault, datastore, report, webhook, audit sink, event source, skill, or app",
   },
 ).superRefine((data, ctx) => {
   for (const [index, share] of (data.shares ?? []).entries()) {
@@ -260,6 +262,7 @@ export interface ExtensionManifest {
   reports: string[];
   webhooks: string[];
   auditSinks: string[];
+  eventSources: string[];
   skills: string[];
   /** Folders holding an `app.yaml`, relative to the manifest. */
   apps: string[];
@@ -360,6 +363,7 @@ export function parseExtensionManifest(content: string): ExtensionManifest {
     reports: result.data.reports ?? [],
     webhooks: result.data.webhooks ?? [],
     auditSinks: result.data.auditSinks ?? [],
+    eventSources: result.data.eventSources ?? [],
     skills: result.data.skills ?? [],
     apps: result.data.apps ?? [],
     ...(result.data.shares !== undefined && result.data.shares.length > 0

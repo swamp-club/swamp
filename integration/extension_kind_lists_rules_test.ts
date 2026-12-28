@@ -28,9 +28,13 @@ import {
 
 // a file that lists extension kinds names the oldest and a newer one together
 const LIST_MARKERS: readonly [anchor: string, kinds: readonly string[]][] = [
-  ['"reports"', ['"webhooks"', '"auditSinks"']],
-  ['"report"', ['"webhook"', '"auditSink"']],
-  ['"report-bundles"', ['"webhook-bundles"', '"audit-sink-bundles"']],
+  ['"reports"', ['"webhooks"', '"auditSinks"', '"eventSources"']],
+  ['"report"', ['"webhook"', '"auditSink"', '"eventSource"']],
+  ['"report-bundles"', [
+    '"webhook-bundles"',
+    '"audit-sink-bundles"',
+    '"event-source-bundles"',
+  ]],
 ];
 
 function withoutComments(source: string): string {
@@ -42,13 +46,13 @@ function count(source: string, token: string): number {
   return source.split(token).length - 1;
 }
 
-Deno.test("extension kinds: a file that lists webhooks beside reports lists audit sinks as often", async () => {
+Deno.test("extension kinds: a file that lists webhooks beside reports lists every newer kind as often", async () => {
   const uneven: string[] = [];
   for await (const file of productionSourceFiles(SRC_DIR)) {
     const source = withoutComments(await Deno.readTextFile(file));
     for (const [anchor, kinds] of LIST_MARKERS) {
       const counts = kinds.map((kind) => count(source, kind));
-      if (!source.includes(anchor) || counts[0] === counts[1]) continue;
+      if (!source.includes(anchor) || new Set(counts).size === 1) continue;
       uneven.push(
         `${repoRelative(file)}: ${
           kinds.map((kind, i) => `${kind} x${counts[i]}`).join(", ")
@@ -59,7 +63,7 @@ Deno.test("extension kinds: a file that lists webhooks beside reports lists audi
   assertEquals(uneven, []);
 });
 
-Deno.test("extension kinds: a list that spreads webhook files spreads the audit sink ones next", async () => {
+Deno.test("extension kinds: a list that spreads webhook files spreads the newer kinds' next", async () => {
   const missing: string[] = [];
   for await (const file of productionSourceFiles(SRC_DIR)) {
     const lines = (await Deno.readTextFile(file)).split("\n");
@@ -73,10 +77,13 @@ Deno.test("extension kinds: a list that spreads webhook files spreads the audit 
       ) {
         continue;
       }
-      const wanted = line.replace("Webhook", "AuditSink")
-        .replace("webhook", "auditSink");
-      if (lines[i + 1] !== wanted) {
-        missing.push(`${repoRelative(file)}:${i + 1}`);
+      for (const [offset, kind] of ["auditSink", "eventSource"].entries()) {
+        const wanted = line
+          .replace("Webhook", kind[0].toUpperCase() + kind.slice(1))
+          .replace("webhook", kind);
+        if (lines[i + 1 + offset] !== wanted) {
+          missing.push(`${repoRelative(file)}:${i + 1}: ${kind}`);
+        }
       }
     }
   }

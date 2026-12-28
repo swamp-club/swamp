@@ -24,6 +24,7 @@ import { reportRegistry } from "../domain/reports/report_registry.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
 import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../domain/event_sources/event_source_type_registry.ts";
 import { removeAttachedExtensionsForType } from "../domain/extensions/model_kind_adapter.ts";
 import type { ExtensionCatalogStore } from "../infrastructure/persistence/extension_catalog_store.ts";
 import { canonicalizePath } from "../infrastructure/persistence/canonicalize_path.ts";
@@ -34,7 +35,8 @@ export type PulledTypeKind =
   | "datastore"
   | "report"
   | "webhook"
-  | "auditSink";
+  | "auditSink"
+  | "eventSource";
 
 export interface PulledTypeRef {
   readonly kind: PulledTypeKind | "extension";
@@ -54,6 +56,7 @@ const PULLED_TYPE_KINDS: ReadonlySet<string> = new Set<PulledTypeKind>([
   "report",
   "webhook",
   "auditSink",
+  "eventSource",
 ]);
 
 export function isPulledTypeKind(kind: string): kind is PulledTypeKind {
@@ -86,7 +89,7 @@ export function capturePulledTypes(
 
 /**
  * a pulled extension declaring a built-in type never replaces it, and removing
- * the extension never unregisters it; no webhook or audit sink
+ * the extension never unregisters it; no webhook, audit sink or event source
  * type is built in
  */
 export function isBuiltInType(
@@ -103,6 +106,7 @@ export function isBuiltInType(
       return reportRegistry.isBuiltIn(ref.type);
     case "webhook":
     case "auditSink":
+    case "eventSource":
       return false;
   }
 }
@@ -130,6 +134,9 @@ export function unregisterPulledType(
       return true;
     case "auditSink":
       auditSinkTypeRegistry.invalidateType(ref.type);
+      return true;
+    case "eventSource":
+      eventSourceTypeRegistry.invalidateType(ref.type);
       return true;
   }
 }

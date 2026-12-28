@@ -1645,6 +1645,7 @@ for (
     "reports",
     "webhooks",
     "auditSinks",
+    "eventSources",
   ]
 ) {
   Deno.test(`prepareInstall: the safety check reads ${dir} sources`, async () => {

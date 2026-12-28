@@ -123,6 +123,7 @@ import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapte
 import { reportKindAdapter } from "../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
 import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { setConsoleGuardJsonMode } from "../domain/models/console_guard.ts";
@@ -131,6 +132,7 @@ import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_regist
 import { reportRegistry } from "../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
 import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../domain/event_sources/event_source_type_registry.ts";
 import {
   closeV3DatastoresAfterFailure,
   closeV3DatastoresAfterSuccess,
@@ -361,8 +363,10 @@ import { resolveReportsDir } from "./resolve_reports_dir.ts";
 export { resolveReportsDir };
 import { resolveWebhooksDir } from "./resolve_webhooks_dir.ts";
 import { resolveAuditSinksDir } from "./resolve_audit_sinks_dir.ts";
+import { resolveEventSourcesDir } from "./resolve_event_sources_dir.ts";
 export { resolveWebhooksDir };
 export { resolveAuditSinksDir };
+export { resolveEventSourcesDir };
 
 const logger = getLogger(["swamp", "cli"]);
 
@@ -585,6 +589,10 @@ export async function configureStartupExtensions(
     resolvedSources,
     "auditSinks",
   );
+  const sourceEventSourcesDirs = collectDirsForKind(
+    resolvedSources,
+    "eventSources",
+  );
   const mountedSourceDirs = flattenSourceKindDirs(resolvedSources);
 
   const sourceDirsByKind: Partial<Record<ExtensionKind, string[]>> = {
@@ -594,6 +602,7 @@ export async function configureStartupExtensions(
     reports: sourceReportsDirs,
     webhooks: sourceWebhooksDirs,
     auditSinks: sourceAuditSinksDirs,
+    eventSources: sourceEventSourcesDirs,
   };
   const kindDirs = new Map<ExtensionKind, string[]>(
     [...ownDirs].map(([kind, dirs]) => [
@@ -1013,6 +1022,24 @@ export async function configureStartupExtensions(
           ),
       )
     );
+    eventSourceTypeRegistry.setLoader(() =>
+      withLoaderContext(
+        eventSourceTypeRegistry,
+        (lockfilePath, repository, localLockfilePath) =>
+          loadUserEventSources(
+            repoDir,
+            marker,
+            denoRuntime,
+            mergeManifestDirs(sourceEventSourcesDirs, "eventSources"),
+            lazyResolver,
+            repository,
+            quiet,
+            effectiveExtDir,
+            lockfilePath,
+            localLockfilePath,
+          ),
+      )
+    );
 
     if (checkLocalFiles) {
       await checkForSupersededSkills(repoDir, marker, deferredWarnings);
@@ -1243,6 +1270,7 @@ export interface DeferredWarning {
     | "report"
     | "webhook"
     | "auditSink"
+    | "eventSource"
     | "extensions"
     | "skills"
     | "skill-migration";
@@ -1937,6 +1965,98 @@ async function loadUserAuditSinks(
     }
     logger
       .warn`Failed to load user audit sink extensions: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+}
+
+async function loadUserEventSources(
+  repoDir: string,
+  marker: RepoMarkerData | null,
+  denoRuntime: EmbeddedDenoRuntime,
+  sourceDirs: string[] = [],
+  resolverFactory?: () => Promise<DatastorePathResolver | undefined>,
+  repository?: ExtensionRepository,
+  _quiet = false,
+  extensionsDir?: string,
+  managedLockfilePath?: string,
+  localLockfilePath?: string,
+): Promise<void> {
+  try {
+    const extBase = extensionsDir ?? repoDir;
+    const eventSourcesDir = resolveEventSourcesDir(marker);
+    const absoluteEventSourcesDir = isAbsolute(eventSourcesDir)
+      ? eventSourcesDir
+      : resolve(extBase, eventSourcesDir);
+
+    const resolver = resolverFactory ? await resolverFactory() : undefined;
+    const loader = new ExtensionLoader(
+      denoRuntime,
+      eventSourceKindAdapter,
+      repoDir,
+      resolver,
+      repository,
+      new ProcessBundleProber(),
+      createDenoInfoModuleGraphReader,
+      VERSION,
+    );
+    const modelsDir = resolveModelsDir(marker);
+    const lockfilePath = managedLockfilePath ?? join(
+      isAbsolute(modelsDir) ? modelsDir : resolve(repoDir, modelsDir),
+      "upstream_extensions.json",
+    );
+    const pulledDirs = await enumeratePulledExtensionDirs(
+      lockfilePath,
+      repoDir,
+      "eventSources",
+      undefined,
+      localLockfilePath,
+    );
+
+    if (repository) {
+      eventSourceTypeRegistry.setTypeLoader(async (type) => {
+        await loader.loadSingleType(type);
+      });
+
+      const result = await loader.buildIndex(absoluteEventSourcesDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        indexOnly: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "eventSource");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user event source ${failure.file}: ${failure.error}`;
+      }
+    } else {
+      const result = await loader.load(absoluteEventSourcesDir, {
+        additionalDirs: [...sourceDirs, ...pulledDirs],
+        skipAlreadyRegistered: true,
+      });
+
+      throwOnTransientLoadFailures(result.failed, "eventSource");
+
+      for (const failure of result.failed) {
+        logger
+          .warn`Failed to load user event source ${failure.file}: ${failure.error}`;
+      }
+    }
+  } catch (error) {
+    if (error instanceof UserError) throw error;
+    if (error instanceof Deno.errors.NotFound) return;
+    if (isMissingHomeError(error)) return;
+    if (isTransientError(error)) {
+      throw new UserError(
+        `Failed to load extension event sources: ${
+          error instanceof Error ? error.message : String(error)
+        }. ` +
+          "If another swamp process is writing the extension index, retry once it finishes.",
+        "lock_timeout",
+      );
+    }
+    logger
+      .warn`Failed to load user event source extensions: ${
       error instanceof Error ? error.message : String(error)
     }`;
   }

@@ -677,7 +677,7 @@ sources:
      root are ignored to prevent double-loading.
 - `only` — optional filter limiting which extension types to load from this
   source: `models`, `vaults`, `datastores`, `reports`, `webhooks`, `auditSinks`,
-  `workflows`.
+  `eventSources`, `workflows`.
 
 ### Managing Sources
 

@@ -57,6 +57,9 @@
         ],
         "auditSinks": [
           "a.ts"
+        ],
+        "eventSources": [
+          "e.ts"
         ]
       },
       "expect": [
@@ -66,7 +69,8 @@
         "datastores/s.ts",
         "reports/r.ts",
         "webhooks/w.ts",
-        "auditSinks/a.ts"
+        "auditSinks/a.ts",
+        "eventSources/e.ts"
       ]
     },
     {

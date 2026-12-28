@@ -575,6 +575,7 @@ const LOCAL_ROOT_DIRS = [
   "pulled-extensions",
   "webhook-bundles",
   "audit-sink-bundles",
+  "event-source-bundles",
   "audit-wal",
   "app-dev",
   "definitions",

@@ -85,16 +85,22 @@ function resolveServerUrl(): string {
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
 
+/** spellings accepted beside the registry's own names */
+const CONTENT_TYPE_SPELLINGS: ReadonlyMap<string, string> = new Map([
+  ["audit-sinks", "auditSinks"],
+  ["event-sources", "eventSources"],
+]);
+
 export function registryContentTypes(typed: readonly string[]): string[] {
   const types = canonicalExtensionKinds(
-    typed.map((type) => type === "audit-sinks" ? "auditSinks" : type),
+    typed.map((type) => CONTENT_TYPE_SPELLINGS.get(type) ?? type),
   );
   for (const type of types) {
     if (!EXTENSION_CONTENT_TYPES.includes(type)) {
       throw new UserError(
         `Invalid content type: "${type}". Must be one of: ${
           EXTENSION_CONTENT_TYPES.join(", ")
-        } (behaviors is accepted for models, audit-sinks for auditSinks)`,
+        } (behaviors is accepted for models, audit-sinks for auditSinks, event-sources for eventSources)`,
       );
     }
   }

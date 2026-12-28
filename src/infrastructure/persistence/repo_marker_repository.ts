@@ -75,6 +75,7 @@ export interface RepoMarkerData {
   reportsDir?: string;
   webhooksDir?: string;
   auditSinksDir?: string;
+  eventSourcesDir?: string;
   repoId?: string;
   telemetryEndpoint?: string;
   telemetryDisabled?: boolean;

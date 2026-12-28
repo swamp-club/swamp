@@ -36,6 +36,7 @@ function makeMetadata(
     reports: [],
     webhooks: [],
     auditSinks: [],
+    eventSources: [],
     skills: [],
     ...overrides,
   };

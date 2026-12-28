@@ -130,6 +130,7 @@ export interface ExtensionInstallerPort {
   hotLoadDatastores(): Promise<void>;
   hotLoadWebhooks(): Promise<void>;
   hotLoadAuditSinks(): Promise<void>;
+  hotLoadEventSources(): Promise<void>;
   /**
    * distinguishes a local indexing failure from an untrusted registry
    * collective
@@ -618,6 +619,7 @@ export class ExtensionAutoResolver {
       await extensionInstaller.hotLoadDatastores();
       await extensionInstaller.hotLoadWebhooks();
       await extensionInstaller.hotLoadAuditSinks();
+      await extensionInstaller.hotLoadEventSources();
       return newModelsCount;
     });
   }
@@ -713,6 +715,8 @@ export function contentMetadataProvidesType(
     ...metadata.vaults,
     ...metadata.datastores,
     ...metadata.webhooks,
+    ...metadata.auditSinks,
+    ...(metadata.eventSources ?? []),
   ].some((entry) =>
     typeof entry?.type === "string" &&
     normalizedTypeOrNull(entry.type) === wanted

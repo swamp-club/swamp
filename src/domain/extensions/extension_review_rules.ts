@@ -53,7 +53,8 @@ export type ExtensionContentKind =
   | "datastore"
   | "report"
   | "webhook"
-  | "auditSink";
+  | "auditSink"
+  | "eventSource";
 
 export interface ReviewSource {
   path: string;
@@ -297,6 +298,7 @@ export const DEFAULT_REVIEW_RULES: ReviewRule[] = [
       "report",
       "webhook",
       "auditSink",
+      "eventSource",
     ],
     detect: (source) => {
       if (!source.isEntryPoint) return [];

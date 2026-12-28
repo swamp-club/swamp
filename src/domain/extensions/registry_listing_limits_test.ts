@@ -39,6 +39,7 @@ function emptyMetadata(): ExtensionContentMetadata {
     reports: [],
     webhooks: [],
     auditSinks: [],
+    eventSources: [],
     skills: [],
   };
 }

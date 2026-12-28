@@ -125,6 +125,7 @@ Deno.test("EXTENSION_EXPORT_NAMES: covers every non-workflow kind", () => {
     "reports",
     "webhooks",
     "auditSinks",
+    "eventSources",
   ];
   assertEquals(Object.keys(EXTENSION_EXPORT_NAMES).sort(), expected.sort());
 });

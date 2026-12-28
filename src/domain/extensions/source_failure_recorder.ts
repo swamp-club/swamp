@@ -37,7 +37,8 @@ export type KindDir =
   | "datastores"
   | "reports"
   | "webhooks"
-  | "auditSinks";
+  | "auditSinks"
+  | "eventSources";
 
 export interface SourceFailureTransition {
   readonly source: SourceLocation;
@@ -161,6 +162,8 @@ export function kindDirToExtensionKind(
       return "webhook";
     case "auditSinks":
       return "auditSink";
+    case "eventSources":
+      return "eventSource";
   }
 }
 
@@ -181,6 +184,8 @@ export function extensionKindToKindDir(
       return "webhooks";
     case "auditSink":
       return "auditSinks";
+    case "eventSource":
+      return "eventSources";
   }
 }
 

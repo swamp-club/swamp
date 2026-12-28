@@ -32,7 +32,8 @@ export type FreshnessKind =
   | "datastore"
   | "report"
   | "webhook"
-  | "auditSink";
+  | "auditSink"
+  | "eventSource";
 
 export interface FreshnessCatalogRow {
   source_path: string;

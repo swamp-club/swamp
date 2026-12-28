@@ -247,7 +247,7 @@ Deno.test("doctorExtensions: per-kind throw isolation — a thrown ensureLoaded 
   assertEquals(completedEvents.length, DOCTOR_REGISTRY_ORDER.length);
 });
 
-Deno.test("doctorExtensions: completed report has all six registry keys even on pass", async () => {
+Deno.test("doctorExtensions: completed report has all seven registry keys even on pass", async () => {
   resetExtensionLoadWarnings();
   const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
 
@@ -261,6 +261,7 @@ Deno.test("doctorExtensions: completed report has all six registry keys even on 
   assertEquals(keys, [
     "auditSink",
     "datastore",
+    "eventSource",
     "model",
     "report",
     "vault",

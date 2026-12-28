@@ -37,6 +37,7 @@ export const REGISTRY_LISTING_LIMITS = {
   skills: 30,
   webhooks: 20,
   auditSinks: 20,
+  eventSources: 20,
   globalArgumentsPerModel: 30,
   methodsPerModel: 50,
   argumentsPerMethod: 30,
@@ -95,6 +96,7 @@ export function registryListingLimitBreaches(
   check("skills", metadata.skills.length, L.skills);
   check("webhooks", metadata.webhooks.length, L.webhooks);
   check("auditSinks", metadata.auditSinks.length, L.auditSinks);
+  check("eventSources", metadata.eventSources?.length ?? 0, L.eventSources);
 
   for (const model of metadata.models) {
     const owner = `behavior ${model.type} (${model.fileName})`;

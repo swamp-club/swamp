@@ -90,6 +90,7 @@ const BUNDLE_DIR_NAMES: readonly string[] = [
   SWAMP_SUBDIRS.reportBundles,
   SWAMP_SUBDIRS.webhookBundles,
   SWAMP_SUBDIRS.auditSinkBundles,
+  SWAMP_SUBDIRS.eventSourceBundles,
 ];
 
 function toForwardSlashes(p: string): string {
