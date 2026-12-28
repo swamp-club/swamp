@@ -24,6 +24,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { join } from "@std/path";
 import { hostname } from "node:os";
 import { waitFor } from "@swamp-club/swamp-testing";
@@ -983,4 +984,52 @@ Deno.test("acquireV3WriterLock: a commit section waiting on another holder polls
       }
     });
   }
+});
+
+Deno.test("acquireV3WriterLock: a wait for serve warns that it waits for swamp serve, then refuses with --server once serve renews past the grace", async () => {
+  const captured: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => captured.push(record) },
+    loggers: [
+      {
+        category: ["datastore", "v3"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await withTempDir(async (dir) => {
+      const release = await acquireV3WriterLock(dir, {
+        role: "serve",
+        ttlMs: 900,
+      });
+      try {
+        const other = new ProcessRuntime(`other-${crypto.randomUUID()}`);
+        const error = await other.run(() =>
+          assertRejects(
+            () =>
+              acquireV3WriterLock(dir, {
+                maxWaitMs: 60_000,
+                poll: COMMIT_SECTION_LEASE_POLL,
+                serveGraceMs: 1_200,
+              }),
+            V3WriterBusyError,
+          )
+        );
+        assertEquals(error.code, "datastore_v3_writer_busy");
+        assertStringIncludes(error.message, "add --server <url>");
+      } finally {
+        await release();
+      }
+    });
+  } finally {
+    await reset();
+  }
+  const waiting = captured.map((record) => record.message.join(""))
+    .filter((message) => message.startsWith("Waiting for"));
+  assertEquals(waiting.length, 1);
+  assertStringIncludes(waiting[0], "Waiting for swamp serve (");
 });

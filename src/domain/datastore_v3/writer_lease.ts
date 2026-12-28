@@ -354,6 +354,16 @@ export interface AcquireWriterLeaseOptions {
    * when the queue stops moving rather than after maxWaitMs
    */
   readonly queue?: WriterLeaseQueue;
+  /**
+   * past this long, an unqueued wait gives up on a serve it has seen renew: one
+   * that crashed or stopped never renews, and is waited for until it lapses
+   */
+  readonly serveGraceMs?: number;
+  /** told of the holder while an unqueued wait goes on */
+  readonly onBusy?: (
+    inspection: WriterLeaseInspection,
+    waitedMs: number,
+  ) => void;
 }
 
 /** waiter tickets live apart from writer/, which the lease's readers list */
@@ -413,6 +423,27 @@ export interface WriterLeaseQueue {
 }
 
 const WAITING_NOTICE_MS = 10_000;
+const FIRST_BUSY_NOTICE_MS = 1_000;
+
+/** compares a holder's renewal times only with each other, never with a clock */
+class RenewalWatch {
+  #fence: number | undefined;
+  #first: number | undefined;
+  #renewed = false;
+
+  sawRenewal(records: WriterLeaseRecords): boolean {
+    if (records.fence !== this.#fence) {
+      this.#fence = records.fence;
+      this.#first = undefined;
+      this.#renewed = false;
+    }
+    if (records.renewedAt !== undefined) {
+      this.#first ??= records.renewedAt;
+      if (records.renewedAt !== this.#first) this.#renewed = true;
+    }
+    return this.#renewed;
+  }
+}
 
 export class WriterLease {
   readonly #options: WriterLeaseOptions;
@@ -429,6 +460,8 @@ export class WriterLease {
     const started = o.now();
     let retry = o.retryMs ?? 250;
     let before = options.before;
+    let noticeAt = FIRST_BUSY_NOTICE_MS;
+    const renewals = new RenewalWatch();
     for (;;) {
       let records: WriterLeaseRecords;
       if (before !== undefined) {
@@ -446,8 +479,16 @@ export class WriterLease {
         records = await this.#read();
       }
       const waited = o.now() - started;
-      if (waited >= options.maxWaitMs) {
+      const renewed = renewals.sawRenewal(records);
+      const serveStays = options.serveGraceMs !== undefined &&
+        records.record?.role === "serve" && renewed &&
+        waited >= options.serveGraceMs;
+      if (waited >= options.maxWaitMs || serveStays) {
         throw new WriterLeaseBusyError(inspectionOf(records, "held"), waited);
+      }
+      if (waited >= noticeAt) {
+        noticeAt = waited + WAITING_NOTICE_MS;
+        options.onBusy?.(inspectionOf(records, "held"), waited);
       }
       await o.delay(Math.min(retry, options.maxWaitMs - waited));
       retry = Math.min(retry * 2, o.maxRetryMs ?? 2_000);

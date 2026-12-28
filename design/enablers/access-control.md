@@ -2098,7 +2098,7 @@ changes.
    version a peer wrote. Anything else, including a local CLI write, is a
    peer change, so a grant written by `swamp access grant create` without
    `--server` reaches a running serve at its next poll in both
-   `--grant-reload` modes; one written with `--server`, or an
+   `--grant-reload` modes (on v3 it is refused while serve runs); one written with `--server`, or an
    `access reload --server`, is in force when the command returns, and
    `access reload` without `--server` reloads only the CLI's own snapshot.
    A peer change refreshes only the catalog rows of the types the

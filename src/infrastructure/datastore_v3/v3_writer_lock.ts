@@ -162,6 +162,7 @@ interface Held {
     readonly role?: "serve";
     readonly poll?: V3LeasePoll;
     readonly queue?: V3LeaseQueue;
+    readonly serveGraceMs?: number;
   };
   /**
    * a one-shot command's hold just ends: its later commits are refused too, so
@@ -196,6 +197,8 @@ export interface AcquireV3WriterLockOptions {
    * an acquire that may wait (maxWaitMs above 0) queues
    */
   readonly queue?: V3LeaseQueue;
+  /** refuses this soon once serve is seen to stay; an unqueued acquire only */
+  readonly serveGraceMs?: number;
 }
 
 export interface V3LeaseQueue {
@@ -233,6 +236,9 @@ export async function acquireV3WriterLock(
         ...(options.role !== undefined ? { role: options.role } : {}),
         ...(options.poll !== undefined ? { poll: options.poll } : {}),
         ...(options.queue !== undefined ? { queue: options.queue } : {}),
+        ...(options.serveGraceMs !== undefined
+          ? { serveGraceMs: options.serveGraceMs }
+          : {}),
       },
     };
     created.acquiring = retakeLease(created, datastorePath, maxWaitMs).then(
@@ -338,6 +344,9 @@ async function retakeLease(
     ...(retake.role !== undefined ? { role: retake.role } : {}),
     ...(retake.poll !== undefined ? { poll: retake.poll } : {}),
     ...(retake.queue !== undefined ? { queue: retake.queue } : {}),
+    ...(retake.serveGraceMs !== undefined
+      ? { serveGraceMs: retake.serveGraceMs }
+      : {}),
   });
   entry.hold = hold;
   entry.confirmedAt = asked;
@@ -667,6 +676,7 @@ async function takeLease(
     readonly role?: "serve";
     readonly poll?: V3LeasePoll;
     readonly queue?: V3LeaseQueue;
+    readonly serveGraceMs?: number;
   },
 ): Promise<WriterLeaseHold> {
   await refuseLiveV3LegacyWriter(datastorePath);
@@ -688,6 +698,10 @@ async function takeLease(
       ...(floor !== undefined ? { floor } : {}),
       ...(marker !== undefined ? { before: marker } : {}),
       ...(queue !== undefined ? { queue } : {}),
+      ...(options.serveGraceMs !== undefined
+        ? { serveGraceMs: options.serveGraceMs }
+        : {}),
+      onBusy: (inspection) => warnBusy(datastorePath, inspection),
     });
   } catch (error) {
     if (error instanceof WriterLeaseBusyError) {
@@ -717,6 +731,20 @@ async function takeLease(
     hold.predecessorClean,
   );
   return hold;
+}
+
+function warnBusy(
+  datastorePath: string,
+  inspection: WriterLeaseInspection,
+): void {
+  const { holder, pid } = lockInfoOf(inspection);
+  if (inspection.record?.role === "serve") {
+    logger
+      .warn`Waiting for swamp serve (${holder}, pid ${pid}) to release the v3 datastore at ${datastorePath}`;
+    return;
+  }
+  logger
+    .warn`Waiting for another swamp process (${holder}, pid ${pid}) to finish writing the v3 datastore at ${datastorePath}`;
 }
 
 function queueOf(

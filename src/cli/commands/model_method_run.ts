@@ -290,7 +290,7 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
     not_authenticated        Not signed in (run 'swamp auth login')
     cancelled                Operation was cancelled (e.g. Ctrl+C)
 
-The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment variable (milliseconds) to wait longer.`,
+The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment variable (milliseconds) to wait longer. Unless it is set, a command that a running swamp serve keeps out of a v3 filesystem datastore is refused within seconds.`,
     )
     .arguments(
       `<${target}:${

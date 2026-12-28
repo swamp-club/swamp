@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { copy, exists, walk } from "@std/fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
@@ -34,6 +39,7 @@ import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_co
 import {
   acquireV3WriterLock,
   COMMIT_SECTION_LEASE_POLL,
+  type V3WriterLockRelease,
 } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { startProcessHost } from "./process_host.ts";
@@ -1334,6 +1340,116 @@ Deno.test({
           next.stop();
         }
       });
+    });
+  },
+});
+
+/** serve's hold, renewed several times a second as serve renews every 5 s */
+function holdAsServe(datastorePath: string): Promise<V3WriterLockRelease> {
+  return acquireV3WriterLock(datastorePath, { role: "serve", ttlMs: 900 });
+}
+
+/** how long the writer has asked to sleep for the lease so far */
+async function leaseWaited(writer: Writer): Promise<number> {
+  const answers = () => writer.messages.filter((m) => "leaseWaits" in m);
+  const before = answers().length;
+  writer.send({ kind: "leaseWaits" });
+  await waitFor(() => answers().length > before, "the lease waits");
+  const last = answers().at(-1)!;
+  return "leaseWaits" in last ? last.leaseWaits.reduce((a, b) => a + b, 0) : 0;
+}
+
+async function waitedPastGrace(writer: Writer): Promise<void> {
+  await waitFor(
+    async () => await leaseWaited(writer) > 3_000,
+    "the writer waited past the grace serve is given",
+    { timeoutMs: 20_000 },
+  );
+}
+
+Deno.test({
+  name:
+    "v3 local commit sections: a command started while serve holds the lease is refused long before the lock timeout",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withV3RowRepos({}, async (repos, datastorePath) => {
+      await closeV3Datastores();
+      const release = await holdAsServe(datastorePath);
+      const writer = startWriter("refused");
+      try {
+        writer.send({ kind: "recordLeaseWaits" });
+        await writer.seen((m) => "leaseWaits" in m, "recording");
+        const error = await assertRejects(
+          () => opened(writer, repos.repoA, repos.modelType.normalized),
+          Error,
+        );
+        assertStringIncludes(error.message, "swamp serve (");
+        assertStringIncludes(error.message, "Nothing was changed.");
+        const waited = await leaseWaited(writer);
+        assert(waited > 1_000 && waited < 30_000, `waited ${waited} ms`);
+      } finally {
+        writer.stop();
+        await release();
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 local commit sections: a command with work under way, or a lock timeout set, waits for serve past the grace",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withV3RowRepos({}, async (repos, datastorePath) => {
+      await closeV3Datastores();
+      const type = repos.modelType.normalized;
+      {
+        const writer = startWriter("under-way");
+        let release: V3WriterLockRelease | undefined;
+        try {
+          await opened(writer, repos.repoA, type);
+          writer.send({
+            kind: "write",
+            id: "late",
+            model: "m",
+            data: "d",
+            pause: true,
+          });
+          await writer.seen((m) => "paused" in m, "the write is under way");
+          release = await holdAsServe(datastorePath);
+          writer.send({ kind: "recordLeaseWaits" });
+          writer.send({ kind: "resume", id: "late" });
+          await waitedPastGrace(writer);
+          await release();
+          assertEquals(await written(writer, "late"), 1);
+          await closed(writer);
+        } finally {
+          writer.stop();
+          await release?.();
+        }
+      }
+      {
+        const release = await holdAsServe(datastorePath);
+        const writer = startWriter("patient");
+        try {
+          writer.send({ kind: "recordLeaseWaits" });
+          writer.send({
+            kind: "open",
+            repoDir: repos.repoB,
+            type,
+            env: { SWAMP_LOCK_TIMEOUT_MS: "60000" },
+          });
+          await waitedPastGrace(writer);
+          await release();
+          await writer.seen((m) => "opened" in m, "the writer opened");
+          await closed(writer);
+        } finally {
+          writer.stop();
+          await release();
+        }
+      }
     });
   },
 });
