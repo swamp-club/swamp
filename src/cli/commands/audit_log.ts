@@ -29,9 +29,8 @@ import {
 } from "../remote_run.ts";
 import type { AuditQueryResponse } from "../../serve/protocol.ts";
 import {
-  renderAuditEvent,
+  auditLogFollowRows,
   renderAuditLog,
-  renderAuditLogHeader,
   renderAuditLogOlderServe,
   renderAuditLogTruncated,
 } from "../../presentation/output/audit_log_output.ts";
@@ -164,16 +163,9 @@ export const auditLogCommand = withRemoteOptions(
           AuditQueryReplySchema,
         ),
       render: {
-        history: (events) => {
-          renderAuditLogHeader(ctx.outputMode);
-          for (const event of events) {
-            renderAuditEvent(event as Record<string, string>, ctx.outputMode);
-          }
-        },
+        ...auditLogFollowRows(ctx.outputMode),
         truncated: () => renderAuditLogTruncated(ctx.outputMode),
         olderServe: () => renderAuditLogOlderServe(ctx.outputMode),
-        live: (event) =>
-          renderAuditEvent(event as Record<string, string>, ctx.outputMode),
       },
       signal: ac.signal,
       cursor: options.cursor,

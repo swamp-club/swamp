@@ -2686,6 +2686,12 @@ later does not run until an admin saves it. If its approval was left behind, a
 push that puts it back by someone who is not an admin removes it. A change saved
 while the type cannot be loaded, whoever makes it, also ends the last approval.
 
+A type that is loaded and does not declare it is ordinary: writing its
+definitions never uses these records. While a type cannot be loaded, serve
+cannot tell, so an edit or delete by request is refused, with nothing changed,
+if the store cannot be reached. Any other value of `definedBy` is ignored with a
+warning.
+
 Grants protect serve only: someone who can write the repository's files directly
 can remove a definition without serve, which leaves its approval in place, and
 put the same content back.

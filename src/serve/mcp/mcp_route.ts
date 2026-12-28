@@ -167,6 +167,8 @@ export function createMcpRoute(deps: McpRouteDeps): McpRoute {
           sourceIp: call.sourceIp,
           signal: call.signal,
           writes: (MCP_WRITE_REQUEST_TYPES as readonly string[]).includes(type),
+          logFailure: (type, error) =>
+            logger.error("MCP request {type} failed: {error}", { type, error }),
         },
         caller,
         type,

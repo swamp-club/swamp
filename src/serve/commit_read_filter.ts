@@ -23,7 +23,10 @@
  * serve's own namespace shows
  */
 
-import { adminDefinedTypes } from "./admin_defined_types.ts";
+import {
+  type AdminDefinedTypes,
+  adminDefinedTypes,
+} from "./admin_defined_types.ts";
 import {
   type AggregateResourceResolver,
   partitionReadAccessOf,
@@ -200,9 +203,9 @@ export function memoized(
 export function serveResolver(
   ctx: ConnectionContext,
   v3: V3Datastore,
+  adminDefined: AdminDefinedTypes = adminDefinedTypes(),
 ): AggregateResourceResolver {
   const repos = ctx.repoContext;
-  const adminDefined = adminDefinedTypes();
   return {
     isAdminDefinedType: (type) => adminDefined(type.normalized),
     async model(ref) {

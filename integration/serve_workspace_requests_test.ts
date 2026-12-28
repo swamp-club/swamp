@@ -737,6 +737,13 @@ Deno.test("serve workspace requests: sign-in is refused to an integration, an ag
     for (const [code, frames] of cases) {
       assertEquals(errorFrame(await frames)?.error?.code, code);
     }
+    const wording = async (which: number) =>
+      errorFrame(await cases[which][1])?.error?.message;
+    assertEquals(
+      await wording(0),
+      "A caller acting through an integration or a delegation cannot sign in to a workspace.",
+    );
+    assertEquals(await wording(1), "An agent cannot sign in to a workspace.");
     assertEquals(root.hosted.signInCodes.size, 0);
   });
 });

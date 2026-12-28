@@ -83,7 +83,7 @@ export function definitionApprovals(
 }
 
 /** loaded, and any writer may define it; one that cannot be loaded says nothing */
-async function isOrdinaryType(
+export async function isOrdinaryType(
   type: string,
   adminDefined: AdminDefinedTypes,
 ): Promise<boolean> {
@@ -100,6 +100,26 @@ export async function endApproval(
 ): Promise<void> {
   if (await isOrdinaryType(definition.type, adminDefined)) return;
   await definitionApprovals(ctx)?.revoke(definition);
+}
+
+/**
+ * before a changed definition is saved, so a store that fails refuses the edit
+ * instead of failing one that was saved. Only a type that cannot be loaded gets
+ * past this: an admin's save of an admin-defined one is recorded after it
+ */
+export async function endApprovalOfChanged(
+  ctx: Pick<ConnectionContext, "controlPlaneStore" | "authConfig">,
+  type: string,
+  definition: Definition,
+  adminDefined: AdminDefinedTypes,
+): Promise<void> {
+  const approvals = definitionApprovals(ctx);
+  if (approvals === undefined || ctx.authConfig.mode === "none") return;
+  if (
+    await adminDefined(type) || await isOrdinaryType(type, adminDefined)
+  ) return;
+  const content = definitionContent(ModelType.create(type), definition);
+  if (!await approvals.isApproved(content)) await approvals.revoke(content);
 }
 
 /**

@@ -2960,7 +2960,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "forwarded content: pushing and deleting behaviors of an ordinary type never asks the store of approvals",
+    "forwarded content: pushing and deleting behaviors of an ordinary type asks no store of approvals, audits nothing and reads nothing more",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -2982,6 +2982,11 @@ Deno.test({
           delete: refuse("delete"),
           list: refuse("list"),
         };
+        const audit: AuditEvent[] = [];
+        (server.ctx as { auditEmitter?: unknown }).auditEmitter = {
+          emit: (event: AuditEvent) => audit.push(event),
+          durableStalled: false,
+        } as unknown as ConnectionContext["auditEmitter"];
         const type = server.modelType.normalized;
         const made = (name: string) =>
           Definition.create({ name, type, globalArguments: {} });
@@ -3010,6 +3015,17 @@ Deno.test({
             autoKey,
             yaml(auto.toData()),
           )]),
+        ];
+        // what a delete would read only to end an approval
+        const { readModel } = server.v3;
+        const unreadable = (what: string) => () => {
+          asked.push(what);
+          return Promise.reject(new Error("the read model cannot be read"));
+        };
+        const { recordBytes, holdsRecordsUnder } = readModel;
+        readModel.recordBytes = unreadable("recordBytes");
+        readModel.holdsRecordsUnder = unreadable("holdsRecordsUnder");
+        answers.push(
           await forward(server, autoPartition, [{
             kind: "tombstone",
             intent: { kind: "auto-definition.delete", autoDefinition },
@@ -3020,13 +3036,67 @@ Deno.test({
             intent: { kind: "definition.delete", definition: plain },
             key: plainKey,
           }]),
-        ];
+        );
+        readModel.recordBytes = recordBytes;
+        readModel.holdsRecordsUnder = holdsRecordsUnder;
         assertEquals(
           answers.map((answer) => answer.status),
           [200, 200, 200, 200, 200],
           JSON.stringify(answers),
         );
         assertEquals(asked, []);
+        assertEquals(audit.filter((e) => e.outcome === "denied"), []);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: someone who is no admin pushes and deletes a behavior whose type is not installed, with nothing audited as denied and no read able to fail it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(
+      [grant({
+        actions: ["read", "write", "run", "tag"],
+        resource: { kind: "model", pattern: "*" },
+      })],
+      async (server) => {
+        server.ctx.controlPlaneStore = new FileSystemControlPlaneStore(
+          join(server.ctx.repoDir, ".swamp"),
+        );
+        const audit: AuditEvent[] = [];
+        (server.ctx as { auditEmitter?: unknown }).auditEmitter = {
+          emit: (event: AuditEvent) => audit.push(event),
+          durableStalled: false,
+        } as unknown as ConnectionContext["auditEmitter"];
+        const type = "test/not-installed";
+        const definition = { kind: "model" as const, name: "orphan" };
+        const key = `config/models/${type}/orphan.yaml`;
+        const made = await forward(server, behaviorPartition("orphan"), [put(
+          { kind: "definition.create", definition },
+          key,
+          yaml(
+            Definition.create({ name: "orphan", type, globalArguments: {} })
+              .toData(),
+          ),
+        )]);
+        assertEquals(made.status, 200, JSON.stringify(made.json));
+        const { readModel } = server.v3;
+        const { recordBytes } = readModel;
+        readModel.recordBytes = () =>
+          Promise.reject(new Error("the read model cannot be read"));
+        const gone = await forward(server, behaviorPartition("orphan"), [{
+          kind: "tombstone",
+          intent: { kind: "definition.delete", definition },
+          key,
+        }]);
+        readModel.recordBytes = recordBytes;
+        assertEquals(gone.status, 200, JSON.stringify(gone.json));
+        assertEquals(audit.filter((e) => e.outcome === "denied"), []);
       },
       undefined,
       MANAGED,

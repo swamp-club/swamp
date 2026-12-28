@@ -21,6 +21,7 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
 import type { AuditQueryResponse } from "../../serve/protocol.ts";
 import {
+  auditLogFollowRows,
   renderAuditEvent,
   renderAuditLog,
   renderAuditLogHeader,
@@ -268,4 +269,28 @@ Deno.test("renderAuditLog: log mode names the agent that acted under its own col
   const header = lines.find((line) => line.includes("RESOURCE"))!;
   const row = lines.find((line) => line.includes("model:hello"))!;
   assertEquals(row.indexOf("triage"), header.indexOf("AGENT"));
+});
+
+Deno.test("renderAuditLog: where no agent acted there is no heading for one", () => {
+  const output = captureLogs(() => renderAuditLog(sampleData, "log"));
+  assertEquals(output.includes("CLIENT\n"), true, output);
+  assertEquals(output.includes("AGENT"), false, output);
+});
+
+Deno.test("auditLogFollowRows: the headings gain the agent's once, when one first acts", () => {
+  const [plain, other] = sampleData.events as Record<string, string>[];
+  const acted = { ...other, client: "direct:cli", agent: "triage" };
+  const output = captureLogs(() => {
+    const rows = auditLogFollowRows("log");
+    rows.history([plain]);
+    rows.live(plain);
+    rows.live(acted);
+    rows.live(acted);
+  });
+  const lines = output.split("\n");
+  const headers = lines.filter((line) => line.includes("RESOURCE"));
+  assertEquals(headers.map((line) => line.includes("AGENT")), [false, true]);
+  assertEquals(lines.indexOf(headers[1]), 3);
+  assertEquals(lines[4].indexOf("triage"), headers[1].indexOf("AGENT"));
+  assertEquals(lines.length, 6);
 });

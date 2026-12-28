@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assertEquals } from "@std/assert";
 import { createAuditEvent } from "../../domain/serve_audit/audit_event.ts";
 import { AUDIT_CSV_HEADER, formatAuditCsvRow } from "./csv_formatter.ts";
 
@@ -66,13 +66,39 @@ Deno.test("formatAuditCsvRow: a row with no client keeps every column aligned", 
   assertEquals(row.split(",").length, AUDIT_CSV_HEADER.split(",").length);
 });
 
-Deno.test("formatAuditCsvRow: the agent and its run are last, under their headers", () => {
-  const row = formatAuditCsvRow({
-    ...event(),
-    agent: "triage",
-    agentRunId: "r-1",
-  });
-  assertEquals(column(row, "agent"), "triage");
-  assertEquals(column(row, "agentRunId"), "r-1");
-  assert(AUDIT_CSV_HEADER.endsWith(",detail,agent,agentRunId"));
+Deno.test("formatAuditCsvRow: an export where no agent acted has only the columns it always had", () => {
+  const fixed = {
+    ...event("direct:cli"),
+    id: "e-1",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    decision: { effect: "deny", grantId: "g-1" },
+  } as unknown as Parameters<typeof formatAuditCsvRow>[0];
+  const start =
+    "e-1,2026-01-01T00:00:00.000Z,inst-1,execution,workflow.approve,response,success,user,bob,user:bob,direct:cli,10.0.0.1,req-1,workflow,deploy,deny,g-1,";
+  assertEquals(
+    [
+      AUDIT_CSV_HEADER,
+      formatAuditCsvRow({ ...fixed, detail: 'no, "never"' }),
+      formatAuditCsvRow({ ...fixed, detail: "=1+1" }),
+      formatAuditCsvRow(fixed),
+    ],
+    [
+      "id,timestamp,instanceId,category,action,stage,outcome,principalKind,principalId,initiatedBy,client,sourceIp,requestId,resourceKind,resourceName,decision.effect,decision.grantId,detail",
+      `${start}"no, ""never"""`,
+      `${start}\t=1+1`,
+      start,
+    ],
+  );
+});
+
+Deno.test("formatAuditCsvRow: an agent that acted is named first in the detail", () => {
+  const acted = { ...event(), agent: "triage", agentRunId: "r-1" };
+  assertEquals(
+    column(formatAuditCsvRow(acted), "detail"),
+    "agent=triage agentRunId=r-1",
+  );
+  assertEquals(
+    column(formatAuditCsvRow({ ...acted, detail: "refused" }), "detail"),
+    "agent=triage agentRunId=r-1 refused",
+  );
 });

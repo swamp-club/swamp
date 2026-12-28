@@ -50,6 +50,7 @@
  * @module
  */
 
+import { adminDefinedTypes } from "./admin_defined_types.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import { checkPrincipalDataPlaneRate, type RateCheck } from "./rate_limiter.ts";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
@@ -1014,6 +1015,8 @@ class DatastoreApi {
   readonly #namespace: string;
   readonly #storageNamespace: string;
   readonly #requestId = crypto.randomUUID();
+  // learned before a commit's lock, so no type is loaded under it
+  readonly #adminDefined = adminDefinedTypes();
   readonly #readers = new Map<Action, (resource: AccessResource) => boolean>();
 
   constructor(v3: V3Datastore, caller: ApiCaller, deps: DatastoreApiDeps) {
@@ -1022,7 +1025,13 @@ class DatastoreApi {
     this.#deps = deps;
     this.#namespace = v3.namespace;
     this.#storageNamespace = storageNamespaceOf(namespaceOf(v3));
-    this.#resolver = memoized(serveResolver(deps.ctx, v3));
+    this.#resolver = this.#freshResolver();
+  }
+
+  #freshResolver(): AggregateResourceResolver {
+    return memoized(
+      serveResolver(this.#deps.ctx, this.#v3, this.#adminDefined),
+    );
   }
 
   /**
@@ -1723,7 +1732,7 @@ class DatastoreApi {
     );
     if (landedBefore === undefined) {
       const judge = async (): Promise<Response | ForwardedContentAuthority> => {
-        const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
+        const resolver = this.#freshResolver();
         // decided once: a chunk the budget cannot decide is not provided,
         // never refused as content
         const uncarried = referenced.filter((hash) =>
@@ -1835,7 +1844,7 @@ class DatastoreApi {
         if (content === undefined) return { contentChanged: true as const };
         // Looked up afresh: a definition retagged during the upload is judged
         // as it is now.
-        const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
+        const resolver = this.#freshResolver();
         const recheck = await commitStage(
           "locked_authorize",
           () =>
@@ -2839,7 +2848,7 @@ class DatastoreApi {
   #readFilterNow(): BaseReadFilter {
     const readers = new Map<string, (resource: AccessResource) => boolean>();
     return {
-      resolver: memoized(serveResolver(this.#deps.ctx, this.#v3)),
+      resolver: this.#freshResolver(),
       mayRead: (required) =>
         required.every(({ action, resource }) => {
           let decide = readers.get(action);
@@ -3847,7 +3856,7 @@ class DatastoreApi {
     const partition = commit.partition;
     const ops = commit.ops;
     await this.#catchUp();
-    const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
+    const resolver = this.#freshResolver();
     const author = authorAccessOf(record, this.#caller.access.sourceIp);
     // Proof of possession, as a forwarded commit gives it: a chunk the
     // deposit did not carry is the rebase restating the current latest,
@@ -3925,7 +3934,7 @@ class DatastoreApi {
         const recheck = await authorizeCommit(
           partition,
           ops,
-          memoized(serveResolver(this.#deps.ctx, this.#v3)),
+          this.#freshResolver(),
           this.#writeAuthority(),
           "deferred",
         );

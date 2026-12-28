@@ -23,6 +23,7 @@ import {
   approveAdminDefinition,
   definitionWriteRestrictions,
   endApproval,
+  endApprovalOfChanged,
 } from "../admin_defined_types.ts";
 import { isPolicyModelType } from "../../domain/models/control_plane_types.ts";
 import {
@@ -3824,12 +3825,34 @@ export async function handleModelEdit(
         );
 
         let result: Record<string, unknown> | undefined;
+        let approvalKept = false;
         await consumeStream(
           modelEdit(libCtx, {
             ...deps,
-            updateFromStdin: async (stored, type, ...rest) => {
-              const saved = await deps.updateFromStdin(stored, type, ...rest);
-              if (saved) {
+            updateFromStdin: async (stored, type, content, beforeSave) => {
+              const saved = await deps.updateFromStdin(
+                stored,
+                type,
+                content,
+                async (updated) => {
+                  if (beforeSave && !await beforeSave(updated)) return false;
+                  try {
+                    await endApprovalOfChanged(
+                      ctx,
+                      type.normalized,
+                      updated,
+                      adminDefined,
+                    );
+                    return true;
+                  } catch (error) {
+                    logger
+                      .error`An edit was not saved, since serve could not end what an admin approved before it: ${error}`;
+                    approvalKept = true;
+                    return false;
+                  }
+                },
+              );
+              if (saved && await adminDefined(type.normalized)) {
                 await approveAdminDefinition(
                   ctx,
                   type.normalized,
@@ -3922,7 +3945,11 @@ export async function handleModelEdit(
               result = e.data as unknown as Record<string, unknown>;
             },
             error: (e) => {
-              throw new Error(e.error.message);
+              throw new Error(
+                approvalKept
+                  ? "The edit was not saved: the server's record of what an admin approved could not be updated. Try again later."
+                  : e.error.message,
+              );
             },
           },
         );

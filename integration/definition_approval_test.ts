@@ -854,6 +854,61 @@ Deno.test("definition approval: creating, changing, running and deleting a behav
   }, false);
 });
 
+Deno.test("definition approval: with the type not installed and the store unreachable, an edit or delete is refused and changes nothing", async () => {
+  await withAgent(async ({ repo }) => {
+    const { definitionRepo } = repo.repoContext;
+    const missing = ModelType.create("test/not-installed");
+    const original = Definition.create({
+      name: "orphan",
+      type: missing.normalized,
+    });
+    await definitionRepo.save(missing, original);
+    const stored = async () =>
+      (await definitionRepo.findByNameGlobal("orphan"))?.definition.toData();
+    const before = await stored();
+    const down = unreachableStore().store;
+    const up = new FileSystemControlPlaneStore(`${repo.repoDir}/.swamp`);
+    const send = async (
+      store: ControlPlaneStore,
+      kind: string,
+      payload: Record<string, unknown>,
+    ) => {
+      const ctx = createServeCtx(repo, GRANTS);
+      ctx.controlPlaneStore = store;
+      return JSON.stringify(
+        await sendRequest(
+          ctx,
+          { type: kind, id: crypto.randomUUID(), payload },
+          EVE,
+          { timeoutMs: 60_000 },
+        ),
+      );
+    };
+    const edit = {
+      modelIdOrName: "orphan",
+      content: stringifyYaml({
+        ...JSON.parse(JSON.stringify(original.toData())),
+        tags: { env: "changed" },
+      }),
+    };
+    const gone = { modelIdOrName: "orphan", force: true };
+    assertStringIncludes(
+      await send(down, "model.edit", edit),
+      "The edit was not saved",
+    );
+    assertStringIncludes(
+      await send(down, "model.delete", gone),
+      "model_delete_failed",
+    );
+    assertEquals(await stored(), before);
+
+    const edited = await send(up, "model.edit", edit);
+    assertEquals((await stored())?.tags, { env: "changed" }, edited);
+    const deleted = await send(up, "model.delete", gone);
+    assertEquals(await stored(), undefined, deleted);
+  }, false);
+});
+
 Deno.test("definition approval: a runner's inputs cannot send the approved secret to an address of their own", async () => {
   await withAgent(async (fixture) => {
     const elsewhere = { baseUrl: "https://elsewhere" };

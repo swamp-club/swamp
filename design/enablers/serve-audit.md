@@ -349,8 +349,10 @@ webhook, store and WebSocket sinks) carry them. Syslog, CEF, CSV export and the
 carry `client`: a `client=` key in syslog, `cs4` with `cs4Label=client` in CEF,
 a `client` column after `initiatedBy` in CSV, so consumers must parse CSV by its
 header, and a `CLIENT` column in the table. They carry `agent` and `agentRunId`
-too: under those names in syslog, `cs5` and `cs6` with their labels in CEF, the
-last two columns in CSV, and a last `AGENT` column in the table. The dashboard's Activity view
+where an agent acted: under those names in syslog, `cs5` and `cs6` with their
+labels in CEF, and a last `AGENT` column in the table, which is there only when a
+row has one. CSV has no column for them, so an export where no agent acted keeps
+its format: `detail` starts with `agent=` and `agentRunId=`. The dashboard's Activity view
 names the actor by username, email, or both, falling back to `initiatedBy`, and
 appends `via <client>` for a client that is not `direct:*`; the expanded event
 shows any client. Run detail does the same for who started the run and for each

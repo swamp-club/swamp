@@ -530,6 +530,38 @@ Deno.test("register: a lifecycle with only known keys raises no unknown_field wa
   }
 });
 
+Deno.test('register: only definedBy "admin" has an effect, and any other value still loads', () => {
+  for (const definedBy of ["admin", "platform-team", { name: "x" }, null]) {
+    const type = `@test/defined-by-${crypto.randomUUID().slice(0, 8)}`;
+    const validated = modelKindAdapter.validatePrimaryExport(
+      makeValidModel({ type, definedBy }),
+    );
+    assertEquals(validated.success, true);
+    try {
+      modelKindAdapter.register(
+        type,
+        (validated as { data: Record<string, unknown> }).data,
+        {},
+        {
+          absolutePath: "/ext/defined-by.ts",
+          denoPath: "/usr/bin/false",
+          denoRuntime: {
+            ensureDeno: () => Promise.resolve("/usr/bin/false"),
+            getDenoEnv: () => ({}),
+          },
+          repoDir: null,
+        },
+      );
+      assertEquals(
+        modelRegistry.get(type)?.definedBy,
+        definedBy === "admin" ? "admin" : undefined,
+      );
+    } finally {
+      modelRegistry.invalidateType(type);
+    }
+  }
+});
+
 Deno.test("processSecondaryExport: a lifecycle attached to several types with an unknown key attaches and warns once", () => {
   const id = crypto.randomUUID().slice(0, 8);
   const types = [`@test/attach-a-${id}`, `@test/attach-b-${id}`];

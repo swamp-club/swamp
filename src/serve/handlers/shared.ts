@@ -1905,6 +1905,16 @@ export function isCallerAuthorized(
   );
 }
 
+/** audits nothing: for a question whose answer refuses the caller nothing */
+export function callerWouldBeAuthorized(
+  caller: AccessCaller,
+  action: Action,
+  resource: AccessResource,
+  ctx: ConnectionContext,
+): boolean {
+  return decideForCaller(caller, action, resource, ctx).kind === "allowed";
+}
+
 export function isCallerAuthorizedForAll(
   caller: AccessCaller,
   requestId: string,

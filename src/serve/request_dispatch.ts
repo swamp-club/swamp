@@ -60,6 +60,8 @@ export interface ServeRequestCall {
   readonly writes: boolean;
   /** false to be answered as the socket would, even for a type the action route reshapes */
   readonly asAction?: boolean;
+  /** absent, a failure is logged as this module's */
+  readonly logFailure?: (type: ServerRequestType, error: string) => void;
   /** the agent runtime names its agent here, before anything is decided */
   readonly prepare?: (socket: WebSocket) => void;
 }
@@ -218,10 +220,14 @@ export async function dispatchServeRequest(
       new MessageEvent("message", { data: request.text }),
       caller.access.principal,
     ))().catch((error: unknown) => {
-      logger.error("Request {type} failed: {error}", {
-        type,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const message = error instanceof Error ? error.message : String(error);
+      if (call.logFailure) call.logFailure(type, message);
+      else {
+        logger.error("Request {type} failed: {error}", {
+          type,
+          error: message,
+        });
+      }
     }).finally(() => {
       settle(
         asAction

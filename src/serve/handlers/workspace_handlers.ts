@@ -444,7 +444,9 @@ export async function handleWorkspaceSignIn(
       socket,
       requestId,
       SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
-      "A caller acting through an integration, a delegation or an agent cannot sign in to a workspace.",
+      caller.agent === undefined
+        ? "A caller acting through an integration or a delegation cannot sign in to a workspace."
+        : "An agent cannot sign in to a workspace.",
     );
     return;
   }

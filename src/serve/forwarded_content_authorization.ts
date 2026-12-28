@@ -29,6 +29,7 @@ import {
   adminDefinedTypes,
   approveAdminDefinition,
   endApproval,
+  isOrdinaryType,
 } from "./admin_defined_types.ts";
 import { parse as parseYaml } from "@std/yaml";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
@@ -89,6 +90,7 @@ import { workflowAccessResource } from "./handlers/resource_resolution.ts";
 import {
   type AccessCaller,
   callerAuthority,
+  callerWouldBeAuthorized,
   type ConnectionContext,
   isAdminOnlyModelType,
   isCallerVaultAuthorized,
@@ -204,23 +206,47 @@ export class ForwardedContentAuthority implements ContentAuthority {
   async removing(op: TombstoneOp): Promise<void> {
     const auto = op.intent.kind === "auto-definition.delete";
     if (op.intent.kind !== "definition.delete" && !auto) return;
-    const context = this.#context();
-    const prior = await context.prior(
-      this.#deps.partition,
-      op.key.toString(),
-    );
-    if (prior.kind !== "present") return;
-    const { id, type } = parseRecord(prior.bytes) ?? {};
-    if (typeof id !== "string" || typeof type !== "string") return;
-    const declared = normalizedType(type);
-    if (declared === undefined) return;
-    // a named definition with its id keeps the approval they share
-    const named = auto ? await namedHolderOf(context, id) : null;
-    if (named?.type.normalized === declared) return;
+    const binding = bindKey(op.intent, op.kind, op.key);
+    const type = binding.ok ? binding.type?.normalized : undefined;
+    if (type === undefined || await isOrdinaryType(type, this.#adminDefined)) {
+      return;
+    }
+    const id = op.intent.kind === "auto-definition.delete"
+      ? op.intent.autoDefinition.id
+      : await this.#removedId(op);
+    if (id === undefined) return;
+    const { ctx, v3 } = this.#deps;
     // first, so a commit that also saves the definition keeps its approval
-    this.#whenLanded.unshift(() =>
-      endApproval(this.#deps.ctx, { type: declared, id }, this.#adminDefined)
-    );
+    this.#whenLanded.unshift(async () => {
+      // a named definition with its id keeps the approval they share
+      const named = auto
+        ? await namedHolderOf(
+          ctx,
+          id,
+          (prefix) => v3.readModel.holdsRecordsUnder(v3.namespace, prefix),
+        )
+        : null;
+      if (named?.type.normalized === type) return;
+      await endApproval(ctx, { type, id }, this.#adminDefined);
+    });
+  }
+
+  /** undefined when it cannot be read, which never fails the delete */
+  async #removedId(op: TombstoneOp): Promise<string | undefined> {
+    try {
+      const prior = await this.#context().prior(
+        this.#deps.partition,
+        op.key.toString(),
+      );
+      const id = prior.kind === "present"
+        ? parseRecord(prior.bytes)?.id
+        : undefined;
+      return typeof id === "string" ? id : undefined;
+    } catch (error) {
+      logger
+        .warn`Could not read a behavior being deleted, so an admin's approval of it may remain: ${error}`;
+      return undefined;
+    }
   }
 
   /**
@@ -685,13 +711,17 @@ async function checkBehaviorDefinition(
 }
 
 /** the definition with this id whose name's config partition holds a record */
-async function namedHolderOf(context: ContentCheckContext, id: string) {
+async function namedHolderOf(
+  ctx: ConnectionContext,
+  id: string,
+  holdsRecordsUnder: ContentCheckContext["holdsRecordsUnder"],
+) {
   const holder = await findDefinitionByIdGlobal(
-    context.deps.ctx.repoContext.definitionRepo,
+    ctx.repoContext.definitionRepo,
     id,
   );
   return holder !== null &&
-      await context.holdsRecordsUnder(
+      await holdsRecordsUnder(
         partitionOf({
           kind: "config",
           definitionKind: "model",
@@ -709,9 +739,13 @@ async function approved(
   copyOfNamed = false,
 ): Promise<undefined> {
   const { type } = declaredDefinition(after);
-  if (type === undefined) return;
-  const { ctx } = context.deps;
-  const byAdmin = () => context.authority.allows("admin", ADMIN_RESOURCE);
+  if (type === undefined || await isOrdinaryType(type, context.adminDefined)) {
+    return;
+  }
+  const { caller, ctx } = context.deps;
+  // the push was already allowed, so a no here is no refusal to audit
+  const byAdmin = () =>
+    callerWouldBeAuthorized(caller, "admin", ADMIN_RESOURCE, ctx);
   if (before === undefined && !byAdmin()) {
     const holder = await findDefinitionByIdGlobal(
       ctx.repoContext.definitionRepo,
@@ -1060,7 +1094,11 @@ async function checkAutoDefinition(
   const { ctx } = context.deps;
   // an adoption copy of a named definition carries its id, since direct
   // execution with changed globals saves it here
-  const namedHolder = await namedHolderOf(context, after.id);
+  const namedHolder = await namedHolderOf(
+    ctx,
+    after.id,
+    context.holdsRecordsUnder,
+  );
   if (namedHolder !== null) {
     if (
       namedHolder.type.normalized !== type ||
