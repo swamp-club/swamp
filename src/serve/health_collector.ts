@@ -148,6 +148,23 @@ export interface HealthSnapshotSkippedWebhookRoute {
   readonly outage?: boolean;
 }
 
+/** names sources and quotes event ids and extension errors: admins only */
+export interface HealthSnapshotEventSource {
+  readonly name: string;
+  readonly type: string;
+  readonly workflow: string;
+  readonly state: string;
+  readonly lastEventAt: string | null;
+  readonly restarts: number;
+  /** the event being sent again, and why it is not delivered yet */
+  readonly waiting: {
+    readonly code: string;
+    readonly since: string;
+    readonly event: string;
+  } | null;
+  readonly lastError: string | null;
+}
+
 export interface HealthSnapshot {
   /** changes when the repo's dashboard themes change, so pages refetch them */
   readonly themeVersion?: string;
@@ -172,6 +189,8 @@ export interface HealthSnapshot {
   /** optional serve.yaml webhook routes that did not load */
   readonly webhookSkippedRoutes?: readonly HealthSnapshotSkippedWebhookRoute[];
   readonly memory?: HealthSnapshotMemory;
+  /** present when serve.yaml has event sources */
+  readonly eventSources?: readonly HealthSnapshotEventSource[];
 }
 
 /** the heap limit is what replaced extension versions can fill: admins only */
@@ -190,6 +209,23 @@ function heapComponent(reading: HeapPressureReading): ComponentHealth {
     message: `${Math.round(heapInUseBytes(reading) / MB)} MB of ${
       Math.round(reading.heapLimitBytes / MB)
     } MB in use, replaced extension bundle versions still loaded: ${reading.replacedBundleVersions}`,
+    latencyMs: 0,
+  };
+}
+
+function eventSourcesComponent(
+  sources: readonly HealthSnapshotEventSource[],
+): ComponentHealth {
+  const stopped = sources.filter((source) => source.state === "stopped");
+  const retrying = sources.filter((source) => source.state === "retrying");
+  return {
+    name: "event-sources",
+    healthy: stopped.length === 0,
+    message: stopped.length === 0
+      ? `none of ${sources.length} stopped, ${retrying.length} retrying`
+      : `${stopped.length} of ${sources.length} stopped: ${
+        stopped.map((source) => source.name).join(", ")
+      }`,
     latencyMs: 0,
   };
 }
@@ -265,6 +301,7 @@ export interface HealthCollectorDeps {
     | (() => readonly HealthSnapshotSkippedWebhookRoute[])
     | null;
   readonly heapProvider?: () => HeapPressureReading;
+  readonly eventSourcesProvider?: () => readonly HealthSnapshotEventSource[];
   /**
    * How long, in milliseconds, one collected snapshot is served to every
    * caller before the next call collects again. Defaults to 0: every call
@@ -393,10 +430,14 @@ export class HealthCollector {
       ? undefined
       : assessWorkerReadiness(workers, requirement);
     const heap = this.#deps.heapProvider?.();
+    const eventSources = this.#deps.eventSourcesProvider?.() ?? [];
     const components = [
       ...checked,
       ...(readiness === undefined ? [] : [workersComponent(readiness)]),
       ...(heap === undefined ? [] : [heapComponent(heap)]),
+      ...(eventSources.length === 0
+        ? []
+        : [eventSourcesComponent(eventSources)]),
     ];
 
     // Retention is context, never a health verdict: a failed read leaves it
@@ -445,6 +486,7 @@ export class HealthCollector {
         ? { webhookSkippedRoutes: this.#deps.webhookSkippedRoutesProvider() }
         : {}),
       ...(heap === undefined ? {} : { memory: memoryOf(heap) }),
+      ...(eventSources.length === 0 ? {} : { eventSources }),
     };
   }
 }

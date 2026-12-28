@@ -3,9 +3,9 @@
 Watch an external system (a queue, a topic, a feed) and emit each of its events
 to swamp.
 
-**`swamp serve` does not run event sources yet**, and `serve.yaml` has no key
-for them. You can write, test, publish, pull and list one today. If the external
-system can call an HTTP endpoint, use a webhook, which works now.
+`swamp serve` runs the sources `serve.yaml` names and sends each event as a
+workflow signal: see [Event Sources](../../../serve/guide.md#event-sources). If
+the external system can call an HTTP endpoint, prefer a webhook.
 
 ## Contents
 
@@ -59,13 +59,16 @@ interface SourceEvent {
 - **One event at a time.** Await each `emit`; a second one while the first is
   pending rejects.
 - **Return soon after `signal` aborts.** Pass it to `fetch` and to every wait. A
-  pending `emit` rejects then. Close connections in a `finally`.
+  pending `emit` rejects then. Open connections in `run`, never in `create`, and
+  close them in a `finally`.
 - If `run` returns or throws earlier, the host starts it again, so let a lost
   connection throw instead of retrying forever.
 - **Never block the event loop.** A source shares serve's process, so a long
   synchronous computation or a synchronous client slows every request serve
   answers.
 - Mark secret config fields `.meta({ sensitive: true })`. Do not log config.
+- **Put no event content in an error's message.** Serve logs the first line of
+  an error that ends `run` and shows it in health.
 
 ## Example: polled queue
 

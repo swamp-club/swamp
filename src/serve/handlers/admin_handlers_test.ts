@@ -361,6 +361,23 @@ Deno.test("redactServeOptions: verifies webhook secrets are not exposed", () => 
   assertEquals(Object.hasOwn(webhooks[0], "secret"), false);
 });
 
+Deno.test("redactServeOptions: shows a source's name, type, workflow and key and nothing else of it", () => {
+  const redacted = redactServeOptions({
+    eventSourcesEnabled: true,
+    eventSources: [{
+      name: "orders",
+      type: "@acme/kafka",
+      config: { password: "zq" },
+      signal: { workflow: "w", key: "k", filter: "zq", payload: { a: "zq" } },
+    }],
+  } as unknown as MergedServeOptions);
+  assertEquals(redacted.eventSources, {
+    enabled: true,
+    sources: [{ name: "orders", type: "@acme/kafka", workflow: "w", key: "k" }],
+  });
+  assertEquals(JSON.stringify(redacted).includes("zq"), false);
+});
+
 Deno.test("redactServeOptions: reports the scheduled-run limit under scheduling", () => {
   const base = {
     port: 9090,

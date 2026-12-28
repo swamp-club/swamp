@@ -38,7 +38,11 @@ import {
 } from "../../domain/datastore_v3/repository_changes.ts";
 import { MAX_COMMIT_OPS } from "../../domain/datastore_v3/commit.ts";
 import { createHash } from "node:crypto";
-import { forwardsToServe, storedVersionOf } from "./repo_unit_of_work.ts";
+import {
+  committedOrFileOnly,
+  forwardsToServe,
+  storedVersionOf,
+} from "./repo_unit_of_work.ts";
 import type { TypedChange } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
   STEP_STARTS_DIR,
@@ -1233,6 +1237,18 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         }
       }
     });
+  }
+
+  async isRunCommitted(
+    workflowId: WorkflowId,
+    runId: WorkflowRunId,
+  ): Promise<boolean> {
+    if (await this.findById(workflowId, runId) === null) return false;
+    return await committedOrFileOnly(
+      this.markDirty,
+      new RunChanges(workflowId, runId).partition,
+      this.keyOf(this.getPath(workflowId, runId)).toString(),
+    );
   }
 
   nextId(): WorkflowRunId {

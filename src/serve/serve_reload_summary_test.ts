@@ -77,3 +77,15 @@ Deno.test("summarizeServeReload: a refused serve.yaml is an error even when the 
     "Serve config not applied, nothing changed: bad value",
   ]);
 });
+
+Deno.test("summarizeServeReload: says how many event sources are in force, and warns of one that is not", () => {
+  const summary = summarizeServeReload({
+    success: true,
+    reloadedCount: 0,
+    eventSources: 1,
+    warnings: ["Event source orders is stopped: not installed"],
+    errors: [],
+  });
+  assertEquals(summary.info.includes("Event sources in force: 1"), true);
+  assertEquals(summary.warn, ["Event source orders is stopped: not installed"]);
+});

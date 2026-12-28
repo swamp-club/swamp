@@ -61,7 +61,7 @@ function grantIdentityKey(grant: Grant): string {
   return `${subject}|${grant.effect}|${actions}|${resource}|${condition}`;
 }
 
-function buildFileGrant(entry: GrantFileEntry, filename: string): Grant {
+export function buildFileGrant(entry: GrantFileEntry, filename: string): Grant {
   return {
     id: crypto.randomUUID(),
     subject: entry.subject,

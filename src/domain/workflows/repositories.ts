@@ -140,6 +140,12 @@ export interface WorkflowRunRepository {
     runId: WorkflowRunId,
   ): Promise<boolean>;
 
+  /** the record is saved, and committed where the datastore keeps a commit log */
+  isRunCommitted?(
+    workflowId: WorkflowId,
+    runId: WorkflowRunId,
+  ): Promise<boolean>;
+
   save(
     workflowId: WorkflowId,
     run: WorkflowRun,

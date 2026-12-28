@@ -18,7 +18,6 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
-import { join } from "@std/path";
 import {
   closeV3Datastores,
   confirmV3Replicated,
@@ -32,34 +31,13 @@ import { confirmRequest, send } from "../src/serve/handlers/shared.ts";
 import type { ServerMessage } from "../src/serve/protocol.ts";
 import {
   commitIn,
+  publishedCursor,
   type ReplicationEnv,
   SIDECAR_TESTS_IGNORED,
   withReplicationEnv,
 } from "./datastore_v3_litestream_helpers.ts";
 
 const ignore = SIDECAR_TESTS_IGNORED;
-
-function publishedCursor(env: ReplicationEnv): number {
-  let highest = -1;
-  const lineages = join(env.datastorePath, "_control", "lineage");
-  let fences: Deno.DirEntry[];
-  try {
-    fences = [...Deno.readDirSync(lineages)];
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return highest;
-    throw error;
-  }
-  for (const fence of fences) {
-    for (const entry of Deno.readDirSync(join(lineages, fence.name))) {
-      if (!entry.name.startsWith("head-")) continue;
-      const head = JSON.parse(
-        Deno.readTextFileSync(join(lineages, fence.name, entry.name)),
-      ) as { mark: { cursor: number } };
-      highest = Math.max(highest, head.mark.cursor);
-    }
-  }
-  return highest;
-}
 
 interface Reply {
   readonly message: ServerMessage;

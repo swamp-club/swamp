@@ -2736,3 +2736,39 @@ Deno.test("performServeReload: calls onReloaded once each reload has ended, fail
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("performServeReload: event sources reload last, their warnings are reported, and a refused config leaves them alone", async () => {
+  const tmpDir = await Deno.makeTempDir();
+  try {
+    const order: string[] = [];
+    const reload = (refuse: boolean) =>
+      performServeReload(tmpDir, join(tmpDir, "nonexistent_lockfile.json"), {
+        settingsReloader: () =>
+          refuse ? Promise.reject(new Error("bad")) : Promise.resolve({
+            config: null,
+            report: { applied: [], needsRestart: [], overridden: [] },
+            followUp: () => {
+              order.push("follow-up");
+              return Promise.resolve([]);
+            },
+          }),
+        auditSinkReloader: () => {
+          order.push("audit sinks");
+          return Promise.resolve(0);
+        },
+        eventSourceReloader: () => {
+          order.push("event sources");
+          return Promise.resolve({ active: 2, warnings: ["one is stopped"] });
+        },
+      });
+    const ok = await reload(false);
+    assertEquals(order, ["follow-up", "audit sinks", "event sources"]);
+    assertEquals(ok.eventSources, 2);
+    assertEquals(ok.warnings, ["one is stopped"]);
+    const refused = await reload(true);
+    assertEquals(refused.eventSources, undefined);
+    assertEquals(order.length, 3);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});

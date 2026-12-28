@@ -469,3 +469,26 @@ export async function bytesUnder(dir: string): Promise<number> {
   }
   return total;
 }
+
+/** how far the published heads cover the commit log; -1 before the first */
+export function publishedCursor(env: ReplicationEnv): number {
+  let highest = -1;
+  const lineages = join(env.datastorePath, "_control", "lineage");
+  let fences: Deno.DirEntry[];
+  try {
+    fences = [...Deno.readDirSync(lineages)];
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return highest;
+    throw error;
+  }
+  for (const fence of fences) {
+    for (const entry of Deno.readDirSync(join(lineages, fence.name))) {
+      if (!entry.name.startsWith("head-")) continue;
+      const head = JSON.parse(
+        Deno.readTextFileSync(join(lineages, fence.name, entry.name)),
+      ) as { mark: { cursor: number } };
+      highest = Math.max(highest, head.mark.cursor);
+    }
+  }
+  return highest;
+}

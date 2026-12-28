@@ -27,6 +27,7 @@ import { join } from "@std/path";
 import {
   type ConditionValidator,
   type GrantFileParseResult,
+  type ParsedGrantFileEntry,
   parseGrantFile,
   readGrantFiles,
   resolveExternalGrantsDir,
@@ -225,7 +226,10 @@ export async function readServeGrantFiles(
   };
 }
 
-export function serveGrantFileUsernames(files: ServeGrantFiles): string[] {
+/** the entries of every file that loaded */
+export function serveGrantFileEntries(
+  files: ServeGrantFiles,
+): ParsedGrantFileEntry[] {
   const results: GrantFileParseResult[] = [...files.repo.values()];
   if (files.grantsFile?.status === "loaded" && files.grantsFile.file.result) {
     results.push(files.grantsFile.file.result);
@@ -235,7 +239,11 @@ export function serveGrantFileUsernames(files: ServeGrantFiles): string[] {
       if (file.result) results.push(file.result);
     }
   }
-  return grantFileUsernames(results.flatMap((result) => result.entries));
+  return results.flatMap((result) => result.entries);
+}
+
+export function serveGrantFileUsernames(files: ServeGrantFiles): string[] {
+  return grantFileUsernames(serveGrantFileEntries(files));
 }
 
 export type GrantFileCheckReason =

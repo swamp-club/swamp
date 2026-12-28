@@ -96,6 +96,8 @@ export interface CommitLogEngine {
     fn: (root: CommitLogRootView) => Promise<T>,
   ): Promise<T>;
   storedVersion?(partition: PartitionKey, key: string): Promise<PutExpect>;
+  /** false for a key the configured directories leave out of the datastore */
+  admitsKey?(key: string): boolean;
   /** the versions of a data name the log counts as live, held or not */
   liveVersions?(
     partition: PartitionKey,
@@ -496,6 +498,17 @@ export async function storedVersionOf(
 ): Promise<PutExpect | undefined> {
   if (markDirty === undefined) return undefined;
   return await engines.get(markDirty)?.storedVersion?.(partition, key);
+}
+
+/** true too where no commit log will ever hold the key, so its file is all there is */
+export async function committedOrFileOnly(
+  markDirty: MarkDirtyHook | undefined,
+  partition: PartitionKey,
+  key: string,
+): Promise<boolean> {
+  const engine = markDirty === undefined ? undefined : engines.get(markDirty);
+  if (engine?.admitsKey?.(key) === false) return true;
+  return await storedVersionOf(markDirty, partition, key) !== "absent";
 }
 
 export async function liveVersionsOf(

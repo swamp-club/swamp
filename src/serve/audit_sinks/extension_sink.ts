@@ -20,27 +20,19 @@
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 import type { AuditSink } from "../../domain/serve_audit/audit_sink.ts";
 import type { AuditSinkWriter } from "../../domain/serve_audit/audit_sink_writer.ts";
-import {
-  type AuditSinkTypeInfo,
-  auditSinkTypeRegistry,
-} from "../../domain/serve_audit/audit_sink_type_registry.ts";
+import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
 import {
   matchesSinkFilter,
   parseSinkFilter,
   type SinkFilterConfig,
 } from "../../domain/serve_audit/sink_filter.ts";
 import { evaluateExtensionTypeTrust } from "../../domain/extensions/extension_type_trust.ts";
-import {
-  extractDeliveredSensitiveValues,
-  extractSensitiveFieldValues,
-  maskRefusedIssues,
-  schemaThrowMessage,
-} from "../../domain/models/sensitive_field_extractor.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import { UserError } from "../../domain/errors.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import type { AuditSinkConfigEntry } from "../serve_config.ts";
-import { resolveSecret, type VaultSecretResolver } from "../webhook.ts";
+import type { VaultSecretResolver } from "../webhook.ts";
+import { messageOf, readExtensionConfig, within } from "../extension_config.ts";
 
 const logger = getSwampLogger(["serve", "audit", "extension-sink"]);
 
@@ -175,22 +167,13 @@ export async function buildExtensionAuditSink(
 
   const redactor = new SecretRedactor();
   const redact = (text: string) => redactor.redact(text);
-  const config = parseSinkConfig(
-    info,
-    await resolveReferences(
-      entry.config.config ?? {},
-      async (reference) => {
-        const secret = await resolveSecret(
-          reference,
-          vault,
-          `Audit sink '${type}' config`,
-        );
-        redactor.addSecret(secret);
-        return secret;
-      },
-    ) as Record<string, unknown>,
+  const config = await readExtensionConfig({
+    subject: `audit sink '${type}'`,
+    config: (entry.config.config ?? {}) as Record<string, unknown>,
+    schema: info.configSchema,
+    vault,
     redactor,
-  );
+  });
 
   const controller = new AbortController();
   const timeoutMs = host.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
@@ -220,92 +203,4 @@ export async function buildExtensionAuditSink(
     controller,
     callTimeoutMs: timeoutMs,
   });
-}
-
-function parseSinkConfig(
-  info: AuditSinkTypeInfo,
-  config: Record<string, unknown>,
-  redactor: SecretRedactor,
-): Record<string, unknown> {
-  const schema = info.configSchema;
-  if (!schema) return config;
-  // a secret may be typed into serve.yaml rather than referenced
-  for (const secret of extractSensitiveFieldValues(schema, config)) {
-    redactor.addSecret(secret);
-  }
-  let reason: string;
-  try {
-    const parsed = schema.safeParse(config);
-    if (parsed.success) {
-      for (
-        const secret of extractDeliveredSensitiveValues(
-          schema,
-          config,
-          parsed.data,
-        )
-      ) {
-        redactor.addSecret(secret);
-      }
-      return parsed.data as Record<string, unknown>;
-    }
-    reason = maskRefusedIssues(schema, config, parsed.error.issues)
-      .map(({ path, message }) =>
-        path.length > 0 ? `${path.join(".")}: ${message}` : message
-      )
-      .join("; ");
-  } catch (error: unknown) {
-    reason = schemaThrowMessage(error, schema, "config value");
-  }
-  throw new UserError(
-    `Invalid config for audit sink '${info.type}': ${redactor.redact(reason)}`,
-  );
-}
-
-const REFERENCE = /^@(env|file|vault)=/;
-
-async function resolveReferences(
-  value: unknown,
-  resolve: (reference: string) => Promise<string>,
-): Promise<unknown> {
-  if (typeof value === "string") {
-    return REFERENCE.test(value) ? await resolve(value) : value;
-  }
-  if (Array.isArray(value)) {
-    return await Promise.all(value.map((v) => resolveReferences(v, resolve)));
-  }
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      await Promise.all(
-        Object.entries(value).map(async ([key, v]) =>
-          [key, await resolveReferences(v, resolve)] as const
-        ),
-      ),
-    );
-  }
-  return value;
-}
-
-async function within<T>(
-  promise: Promise<T>,
-  ms: number,
-  call: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${call} did not finish within ${ms}ms`)),
-          ms,
-        );
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

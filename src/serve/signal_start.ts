@@ -849,13 +849,23 @@ function recordOf(
   );
 }
 
-/** a record that cannot be read is not claimed to exist */
+/**
+ * a record that cannot be read is not claimed to exist, nor one whose file is
+ * written but not yet committed: a published head need not cover it
+ */
 export async function signalRunRecorded(
   ctx: ConnectionContext,
   run: { readonly workflowId: string; readonly runId: string },
 ): Promise<boolean> {
   try {
-    return await recordOf(ctx, run) !== null;
+    const repo = ctx.repoContext.workflowRunRepo;
+    if (repo.isRunCommitted === undefined) {
+      return await recordOf(ctx, run) !== null;
+    }
+    return await repo.isRunCommitted(
+      createWorkflowId(run.workflowId),
+      createWorkflowRunId(run.runId),
+    );
   } catch {
     return false;
   }

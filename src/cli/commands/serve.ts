@@ -1087,6 +1087,11 @@ import {
 } from "./serve_check_config.ts";
 import { reloadCommand } from "./serve_reload.ts";
 import { daemonCommand } from "./serve_daemon.ts";
+import { configuredEventSources } from "../../serve/event_sources/event_source_config.ts";
+import {
+  createServeEventSources,
+  eventSourceHealth,
+} from "../../serve/event_sources/event_source_wiring.ts";
 import { writeServeJsonLine } from "./serve_json_line.ts";
 export { checkOAuthClientSecret } from "./serve_check_config.ts";
 export {
@@ -2083,6 +2088,10 @@ export const serveCommand = new Command()
   .option(
     "--no-lifecycle-triggers",
     "Do not fire lifecycle triggers (manual method runs are unaffected)",
+  )
+  .option(
+    "--no-event-sources",
+    "Do not run the event sources in serve.yaml",
   )
   .option(
     "--cert-file <path:string>",
@@ -6445,6 +6454,17 @@ export const serveCommand = new Command()
       )
       : undefined;
     lifecycleTriggers?.start();
+    if (!merged.eventSourcesEnabled) logger.info("Event sources are off");
+    const eventSources = createServeEventSources({
+      ctx: connectionCtx,
+      settings: merged,
+      repoDir: resolvedRepoDir,
+      datastoreConfig,
+      defaultVault: repoMarker?.defaultVault,
+      leads: () => leaderWorkStarted && leadsScheduledFires(),
+      trustedCollectives: () => trustedCollectives,
+      ...(isJson ? { writeJsonLine: writeServeJsonLine } : {}),
+    });
     if (enableSchedule) {
       if (triggerOverrides && triggerOverrides.size > 0) {
         logger.info(
@@ -7254,6 +7274,7 @@ export const serveCommand = new Command()
       },
       webhookSkippedRoutesProvider: () => webhookRouteApplier.status().skipped,
       heapProvider: () => heapPressure.reading(),
+      eventSourcesProvider: () => eventSourceHealth(eventSources.status()),
       remoteOnly: merged.remoteOnly,
       // a follower relays each worker to its leader's pool
       workerRequirement: () =>
@@ -7671,6 +7692,8 @@ export const serveCommand = new Command()
           dispatchService.setQueueTimeoutMs(startup.queueTimeoutMs),
         triggerOverrides: appliedByReloadStage,
         webhookConfigs: appliedByReloadStage,
+        eventSources: appliedByReloadStage,
+        eventSourcesEnabled: appliedByReloadStage,
         allowedUsers: ({ startup }, prepared) =>
           applyAllowedUsers(startup, prepared),
         allowedCollectives: ({ startup }, prepared) => {
@@ -7961,6 +7984,10 @@ export const serveCommand = new Command()
       ...(connectionCtx.auditSinkReloader
         ? { auditSinkReloader: connectionCtx.auditSinkReloader }
         : {}),
+      eventSourceReloader: () =>
+        eventSources.reconcile(
+          configuredEventSources(connectionCtx.serveOptions ?? merged),
+        ),
       onReloaded: reportRepoToHost,
     });
     connectionCtx.serveReloadOptions = buildServeReloadOptions;
@@ -9599,6 +9626,8 @@ export const serveCommand = new Command()
           }
         },
       });
+      // first, and before the drain: from here on no event starts a run
+      await stages.run("event sources", () => eventSources.stop());
       // before the drain, so a pass that claims a run cannot race it
       await stages.run("pending replay sweep", () => pendingReplaySweep.stop());
       await stages.run(
@@ -10285,6 +10314,7 @@ export const serveCommand = new Command()
       scheduler.current()?.startCatchUp();
       lifecycleTimers?.queueLead();
       lifecycleTriggers?.queueLead();
+      eventSources.lead();
     }
     scheduler.markBootReplayed();
 
@@ -10598,6 +10628,7 @@ export const serveCommand = new Command()
           await scheduler.atLead();
           lifecycleTimers?.queueLead();
           lifecycleTriggers?.queueLead();
+          eventSources.lead();
           // this node's allowlist may be narrower than the last leader's
           await applyMcpOAuthPolicy();
         },

@@ -20,6 +20,11 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
+import { Job } from "../../domain/workflows/job.ts";
+import { Step } from "../../domain/workflows/step.ts";
+import { StepTask } from "../../domain/workflows/step_task.ts";
+import { Workflow } from "../../domain/workflows/workflow.ts";
+import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 
 import "../../domain/models/models.ts";
@@ -28,11 +33,13 @@ await initializeLogging({});
 
 async function checkConfigJson(
   serveYaml: string,
+  prepare?: (repoDir: string) => Promise<void>,
 ): Promise<Record<string, unknown>> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-check-config-" });
   try {
     await Deno.mkdir(join(dir, ".swamp"), { recursive: true });
     await Deno.writeTextFile(join(dir, ".swamp", "serve.yaml"), serveYaml);
+    await prepare?.(dir);
     const { checkConfigCommand } = await import("./serve_check_config.ts");
     const logs: string[] = [];
     const originalLog = console.log;
@@ -269,4 +276,67 @@ Deno.test("checkConfigCommand: a version 2 webhooks entry may be optional, and o
     Error,
     "optional must be true or false",
   );
+});
+
+const eventSourcesYaml = (extra = "") =>
+  "version: 2\n" + extra +
+  "event-sources:\n" +
+  "  - name: orders\n" +
+  "    type: '@acme/not-installed'\n" +
+  "    signal: { workflow: absent, key: order-event }\n";
+
+Deno.test("checkConfigCommand: an event source serve could not run fails the check though serve would start, unless event sources are off", async () => {
+  const data = await checkConfigJson(eventSourcesYaml());
+  assertEquals(data.passed, false);
+  assertEquals(data.wouldStart, true);
+  const issues = data.eventSourceErrors as { source: string }[];
+  assertEquals(issues.map(({ source }) => source), ["orders", "orders"]);
+
+  const off = await checkConfigJson(
+    eventSourcesYaml("event-sources-enabled: false\n"),
+  );
+  assertEquals(off.passed, true);
+  assertEquals("eventSourceErrors" in off, false);
+});
+
+Deno.test("checkConfigCommand: warns of an event source no grant file lets signal its workflow, where grants are needed", async () => {
+  const warnings = async (mode: string, grant?: string) => {
+    const data = await checkConfigJson(
+      `version: 2\nauth:\n  mode: ${mode}\n  admins: ["user:adam"]\n` +
+        eventSourcesYaml().replace("version: 2\n", ""),
+      async (dir) => {
+        await new YamlWorkflowRepository(dir).save(Workflow.create({
+          name: "absent",
+          jobs: [Job.create({
+            name: "main",
+            steps: [Step.create({
+              name: "wait",
+              task: StepTask.waitForSignal(
+                60,
+                { type: "object", properties: {} },
+                "order-event",
+              ),
+            })],
+          })],
+        }));
+        if (grant === undefined) return;
+        await Deno.mkdir(join(dir, "grants"));
+        await Deno.writeTextFile(join(dir, "grants", "a.yaml"), grant);
+      },
+    );
+    return ((data.eventSourceWarnings ?? []) as { message: string }[])
+      .map(({ message }) => message);
+  };
+  const missing = await warnings("token");
+  assertEquals(missing.length, 1);
+  assert(missing[0].includes("no grant file lets service:event-source"));
+  assertEquals(
+    await warnings(
+      "token",
+      "grants:\n  - subject: service:event-source\n    effect: allow\n" +
+        "    actions: [signal]\n    resource: workflow:absent\n",
+    ),
+    [],
+  );
+  assertEquals(await warnings("none"), []);
 });

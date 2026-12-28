@@ -46,12 +46,33 @@ export interface ServeRunPublisherDeps {
   /** the run's own: a cancel or serve's shutdown ends the wait */
   readonly signal?: AbortSignal;
   readonly onLeaseLost: (listener: () => void) => () => void;
+  /** absent: the notices a workflow step gives */
+  readonly notices?: SlowPublishNotices;
   /** the fence this process writes under now */
   readonly fence: () => number | undefined;
   readonly clock?: {
     readonly now: () => number;
     readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
   };
+}
+
+/** what is said when the bucket is slow, and when it answers again */
+export interface SlowPublishNotices {
+  readonly slow: (error: unknown) => void;
+  readonly resumed: () => void;
+}
+
+const STEP_NOTICES: SlowPublishNotices = {
+  slow: (error) =>
+    logger
+      .warn`A workflow step is waiting for the datastore's bucket and does not start until its start is saved there: ${error}`,
+  resumed: () =>
+    logger.info`The datastore's bucket answers again; the step starts`,
+};
+
+/** whether published failed since another instance writes the datastore now */
+export function isLeaseLost(error: unknown): boolean {
+  return error instanceof WriterFencedError;
 }
 
 /** retries until it lands, the lease is lost or the run is stopped */
@@ -97,6 +118,7 @@ export class ServeRunPublisher implements RunPublisher {
     const now = this.#deps.clock?.now ?? Date.now;
     const sleep = this.#deps.clock?.sleep ?? sleepFor;
     const startedAt = now();
+    const notices = this.#deps.notices ?? STEP_NOTICES;
     let told = false;
     for (
       let wait = FIRST_RETRY_MS;;
@@ -110,17 +132,14 @@ export class ServeRunPublisher implements RunPublisher {
         if (fence === undefined || fence !== this.#fence) {
           throw new WriterFencedError(this.#fence, fence);
         }
-        if (told) {
-          logger.info`The datastore's bucket answers again; the step starts`;
-        }
+        if (told) notices.resumed();
         return;
       } catch (error) {
         if (signal.aborted) throw signal.reason;
         if (error instanceof WriterFencedError) throw error;
         if (!told && now() - startedAt >= SLOW_PUBLISH_NOTICE_MS) {
           told = true;
-          logger
-            .warn`A workflow step is waiting for the datastore's bucket and does not start until its start is saved there: ${error}`;
+          notices.slow(error);
         }
       }
       await Promise.race([sleep(wait, signal), stopped]);
@@ -137,6 +156,7 @@ export async function serveRunPublisher(
   repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
   datastoreConfig: DatastoreConfig,
   signal?: AbortSignal,
+  notices?: SlowPublishNotices,
 ): Promise<ServeRunPublisher | undefined> {
   if (!commitsThroughCommitLog(repoContext)) return undefined;
   const { path } = await v3DatastoreConfigOf(repoDir, datastoreConfig);
@@ -145,6 +165,7 @@ export async function serveRunPublisher(
   return new ServeRunPublisher({
     confirm: () => confirmV3Replicated(path),
     ...(signal === undefined ? {} : { signal }),
+    ...(notices === undefined ? {} : { notices }),
     fence: () => v3WriterFence(path),
     onLeaseLost: (listener) =>
       onV3LeaseLost((lost) => {
@@ -153,8 +174,10 @@ export async function serveRunPublisher(
   });
 }
 
-function sleepFor(ms: number, signal: AbortSignal): Promise<void> {
+/** resolves early, without an error, when signal is aborted */
+export function sleepFor(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
     const done = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", done);

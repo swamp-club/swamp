@@ -106,6 +106,8 @@ const AGENT_LEFT_UNDEFINED = [
   // whoever runs swamp here, with no serve
   "src/serve/agent/local_caller_access.ts#1",
   "src/serve/datastore_api.ts#1",
+  "src/serve/event_sources/event_source_access.ts#1",
+  "src/serve/event_sources/event_source_check.ts#1",
   // access.can-i answers what the caller may do
   "src/serve/handlers/access_handlers.ts#1",
   "src/serve/http_caller_auth.ts#1",

@@ -342,7 +342,7 @@ function hookReferencesOutsideSignalChange(
           );
           const after = source.slice(start + match[0].length);
           if (
-            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|commitNowOrStage|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|liveVersionsOf|forwardsToServe)\(\s*$/
+            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|commitNowOrStage|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|committedOrFileOnly|liveVersionsOf|forwardsToServe)\(\s*$/
               .test(
                 before,
               ) &&
@@ -408,6 +408,8 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
   "src/cli/commands/model_method_run.ts: createModelMethodRunCommand: YamlDefinitionRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlDefinitionRepository",
   "src/cli/commands/serve.ts: serveCommand: YamlVaultConfigRepository",
+  // looks workflows up by name and writes nothing
+  "src/cli/commands/serve_check_config.ts: checkConfiguredEventSources: YamlWorkflowRepository",
   // the fingerprint lists vault types exactly as serve's startup probe does
   "src/cli/commands/serve_fingerprint.ts: serveFingerprintCommand: YamlVaultConfigRepository",
   // a running serve's fingerprint, read as serve fingerprint reads it
@@ -564,6 +566,7 @@ const PINNED_UNHOOKED_WRITERS: readonly string[] = [
   "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRunRepository",
   "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture: FileSystemUnifiedDataRepository",
   // read only: these repositories never write
+  "src/cli/commands/serve_check_config.ts: checkConfiguredEventSources: YamlWorkflowRepository",
   "src/libswamp/start/start.ts: listContents: YamlDefinitionRepository",
   "src/libswamp/start/start.ts: listContents: YamlWorkflowRepository",
   "src/cli/commands/workflow_approvals.ts: workflowApprovalsCommand: YamlEvaluatedWorkflowRepository",
@@ -1274,7 +1277,8 @@ Deno.test("datastore write seams: repositories reference their hook only as sign
       "with versionFloorSource(this.<hook>), its filter with\n" +
       "unitAdmitsKey(this.<hook>, key), or reads a key's committed version\n" +
       "or a name's live ones, or whether it forwards, with\n" +
-      "storedVersionOf(this.<hook>, …), liveVersionsOf(this.<hook>, …) or\n" +
+      "storedVersionOf(this.<hook>, …), committedOrFileOnly(this.<hook>, …),\n" +
+      "liveVersionsOf(this.<hook>, …) or\n" +
       "forwardsToServe(this.<hook>), so the unit of work sees every\n" +
       "change.\n" +
       "Do not call the hook, pass it on, or store it.",
@@ -1301,6 +1305,7 @@ Deno.test("datastore write seams: the hook reference scan catches calls and pass
     "    const floors = versionFloorSource(this.markDirty);",
     "    const kept = unitAdmitsKey(this.markDirty, key);",
     "    const stored = await storedVersionOf(this.markDirty, p, key);",
+    "    const held = await committedOrFileOnly(this.markDirty, p, key);",
     "    if (forwardsToServe(this.markDirty)) return;",
     "    await stageTyped(",
     "      this.markDirty,",

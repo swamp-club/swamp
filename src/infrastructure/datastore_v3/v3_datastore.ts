@@ -3079,6 +3079,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             }
           }
         },
+        admitsKey: admits,
         async storedVersion(partition, key) {
           // The commit store, not the read model, which applies this
           // process's own commits only at its next catch-up.

@@ -1935,6 +1935,8 @@ export interface ServeReloadResponse {
   webhooksReloaded?: number;
   /** audit sinks in force after the reload, when serve has an audit pipeline */
   auditSinks?: number;
+  /** event sources in force after the reload, without those stopped or known to lack a grant */
+  eventSources?: number;
   /** what the serve.yaml edit changed, setting by setting */
   settings?: ServeReloadSettingsReport;
   /** serve.yaml failed the startup checks, so nothing in it was applied */

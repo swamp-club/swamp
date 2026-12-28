@@ -17,12 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { createSignalSender, signalSendOutcome } from "./signal_sender.ts";
 import type { SignalDeliveryResult } from "./signal_delivery.ts";
 import type { ConnectionContext } from "./handlers/shared.ts";
 import type { SignalSendRequest } from "../domain/models/signal_sender.ts";
-import { LIFECYCLE_TRIGGER_PRINCIPAL } from "../domain/access/service_principal.ts";
+import {
+  EVENT_SOURCE_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
+} from "../domain/access/service_principal.ts";
 
 const SIGNAL = {
   id: "00000000-0000-4000-8000-000000000001",
@@ -177,6 +180,18 @@ Deno.test("createSignalSender: a malformed chain is refused, so none is stored",
   ) {
     assertEquals(await refusalCode({ chain }), "invalid_request");
   }
+});
+
+Deno.test("createSignalSender: a request without a chain passes the form checks and reaches delivery", async () => {
+  await assertRejects(
+    () =>
+      createSignalSender(UNTOUCHED).send(
+        request({ sender: EVENT_SOURCE_PRINCIPAL, chain: undefined }),
+        new AbortController().signal,
+      ),
+    Error,
+    "delivery read ctx.",
+  );
 });
 
 Deno.test("createSignalSender: a cancelled send is refused before delivery", async () => {

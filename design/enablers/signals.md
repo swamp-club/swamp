@@ -85,7 +85,8 @@ on a key at a time.
 `src/domain/models/signal_sender.ts`, owned by the lifecycle context that calls
 it (a port in workflows would make access and workflows depend on each other).
 Serve's implementation is `createSignalSender` in `src/serve/signal_sender.ts`.
-`src/cli/commands/serve.ts` builds it for the lifecycle trigger service (L4b). Before delivering, it refuses a sender that is
+`src/cli/commands/serve.ts` builds it for the lifecycle trigger service (L4b), and `src/serve/event_sources/event_source_wiring.ts` for
+[event sources](event-sources.md#when-an-event-counts-as-taken), whose signals carry no chain. Before delivering, it refuses a sender that is
 not a service principal, a `scope`, an idempotency key or chain out of form, and a cancelled send, and stores nothing for any of them.
 
 **The problem.** A lifecycle trigger (L4) needs to send a signal. There is no

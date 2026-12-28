@@ -95,10 +95,14 @@ Deno.test("every signal transport goes through deliverAnswerAndContinue", async 
   );
 });
 
-Deno.test("only serve builds a signal sender, for its lifecycle triggers", async () => {
+Deno.test("only serve builds a signal sender, for its lifecycle triggers and event sources", async () => {
   assertPinnedSet(
     await filesMentioning(/\bcreateSignalSender\s*\(/),
-    ["src/cli/commands/serve.ts", "src/serve/signal_sender.ts"],
+    [
+      "src/cli/commands/serve.ts",
+      "src/serve/event_sources/event_source_wiring.ts",
+      "src/serve/signal_sender.ts",
+    ],
     "signal senders",
     "A sender delivers as a service principal with a chain it is trusted to " +
       "set. Give a new caller its own service principal and fleet guard, and " +

@@ -574,6 +574,26 @@ Deno.test("healthSnapshotFor: skipped optional webhook routes are deployment det
   assertEquals("webhookSkippedRoutes" in view, false);
 });
 
+Deno.test("healthSnapshotFor: event sources are deployment detail only an admin sees", async () => {
+  const eventSources = [{
+    name: "orders",
+    type: "@acme/kafka",
+    workflow: "deploy",
+    state: "stopped",
+    lastEventAt: null,
+    restarts: 0,
+    waiting: null,
+    lastError: 'event "e-1": refused',
+  }];
+  const full = { ...snapshot(), eventSources };
+  assertEquals(
+    (await healthSnapshotFor(full, reader(true), RESOLVER)).eventSources,
+    eventSources,
+  );
+  const view = await healthSnapshotFor(full, reader(false), RESOLVER);
+  assertEquals(JSON.stringify(view).includes("@acme/kafka"), false);
+});
+
 Deno.test("healthSnapshotFor: memory is deployment detail only an admin sees", async () => {
   const memory = {
     pressure: "warning" as const,

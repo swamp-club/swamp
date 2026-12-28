@@ -22,6 +22,7 @@ import { WEBHOOK_PRINCIPAL } from "../domain/access/service_principal.ts";
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import {
+  auditEventSourceNotice,
   auditLifecycleTimerEvent,
   auditLifecycleTriggerEvent,
   auditScheduledEvent,
@@ -683,4 +684,66 @@ Deno.test("auditLifecycleTriggerEvent: versions a look dropped past its cap are 
     csv,
   );
   assertEquals(formatCefLine(event).includes("outcome=failure"), true);
+});
+
+Deno.test("auditEventSourceNotice: starts, ends and refusals are recorded on the workflow as service:event-source, without the message", () => {
+  const { events, emitter } = recorder();
+  const entry = {
+    name: "orders",
+    type: "@acme/kafka",
+    config: { password: "zq" },
+    signal: { workflow: "deploy", key: "k", filter: "zq" },
+  };
+  const audit = (notice: Parameters<typeof auditEventSourceNotice>[2]) =>
+    auditEventSourceNotice({ auditEmitter: emitter }, entry, notice);
+  audit({ kind: "started" });
+  audit({ kind: "ended", reason: "ended" });
+  audit({ kind: "ended", reason: "failed" });
+  audit({ kind: "ended", reason: "returned" });
+  audit({
+    kind: "ended",
+    reason: "stopped",
+    code: "forbidden",
+    event: '"e reason=ended"',
+    message: "zq",
+  });
+  audit({ kind: "refused", code: "busy", event: '"e-2"' });
+  assertEquals(
+    events.map((event) => [event.action, event.outcome, event.detail]),
+    [
+      [
+        "workflow.event_source.start",
+        "success",
+        "source=orders type=@acme/kafka",
+      ],
+      [
+        "workflow.event_source.stop",
+        "success",
+        "source=orders type=@acme/kafka reason=ended",
+      ],
+      [
+        "workflow.event_source.stop",
+        "failure",
+        "source=orders type=@acme/kafka reason=failed",
+      ],
+      [
+        "workflow.event_source.stop",
+        "failure",
+        "source=orders type=@acme/kafka reason=returned",
+      ],
+      [
+        "workflow.event_source.stop",
+        "failure",
+        'source=orders type=@acme/kafka reason=stopped errorCode=forbidden event="e\\u0020reason\\u003dended"',
+      ],
+      [
+        "workflow.event_source.refused",
+        "failure",
+        'source=orders type=@acme/kafka errorCode=busy event="e-2"',
+      ],
+    ],
+  );
+  assertEquals(events[0].initiatedBy, "service:event-source");
+  assertEquals(events[0].resourceName, "deploy");
+  assertEquals(JSON.stringify(events).includes("zq"), false);
 });
