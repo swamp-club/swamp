@@ -2677,7 +2677,8 @@ differently from others in three ways.
   own upgrade of an approved definition stays approved.
 - **Secrets.** The secrets named in its global arguments resolve by that
   approval, not by the vault grants of whoever runs it. A workflow's `vaults:`
-  list still applies.
+  list still applies, and a run whose starter can no longer be identified, such
+  as one whose token was revoked, is refused them.
 
 Deleting one through serve removes its approval, so an identical copy put back
 later does not run until an admin saves it. Grants protect serve only: someone who

@@ -34,6 +34,7 @@ import type { ServerToken } from "../domain/models/access/server_token_model.ts"
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import {
+  RunVaultAccess,
   type RunVaultMethod,
   runWithVaultAccess,
   VaultAccessDeniedError,
@@ -644,6 +645,32 @@ Deno.test("ServeRunVaultPolicy: a revoked token fails closed once vault grants e
       .decide("erp", "read", "get")).allowed,
     false,
   );
+});
+
+Deno.test("ServeRunVaultPolicy: an approval reads a secret whatever the runner's grants, until their token is revoked", async () => {
+  const limited = [grant({ resource: { kind: "vault", pattern: "erp" } })];
+  const read = (grants: Grant[], state: ServerToken["state"]) =>
+    RunVaultAccess.create({
+      policy: new ServeRunVaultPolicy({
+        authMode: "token",
+        policySnapshotLoader: { decisionService: service(grants) },
+        readTokenRecord: () => Promise.resolve(tokenRecord({ state })),
+      }, {
+        source: "token",
+        principal: { kind: "user", id: "bot" },
+        tokenBinding: binding,
+        idpGroups: [],
+        collectives: [],
+      }),
+    }).byApproval().check("agents", "read", "get", "key");
+  await read(limited, "active");
+  for (const grants of [limited, []]) {
+    const error = await assertRejects(
+      () => read(grants, "revoked"),
+      VaultAccessDeniedError,
+    );
+    assertStringIncludes(error.message, "its server token is no longer valid");
+  }
 });
 
 Deno.test("ServeRunVaultPolicy: decides against the current snapshot on every operation", async () => {

@@ -62,6 +62,8 @@ export interface VaultAccessDecision {
    * knows the key decides
    */
   undetermined?: boolean;
+  /** why nothing can say whose run this is; no approval reads a secret for it */
+  unidentified?: string;
 }
 
 export interface VaultDecideOptions {
@@ -180,6 +182,7 @@ export class RunVaultAccess {
     private readonly stepPolicies: readonly StepPolicyEntry[] = [],
     readonly callerAccess?: CallerAccessPort,
     readonly definitionApprovals?: DefinitionApprovals,
+    private readonly approvedReaders: readonly VaultPrincipalPolicy[] = [],
   ) {}
 
   static create(options: RunVaultAccessOptions): RunVaultAccess {
@@ -228,11 +231,15 @@ export class RunVaultAccess {
       // the inner run's own starter wins; the outer one serves a scope with none
       inner.callerAccess ?? this.callerAccess,
       inner.definitionApprovals ?? this.definitionApprovals,
+      [...this.approvedReaders, ...inner.approvedReaders],
     );
   }
 
-  /** for secrets a definition may read whoever runs it; a workflow's list still holds */
-  withoutPrincipals(): RunVaultAccess {
+  /**
+   * for secrets a definition may read whoever runs it, so long as it is known
+   * who that is; a workflow's list still holds
+   */
+  byApproval(): RunVaultAccess {
     return new RunVaultAccess(
       [],
       this.allowLists,
@@ -240,6 +247,7 @@ export class RunVaultAccess {
       this.stepPolicies,
       this.callerAccess,
       this.definitionApprovals,
+      [...this.approvedReaders, ...this.policies],
     );
   }
 
@@ -292,6 +300,25 @@ export class RunVaultAccess {
           },
         };
       }
+    }
+    for (const policy of this.approvedReaders) {
+      const { unidentified } = await policy.decide(
+        vaultName,
+        action,
+        method,
+        secretKey,
+        options,
+      );
+      if (unidentified === undefined) continue;
+      return {
+        allowed: false,
+        denial: {
+          vaultName,
+          action,
+          principal: policy.principal,
+          reason: unidentified,
+        },
+      };
     }
     let undetermined = false;
     for (const policy of this.policies) {
@@ -384,7 +411,7 @@ export function currentVaultAccess(): RunVaultAccess | undefined {
 
 export function runForDefinition<T>(fn: () => T): T {
   const access = currentVaultAccess();
-  return ambientVaultAccess.run(access?.withoutPrincipals() ?? null, fn);
+  return ambientVaultAccess.run(access?.byApproval() ?? null, fn);
 }
 
 export async function checkStepAccess(

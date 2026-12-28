@@ -397,7 +397,8 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
   ): Promise<VaultAccessDecision> {
     const service = this.#deps.policySnapshotLoader?.decisionService;
     if (!service) {
-      return { allowed: false, reason: "no policy snapshot is loaded" };
+      const reason = "no policy snapshot is loaded";
+      return { allowed: false, reason, unidentified: reason };
     }
     const principal = await this.#accessPrincipal();
     const decision = decideRunVaultAccess(
@@ -418,7 +419,9 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         { principal: this.principal, reason: this.#unavailableReason() },
       );
     }
-    return decision;
+    return principal === null
+      ? { ...decision, unidentified: this.#unavailableReason() }
+      : decision;
   }
 
   /** null once the run's principal is unknown or its token no longer valid */
