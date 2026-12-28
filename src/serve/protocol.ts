@@ -1881,6 +1881,21 @@ export interface AccessCanIDecision {
   adminFallback?: true;
 }
 
+/** depends: a condition only the request itself can settle */
+export type AccessVerdict = "yes" | "no" | "depends";
+
+/**
+ * what an agent is told of its caller's rights: no grant, pattern, condition or
+ * id, since the answer goes to a model provider
+ */
+export interface AccessCanIVerdicts {
+  action: string;
+  resource: string;
+  method?: string;
+  callerMay: AccessVerdict;
+  agentMay: AccessVerdict;
+}
+
 export interface AccessCanIResponse {
   principal: string;
   method?: string;
@@ -3110,7 +3125,11 @@ export type ServerMessage =
     payload: AccessGroupListIdpResponse;
   }
   | { type: "access.check"; id: string; payload: AccessCheckResponse }
-  | { type: "access.can-i"; id: string; payload: AccessCanIResponse }
+  | {
+    type: "access.can-i";
+    id: string;
+    payload: AccessCanIResponse | AccessCanIVerdicts;
+  }
   | { type: "access.reload"; id: string; payload: AccessReloadResponse }
   | { type: "serve.reload"; id: string; payload: ServeReloadResponse }
   | { type: "data.get"; id: string; payload: DataGetResponse }

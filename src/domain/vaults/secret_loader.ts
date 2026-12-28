@@ -25,6 +25,7 @@ import {
 } from "./secret_bag_registry.ts";
 import { secretReferenceError } from "./secret_reference_errors.ts";
 import type { ProbeRedactor } from "./secret_reference_check.ts";
+import { currentVaultAccess } from "./run_vault_access.ts";
 import { VaultSecretBag } from "./vault_secret_bag.ts";
 import type { VaultService } from "./vault_service.ts";
 
@@ -45,6 +46,14 @@ export function secretReadKey(reference: SecretReference): string {
  */
 export interface SecretValueSource {
   read(reads: readonly SecretRead[]): Promise<ReadonlyMap<string, string>>;
+}
+
+export interface SecretScope {
+  readonly within: <T>(fn: () => T) => T;
+  holdsExpression(
+    expression: { readonly path: string; readonly raw: string },
+  ): boolean;
+  holdsKeys(keys: readonly (string | number)[]): boolean;
 }
 
 function vaultServiceSource(
@@ -83,6 +92,7 @@ export class SecretLoader {
   // Unset for a loader over another source, which reads every value itself.
   #vaultService?: () => Promise<VaultService>;
   readonly #redactor?: ProbeRedactor;
+  #scope?: SecretScope;
 
   constructor(
     vaultService: () => Promise<VaultService>,
@@ -107,26 +117,48 @@ export class SecretLoader {
   }
 
   /**
+   * a secret is read in the scope only where the scope holds every place it is
+   * delivered to
+   */
+  scopedTo(scope: SecretScope | undefined): SecretLoader {
+    const loader = new SecretLoader(
+      this.#vaultService ??
+        (() => Promise.reject(new Error("This loader reads its source"))),
+      this.#redactor,
+    );
+    loader.#source = this.#source;
+    loader.#vaultService = this.#vaultService;
+    loader.#scope = scope;
+    return loader;
+  }
+
+  /**
    * a failed read throws before anything is delivered, naming the vault, key
    * and location, never a value
    */
   async load(bag: VaultSecretBag, data: unknown): Promise<VaultSecretBag> {
     const references = new Map<string, ReferenceOnlyEntry>();
-    const walk = (value: unknown): void => {
+    const unscoped = new Set<string>();
+    const approved = new Set<string>();
+    const walk = (value: unknown, keys: readonly (string | number)[]): void => {
       if (typeof value === "string") {
         for (const match of value.matchAll(VaultSecretBag.SENTINEL_PATTERN)) {
           const entry = bag.registry.entryOf(match[0]);
           if (entry && isIssuedEntry(entry) && !holdsValue(entry)) {
             references.set(match[0], entry);
+            const held = this.#scope?.holdsKeys(keys) === true;
+            (held ? approved : unscoped).add(secretReadKey(entry.reference));
           }
         }
       } else if (Array.isArray(value)) {
-        value.forEach(walk);
+        value.forEach((item, index) => walk(item, [...keys, index]));
       } else if (value !== null && typeof value === "object") {
-        Object.values(value).forEach(walk);
+        for (const [key, item] of Object.entries(value)) {
+          walk(item, [...keys, key]);
+        }
       }
     };
-    walk(data);
+    walk(data, []);
     if (references.size === 0) return bag;
 
     const reads = new Map<string, SecretRead>();
@@ -134,6 +166,51 @@ export class SecretLoader {
       const id = secretReadKey(reference);
       if (!reads.has(id)) reads.set(id, { reference, location });
     }
+    const scope = this.#scope;
+    const own = [...reads].filter(([id]) => unscoped.has(id));
+    const scoped = [...reads].filter(([id]) => !unscoped.has(id));
+    const read = await this.#read(bag, new Map(own));
+    // one named in an approved place too must also be allowed there
+    for (const [id, { reference, location }] of own) {
+      if (scope === undefined || !approved.has(id)) continue;
+      const { vaultName, key } = reference;
+      try {
+        await scope.within(() =>
+          currentVaultAccess()?.check(vaultName, "read", "get", key)
+        );
+      } catch (error) {
+        throw secretReferenceError(
+          `Failed to load secret '${key}' from vault '${vaultName}' (at ${location})`,
+          error,
+          reference,
+        );
+      }
+    }
+    if (scope !== undefined && scoped.length > 0) {
+      const more = await scope.within(() => this.#read(bag, new Map(scoped)));
+      for (const [id, value] of more) read.set(id, value);
+    }
+    const values = new Map<string, string>();
+    for (const id of reads.keys()) {
+      const value = read.get(id);
+      if (value === undefined) {
+        const { reference, location: where } = reads.get(id)!;
+        throw new Error(
+          `Failed to load secret '${reference.key}' from vault '${reference.vaultName}' (at ${where}): no value was returned`,
+        );
+      }
+      this.#redactor?.addSecret(value);
+    }
+    for (const [sentinel, { reference }] of references) {
+      values.set(sentinel, read.get(secretReadKey(reference))!);
+    }
+    return bag.withLoaded(values);
+  }
+
+  async #read(
+    bag: VaultSecretBag,
+    reads: ReadonlyMap<string, SecretRead>,
+  ): Promise<Map<string, string>> {
     const read = new Map<string, string>();
     if (this.#vaultService !== undefined) {
       const probed = new Map<string, string>();
@@ -167,20 +244,6 @@ export class SecretLoader {
         if (value !== undefined) read.set(id, value);
       }
     }
-    const values = new Map<string, string>();
-    for (const id of reads.keys()) {
-      const value = read.get(id);
-      if (value === undefined) {
-        const { reference, location: where } = reads.get(id)!;
-        throw new Error(
-          `Failed to load secret '${reference.key}' from vault '${reference.vaultName}' (at ${where}): no value was returned`,
-        );
-      }
-      this.#redactor?.addSecret(value);
-    }
-    for (const [sentinel, { reference }] of references) {
-      values.set(sentinel, read.get(secretReadKey(reference))!);
-    }
-    return bag.withLoaded(values);
+    return read;
   }
 }

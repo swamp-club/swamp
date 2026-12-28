@@ -24,6 +24,14 @@
  */
 
 import {
+  type ActingAgent,
+  actingAgentOf,
+} from "../domain/agents/running_agents.ts";
+import { currentConfinement } from "../domain/models/caller_access.ts";
+import type { DefinitionApprovals } from "../domain/vaults/run_scope_ports.ts";
+import { definitionApprovals } from "./admin_defined_types.ts";
+import type { CallerAccessPort } from "../domain/vaults/run_scope_ports.ts";
+import {
   memberMembershipIndexFor,
   tokenMemberships,
 } from "./member_membership_index.ts";
@@ -57,8 +65,11 @@ import {
 } from "../domain/vaults/run_vault_access.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
+  type AccessCaller,
+  accessCallerOf,
   captureDecisionSubject,
   type ConnectionContext,
+  getConnectionAgent,
   getConnectionClient,
   getConnectionCollectives,
   getConnectionDelegation,
@@ -212,12 +223,14 @@ function decideKnownKey(
 ): RunVaultDecision {
   const admin = principal !== null && isAccessAdmin(service, principal);
   if (isReservedVaultName(vaultName) && !admin) {
+    const reason =
+      `'${vaultName}' is a reserved vault, usable by a serve run only for an access admin`;
     return {
       allowed: false,
       rule: "reserved",
       restricted: false,
-      reason:
-        `'${vaultName}' is a reserved vault, usable by a serve run only for an access admin`,
+      notByApproval: reason,
+      reason,
     };
   }
   if (!service.snapshot.hasGrantOfKind("vault")) {
@@ -225,6 +238,7 @@ function decideKnownKey(
       allowed: true,
       rule: "no-vault-grants",
       restricted: false,
+      byDefault: !admin,
       reason: "the policy holds no vault grant",
     };
   }
@@ -284,9 +298,13 @@ function decideKnownKey(
     allowed: true,
     rule: "unscoped",
     restricted: false,
+    byDefault: true,
     reason: "no vault grant applies to the principal",
   };
 }
+
+/** where a live request came from; no resume records it */
+export type RunOrigin = Pick<AccessCaller, "sourceIp" | "loginIdentity">;
 
 export type RunPrincipalInputs =
   | {
@@ -296,6 +314,7 @@ export type RunPrincipalInputs =
     readonly idpGroups: readonly string[];
     readonly collectives: readonly string[];
     readonly client?: string;
+    readonly origin?: RunOrigin;
   }
   | {
     /**
@@ -308,6 +327,7 @@ export type RunPrincipalInputs =
     readonly idpGroups: readonly string[];
     readonly collectives: readonly string[];
     readonly client?: string;
+    readonly origin?: RunOrigin;
   }
   | {
     readonly source: "missing";
@@ -381,7 +401,8 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
   ): Promise<VaultAccessDecision> {
     const service = this.#deps.policySnapshotLoader?.decisionService;
     if (!service) {
-      return { allowed: false, reason: "no policy snapshot is loaded" };
+      const reason = "no policy snapshot is loaded";
+      return { allowed: false, reason, notByApproval: reason };
     }
     const principal = await this.#accessPrincipal();
     const decision = decideRunVaultAccess(
@@ -402,7 +423,9 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         { principal: this.principal, reason: this.#unavailableReason() },
       );
     }
-    return decision;
+    return principal === null
+      ? { ...decision, notByApproval: this.#unavailableReason() }
+      : decision;
   }
 
   /** null once the run's principal is unknown or its token no longer valid */
@@ -435,6 +458,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         collectives: inputs.collectives,
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       });
     }
     const now = (this.#deps.now ?? Date.now)();
@@ -471,6 +495,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         collectives: inputs.collectives,
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       };
     }
     let record: ServerToken;
@@ -503,6 +528,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
         collectives: memberships.collectives,
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       };
     }
     return {
@@ -511,11 +537,22 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
       collectives: inputs.collectives,
       client: undefined,
       delegation: undefined,
+      agent: undefined,
     };
   }
 }
 
+export type RunCallerAccess = (
+  inputs: RunPrincipalInputs,
+  standing: () => Promise<AccessPrincipal | null>,
+  runId: () => string | undefined,
+) => CallerAccessPort;
+
 export interface RunVaultScopeContext extends RunVaultPolicyDeps {
+  /** absent: no method of a run may act as its caller */
+  readonly runCallerAccess?: RunCallerAccess;
+  /** absent: no definition that needs an admin's approval runs */
+  readonly definitionApprovals?: DefinitionApprovals;
   /** absent: a run's steps are never judged */
   readonly stepRules?: () => StepRules;
   readonly auditEmitter?: AuditEmitter;
@@ -534,6 +571,8 @@ export function runVaultScopeContext(
     | "resolvedUserNames"
     | "delegationDirectory"
     | "tokenAdmission"
+    | "runCallerAccess"
+    | "controlPlaneStore"
   >,
 ): RunVaultScopeContext {
   const authConfig = ctx.authConfig;
@@ -545,6 +584,8 @@ export function runVaultScopeContext(
       restrictedModelTypes: authConfig.restrictedModelTypes,
     }),
     policySnapshotLoader: ctx.policySnapshotLoader,
+    runCallerAccess: ctx.runCallerAccess,
+    definitionApprovals: definitionApprovals(ctx),
     readTokenRecord: (name) => readServerTokenRecord(ctx.repoContext, name),
     tokenMemberships: (record) =>
       tokenMemberships(record, memberMembershipIndexFor(ctx.repoContext)),
@@ -571,11 +612,19 @@ export function captureRunPrincipal(
   socket: WebSocket,
   principal: Principal | null,
 ): RunPrincipalInputs | null {
+  // a run's record names no agent, so its steps would act with the caller's
+  // rights; a missing principal is refused, where null would go unchecked
+  const agent = getConnectionAgent(socket);
+  if (agent !== undefined) {
+    return { source: "missing", label: `the agent ${agent}` };
+  }
   if (!principal) return null;
   const idpGroups = [...getConnectionGroups(socket)];
   const collectives = [...getConnectionCollectives(socket)];
   const token = captureDecisionSubject(socket, principal).token;
   const client = getConnectionClient(socket);
+  const { sourceIp, loginIdentity } = accessCallerOf(socket, principal);
+  const origin = { sourceIp, loginIdentity };
   // a delegated session names the person from swamp-club, yet its binding is
   // recorded so every later use of the run re-checks the delegation
   if (
@@ -589,11 +638,13 @@ export function captureRunPrincipal(
       tokenBinding: token,
       idpGroups,
       collectives,
+      origin,
       ...(client !== undefined ? { client } : {}),
     };
   }
   return {
     source: "session",
+    origin,
     principal,
     ...(token ? { tokenBinding: token } : {}),
     idpGroups,
@@ -630,6 +681,12 @@ export function createRunVaultScope(
     policy,
     onDenied: (denial) =>
       emitRunVaultDenial(ctx, inputs, policy.principal, denial, scope.runId),
+    definitionApprovals: ctx.definitionApprovals,
+    callerAccess: ctx.runCallerAccess?.(
+      inputs,
+      () => policy.accessPrincipal(),
+      () => scope.runId,
+    ),
     ...runStepPolicy(ctx, policy, inputs, () => scope.runId),
   });
   return scope as ServeRunVaultScope;
@@ -686,6 +743,12 @@ export function resumeRunVaultScope(
     principal: resumerPolicy.principal,
     decide: (...args) => resumerPolicy.decide(...args),
   };
+  // one person's rights are never lent to another who resumes their run
+  const actsAs: RunPrincipalInputs =
+    resumerPolicy.principal === runPolicy.principal ? resumer : {
+      source: "missing",
+      label: "a run resumed by someone else",
+    };
   const runId = () => scope.runId;
   const scope: { access?: RunVaultAccess; runId?: string } = { runId: run.id };
   scope.access = RunVaultAccess.create({
@@ -702,6 +765,12 @@ export function resumeRunVaultScope(
         scope.runId,
       );
     },
+    definitionApprovals: ctx.definitionApprovals,
+    callerAccess: ctx.runCallerAccess?.(
+      actsAs,
+      () => resumerPolicy.accessPrincipal(),
+      runId,
+    ),
     ...runStepPolicy(ctx, runPolicy, runInputs, runId),
   }).narrowedBy(
     RunVaultAccess.create({
@@ -730,6 +799,11 @@ function runStepPolicy(
     onStepDenied: (denial) =>
       emitRunStepDenial(ctx, inputs, principalOf.principal, denial, runId()),
   };
+}
+
+function actingNow(): Partial<ActingAgent> {
+  const key = currentConfinement()?.agent;
+  return key === undefined ? {} : actingAgentOf(key);
 }
 
 /** audit must never break a run, so a failure is logged and dropped */
@@ -777,6 +851,7 @@ export function emitRunStepDenial(
         undefined,
       ),
       client: inputs.source === "missing" ? undefined : inputs.client,
+      ...actingNow(),
       sourceIp: "127.0.0.1",
       requestId: runId ?? crypto.randomUUID(),
       detail,
@@ -836,6 +911,7 @@ export function emitRunVaultDenial(
         undefined,
       ),
       client: inputs.source === "missing" ? undefined : inputs.client,
+      ...actingNow(),
       // As emitSystemAuditEvent and trigger denials: loopback, random id.
       sourceIp: "127.0.0.1",
       requestId: runId ?? crypto.randomUUID(),

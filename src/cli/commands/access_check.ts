@@ -307,6 +307,7 @@ export const accessCheckCommand = new Command()
         groups,
         client,
         delegation: undefined,
+        agent: undefined,
       };
       // resolve the resource from the repo as serve does, so a grant on its
       // stored type or a condition on its tags applies.

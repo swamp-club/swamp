@@ -23,6 +23,7 @@ import type {
   AuditCategory,
 } from "../domain/serve_audit/audit_event.ts";
 import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
+import type { ActingAgent } from "../domain/agents/running_agents.ts";
 import type { Principal } from "../domain/access/principal.ts";
 import {
   clearRequestErrored,
@@ -46,6 +47,7 @@ export interface AuditedOptions {
   readonly resolvedUserNames?: Record<string, string>;
   readonly actor?: ActorIdentity;
   readonly client?: string;
+  readonly agent?: ActingAgent;
   readonly socket?: WebSocket;
 }
 
@@ -94,6 +96,7 @@ export function audited(
       initiatedBy,
       actor: options.actor,
       client: options.client,
+      ...options.agent,
       sourceIp: options.sourceIp,
       requestId: options.requestId,
       methodName: options.methodName,
@@ -120,6 +123,7 @@ export function audited(
       initiatedBy,
       actor: options.actor,
       client: options.client,
+      ...options.agent,
       sourceIp: options.sourceIp,
       requestId: options.requestId,
       methodName: options.methodName,

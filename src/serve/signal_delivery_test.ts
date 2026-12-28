@@ -195,6 +195,7 @@ const CALLER: AccessCaller = {
   collectives: [],
   groups: [],
   sourceIp: "203.0.113.7",
+  agent: undefined,
 };
 
 function deliver(
@@ -469,6 +470,7 @@ Deno.test("deliverSignalForCaller: a caller who may not signal the workflow gets
           groups: [],
           client: undefined,
           delegation: undefined,
+          agent: undefined,
         };
         const resource = {
           kind: "workflow" as const,

@@ -271,6 +271,7 @@ export async function authenticateAdmin(
       groups: [...authResult.groups],
       client: authResult.client,
       delegation: authResult.delegation,
+      agent: undefined,
     },
     "admin",
     { kind: "access", name: "*", fields: {} },
@@ -316,6 +317,7 @@ export function createReadAuthorizer(
     groups: [...principal.groups],
     client: principal.client,
     delegation: principal.delegation,
+    agent: undefined,
   };
   const isAdmin = () => {
     const decision = loader.decisionService.decide(

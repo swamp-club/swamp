@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { refuseSaveInRun } from "../domain/models/definition_approval.ts";
 import { SIGNAL_WAITS_NOT_CONFIGURED } from "../domain/workflows/signal_wait_store.ts";
 import { join } from "@std/path";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
@@ -227,6 +228,7 @@ export async function createWorkflowRunDeps(
         autoDefRepo.observeSaves((path) =>
           repoContext.definitionRepo.noteSaved(path)
         );
+        const resolvedModelDef = modelDef;
         const result = await resolveOrCreateDefinition(
           {
             // from serve's definition index, so a new name does not walk every
@@ -238,7 +240,10 @@ export async function createWorkflowRunDeps(
                 (n) => repoContext.definitionRepo.findByNameGlobalFromIndex(n),
               ),
             getModelDef: (type) => resolveModelType(type, getAutoResolver()),
-            saveDefinition: (type, def) => autoDefRepo.save(type, def),
+            saveDefinition: (type, def) => {
+              refuseSaveInRun(resolvedModelDef, def.name);
+              return autoDefRepo.save(type, def);
+            },
             getDefinitionPath: (type, id) =>
               autoDefRepo.getPath(type, id as DefinitionId),
             orphansReconnectable: repoContext.commitLog === undefined,

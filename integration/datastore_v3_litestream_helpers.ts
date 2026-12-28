@@ -182,6 +182,29 @@ export const TEST_TIMINGS: ReplicatorTimings = {
   pollMs: 25,
 };
 
+/** a stand-in for the serve that owns a sidecar */
+export async function withStandInOwner(
+  fn: (owner: Deno.ChildProcess) => Promise<void>,
+): Promise<void> {
+  const owner = new Deno.Command("sleep", {
+    args: ["600"],
+    stdin: "null",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  try {
+    await fn(owner);
+  } finally {
+    try {
+      owner.kill("SIGCONT");
+      owner.kill("SIGKILL");
+    } catch {
+      // Exited already.
+    }
+    await owner.status;
+  }
+}
+
 /** for a test that expects the sidecar still up after its command released it */
 export const LONG_IDLE = { idleMs: 60_000 };
 

@@ -42,19 +42,26 @@ export interface StepRules {
   readonly restrictedModelTypes: readonly string[];
 }
 
+export type StepDecisionService = Pick<RunVaultDecisionService, "decide">;
+
 export interface RunStepPolicyDeps {
   readonly policySnapshotLoader?: {
-    readonly decisionService: RunVaultDecisionService;
+    readonly decisionService: StepDecisionService;
   };
   /** read on every decision, so a reload applies to a run's next step */
   readonly stepRules: () => StepRules;
 }
 
+type RunPrincipalSource = Pick<
+  ServeRunVaultPolicy,
+  "principal" | "accessPrincipal" | "unavailableReason"
+>;
+
 export class ServeRunStepPolicy implements StepPrincipalPolicy {
   readonly #deps: RunStepPolicyDeps;
-  readonly #principalOf: ServeRunVaultPolicy;
+  readonly #principalOf: RunPrincipalSource;
 
-  constructor(deps: RunStepPolicyDeps, principalOf: ServeRunVaultPolicy) {
+  constructor(deps: RunStepPolicyDeps, principalOf: RunPrincipalSource) {
     this.#deps = deps;
     this.#principalOf = principalOf;
   }
@@ -146,7 +153,7 @@ function requirements(
 }
 
 function decideOne(
-  service: RunVaultDecisionService,
+  service: StepDecisionService,
   principal: AccessPrincipal,
   action: Action,
   resource: AccessResource,

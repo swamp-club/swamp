@@ -867,6 +867,8 @@ const UserModelSchema = z.object({
   upgrades: z.array(UserUpgradeSchema).optional(),
   reports: z.array(z.string()).optional(),
   lifecycle: LifecycleDefinitionSchema.optional(),
+  // any value loads, since an extension may already have a field of this name
+  definedBy: z.unknown().optional(),
 }).superRefine((model, ctx) => {
   if (!model.upgrades || model.upgrades.length === 0) return;
   const last = model.upgrades[model.upgrades.length - 1];
@@ -1097,6 +1099,12 @@ function convertToModelDefinition(
     )
     : undefined;
 
+  const { definedBy } = userModel;
+  if (definedBy !== undefined && definedBy !== "admin") {
+    logger
+      .warn`Type ${modelType.normalized} sets definedBy to something other than "admin", so it is ignored`;
+  }
+
   return {
     type: modelType,
     version: userModel.version,
@@ -1108,6 +1116,7 @@ function convertToModelDefinition(
     ...(upgrades && upgrades.length > 0 ? { upgrades } : {}),
     ...(userModel.reports ? { reports: userModel.reports } : {}),
     ...(userModel.lifecycle ? { lifecycle: userModel.lifecycle } : {}),
+    ...(definedBy === "admin" ? { definedBy } : {}),
   };
 }
 

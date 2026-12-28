@@ -69,6 +69,7 @@ const SENDER_PRINCIPAL = {
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 
 const ASSUMED_POLICY_NOTE =

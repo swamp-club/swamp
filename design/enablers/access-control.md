@@ -2661,6 +2661,83 @@ entered on `AsyncLocalStorage` and checked by `VaultService` on every
 per-vault method), `src/domain/models/sensitive_output_vault.ts` (the one
 target-vault resolver), `src/serve/run_vault_access_policy.ts`.
 
+### Definitions only an admin writes
+
+A behavior type can declare `definedBy: "admin"`. Its definitions may name
+secrets that the people who run it may not read, so serve treats them
+differently from others in three ways.
+
+- **Writing.** Creating, editing, deleting, pushing, or saving one through a
+  direct run needs `admin` on `access:*`. Running one stays an ordinary `run`
+  grant.
+- **Approval.** Once an admin's write of one is saved, serve records a digest of
+  its content in the control-plane store. A run is refused with `definition_not_approved`
+  when the content differs from the last one recorded, whatever changed it: a
+  file edited by hand, an older release, a push made before the type was
+  installed. Only the last recorded content counts, so **an admin who restores
+  an earlier definition must save it again through serve**. An installed type's
+  own upgrade of an approved definition stays approved.
+  Creating and editing record it before the write is replicated, so a write that
+  is then lost leaves the earlier definition refused until an admin saves it,
+  never an unapproved one running.
+- **Secrets.** The secrets named in its global arguments resolve by that
+  approval, not by the vault grants of whoever runs it. A workflow's `vaults:`
+  list still applies, and a run whose starter can no longer be identified, such
+  as one whose token was revoked, is refused them. An approval never opens a
+  reserved vault to someone who is not an access admin.
+
+Deleting one through serve removes its approval, so an identical copy put back
+later does not run until an admin saves it. If its approval was left behind, a
+push that puts it back by someone who is not an admin removes it. A change saved
+while the type cannot be loaded, whoever makes it, also ends the last approval.
+
+A type that is loaded and does not declare it is ordinary: writing its
+definitions never uses these records. While a type cannot be loaded, serve
+cannot tell, so an edit or delete by request is refused, with nothing changed,
+if the store cannot be reached. Any other value of `definedBy` is ignored with a
+warning.
+
+Grants protect serve only: someone who can write the repository's files directly
+can remove a definition without serve, which leaves its approval in place, and
+put the same content back.
+
+The approval covers a secret, never a run. It holds only for a `vault.get` whose
+vault and key are written out in the approved global arguments, and only for the
+argument it is written in. Everything else in the run is read as whoever runs it:
+
+- a `vault.get` in a run's inputs, a step's inputs or a `runModel` argument, even
+  one naming the same secret, so a runner cannot have the secret put where they
+  can read it back
+- a `vault.get` that takes its vault or key from an input, or shares its argument
+  with any other expression
+- a `vault.get` in a method argument, since a runner may set the arguments next
+  to it and so choose where the secret is sent
+- every secret of a step placed on a remote worker
+
+Someone who holds no vault allow may name any vault in their own run, so the
+approval would protect nothing from them. Reading an approved secret for such a
+person is refused with `vault_access_not_set_up`, naming the person and the
+grant that fixes it. Any vault allow does, on any vault, held directly or
+through a group; a deny alone does not, and an admin is never refused. A
+scheduled or webhook run is held to it as its service principal is, and a run
+resumed by someone else as both people are. A run that reads no approved secret
+is unaffected.
+
+A run never creates one or changes its global arguments, through `runModel` or a
+workflow step, whoever started it: nobody would have approved the result.
+
+A run from the last evaluated definition is refused, and so is a `runModel`
+call that changes its global arguments: neither is the content an admin saved.
+The rule is looked up once for each write, so its check and its record agree
+even when the type loads in between, and the record checks again that the writer
+is an admin.
+
+A serve with no authentication, and the CLI on a local repo, have no principal
+to hold the run to and check nothing.
+
+Implementation: `src/domain/models/definition_approval.ts`,
+`src/serve/definition_approval_store.ts`, `src/serve/admin_defined_types.ts`.
+
 ### Explaining vault decisions
 
 `access.can-i` and `access.check` resolve a concrete `vault:<name>` to the
@@ -2775,6 +2852,47 @@ chooses its inputs. An edit that changes the workflow's inputs or a step's
 those are what can retarget them; a retag or any other edit does not. Such a
 target placed in a step that did not hold it is checked there, since that step's
 `forEach` may differ.
+
+## Acting as the caller
+
+A method can call `context.asCaller({ ceiling })` to act as whoever started its
+run. Each decision is the caller's own grants and also the
+[ceiling](#the-ceiling) the method gives, so it never adds to either.
+
+- `request` sends one of serve's read requests, through the same handlers and
+  checks. A request that writes or shows a secret or token is `not_offered`.
+- `tools` lists those requests as tools for a model, and `callTool` runs one with
+  its reply trimmed. Both come from one catalog,
+  `src/serve/agent/request_catalog.ts`, so every agent sees the same tools. The
+  list doesn't depend on the caller; each call is decided as `request` is.
+- `runModel` runs an existing behavior's method where the caller may run it and
+  the ceiling names it. An admin's right to run counts here. Reads inside that
+  run are the caller's too, and it gets no repository, vault or gate, no
+  `asCaller`, and no change to the target's global arguments.
+
+The rights end with the method. A method can end them itself, through `close` or
+a `signal` it passes, and that cancels the runs still going under them too. They
+end sooner when the caller's token is
+revoked: serve re-reads the token at most every 30 seconds
+(`TOKEN_REVALIDATION_TTL_MS`), so within 30 seconds of the node that runs the
+method seeing the revocation, each request and run it makes is refused. The
+method itself is not stopped. Two things do not end them, as for vault use in a
+run: a token that only expires, until token GC removes its record, and the end
+of an OAuth session, which records no token to re-check.
+
+A workflow's step acts for whoever started the workflow, a scheduled run for the
+scheduler, and a resumed run for its starter, unless someone else resumed it, in
+which case it is refused. So is a run with no recorded starter, one on a remote
+worker, and one on a serve with no authentication. Run by the CLI with no
+serve, the caller is whoever runs swamp, held only to the ceiling.
+
+What it does is audited under the caller, with the behavior's name: see
+`design/enablers/serve-audit.md`.
+
+Such a run is recorded like any other: what its method logs and saves is readable
+by whoever may read the behavior's runs and data, not only by the caller.
+
+Implementation: `src/domain/models/caller_access.ts`, `src/serve/agent/`.
 
 ## Expression references
 

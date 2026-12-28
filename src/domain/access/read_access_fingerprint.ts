@@ -42,6 +42,7 @@ export function readAccessFingerprint(
   localGroups: readonly string[],
   grants: readonly Grant[],
   restrictedTypes: readonly string[],
+  agent?: string,
 ): string {
   const canonical = JSON.stringify([
     FINGERPRINT_FORMAT,
@@ -57,6 +58,8 @@ export function readAccessFingerprint(
       .sort(compareJson),
     [...new Set(restrictedTypes)].sort(),
     principal.client ?? null,
+    // only when present, so no other reader's copy resets
+    ...(agent === undefined ? [] : [agent]),
   ]);
   return createHash("sha256").update(canonical).digest("hex");
 }

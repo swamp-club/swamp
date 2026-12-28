@@ -55,6 +55,7 @@ const ADAM: AccessPrincipal = {
   groups: ["idp-ops"],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 
 function fingerprintOf(
@@ -82,6 +83,7 @@ Deno.test("readAccessFingerprint: is pinned, so a change to how the same inputs 
         groups: [],
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       },
       [],
       [],
@@ -271,6 +273,7 @@ Deno.test("readAccessFingerprint: differs by client, so tokens of one person nev
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const direct = readAccessFingerprint(principal, [], [], []);
   assertNotEquals(

@@ -24,10 +24,12 @@
  */
 
 import { Ceiling } from "../src/domain/access/ceiling.ts";
+import type { AgentLookup } from "../src/domain/access/agent_ceiling.ts";
 import type { IntegrationLookup } from "../src/domain/access/integration_directory.ts";
 import type { DelegationLookup } from "../src/domain/access/delegation_directory.ts";
 import type { DelegationRecord } from "../src/domain/models/access/delegation_model.ts";
 import {
+  setConnectionAgent,
   setConnectionClient,
   setConnectionCollectives,
   setConnectionDelegation,
@@ -192,6 +194,7 @@ export function testDelegationOf(client: string): string {
 }
 
 export interface ServeCtxOptions {
+  agents?: AgentLookup;
   integrations?: IntegrationLookup;
   delegations?: DelegationLookup;
   restrictedCommands?: string[];
@@ -223,6 +226,11 @@ export function createServeCtx(
   grants?: Grant[],
   options: ServeCtxOptions = {},
 ): ConnectionContext {
+  const snapshot = new PolicySnapshot(
+    grants ?? [],
+    [],
+    createConditionEvaluator(),
+  );
   const authConfig: ServeAuthConfig = {
     mode: grants ? options.authMode ?? "token" : "none",
     admins: [],
@@ -268,12 +276,14 @@ export function createServeCtx(
     ...(grants
       ? {
         policySnapshotLoader: {
+          snapshot,
           decisionService: new GrantBasedAccessDecisionService(
-            new PolicySnapshot(grants, [], createConditionEvaluator()),
+            snapshot,
             {
               writeImpliesTag: !authConfig.tagRequiresExplicitGrant,
               integrations: options.integrations ?? WIDEST_CEILING,
               delegations: options.delegations ?? CONSENTED_TO_EVERYTHING,
+              agents: options.agents,
             },
           ),
         } as unknown as PolicySnapshotLoader,
@@ -289,6 +299,7 @@ export async function sendRequest(
   options: {
     awaitRuns?: boolean;
     client?: string;
+    agent?: string;
     login?: {
       tokenExpiresAt?: string;
       identity?: ActorIdentity;
@@ -313,6 +324,7 @@ export async function sendRequest(
       setConnectionDelegation(socket, testDelegationOf(options.client));
     }
   }
+  if (options.agent !== undefined) setConnectionAgent(socket, options.agent);
   if (options.login !== undefined) {
     setConnectionCollectives(
       socket,

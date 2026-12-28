@@ -148,6 +148,7 @@ async function decide(
       groups: [],
       client: undefined,
       delegation: undefined,
+      agent: undefined,
     },
     action,
     resource,

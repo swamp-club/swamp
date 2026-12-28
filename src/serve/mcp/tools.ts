@@ -25,6 +25,7 @@ import {
   sanitizeErrorForClient,
 } from "../handlers/shared.ts";
 import { MAX_HTTP_ACTION_BODY_BYTES } from "../protocol.ts";
+import type { ServeReply } from "../request_dispatch.ts";
 import {
   readSearchScopeWarnings,
   type SearchScopeWarning,
@@ -33,15 +34,6 @@ import {
   isWaitScope,
   WAIT_SCOPE_FORM,
 } from "../../domain/workflows/wait_scope.ts";
-
-export type ServeReply =
-  | { readonly ok: true; readonly payload: unknown }
-  | {
-    readonly ok: false;
-    readonly code: string;
-    readonly message: string;
-    readonly details?: Record<string, unknown>;
-  };
 
 export interface McpToolDeps {
   dispatch(

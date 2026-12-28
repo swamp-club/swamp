@@ -48,6 +48,7 @@ import type {
   AccessTokenRevealPayload,
   AccessTokenRevokePayload,
   AccessTokenRotatePayload,
+  AccessVerdict,
   RunVaultAccessReport,
 } from "../protocol.ts";
 import {
@@ -107,6 +108,7 @@ import {
   type ResourceKind,
 } from "../../domain/access/resource_selector.ts";
 import type {
+  AccessDecision,
   AccessPrincipal,
   AccessResource,
 } from "../../domain/access/access_decision_service.ts";
@@ -121,6 +123,7 @@ import {
 import {
   authorizeOrReject,
   type ConnectionContext,
+  getConnectionAgent,
   getConnectionClient,
   getConnectionCollectives,
   getConnectionDelegation,
@@ -556,6 +559,7 @@ export async function handleAccessCheck(
       // another subject is explained as direct: a request cannot name a client
       client: isSelfCheck ? getConnectionClient(socket) : undefined,
       delegation: isSelfCheck ? getConnectionDelegation(socket) : undefined,
+      agent: isSelfCheck ? getConnectionAgent(socket) : undefined,
     };
     const decisions = service.explain(
       targetAccessPrincipal,
@@ -596,6 +600,15 @@ export async function handleAccessCheck(
   }
 }
 
+/** as the CLI reads them: the first decides, unless a condition is still open */
+export function verdictOf(decisions: readonly AccessDecision[]): AccessVerdict {
+  const first = decisions[0];
+  if (first === undefined || first.effect === "deny") return "no";
+  const open = first.dependsOn !== undefined ||
+    decisions.some((d) => d.effect === "deny" && d.dependsOn !== undefined);
+  return open ? "depends" : "yes";
+}
+
 export async function handleAccessCanI(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -633,7 +646,18 @@ export async function handleAccessCanI(
       groups,
       client: getConnectionClient(socket),
       delegation: getConnectionDelegation(socket),
+      agent: undefined,
     };
+    const agent = getConnectionAgent(socket);
+    if (agent !== undefined && !(payload.action && payload.resource)) {
+      sendError(
+        socket,
+        requestId,
+        "invalid_request",
+        "An agent asks about one action on one resource; it is never given a list of grants",
+      );
+      return;
+    }
     const principalStr = principalToString(principal);
 
     if (payload.action && payload.resource) {
@@ -660,11 +684,30 @@ export async function handleAccessCanI(
         resource.pattern,
         fields,
       );
+      const asked = explainedForAction(explained, actionResult.data);
       const decisions = service.explain(
         accessPrincipal,
         actionResult.data,
-        explainedForAction(explained, actionResult.data),
+        asked,
       );
+      if (agent !== undefined) {
+        send(socket, {
+          type: "access.can-i",
+          id: requestId,
+          payload: {
+            action: actionResult.data,
+            resource: payload.resource,
+            ...(payload.method ? { method: payload.method } : {}),
+            callerMay: verdictOf(decisions),
+            agentMay: verdictOf(service.explain(
+              { ...accessPrincipal, agent },
+              actionResult.data,
+              asked,
+            )),
+          },
+        });
+        return;
+      }
       const runVaultAccess = runVaultAccessReport(
         service,
         accessPrincipal,

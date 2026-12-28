@@ -373,3 +373,11 @@ Deno.test("EventSignalEmitter: a send that throws is tried again, and its text g
   await f.emitter.emit(orderEvent());
   assertEquals(f.waits.map((wait) => wait.code), ["failed"]);
 });
+
+Deno.test("EventSignalEmitter: a workflow that does not take the key is not said to be missing only", async () => {
+  const f = fixture(new ScriptedSender(refusedWith("unknown")));
+  await assertRejects(() => f.emitter.emit(orderEvent()));
+  assertEquals(f.stops.map(({ message }) => message), [
+    "workflow fulfil-order does not exist, or takes the key order-event neither on a wait_for_signal step nor as trigger.signal",
+  ]);
+});

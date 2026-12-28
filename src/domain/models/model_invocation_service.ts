@@ -17,6 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../errors.ts";
+import {
+  type DefinitionSecrets,
+  definitionSecrets,
+  refuseSaveInRun,
+} from "./definition_approval.ts";
+import { currentConfinement } from "./caller_access.ts";
 import { getLogger } from "@logtape/logtape";
 import { hostname } from "node:os";
 import { Definition } from "../definitions/definition.ts";
@@ -247,12 +254,22 @@ interface RoutedArgs {
   methodArgs: Record<string, unknown>;
 }
 
+/** a name every object inherits, such as constructor, is no method */
+function ownMethod(
+  modelDef: ModelDefinition,
+  name: string,
+): ModelDefinition["methods"][string] | undefined {
+  return Object.hasOwn(modelDef.methods, name)
+    ? modelDef.methods[name]
+    : undefined;
+}
+
 function routeArguments(
   args: Record<string, unknown>,
   methodName: string,
   modelDef: ModelDefinition,
 ): RoutedArgs | RunModelResult {
-  const method = modelDef.methods[methodName];
+  const method = ownMethod(modelDef, methodName);
   if (!method) {
     return wordedFailure((w) =>
       `Method "${methodName}" not found on ${w.noun} type "${modelDef.type.normalized}".`
@@ -277,7 +294,10 @@ function routeArguments(
   const unknownKeys: string[] = [];
 
   for (const [key, value] of Object.entries(args)) {
-    if (methodKeys.has(key)) {
+    // assigning it would replace the object's prototype, not add an argument
+    if (key === "__proto__") {
+      unknownKeys.push(key);
+    } else if (methodKeys.has(key)) {
       methodArgs[key] = value;
     } else if (globalKeys.has(key)) {
       globalArgs[key] = value;
@@ -514,8 +534,42 @@ export class ModelInvocationService {
         routed.globalArgs,
       );
       if (refused) return refused;
+      // a definition's settings are its author's, not the asker's
+      if (
+        currentConfinement() !== undefined &&
+        Object.keys(routed.globalArgs).length > 0
+      ) {
+        return {
+          ok: false,
+          error: {
+            message:
+              `asCaller.runModel cannot change the settings of '${definition.name}': ${
+                Object.keys(routed.globalArgs).join(", ")
+              }`,
+          },
+        };
+      }
       routedGlobalArgs = routed.globalArgs;
       routedMethodArgs = routed.methodArgs;
+    }
+
+    let secretsOf: DefinitionSecrets;
+    try {
+      secretsOf = await definitionSecrets(
+        modelDef,
+        definition,
+        Object.keys(routedGlobalArgs).length > 0
+          ? {
+            altered: {
+              reason: "this call changes its settings",
+              remedy: "Leave out the arguments that are its settings.",
+            },
+          }
+          : {},
+      );
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { ok: false, error: { message: error.message } };
     }
 
     const redactor = callerContext.redactor ?? this.#deps.commonDeps.redactor;
@@ -535,6 +589,7 @@ export class ModelInvocationService {
         // typed-secrets option, so every reference is checked anew and no
         // caller sentinel is shared
         callerContext.vaultSecrets?.registry.independent(),
+        secretsOf,
       );
       childDefinition = resolved.definition;
       secretBag = resolved.secretBag;
@@ -653,7 +708,8 @@ export class ModelInvocationService {
           methodName,
           childContext,
           {
-            secretLoader: this.#deps.evaluationService.secretLoader(redactor),
+            secretLoader: this.#deps.evaluationService.secretLoader(redactor)
+              .scopedTo(secretsOf),
             unreadReferences: sensitiveValues,
             argumentProvenance,
           },
@@ -772,7 +828,8 @@ export class ModelInvocationService {
     routedGlobalArgs: Record<string, unknown>,
     routedMethodArgs: Record<string, unknown>,
     redactor: MethodContext["redactor"],
-    registry?: SecretBagRegistry,
+    registry: SecretBagRegistry | undefined,
+    secretsOf: DefinitionSecrets,
   ): Promise<{
     definition: Definition;
     secretBag: VaultSecretBag;
@@ -846,6 +903,7 @@ export class ModelInvocationService {
         runtimeContext,
         authoredExpressions,
         {
+          secretScope: secretsOf,
           secretBag: stepSecretBag,
           rawGlobalArguments: evaluatedDefinition.globalArguments,
           provenance: executedProvenance,
@@ -891,7 +949,7 @@ export class ModelInvocationService {
       const schemas = [
         [modelDef.globalArguments, resolvedDefinition.globalArguments],
         [
-          modelDef.methods[methodName]?.arguments,
+          ownMethod(modelDef, methodName)?.arguments,
           resolvedDefinition.getMethodArguments(methodName),
         ],
       ] as const;
@@ -943,7 +1001,7 @@ export class ModelInvocationService {
       );
     }
 
-    if (!modelDef.methods[options.method]) {
+    if (!ownMethod(modelDef, options.method)) {
       return wordedFailure((w) =>
         `Method "${options.method}" not found on ${w.noun} type "${modelDef.type.normalized}".`
       );
@@ -971,7 +1029,7 @@ export class ModelInvocationService {
       );
     }
 
-    if (!modelDef.methods[options.method]) {
+    if (!ownMethod(modelDef, options.method)) {
       return wordedFailure((w) =>
         `Method "${options.method}" not found on ${w.noun} type "${options.modelType}".`
       );
@@ -1044,6 +1102,11 @@ export class ModelInvocationService {
       }
       const uncreated = await recheck(undefined);
       if (uncreated) return uncreated;
+      try {
+        refuseSaveInRun(modelDef, options.name);
+      } catch (error) {
+        return failureOf(error);
+      }
       definition = Definition.create({
         name: options.name,
         type: modelDef.type.normalized,

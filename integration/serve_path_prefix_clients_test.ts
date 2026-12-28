@@ -608,6 +608,7 @@ Deno.test({
                 collectives: [],
                 groups: [],
                 sourceIp: "127.0.0.1",
+                agent: undefined,
               },
             },
             { cancelRegistry },

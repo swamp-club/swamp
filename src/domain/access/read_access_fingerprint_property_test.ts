@@ -53,6 +53,7 @@ const ADAM: AccessPrincipal = {
   groups: ["idp-ops"],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 
 const ADAM_SUBJECTS: readonly Subject[] = [

@@ -134,3 +134,11 @@ Deno.test("formatRfc5424: names the client when set", () => {
 Deno.test("formatRfc5424: an event with no client has no client field", () => {
   assert(!formatRfc5424(makeEvent(), "host").includes("client="));
 });
+
+Deno.test("formatRfc5424: names the agent and its run only when set", () => {
+  assertStringIncludes(
+    formatRfc5424(makeEvent({ agent: "triage", agentRunId: "r-1" }), "host"),
+    'agent="triage" agentRunId="r-1"',
+  );
+  assert(!formatRfc5424(makeEvent(), "host").includes("agent"));
+});

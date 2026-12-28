@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { actingAgentOf } from "../domain/agents/running_agents.ts";
 import { EXECUTION_SEARCH_MAX_LIMIT } from "../libswamp/executions/search.ts";
 import {
   createWorkflowId,
@@ -307,6 +308,7 @@ import {
   type ConnectionContext,
   type ConnectionTeardown,
   emitRunCancelAudit,
+  getConnectionAgent,
   getConnectionClient,
   getConnectionDelegation,
   getConnectionLoginIdentity,
@@ -2654,6 +2656,7 @@ export function handleMessage(
     resourceName: string,
     methodName?: string,
   ): AuditedOptions {
+    const agent = getConnectionAgent(socket);
     return {
       emitter: ctx.auditEmitter,
       instanceId: ctx.instanceId ?? "unknown",
@@ -2668,6 +2671,7 @@ export function handleMessage(
       resolvedUserNames: ctx.resolvedUserNames,
       actor: connectionActorIdentity(socket, principal, ctx),
       client: getConnectionClient(socket),
+      ...(agent === undefined ? {} : { agent: actingAgentOf(agent) }),
       socket,
     };
   }

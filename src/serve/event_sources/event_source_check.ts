@@ -103,7 +103,7 @@ async function checkType(
   const info = eventSourceTypeRegistry.get(type);
   if (info === undefined) {
     return error(
-      `event source '${type}' is not provided by any installed extension`,
+      `event source '${type}' is not provided by any installed extension; pull the one that ships it`,
     );
   }
   const trust = evaluateExtensionTypeTrust(
@@ -195,6 +195,7 @@ export function grantFilesAllowSignal(
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   return (workflow) =>
     (service.decide(principal, "signal", workflowAccessResource(workflow)) ??

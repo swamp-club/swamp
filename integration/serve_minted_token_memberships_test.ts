@@ -265,6 +265,7 @@ async function principalOf(
     groups: auth.groups,
     client: auth.client,
     delegation: undefined,
+    agent: undefined,
   };
 }
 

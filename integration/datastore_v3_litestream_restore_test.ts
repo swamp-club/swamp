@@ -37,6 +37,7 @@ import { V3_RESTORE_FAILED_CODE } from "../src/infrastructure/datastore_v3/lites
 import { replicaPathFor } from "../src/domain/datastore_v3/replication_lineage.ts";
 import { V3_REPLICATION_UNCONFIRMED_CODE } from "../src/domain/datastore_v3/litestream_replication.ts";
 import { WRITER_FENCED_CODE } from "../src/domain/datastore_v3/writer_lease.ts";
+import { withStandInOwner } from "./datastore_v3_litestream_helpers.ts";
 import {
   ignore,
   type Machine,
@@ -265,6 +266,53 @@ Deno.test({
       const files = await a.send({ kind: "files" }) as string[];
       assertEquals(files.length, 3);
       assertEquals(files, await c.send({ kind: "files" }));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 restore: a command sharing a dead owner's sidecar is fenced by a takeover, its commits reach no checkout, and the sidecar goes once it closes (swamp-club#6495)",
+  ignore,
+  async fn() {
+    await withStandInOwner(async (owner) => {
+      await withMachines(async (world) => {
+        const a = await world.machine("a");
+        await a.send({ kind: "ownSidecars", pid: owner.pid });
+        await a.send({ kind: "write", commits: 2, close: true });
+        // from here on a is a CLI command, which owns no sidecar
+        await a.send({ kind: "ownSidecars" });
+        await a.send({ kind: "lease", ttlMs: 1_500 });
+        await a.send({ kind: "write", commits: 1, close: false });
+        const supervisors = await a.send({ kind: "pids" }) as number[];
+        assertEquals(supervisors.length, 1, "a shares the owned sidecar");
+        const b = await world.machine("b");
+        owner.kill("SIGKILL");
+        await owner.status;
+        const paused = a.send({ kind: "pause", ms: STALL_MS });
+        await b.send({ kind: "write", commits: 1, close: true });
+        await paused;
+        await a.send({ kind: "tryCommit" });
+        assert(
+          hostLitestreamProcesses.isAlive(supervisors[0]),
+          "a still uses the sidecar",
+        );
+        const closed = await assertRejects(() => a.send({ kind: "close" }));
+        assertEquals((closed as MachineError).code, WRITER_FENCED_CODE);
+        await waitFor(
+          () => !hostLitestreamProcesses.isAlive(supervisors[0]),
+          "the dead owner's sidecar to stop once a closed",
+          { timeoutMs: 5_000 },
+        );
+        const c = await world.machine("c");
+        assertEquals((await read(c)).commits, 3);
+        assertEquals((await read(b)).commits, 3);
+        assertEquals((await read(a)).commits, 3);
+        assertEquals(
+          await a.send({ kind: "files" }),
+          await c.send({ kind: "files" }),
+        );
+      });
     });
   },
 });

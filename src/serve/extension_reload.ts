@@ -853,7 +853,7 @@ export interface ServeReloadOptions {
    * so it finds the reloaded types, trust list, workflows and settings
    */
   eventSourceReloader?: () => Promise<
-    { readonly active: number; readonly warnings: readonly string[] }
+    { readonly active?: number; readonly warnings: readonly string[] }
   >;
   /** called once the reload has ended, failed or not; it must not throw or block */
   onReloaded?: () => void;

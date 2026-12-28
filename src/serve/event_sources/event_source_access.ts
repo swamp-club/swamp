@@ -52,6 +52,7 @@ export async function foreseenSignalRefusal(
         collectives: [],
         groups: [],
         sourceIp: LOCAL_SOURCE_IP,
+        agent: undefined,
       },
       "signal",
       ctx,

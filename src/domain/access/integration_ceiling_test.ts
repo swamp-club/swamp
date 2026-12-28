@@ -67,6 +67,7 @@ const ALICE: AccessPrincipal = {
   groups: [],
   client: "integration:app",
   delegation: "d",
+  agent: undefined,
 };
 
 const DEPLOY: AccessResource = {
@@ -312,7 +313,7 @@ Deno.test("grantUsableThroughClient: hides a grant the ceiling could never let t
   );
   assertEquals(
     s.grantUsableThroughClient(
-      { ...ALICE, client: undefined, delegation: undefined },
+      { ...ALICE, client: undefined, delegation: undefined, agent: undefined },
       grant(["read"], "model", "*"),
       "read",
     ),
@@ -663,7 +664,7 @@ Deno.test("explain: an integration is never reported the admin fallback, since i
   assertEquals(s.explain(ALICE, "read", DEPLOY), []);
   assertEquals(
     s.explain(
-      { ...ALICE, client: undefined, delegation: undefined },
+      { ...ALICE, client: undefined, delegation: undefined, agent: undefined },
       "read",
       DEPLOY,
     )[0]?.adminFallback,

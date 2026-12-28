@@ -367,3 +367,36 @@ Deno.test("SecretLoader.fromSource: a loader over another source leaves a kept v
   assertEquals(asked.length, 1);
   assertEquals(registry.takeProbedValue(reference), "probed-a");
 });
+
+Deno.test("SecretLoader.scopedTo: a secret is read in the scope only when every place it goes to is held", async () => {
+  const { service } = mockVault({ a: "value-a", b: "value-b" });
+  let within = false;
+  const readWithin: Record<string, boolean> = {};
+  const get = service.get.bind(service);
+  service.get = (vaultName, key, caller) => {
+    readWithin[key] = within;
+    return get(vaultName, key, caller);
+  };
+  const bag = new VaultSecretBag(new SecretBagRegistry());
+  const issue = (key: string) => bag.addSecret({ vaultName: "v", key }, "test");
+  const view = await loaderOver(service).scopedTo({
+    within: (fn) => {
+      within = true;
+      const result = fn();
+      if (result instanceof Promise) {
+        result.finally(() => within = false).catch(() => {});
+      }
+      return result;
+    },
+    holdsExpression: () => false,
+    holdsKeys: (keys) =>
+      ["globalArguments/a", "globalArguments/list/0/b"].includes(
+        keys.join("/"),
+      ),
+  }).load(bag, {
+    globalArguments: { a: issue("a"), list: [{ b: issue("b") }] },
+    methodArguments: { prompt: `say ${issue("a")}` },
+  });
+  assertEquals(readWithin, { a: false, b: true });
+  assertEquals(view.resolvesAny, true);
+});

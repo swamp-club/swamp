@@ -77,6 +77,9 @@ class WorldResolver implements AggregateResourceResolver {
   keyOwner() {
     return Promise.resolve(undefined);
   }
+  isAdminDefinedType() {
+    return Promise.resolve(false);
+  }
   isRestrictedType(type: ModelType) {
     return type.normalized === "acme/locked";
   }

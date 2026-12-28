@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { runAsLocalCaller } from "../local_caller_access.ts";
 import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { showNextStepOnce } from "../next_step_hints.ts";
@@ -770,7 +771,10 @@ export const workflowRunCommand = new Command()
                 },
               });
               try {
-                await consumeStream(eventStream, wrappedHandlers);
+                await runAsLocalCaller(
+                  unlocked,
+                  () => consumeStream(eventStream, wrappedHandlers),
+                );
               } finally {
                 for (const tracker of executionTrackers) tracker.close();
                 executionTrackers.clear();

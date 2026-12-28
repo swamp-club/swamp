@@ -187,6 +187,7 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
             groups: [],
             client: undefined,
             delegation: undefined,
+            agent: undefined,
           },
           "run",
           DEPLOY,

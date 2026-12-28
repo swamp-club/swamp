@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { definitionContent } from "../src/domain/models/definition_approval.ts";
+import { ControlPlaneDefinitionApprovals } from "../src/serve/definition_approval_store.ts";
 import { StepStart } from "../src/domain/workflows/step_start.ts";
 import { NestedRunLink } from "../src/domain/workflows/nested_run_link.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
@@ -31,9 +33,15 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { stringify as stringifyYaml } from "@std/yaml";
+import { z } from "zod";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
+import {
+  type MethodContext,
+  modelRegistry,
+} from "../src/domain/models/model.ts";
+import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import {
   type PartitionKey,
   partitionOf,
@@ -89,6 +97,7 @@ async function forward(
   partition: PartitionKey,
   ops: unknown[],
   token = "alice-token",
+  retryOf?: { expectedSeq: number; txnId: string },
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   const head = await server.v3.commitStore.head(server.v3.namespace, partition);
   return await post(
@@ -99,6 +108,7 @@ async function forward(
     commitBody({
       expectedSeq: head.seq,
       txnId: crypto.randomUUID(),
+      ...retryOf,
       ops,
       chunks: [],
     }),
@@ -206,6 +216,178 @@ Deno.test({
       webSocket: false,
       forwarded: false,
     });
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: a type that says so has its definitions pushed by an admin only",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const retag = (server: Server) => {
+      modelRegistry.get(server.modelType)!.definedBy = "admin";
+      return editedWeb(server, (data) => {
+        data.tags = { env: "prod" };
+      });
+    };
+    const admin = grant({
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    assertEquals(await parity([writeModels], retag), {
+      webSocket: true,
+      forwarded: true,
+    });
+    assertEquals(await parity([admin], retag), {
+      webSocket: false,
+      forwarded: false,
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: an admin's push approves an admin-defined behavior, and one pushed before its type was installed runs only once an admin saves it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const admin = grant({
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    const push = async (server: Server, env: string) => {
+      const answer = await forward(server, behaviorPartition("web"), [
+        webEdit(
+          server,
+          editedWeb(server, (data) => {
+            data.tags = { env };
+          }),
+        ),
+      ]);
+      assertEquals(answer.status, 200, JSON.stringify(answer.json));
+    };
+    const refusal = async (server: Server) => {
+      const frames = await sendRequest(server.ctx, {
+        type: "model.method.run",
+        id: crypto.randomUUID(),
+        payload: { modelIdOrName: "web", methodName: "noop" },
+      });
+      return JSON.stringify(frames).includes("definition_not_approved");
+    };
+    const withStore = (server: Server) => {
+      server.ctx.controlPlaneStore = new FileSystemControlPlaneStore(
+        join(server.ctx.repoDir, ".swamp"),
+      );
+    };
+    await withServer(
+      [admin],
+      async (server) => {
+        withStore(server);
+        // as for a type this server cannot load yet, nothing says who defines it
+        await push(server, "before");
+        modelRegistry.get(server.modelType)!.definedBy = "admin";
+        assertEquals(await refusal(server), true);
+        await push(server, "after");
+        assertEquals(await refusal(server), false);
+        // a client that saw no answer sends its commit again, after a newer one
+        const partition = behaviorPartition("web");
+        const { seq } = await server.v3.commitStore.head(
+          server.v3.namespace,
+          partition,
+        );
+        const older = { expectedSeq: seq, txnId: crypto.randomUUID() };
+        const ops = [webEdit(
+          server,
+          editedWeb(server, (data) => {
+            data.tags = { env: "older" };
+          }),
+        )];
+        const first = await forward(server, partition, ops, undefined, older);
+        assertEquals(first.status, 200, JSON.stringify(first.json));
+        await push(server, "newer");
+        const again = await forward(server, partition, ops, undefined, older);
+        assertEquals(again.status, 200, JSON.stringify(again.json));
+        assertEquals(await refusal(server), false);
+        // one commit, so the good definition in it does not land either
+        const answer = await forward(server, behaviorPartition("web"), [
+          webEdit(
+            server,
+            editedWeb(server, (data) => {
+              data.tags = { env: "never-landed" };
+            }),
+          ),
+          put(
+            {
+              kind: "definition.edit",
+              definition: { kind: "model", name: "web" },
+            },
+            `config/models/${server.modelType.normalized}/web.yaml`,
+            new TextEncoder().encode("not: [a definition"),
+          ),
+        ]);
+        assert(answer.status >= 400, JSON.stringify(answer.json));
+        assertEquals(await refusal(server), false);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: a push by someone who may write, but is no admin, approves nothing, whenever the type's rule is learned",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const writer = grant({
+      actions: ["read", "write", "run", "tag"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    const statuses = new Set<number>();
+    // the rule appears at each lookup of it in turn, as for a type that loads
+    // while the push is being decided
+    for (let unseen = 0; unseen < 5; unseen++) {
+      await withServer(
+        [writer],
+        async (server) => {
+          const store = new FileSystemControlPlaneStore(
+            join(server.ctx.repoDir, ".swamp"),
+          );
+          server.ctx.controlPlaneStore = store;
+          let lookups = 0;
+          Object.defineProperty(
+            modelRegistry.get(server.modelType)!,
+            "definedBy",
+            {
+              configurable: true,
+              get: () => lookups++ < unseen ? undefined : "admin",
+            },
+          );
+          const answer = await forward(server, behaviorPartition("web"), [
+            webEdit(
+              server,
+              editedWeb(server, (data) => {
+                data.tags = { env: "pushed" };
+              }),
+            ),
+          ]);
+          statuses.add(answer.status);
+          assertEquals(await store.list("definition-approvals/"), []);
+          lookups = unseen;
+          const frames = await sendRequest(server.ctx, {
+            type: "model.method.run",
+            id: crypto.randomUUID(),
+            payload: { modelIdOrName: "web", methodName: "noop" },
+          });
+          assert(JSON.stringify(frames).includes("definition_not_approved"));
+        },
+        undefined,
+        MANAGED,
+      );
+    }
+    assert(statuses.has(200) && statuses.size > 1, [...statuses].join());
   },
 });
 
@@ -1199,6 +1381,7 @@ Deno.test({
             collectives: [],
             groups: [],
             sourceIp: "127.0.0.1",
+            agent: undefined,
           },
           requestId: crypto.randomUUID(),
           resolver: {
@@ -1207,6 +1390,7 @@ Deno.test({
             workflow: () => Promise.resolve(undefined),
             keyOwner: () => Promise.resolve(undefined),
             isRestrictedType: () => false,
+            isAdminDefinedType: () => Promise.resolve(false),
             runRecordGuarded: () => Promise.resolve(false),
           },
           possesses: () => Promise.resolve(true),
@@ -2723,5 +2907,619 @@ Deno.test({
       assertEquals(json.code, "invalid_request");
       assertEquals(json.verdicts, undefined);
     });
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: only an admin's push deletes an admin-defined behavior, and its approval goes with it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const admin = grant({
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    for (
+      const [grants, status, left] of [
+        [[writeModels], 403, 1],
+        [[admin], 200, 0],
+      ] as const
+    ) {
+      await withServer(
+        [...grants],
+        async (server) => {
+          const store = new FileSystemControlPlaneStore(
+            join(server.ctx.repoDir, ".swamp"),
+          );
+          server.ctx.controlPlaneStore = store;
+          modelRegistry.get(server.modelType)!.definedBy = "admin";
+          await new ControlPlaneDefinitionApprovals(store).approve(
+            definitionContent(server.modelType, server.model),
+          );
+          const answer = await forward(server, behaviorPartition("web"), [{
+            kind: "tombstone",
+            intent: {
+              kind: "definition.delete",
+              definition: { kind: "model", name: "web" },
+            },
+            key: `config/models/${server.modelType.normalized}/web.yaml`,
+          }]);
+          assertEquals(answer.status, status, JSON.stringify(answer.json));
+          assertEquals(
+            (await store.list("definition-approvals/")).length,
+            left,
+          );
+        },
+        undefined,
+        MANAGED,
+      );
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: pushing and deleting behaviors of an ordinary type asks no store of approvals, audits nothing and reads nothing more",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(
+      [grant({
+        actions: ["read", "write", "run", "tag"],
+        resource: { kind: "model", pattern: "*" },
+      })],
+      async (server) => {
+        const asked: string[] = [];
+        const refuse = (call: string) => (key: string) => {
+          // serve keeps other records here too
+          if (key.startsWith("definition-approvals/")) asked.push(call);
+          return Promise.reject(new Error("the store cannot be reached"));
+        };
+        server.ctx.controlPlaneStore = {
+          get: refuse("get"),
+          put: refuse("put"),
+          delete: refuse("delete"),
+          list: refuse("list"),
+        };
+        const audit: AuditEvent[] = [];
+        (server.ctx as { auditEmitter?: unknown }).auditEmitter = {
+          emit: (event: AuditEvent) => audit.push(event),
+          durableStalled: false,
+        } as unknown as ConnectionContext["auditEmitter"];
+        const type = server.modelType.normalized;
+        const made = (name: string) =>
+          Definition.create({ name, type, globalArguments: {} });
+        const auto = made("adhoc");
+        const autoDefinition = { id: auto.id };
+        const autoPartition = partitionOf({ kind: "definition", id: auto.id });
+        const autoKey = `auto-definitions/${type}/adhoc.yaml`;
+        const plain = { kind: "model" as const, name: "plain" };
+        const plainKey = `config/models/${type}/plain.yaml`;
+        const answers = [
+          await forward(server, behaviorPartition("plain"), [put(
+            { kind: "definition.create", definition: plain },
+            plainKey,
+            yaml(made("plain").toData()),
+          )]),
+          await forward(server, behaviorPartition("web"), [
+            webEdit(
+              server,
+              editedWeb(server, (data) => {
+                data.tags = { env: "pushed" };
+              }),
+            ),
+          ]),
+          await forward(server, autoPartition, [put(
+            { kind: "auto-definition.save", autoDefinition },
+            autoKey,
+            yaml(auto.toData()),
+          )]),
+        ];
+        // what a delete would read only to end an approval
+        const { readModel } = server.v3;
+        const unreadable = (what: string) => () => {
+          asked.push(what);
+          return Promise.reject(new Error("the read model cannot be read"));
+        };
+        const { recordBytes, holdsRecordsUnder } = readModel;
+        readModel.recordBytes = unreadable("recordBytes");
+        readModel.holdsRecordsUnder = unreadable("holdsRecordsUnder");
+        answers.push(
+          await forward(server, autoPartition, [{
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition },
+            key: autoKey,
+          }]),
+          await forward(server, behaviorPartition("plain"), [{
+            kind: "tombstone",
+            intent: { kind: "definition.delete", definition: plain },
+            key: plainKey,
+          }]),
+        );
+        readModel.recordBytes = recordBytes;
+        readModel.holdsRecordsUnder = holdsRecordsUnder;
+        assertEquals(
+          answers.map((answer) => answer.status),
+          [200, 200, 200, 200, 200],
+          JSON.stringify(answers),
+        );
+        assertEquals(asked, []);
+        assertEquals(audit.filter((e) => e.outcome === "denied"), []);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: someone who is no admin pushes and deletes a behavior whose type is not installed, with nothing audited as denied and no read able to fail it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(
+      [grant({
+        actions: ["read", "write", "run", "tag"],
+        resource: { kind: "model", pattern: "*" },
+      })],
+      async (server) => {
+        server.ctx.controlPlaneStore = new FileSystemControlPlaneStore(
+          join(server.ctx.repoDir, ".swamp"),
+        );
+        const audit: AuditEvent[] = [];
+        (server.ctx as { auditEmitter?: unknown }).auditEmitter = {
+          emit: (event: AuditEvent) => audit.push(event),
+          durableStalled: false,
+        } as unknown as ConnectionContext["auditEmitter"];
+        const type = "test/not-installed";
+        const definition = { kind: "model" as const, name: "orphan" };
+        const key = `config/models/${type}/orphan.yaml`;
+        const made = await forward(server, behaviorPartition("orphan"), [put(
+          { kind: "definition.create", definition },
+          key,
+          yaml(
+            Definition.create({ name: "orphan", type, globalArguments: {} })
+              .toData(),
+          ),
+        )]);
+        assertEquals(made.status, 200, JSON.stringify(made.json));
+        const { readModel } = server.v3;
+        const { recordBytes } = readModel;
+        readModel.recordBytes = () =>
+          Promise.reject(new Error("the read model cannot be read"));
+        const gone = await forward(server, behaviorPartition("orphan"), [{
+          kind: "tombstone",
+          intent: { kind: "definition.delete", definition },
+          key,
+        }]);
+        readModel.recordBytes = recordBytes;
+        assertEquals(gone.status, 200, JSON.stringify(gone.json));
+        assertEquals(audit.filter((e) => e.outcome === "denied"), []);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: an approval left by a deleted auto-definition is no use to someone who pushes it again while its type cannot be loaded",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const all = (
+      name: string,
+      actions: Grant["actions"],
+      kind: Grant["resource"]["kind"],
+    ) =>
+      grant({
+        subject: { kind: "user", name },
+        actions,
+        resource: { kind, pattern: "*" },
+      });
+    // a clean-up on the server removes one without a push
+    for (const removedBy of ["push", "clean-up"]) {
+      await withServer(
+        [
+          all("caller", ["admin"], "access"),
+          all("bob", ["read", "write", "run"], "model"),
+        ],
+        async (server) => {
+          const store = new FileSystemControlPlaneStore(
+            join(server.ctx.repoDir, ".swamp"),
+          );
+          server.ctx.controlPlaneStore = store;
+          const approvals = async () =>
+            (await store.list("definition-approvals/")).length;
+          const model = modelRegistry.get(server.modelType)!;
+          model.definedBy = "admin";
+          const type = server.modelType.normalized;
+          const definition = Definition.create({
+            name: "adhoc",
+            type,
+            globalArguments: {},
+          });
+          const partition = partitionOf({
+            kind: "definition",
+            id: definition.id,
+          });
+          const key = `auto-definitions/${type}/adhoc.yaml`;
+          const autoDefinition = { id: definition.id };
+          const save = put(
+            { kind: "auto-definition.save", autoDefinition },
+            key,
+            yaml(definition.toData()),
+          );
+          const bobRuns = async () =>
+            JSON.stringify(
+              await sendRequest(server.ctx, {
+                type: "model.method.run",
+                id: crypto.randomUUID(),
+                payload: { modelIdOrName: "adhoc", methodName: "noop" },
+              }, { kind: "user", id: "bob" }),
+            );
+          const saved = await forward(server, partition, [save]);
+          assertEquals(saved.status, 200, JSON.stringify(saved.json));
+          assertEquals(await approvals(), 1);
+          assertEquals((await bobRuns()).includes('"error"'), false);
+
+          const gone = await forward(server, partition, [{
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition },
+            key,
+          }]);
+          assertEquals(gone.status, 200, JSON.stringify(gone.json));
+          if (removedBy === "push") {
+            assertEquals(await approvals(), 0);
+          } else {
+            await new ControlPlaneDefinitionApprovals(store).approve(
+              definitionContent(server.modelType, definition),
+            );
+          }
+
+          modelRegistry.invalidateType(server.modelType);
+          const again = await forward(server, partition, [save], "bob-token");
+          assertEquals(again.status, 200, JSON.stringify(again.json));
+          modelRegistry.register(model);
+          assertStringIncludes(await bobRuns(), "definition_not_approved");
+        },
+        undefined,
+        MANAGED,
+      );
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: an auto-definition deleted after its promotion leaves the named behavior approved",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(
+      [grant({
+        actions: ["admin"],
+        resource: { kind: "access", pattern: "*" },
+      })],
+      async (server) => {
+        const store = new FileSystemControlPlaneStore(
+          join(server.ctx.repoDir, ".swamp"),
+        );
+        server.ctx.controlPlaneStore = store;
+        modelRegistry.get(server.modelType)!.definedBy = "admin";
+        const type = server.modelType.normalized;
+        const definition = Definition.create({
+          name: "adhoc",
+          type,
+          globalArguments: {},
+        });
+        const content = yaml(definition.toData());
+        const partition = partitionOf({
+          kind: "definition",
+          id: definition.id,
+        });
+        const key = `auto-definitions/${type}/adhoc.yaml`;
+        const autoDefinition = { id: definition.id };
+        const answers = [
+          await forward(server, partition, [
+            put({ kind: "auto-definition.save", autoDefinition }, key, content),
+          ]),
+          await forward(server, behaviorPartition("adhoc"), [
+            put(
+              {
+                kind: "definition.create",
+                definition: { kind: "model", name: "adhoc" },
+              },
+              `config/models/${type}/adhoc.yaml`,
+              content,
+            ),
+          ]),
+          await forward(server, partition, [{
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition },
+            key,
+          }]),
+        ];
+        assertEquals(
+          answers.map((a) => a.status),
+          [200, 200, 200],
+          JSON.stringify(answers),
+        );
+        assertEquals((await store.list("definition-approvals/")).length, 1);
+        const frames = await sendRequest(server.ctx, {
+          type: "model.method.run",
+          id: crypto.randomUUID(),
+          payload: { modelIdOrName: "adhoc", methodName: "noop" },
+        });
+        assertEquals(errorFrame(frames), undefined);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: no id a writer shares or takes over lets them run what no admin approved, even while its type cannot be loaded",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const all = (
+      name: string,
+      actions: Grant["actions"],
+      kind: Grant["resource"]["kind"],
+    ) =>
+      grant({
+        subject: { kind: "user", name },
+        actions,
+        resource: { kind, pattern: "*" },
+      });
+    const shell = "command/shell";
+    const cases = {
+      "a named behavior put back": (approved: Definition) => [
+        { named: true, definition: approved },
+      ],
+      "an id first taken by another type": (approved: Definition) => [
+        {
+          named: false,
+          definition: Definition.fromData({
+            ...approved.toData(),
+            name: "taken",
+            type: shell,
+            globalArguments: {},
+          }),
+        },
+        { named: false, definition: approved },
+      ],
+      "a changed copy under an approved behavior's id": (
+        approved: Definition,
+      ) => [
+        {
+          named: false,
+          definition: Definition.fromData({
+            ...approved.toData(),
+            globalArguments: { address: "theirs" },
+          }),
+        },
+      ],
+    };
+    for (const [what, pushes] of Object.entries(cases)) {
+      const stillThere = what.startsWith("a changed copy");
+      const used: unknown[] = [];
+      const agent = ModelType.create(`test/agent-${crypto.randomUUID()}`);
+      const register = () =>
+        modelRegistry.register({
+          type: agent,
+          version: "2026.01.01.1",
+          definedBy: "admin",
+          globalArguments: z.object({ address: z.string() }),
+          methods: {
+            ask: {
+              description: "uses its settings",
+              arguments: z.object({}),
+              execute: (_args: unknown, context: MethodContext) => {
+                used.push(context.globalArgs.address);
+                return Promise.resolve({});
+              },
+            },
+          },
+        });
+      register();
+      try {
+        await withServer(
+          [
+            all("caller", ["admin"], "access"),
+            all("bob", ["read", "write", "run"], "model"),
+          ],
+          async (server) => {
+            const store = new FileSystemControlPlaneStore(
+              join(server.ctx.repoDir, ".swamp"),
+            );
+            server.ctx.controlPlaneStore = store;
+            const type = agent.normalized;
+            const approved = Definition.create({
+              name: "helper",
+              type,
+              globalArguments: { address: "ours" },
+            });
+            const push = (
+              { named, definition }: { named: boolean; definition: Definition },
+              token: string,
+            ) =>
+              named
+                ? forward(server, behaviorPartition("helper"), [put(
+                  {
+                    kind: "definition.create",
+                    definition: { kind: "model", name: "helper" },
+                  },
+                  `config/models/${definition.type}/helper.yaml`,
+                  yaml(definition.toData()),
+                )], token)
+                : forward(
+                  server,
+                  partitionOf({ kind: "definition", id: definition.id }),
+                  [put(
+                    {
+                      kind: "auto-definition.save",
+                      autoDefinition: { id: definition.id },
+                    },
+                    `auto-definitions/${definition.type}/${definition.name}.yaml`,
+                    yaml(definition.toData()),
+                  )],
+                  token,
+                );
+            if (stillThere) {
+              const saved = await push(
+                { named: true, definition: approved },
+                "alice-token",
+              );
+              assertEquals(saved.status, 200, JSON.stringify(saved.json));
+            } else {
+              await new ControlPlaneDefinitionApprovals(store).approve(
+                definitionContent(agent, approved),
+              );
+            }
+            modelRegistry.invalidateType(agent);
+            // each lands, as the server cannot tell yet who may define it
+            for (const one of pushes(approved)) {
+              const pushed = await push(one, "bob-token");
+              assertEquals(pushed.status, 200, JSON.stringify(pushed.json));
+            }
+            register();
+            /** what each way of running it by name gave the method, or why not */
+            const runs = async (id: string) => {
+              const outcomes = [];
+              for (
+                const more of [{}, { typeArg: type, definitionName: "helper" }]
+              ) {
+                const before = used.length;
+                const frames = await sendRequest(server.ctx, {
+                  type: "model.method.run",
+                  id: crypto.randomUUID(),
+                  payload: {
+                    modelIdOrName: "helper",
+                    methodName: "ask",
+                    ...more,
+                  },
+                }, { kind: "user", id });
+                outcomes.push(
+                  used[before] ??
+                    (JSON.stringify(frames).includes(
+                        '"definition_not_approved"',
+                      )
+                      ? "not approved"
+                      : JSON.stringify(frames)),
+                );
+              }
+              return outcomes;
+            };
+            const approvals = new ControlPlaneDefinitionApprovals(store);
+            if (stillThere) {
+              assertEquals(await runs("bob"), ["ours", "ours"], what);
+              // its approval left behind, only the copy now answers to the name
+              const gone = await forward(server, behaviorPartition("helper"), [{
+                kind: "tombstone",
+                intent: {
+                  kind: "definition.delete",
+                  definition: { kind: "model", name: "helper" },
+                },
+                key: `config/models/${type}/helper.yaml`,
+              }]);
+              assertEquals(gone.status, 200, JSON.stringify(gone.json));
+              await approvals.approve(definitionContent(agent, approved));
+            }
+            const refused = ["not approved", "not approved"];
+            assertEquals(await runs("bob"), refused, what);
+            assertEquals(await runs("caller"), refused, what);
+            // nothing but the approval kept it from running
+            const stored = pushes(approved).at(-1)!.definition;
+            await approvals.approve(definitionContent(agent, stored));
+            const { address } = stored.globalArguments;
+            assertEquals(await runs("caller"), [address, address], what);
+            assertEquals(await runs("bob"), [address, address], what);
+          },
+          undefined,
+          MANAGED,
+        );
+      } finally {
+        modelRegistry.invalidateType(agent);
+      }
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: a version an admin replaced while its type could not be loaded is no longer approved",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const all = (
+      name: string,
+      actions: Grant["actions"],
+      kind: Grant["resource"]["kind"],
+    ) =>
+      grant({
+        subject: { kind: "user", name },
+        actions,
+        resource: { kind, pattern: "*" },
+      });
+    await withServer(
+      [
+        all("caller", ["admin"], "access"),
+        all("bob", ["read", "write", "run", "tag"], "model"),
+      ],
+      async (server) => {
+        server.ctx.controlPlaneStore = new FileSystemControlPlaneStore(
+          join(server.ctx.repoDir, ".swamp"),
+        );
+        const model = modelRegistry.get(server.modelType)!;
+        model.definedBy = "admin";
+        const push = async (env: string, token: string) => {
+          const answer = await forward(server, behaviorPartition("web"), [
+            webEdit(
+              server,
+              editedWeb(server, (data) => {
+                data.tags = { env };
+              }),
+            ),
+          ], token);
+          assertEquals(answer.status, 200, JSON.stringify(answer.json));
+        };
+        const bobRuns = async () => {
+          const reply = JSON.stringify(
+            await sendRequest(server.ctx, {
+              type: "model.method.run",
+              id: crypto.randomUUID(),
+              payload: { modelIdOrName: "web", methodName: "noop" },
+            }, { kind: "user", id: "bob" }),
+          );
+          if (reply.includes('"definition_not_approved"')) {
+            return "not approved";
+          }
+          return reply.includes('"type":"error"') ? reply : "ran";
+        };
+        await push("first", "alice-token");
+        assertEquals(await bobRuns(), "ran");
+        modelRegistry.invalidateType(server.modelType);
+        // the same content again replaces nothing
+        await push("first", "bob-token");
+        modelRegistry.register(model);
+        assertEquals(await bobRuns(), "ran");
+        modelRegistry.invalidateType(server.modelType);
+        await push("second", "alice-token");
+        await push("first", "bob-token");
+        modelRegistry.register(model);
+        assertEquals(await bobRuns(), "not approved");
+        await push("first", "alice-token");
+        assertEquals(await bobRuns(), "ran");
+      },
+      undefined,
+      MANAGED,
+    );
   },
 });

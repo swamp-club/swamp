@@ -61,7 +61,7 @@ class LogServeReloadRenderer implements ServeReloadRenderer {
       });
     }
 
-    if (result.eventSources) {
+    if (result.eventSources !== undefined) {
       logger.info("Event sources in force: {count}", {
         count: result.eventSources,
       });

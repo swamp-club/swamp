@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { actingAgentOf } from "../../domain/agents/running_agents.ts";
+import type { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { isConsentRefusal } from "../../domain/access/grant_based_access_decision_service.ts";
 import type { DelegationStore } from "../delegation_store.ts";
 import type { ContinuedScheduledRuns } from "../continued_scheduled_runs.ts";
@@ -402,6 +404,10 @@ export interface ConnectionContext {
   /** null outside OAuth mode; absent only in contexts built without serve */
   tokenAdmission?: import("../token_admission.ts").TokenAdmissionChecker | null;
   integrationDirectory?: IntegrationDirectory;
+  /** the lookup the decision service was given, or an ended run would still decide */
+  runningAgents?: RunningAgents;
+  /** absent: no method of a run may act as its caller */
+  runCallerAccess?: import("../run_vault_access_policy.ts").RunCallerAccess;
   delegationDirectory?: DelegationDirectory;
   /** the leader's locked writer of delegation records, for an operator's end */
   delegationStore?: DelegationStore;
@@ -601,6 +607,7 @@ const connectionSourceIp = new WeakMap<WebSocket, string>();
 const connectionLoginIdentity = new WeakMap<WebSocket, ActorIdentity>();
 const connectionClient = new WeakMap<WebSocket, string>();
 const connectionDelegation = new WeakMap<WebSocket, string>();
+const connectionAgent = new WeakMap<WebSocket, string>();
 const connectionTokenExpiresAt = new WeakMap<WebSocket, string>();
 const connectionCompression = new WeakMap<WebSocket, ConnectionCompression>();
 const principalSockets = new Map<string, Set<WebSocket>>();
@@ -1222,6 +1229,15 @@ export function getConnectionDelegation(
   return connectionDelegation.get(socket);
 }
 
+/** only the agent runtime sets this: no request, token or header may name an agent */
+export function setConnectionAgent(socket: WebSocket, agent: string): void {
+  connectionAgent.set(socket, agent);
+}
+
+export function getConnectionAgent(socket: WebSocket): string | undefined {
+  return connectionAgent.get(socket);
+}
+
 export function setConnectionTokenExpiresAt(
   socket: WebSocket,
   expiresAt: string | undefined,
@@ -1332,9 +1348,14 @@ export interface AccessCaller {
   readonly client?: string;
   /** set with an integration client; one without it is refused */
   readonly delegation?: string;
+  /** required so a caller built from an agent's connection keeps its ceiling */
+  readonly agent: string | undefined;
 }
 
-type DenialOrigin = Pick<AccessCaller, "sourceIp" | "loginIdentity" | "client">;
+type DenialOrigin = Pick<
+  AccessCaller,
+  "sourceIp" | "loginIdentity" | "client" | "agent"
+>;
 
 export function accessCallerOf(
   socket: WebSocket,
@@ -1348,6 +1369,7 @@ export function accessCallerOf(
     loginIdentity: connectionLoginIdentity.get(socket),
     client: connectionClient.get(socket),
     delegation: connectionDelegation.get(socket),
+    agent: connectionAgent.get(socket),
   };
 }
 
@@ -1391,6 +1413,7 @@ function decideForCaller(
     groups,
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
   const decision = every
     ? service.decideAll(accessPrincipal, action, resource.kind)
@@ -1423,6 +1446,7 @@ function decideForCaller(
 export interface DecisionSubject {
   readonly principal: Principal | null;
   readonly token?: TokenSessionBinding;
+  readonly agent?: string;
 }
 
 export function captureDecisionSubject(
@@ -1430,7 +1454,12 @@ export function captureDecisionSubject(
   principal: Principal | null,
 ): DecisionSubject {
   const token = connectionTokens.get(socket);
-  return { principal, ...(token ? { token: { ...token } } : {}) };
+  const agent = connectionAgent.get(socket);
+  return {
+    principal,
+    ...(token ? { token: { ...token } } : {}),
+    ...(agent === undefined ? {} : { agent }),
+  };
 }
 
 /**
@@ -1458,6 +1487,7 @@ export async function decideSubjectAccess(
         groups: [],
         client: undefined,
         delegation: undefined,
+        agent: subject.agent,
       },
       action,
       resource,
@@ -1500,6 +1530,7 @@ export async function decideSubjectAccess(
     client: record.client,
     // a server-token record never carries a delegation
     delegation: undefined,
+    agent: subject.agent,
   };
   return subjectAllowed(
     loader.decisionService,
@@ -1551,6 +1582,7 @@ function decideDelegatedSubject(
       groups: person.groups,
       client: integrationClient(record.integrationId),
       delegation: delegationId,
+      agent: subject.agent,
     },
     action,
     resource,
@@ -1873,6 +1905,16 @@ export function isCallerAuthorized(
   );
 }
 
+/** audits nothing: for a question whose answer refuses the caller nothing */
+export function callerWouldBeAuthorized(
+  caller: AccessCaller,
+  action: Action,
+  resource: AccessResource,
+  ctx: ConnectionContext,
+): boolean {
+  return decideForCaller(caller, action, resource, ctx).kind === "allowed";
+}
+
 export function isCallerAuthorizedForAll(
   caller: AccessCaller,
   requestId: string,
@@ -1892,14 +1934,30 @@ export function isCallerAuthorizedForAll(
   );
 }
 
-/** decided rather than just refused, so the audit event names the ceiling */
+/**
+ * someone else's ceiling limits this caller: an app's, a delegation's or an
+ * agent's. Such a caller must never be given anything that outlives the ceiling
+ */
+export function isCeilinged(
+  caller: Pick<AccessCaller, "client" | "delegation" | "agent">,
+): boolean {
+  return isIntegrationClient(caller.client) ||
+    caller.delegation !== undefined || caller.agent !== undefined;
+}
+
+/**
+ * a surface no app or agent may use. Decided rather than just refused, so the
+ * audit event names the ceiling
+ */
 export function refuseIntegrationCaller(
   caller: AccessCaller,
   requestId: string,
   surface: string,
   ctx: ConnectionContext,
 ): boolean {
-  if (!isIntegrationClient(caller.client)) return false;
+  if (!isIntegrationClient(caller.client) && caller.agent === undefined) {
+    return false;
+  }
   isCallerAuthorized(
     caller,
     requestId,
@@ -2085,6 +2143,7 @@ function emitDenialFrom(
       origin.loginIdentity,
     ),
     client: origin.client,
+    ...(origin.agent === undefined ? {} : actingAgentOf(origin.agent)),
     sourceIp: origin.sourceIp,
     requestId,
     detail,
@@ -2201,6 +2260,7 @@ export function callerResourceDecider(
     groups: [...caller.groups],
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
   const adminDecision = service.decide(
     accessPrincipal,
@@ -2303,6 +2363,7 @@ export function authorizeAnyOrReject(
     groups,
     client: connectionClient.get(socket),
     delegation: connectionDelegation.get(socket),
+    agent: connectionAgent.get(socket),
   };
 
   if (
@@ -2390,6 +2451,7 @@ function accessPrincipalOf(
     groups: [...caller.groups],
     client: caller.client,
     delegation: caller.delegation,
+    agent: caller.agent,
   };
 }
 

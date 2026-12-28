@@ -23,7 +23,7 @@ import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type { AuditQueryResponse } from "../../serve/protocol.ts";
 import type { OutputMode } from "./output.ts";
 
-const COL_WIDTHS = [16, 9, 12, 30, 20, 30, 24];
+const COL_WIDTHS = [16, 9, 12, 30, 20, 30, 24, 20];
 const HEADERS = [
   "TIME",
   "OUTCOME",
@@ -72,19 +72,33 @@ function formatEventRow(e: Record<string, string>): string {
     `${e.resourceKind ?? ""}:${e.resourceName ?? ""}`,
   );
   const client = escapeControlCharacters(e.client ?? "");
+  const agent = escapeControlCharacters(e.agent ?? "");
 
   return `${dim(time.padEnd(COL_WIDTHS[0]))}  ${
     outcome.padEnd(COL_WIDTHS[1] + (outcome.length - rawOutcome.length))
   }  ${category.padEnd(COL_WIDTHS[2])}  ${action.padEnd(COL_WIDTHS[3])}  ${
     principal.padEnd(COL_WIDTHS[4])
-  }  ${resource.padEnd(COL_WIDTHS[5])}  ${client}`.trimEnd();
+  }  ${resource.padEnd(COL_WIDTHS[5])}  ${
+    client.padEnd(COL_WIDTHS[6])
+  }  ${agent}`.trimEnd();
 }
 
-export function renderAuditLogHeader(mode: OutputMode): void {
+export function renderAuditLogHeader(
+  mode: OutputMode,
+  withAgent = false,
+): void {
   if (mode === "json") return;
+  const headers = withAgent ? [...HEADERS, "AGENT"] : HEADERS;
   writeOutput(bold(dim(
-    HEADERS.map((h, i) => h.padEnd(COL_WIDTHS[i])).join("  ").trimEnd(),
+    headers.map((h, i) => h.padEnd(COL_WIDTHS[i])).join("  ").trimEnd(),
   )));
+}
+
+/** the column has a heading only once a row has an agent to put under it */
+function namesAgent(events: readonly unknown[]): boolean {
+  return events.some((event) =>
+    Boolean((event as Record<string, string>).agent)
+  );
 }
 
 export function renderAuditEvent(
@@ -96,6 +110,26 @@ export function renderAuditEvent(
     return;
   }
   writeOutput(formatEventRow(event));
+}
+
+/** rows as they arrive: the headings are repeated once an agent first appears */
+export function auditLogFollowRows(mode: OutputMode) {
+  let agentHeading = false;
+  const live = (event: unknown): void => {
+    if (!agentHeading && namesAgent([event])) {
+      agentHeading = true;
+      renderAuditLogHeader(mode, true);
+    }
+    renderAuditEvent(event as Record<string, string>, mode);
+  };
+  return {
+    history: (events: readonly unknown[]): void => {
+      agentHeading = namesAgent(events);
+      renderAuditLogHeader(mode, agentHeading);
+      events.forEach(live);
+    },
+    live,
+  };
 }
 
 export function renderAuditLog(
@@ -118,7 +152,7 @@ export function renderAuditLog(
     return;
   }
 
-  renderAuditLogHeader(mode);
+  renderAuditLogHeader(mode, namesAgent(data.events));
 
   for (const event of data.events) {
     renderAuditEvent(event as Record<string, string>, mode);

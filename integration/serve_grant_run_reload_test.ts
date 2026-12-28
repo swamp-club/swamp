@@ -52,6 +52,7 @@ const PROBE = {
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 const RESOURCE = { kind: "model", name: "anything", fields: {} } as const;
 

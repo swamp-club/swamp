@@ -41,8 +41,8 @@ export interface EventSourceStatus extends EventSourceRunnerStatus {
 }
 
 export interface EventSourceReloadResult {
-  /** sources that serve.yaml asks for, that are not stopped and whose events no grant is known to refuse */
-  readonly active: number;
+  /** absent when there are none and were none: sources that serve.yaml asks for, that are not stopped and whose events no grant is known to refuse */
+  readonly active?: number;
   readonly warnings: readonly string[];
 }
 
@@ -103,6 +103,7 @@ export class EventSourceHost {
     try {
       const wanted = new Map(entries.map((entry) => [entry.name, entry]));
       const names = new Set([...this.#slots.keys(), ...wanted.keys()]);
+      if (names.size === 0) return { warnings: [] };
       const warnings = await Promise.all(
         [...names].map((name) => this.#reconcileOne(name, wanted.get(name))),
       );

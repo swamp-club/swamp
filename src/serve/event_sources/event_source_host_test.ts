@@ -173,6 +173,14 @@ Deno.test("EventSourceHost.reconcile: a running source whose next event would be
   await f.host.stop();
 });
 
+Deno.test("EventSourceHost.reconcile: counts none in force after the last source is removed, and gives no count where there never was one", async () => {
+  const f = fixture([A]);
+  f.host.lead();
+  assertEquals(await f.host.reconcile([]), { active: 0, warnings: [] });
+  assertEquals(await f.host.reconcile([]), { warnings: [] });
+  await f.host.stop();
+});
+
 Deno.test("EventSourceHost.reconcile: code that will not return holds up its own replacement only, which follows once it has", async () => {
   const f = fixture([A], { waitMs: 20 }, true);
   f.host.lead();

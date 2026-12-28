@@ -287,8 +287,9 @@ function refusalText(code: string, workflow: string, key: string): string {
     case "forbidden":
       return missingSignalGrantText(workflow);
     case "not_found":
-    case "unknown":
       return `no workflow has the name or id ${workflow}`;
+    case "unknown":
+      return `workflow ${workflow} does not exist, or takes the key ${key} neither on a wait_for_signal step nor as trigger.signal`;
     case "invalid_payload":
       return `workflow ${workflow} refuses the payload for key ${key}`;
     case "start_denied":

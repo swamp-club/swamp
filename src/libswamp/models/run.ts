@@ -17,6 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../../domain/errors.ts";
+import {
+  type DefinitionSecrets,
+  definitionSecrets,
+  refuseSaveInRun,
+} from "../../domain/models/definition_approval.ts";
 import type { FiringAnchor } from "../../domain/models/firing_anchor.ts";
 import { isContentRef } from "../../domain/data/log_content_ref.ts";
 import type { DeferredExpression } from "../../domain/expressions/deferred_expression.ts";
@@ -461,7 +467,8 @@ export interface ModelMethodRunInput {
     type: ModelType,
     definition: Definition,
     created: boolean,
-  ) => boolean;
+  ) => boolean | Promise<boolean>;
+  definitionSaved?: (type: ModelType, definition: Definition) => Promise<void>;
   runtimeTags?: Record<string, string>;
   skipCheckNames?: string[];
   skipCheckLabels?: string[];
@@ -680,16 +687,21 @@ export async function* modelMethodRun(
                     },
                     getModelDef: deps.getModelDef,
                     saveDefinition: authorizeSave === undefined
-                      ? save
+                      ? (type, definition) => {
+                        refuseSaveInRun(resolvedModelDef, definition.name);
+                        return save(type, definition);
+                      }
                       : async (type, definition) => {
                         const created = !lookedUp.has(definition.id);
-                        if (!authorizeSave(type, definition, created)) {
+                        if (!await authorizeSave(type, definition, created)) {
                           throw new DefinitionSaveRefused(
                             definitionName,
                             created,
+                            resolvedModelDef.definedBy === "admin",
                           );
                         }
                         await save(type, definition);
+                        await input.definitionSaved?.(type, definition);
                       },
                     getDefinitionPath: deps.getDefinitionPath,
                     findOrphanedOwners: deps.findOrphanedOwners,
@@ -876,6 +888,34 @@ export async function* modelMethodRun(
                   modelType.normalized,
                   availableMethods,
                 ),
+              });
+              return;
+            }
+
+            // before any expression of it is evaluated, and on the content that
+            // will be, never on what is stored by then
+            let secretsOf: DefinitionSecrets;
+            try {
+              secretsOf = await inPrepare(definitionSecrets)(
+                modelDef,
+                definition,
+                input.lastEvaluated
+                  ? {
+                    altered: {
+                      reason: "a cached evaluation of it is not checked",
+                      remedy: "Run it again without --last-evaluated.",
+                    },
+                  }
+                  : {},
+              );
+            } catch (error) {
+              if (!(error instanceof UserError)) throw error;
+              yield prepareFailed({
+                kind: "error",
+                error: {
+                  code: error.code ?? "definition_not_approved",
+                  message: error.message,
+                },
               });
               return;
             }
@@ -1471,6 +1511,7 @@ export async function* modelMethodRun(
                   runtimeContext,
                   authoredExpressions,
                   {
+                    secretScope: secretsOf,
                     secretBag: stepSecretBag,
                     rawGlobalArguments: evaluatedDefinition.globalArguments,
                     provenance: placementProvenance,
@@ -1706,7 +1747,7 @@ export async function* modelMethodRun(
                         {
                           secretLoader: evaluationService.secretLoader(
                             redactor,
-                          ),
+                          ).scopedTo(secretsOf),
                           onArgumentsValidated: saveEvaluation,
                           argumentProvenance: runtimeResult.provenance,
                           unreadReferences: sensitiveValues,
@@ -2273,15 +2314,18 @@ export function definitionChangedUnderLock(idOrName: string): SwampError {
 // names the definition as the caller sent it: run does not imply read
 class DefinitionSaveRefused extends Error {
   readonly refusal: SwampError;
-  constructor(definitionName: string, created: boolean) {
+  constructor(definitionName: string, created: boolean, byAdmin: boolean) {
+    const needs = byAdmin
+      ? "which only an admin may do for its type"
+      : "which needs write on it";
     const refusal = wordedSwampError(
       "unauthorized",
       wordedText((w) =>
         created
           ? `Access denied: running a type directly would create ${w.noun} ` +
-            `${definitionName}, which needs write on it`
+            `${definitionName}, ${needs}`
           : `Access denied: running a type directly would change the global ` +
-            `arguments of ${w.noun} ${definitionName}, which needs write on it`
+            `arguments of ${w.noun} ${definitionName}, ${needs}`
       ),
     );
     super(refusal.message);

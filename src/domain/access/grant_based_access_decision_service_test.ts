@@ -74,6 +74,7 @@ function makePrincipal(
     groups,
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
 }
 
@@ -1467,6 +1468,7 @@ function makeServicePrincipal(id: string): AccessPrincipal {
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
 }
 
@@ -1555,6 +1557,7 @@ Deno.test("decide: user and worker principals get no service default", () => {
         groups: [],
         client: undefined,
         delegation: undefined,
+        agent: undefined,
       },
       "run",
       makeResource(),
@@ -2565,6 +2568,7 @@ Deno.test("decide: a service principal gets no signal from the trigger default",
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   assertEquals(
     service.decide(principal, "run", makeResource())?.effect,
@@ -2877,6 +2881,7 @@ const ALICE: AccessPrincipal = {
   groups: [],
   client: undefined,
   delegation: undefined,
+  agent: undefined,
 };
 const WORKFLOW: AccessResource = {
   kind: "workflow",
