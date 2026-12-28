@@ -1656,7 +1656,7 @@ Deno.test("pulledExtensionWorkflowScope: without an extension repository only th
   assertEquals(await scope.findSkippedWorkflows!(), []);
 });
 
-Deno.test("createWorkflowValidateDeps: a forEach over a function swamp does not provide fails validation", async () => {
+Deno.test("createWorkflowValidateDeps: a forEach over an unknown function, or a stored query the query refuses, fails validation", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
   try {
     const workflowsDir = join(dir, "workflows");
@@ -1668,11 +1668,20 @@ Deno.test("createWorkflowValidateDeps: a forEach over a function swamp does not 
           name: "fan",
           jobs: [Job.create({
             name: "main",
-            steps: [Step.create({
-              name: "each",
-              forEach: { item: "n", in: "${{ range(1, 9) }}" },
-              task: StepTask.model("example-behavior", "run"),
-            })],
+            steps: [
+              Step.create({
+                name: "each",
+                forEach: { item: "n", in: "${{ range(1, 9) }}" },
+                task: StepTask.model("example-behavior", "run"),
+              }),
+              Step.create({
+                name: "stored",
+                task: StepTask.model("example-behavior", "run", {
+                  found: "${{ data.query('isLatest != \"yes\"') }}",
+                  built: "${{ data.query('isLatest != ' + inputs.x) }}",
+                }),
+              }),
+            ],
           })],
         }).toData(),
       ))),
@@ -1699,7 +1708,13 @@ Deno.test("createWorkflowValidateDeps: a forEach over a function swamp does not 
     const failures = report.validations.filter((v) => !v.passed);
     assertEquals(failures.map((v) => v.name), [
       "Task expressions in job 'main' step 'each'",
+      "Task expressions in job 'main' step 'stored'",
     ]);
+    assertStringIncludes(
+      failures[1].error ?? "",
+      "which a run refuses: Invalid query predicate: " +
+        "no such overload: bool != string",
+    );
     assertStringIncludes(
       failures[0].error ?? "",
       "forEach.in holds ${{ range(1, 9) }}, which a run refuses: " +

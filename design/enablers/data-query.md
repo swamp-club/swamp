@@ -639,7 +639,40 @@ Functions: latestRun("<workflow>"), model("<model name or definition id>"),
 ```
 
 A `now()` call adds that a query cannot read the clock and should compare
-against a `timestamp("...")` literal.
+`timestamp(createdAt)` against a `timestamp("...")` literal.
+
+The same step checks both expressions against the type of each field
+(`src/domain/data/query_field_types.ts`), so a comparison across types fails
+the query even where it would evaluate to `false` or sit behind a
+short-circuit:
+
+```
+Error: Invalid query predicate: no such overload: string == int
+```
+
+- The types are declared in a copy of the environment used only to check;
+  evaluation still sees every field as `dyn`.
+- `size` and `version` are numbers on a record, which CEL reads as `double`.
+  Comparing them with an int literal works, also inside a list or map
+  (`2 in [version]`, `{"s": size} == {"s": 100}`); integer arithmetic needs
+  `int(size) % 2 == 0`.
+- cel-js refuses some of those forms between declared types although they
+  evaluate. `checkFieldTypes` looks at the node it refused: where the operand
+  types can be equal, or the node joins two lists or indexes one by a `double`,
+  it gives the node its result type and checks on. A form no record can match,
+  such as `size in [5u]`, stays refused.
+- Comparing any field with `null` passes, and `dyn(name) != 5` opts a
+  comparison out of the check, which the error says. `dyn()` does not help
+  arithmetic or ordering, which fail on the values too.
+- `swamp workflow validate` and `swamp behavior validate` run the same checks on
+  a `data.query()` whose predicate or select is a string literal
+  (`checkDataQueries`), so a stored query that would fail is reported before a
+  run. An argument built at run time is not known then and is not reported.
+- `attributes`, `content` and `garbageCollection` have no fixed type, so a
+  mismatch on them is still found per row, and that row is skipped.
+- An integer division or modulo by a literal zero fails the query, as does a
+  predicate whose type is neither `bool` nor `dyn`. `--select` may have any
+  type.
 
 The list macros `all`, `exists`, `exists_one`, `filter` and `map` bind a name
 that is in scope only inside the macro body, so it is not checked as a field

@@ -358,6 +358,8 @@ export interface ModelValidationOptions {
     location: string,
     embedded?: boolean,
   ) => readonly SecretMisuseFinding[];
+  /** the reason a data.query() written in the expression fails on any data */
+  checkDataQueries?: (expression: string) => string | undefined;
   /**
    * validate as a run of this method: checks read only the global arguments and
    * this method's arguments; another method's problems are its own run's to
@@ -619,6 +621,7 @@ export class DefaultModelValidationService implements ModelValidationService {
           definitionRepo,
           templateScan.malformed,
           foreignExpressions,
+          options?.checkDataQueries,
         ),
       );
     }
@@ -1195,6 +1198,7 @@ export class DefaultModelValidationService implements ModelValidationService {
     definitionRepo: DefinitionRepository,
     malformed: TemplateSyntaxFinding[],
     foreign: ForeignTemplateDetail[],
+    checkDataQueries: ModelValidationOptions["checkDataQueries"],
   ): Promise<ValidationResult> {
     const errors: ExpressionPathError[] = malformed.map((m) => {
       const { issue, suggestion, remedy } =
@@ -1232,6 +1236,15 @@ export class DefaultModelValidationService implements ModelValidationService {
       ) {
         if (!isDeclaredForeign(path)) foreign.push({ path, text: raw });
         continue;
+      }
+
+      const queryRefusal = checkDataQueries?.(celExpression);
+      if (queryRefusal !== undefined) {
+        errors.push({
+          expression: raw,
+          error:
+            `The data.query() in "${celExpression}" at "${path}" fails whatever data it reads: ${queryRefusal}`,
+        });
       }
 
       // An unquoted vault.get argument holding a "." is evaluated as CEL, so

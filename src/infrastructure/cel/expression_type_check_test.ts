@@ -155,3 +155,45 @@ Deno.test("checkExpressionTypes: wrong clock argument types are refused before a
     assert(evaluationThrows(expression), expression);
   }
 });
+
+Deno.test("checkExpressionTypes: a data.query() is refused for the reason the query gives", () => {
+  for (
+    const [expression, reason] of [
+      [
+        'size(data.query("isLatest != \\"yes\\""))',
+        "Invalid query predicate: no such overload: bool != string",
+      ],
+      [
+        'data.query("size > 1", "name + 5")',
+        "Invalid --select: no such overload: string + int",
+      ],
+      [
+        'data.query("isLatest == " + inputs.s, "name + 5")',
+        "Invalid --select: no such overload: string + int",
+      ],
+      ['data.query("nosuch == 5")', 'Unknown field "nosuch"'],
+      [
+        'vault.get("v", "k") + string(size(data.query("name == 5")))',
+        "no such overload: string == int",
+      ],
+    ]
+  ) {
+    assertStringIncludes(checkExpressionTypes(expression) ?? "", reason);
+  }
+});
+
+Deno.test("checkExpressionTypes: a data.query() that works, or is built at run time, is accepted", () => {
+  for (
+    const expression of [
+      "data.query('modelName == \"m\" && size > 1', 'name')",
+      "data.query('tags.k == \"v\"').map(r, r.name)",
+      "data.query('dyn(name) != 5')",
+      "data.query('[version] == [2]', '[name] + [size]')",
+      "data.query('size > 1', '')",
+      "data.query('name == ' + string(inputs.n))",
+      "data.query(inputs.s, inputs.s)",
+    ]
+  ) {
+    assertEquals(checkExpressionTypes(expression), undefined, expression);
+  }
+});

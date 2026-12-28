@@ -497,6 +497,151 @@ Deno.test("assertTypeChecks: passes a dyn expression and names the part and the 
   assertStringIncludes(select.message, "'dyn.nosuch()'");
 });
 
+function refusalOf(
+  expression: string,
+  part: "query predicate" | "--select" = "query predicate",
+): string {
+  return assertThrows(
+    () => assertTypeChecks(env, expression, part),
+    UserError,
+    undefined,
+    expression,
+  ).message;
+}
+
+Deno.test("assertTypeChecks: names both types of a mismatch, also where a short-circuit would hide it", () => {
+  const cases: [string, string][] = [
+    ["name == 5", "no such overload: string == int"],
+    ["name != 5", "no such overload: string != int"],
+    ['size > "a"', "no such overload: double > string"],
+    ['size > "a" || true', "no such overload: double > string"],
+    ['name == 1 || name == "x"', "no such overload: string == int"],
+    [
+      "name.startsWith(1)",
+      "found no matching overload for 'string.startsWith(int)'",
+    ],
+  ];
+  for (const [expression, reason] of cases) {
+    for (const part of ["query predicate", "--select"] as const) {
+      assertStringIncludes(
+        refusalOf(expression, part),
+        `Invalid ${part}: ${reason}`,
+      );
+    }
+  }
+});
+
+Deno.test("assertTypeChecks: reports an integer division or modulo by a literal zero anywhere in the expression", () => {
+  const cases: [string, string][] = [
+    ["1/0", "division by zero"],
+    ["1/0 == 1", "division by zero"],
+    ["1u/0u == 1u", "division by zero"],
+    ["1 % 0 == 1", "modulo by zero"],
+    ["1 / -0 == 1", "division by zero"],
+    ['name == "x" && size > 1/0', "division by zero"],
+    ["attributes.items.exists(i, i == 1/0)", "division by zero"],
+  ];
+  for (const [expression, reason] of cases) {
+    assertStringIncludes(
+      refusalOf(expression),
+      `Invalid query predicate: ${reason}\n`,
+    );
+  }
+  assertStringIncludes(refusalOf("1/0", "--select"), "Invalid --select");
+  assertTypeChecks(env, "1.0/0.0 > 1.0 || 0/1 == 0", "query predicate");
+});
+
+Deno.test("assertTypeChecks: refuses a predicate that is not a bool, and leaves --select free to be any type", () => {
+  const cases: [string, string][] = [
+    ["name", "string"],
+    ["size", "double"],
+    ["5", "int"],
+    ["null", "null"],
+    ["[true]", "list<bool>"],
+  ];
+  for (const [expression, type] of cases) {
+    assertStringIncludes(
+      refusalOf(expression),
+      `a predicate must evaluate to bool, not ${type}`,
+    );
+    assertTypeChecks(env, expression, "--select");
+  }
+  for (const expression of ["isLatest", "true", "attributes.enabled"]) {
+    assertTypeChecks(env, expression, "query predicate");
+  }
+});
+
+Deno.test("assertTypeChecks: passes a ternary over two field types, which evaluates", () => {
+  assertTypeChecks(env, "(isLatest ? size : 1) == 5", "query predicate");
+  assertTypeChecks(env, "isLatest ? name : null", "--select");
+  assertTypeChecks(
+    env,
+    '(isLatest ? size : (streaming ? name : 1)) == 5 && name == "x"',
+    "query predicate",
+  );
+});
+
+Deno.test("assertTypeChecks: a ternary over two field types does not hide a mismatch beside it, inside a branch or in its condition", () => {
+  for (
+    const expression of [
+      "(isLatest ? size : 1) == 5 || name == 5",
+      '(isLatest ? size : name) == "x" && name == 5',
+      "isLatest ? name : [name == 5]",
+      "(name == 5 ? size : 1) == 5",
+      "isLatest ? name : (streaming ? size : name == 5)",
+    ]
+  ) {
+    assertStringIncludes(
+      refusalOf(expression),
+      "no such overload: string == int",
+    );
+  }
+});
+
+Deno.test("assertTypeChecks: integer arithmetic on size names the cast, and a clock call names a comparison that type-checks", () => {
+  assertStringIncludes(refusalOf("size % 2 == 0"), "use int(size)");
+  assertStringIncludes(refusalOf("1 + version == 2"), "int(version)");
+  assertEquals(refusalOf("name == 5").includes("int(size)"), false);
+  assertTypeChecks(env, "int(size) % 2 == 0", "query predicate");
+  assertStringIncludes(
+    refusalOf("now() > timestamp(createdAt)"),
+    'compare timestamp(createdAt) against a timestamp("...") literal',
+  );
+  assertTypeChecks(
+    env,
+    'timestamp(createdAt) > timestamp("2020-01-01T00:00:00Z")',
+    "query predicate",
+  );
+});
+
+Deno.test("assertTypeChecks: a refused equality names dyn(), and a refusal that dyn() would not help does not", () => {
+  const advice = "wrap one side in dyn(), e.g. dyn(name) != 5";
+  for (
+    const expression of [
+      "name == 5",
+      'isLatest != "yes"',
+      "name in [5]",
+      "5 in tags",
+      "[name] == [5]",
+    ]
+  ) {
+    assertStringIncludes(refusalOf(expression), advice);
+  }
+  for (
+    const expression of [
+      "size % 2 == 0",
+      "name > 5",
+      '"x" in name',
+      "name + 5 == name",
+      "nosuchfn(name)",
+      "1/0 == 1",
+      "name",
+    ]
+  ) {
+    assertEquals(refusalOf(expression).includes("dyn("), false, expression);
+  }
+});
+
 Deno.test("validateFieldReferences: unknown-field error names the query functions", () => {
   const error = assertThrows(
     () => validateFieldReferences(["nope"]),

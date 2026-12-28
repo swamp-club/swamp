@@ -156,6 +156,42 @@ function latestRunUnavailable(): UserError {
 }
 
 /**
+ * throws what a data.query() call with these arguments throws before it reads a
+ * record; an argument left out is not known yet
+ */
+export function assertDataQueryArguments(
+  env: Environment,
+  { predicate, select }: { predicate?: string; select?: string },
+): void {
+  const ast = predicate === undefined
+    ? undefined
+    : env.parse(predicate).ast as ASTNode;
+  const selectAst = select ? env.parse(select).ast as ASTNode : undefined;
+  for (const part of [ast, selectAst]) {
+    if (part && collectLatestRunWorkflows(part).length > 0) {
+      throw latestRunUnavailable();
+    }
+  }
+  if (ast) {
+    validateFieldReferences(collectRootIdentifiers(ast));
+    if (collectModelReferences(ast).length > 0) throw modelUnavailable(ast);
+  }
+  if (selectAst) assertSelectNamesNoModel(selectAst);
+  if (predicate !== undefined) {
+    assertTypeChecks(env, predicate, "query predicate");
+  }
+  if (select) assertTypeChecks(env, select, "--select");
+}
+
+function assertSelectNamesNoModel(selectAst: ASTNode): void {
+  if (!collectModelReferencesLenient(selectAst)) return;
+  throw new UserError(
+    `${modelFunctionAsTyped(selectAst)}() can only be used in the ` +
+      `query predicate, not in --select`,
+  );
+}
+
+/**
  * mirrors CatalogStore.upsertNewVersion: is_latest is the highest version per
  * group; model-method rows keep is_step_latest only at the top, step rows per
  * step_name above the top model-method version
@@ -1726,13 +1762,7 @@ export class DataQueryService {
     let currentRow: CatalogRow | null = null;
     const modelReferences = collectModelReferences(userAst);
     if (options?.select) {
-      const selectAst = base.parse(options.select).ast as ASTNode;
-      if (collectModelReferencesLenient(selectAst)) {
-        throw new UserError(
-          `${modelFunctionAsTyped(selectAst)}() can only be used in the ` +
-            `query predicate, not in --select`,
-        );
-      }
+      assertSelectNamesNoModel(base.parse(options.select).ast as ASTNode);
     }
     if (modelReferences.length > 0) {
       // Every call must have been resolved: an unregistered call would fail
