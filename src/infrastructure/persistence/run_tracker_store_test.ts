@@ -2234,7 +2234,7 @@ Deno.test("RunTrackerStore.register: a run started again under its id replaces t
       RunTrackedElsewhereError,
     );
     store.complete("same-run", "failed");
-    // no process has this id: it is above every platform's highest
+    // too high for a process id, so its process counts as gone
     store.register(row(2 ** 30, "gone"));
     store.register(row(Deno.ppid, "live"));
     assertEquals(store.findById("same-run")?.initiatedBy, "live");

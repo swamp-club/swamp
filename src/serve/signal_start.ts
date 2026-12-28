@@ -286,7 +286,7 @@ function startSignalRun(
   const waits = ctx.repoContext.signalWaits;
   const keepsUntilSaved = waits?.supported === true &&
     waits.localRunAbsenceIsAuthoritative === true;
-  /** set from when the run is continued, never started again */
+  /** set once the run must never be started again: saved, or over after work */
   let settled: Promise<void> | undefined;
   const launch = async (): Promise<void> => {
     try {

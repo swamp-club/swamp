@@ -1673,9 +1673,10 @@ export class WebhookService {
     // the next leader replays it from the control plane; a local copy left
     // behind would be replayed again when this node next leads
     if (this.queuesForNextLeader()) {
-      for (const { pendingRunId } of dropped) {
-        // queued only once the control plane held it
-        if (pendingRunId === undefined) continue;
+      for (const { pendingRunId, replayed } of dropped) {
+        // a delivery is queued only once the control plane holds it, but a
+        // replayed entry may have only its local copy
+        if (pendingRunId === undefined || replayed) continue;
         this.deps.runTracker?.deletePendingRun(pendingRunId);
       }
     }

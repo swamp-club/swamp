@@ -3469,6 +3469,39 @@ Deno.test("WebhookService: during a handover a repeat of an accepted delivery is
   await service.stop();
 });
 
+Deno.test("WebhookService: a handover removes the local copy of a queued delivery, which the control plane holds, and keeps a replayed entry's", async () => {
+  const { store, records } = claimStore();
+  const { runs, executor } = gatedExecutor();
+  const localDeletes: string[] = [];
+  let handingOver = false;
+  const { service } = await rejectingRepeats({
+    controlPlaneStore: store,
+    executeWorkflow: executor,
+    queuesForNextLeader: () => handingOver,
+    runTracker: {
+      enqueuePendingRun: () => {},
+      deletePendingRun: (id: string) => localDeletes.push(id),
+    } as unknown as RunTrackerStore,
+  });
+  await service.handleRequest(await signedDelivery('{"n":0}'));
+  await waitFor(() => runs.length === 1, "the first run started");
+  const before = localDeletes.length;
+  const waiting = await service.handleRequest(await signedDelivery('{"n":1}'));
+  const id = waiting!.headers.get(RUN_ID_HEADER)!;
+  service.enqueueForReplay({
+    pendingRunId: "only-here",
+    workflowIdOrName: "deploy",
+    route: "/hooks/gh",
+    payload: buildWebhookPayload(new Uint8Array(), new Headers(), "/hooks/gh"),
+  });
+  handingOver = true;
+  await service.drain(0);
+  assertEquals(localDeletes.slice(before), [id]);
+  assertEquals(records.has(`pending-runs/${id}`), true);
+  for (const run of runs) run.release();
+  await service.stop();
+});
+
 Deno.test("WebhookService: during a handover a failed pending-run write leaves nothing that refuses the retry", async () => {
   const { store, claims } = claimStore();
   const realPut = store.put;

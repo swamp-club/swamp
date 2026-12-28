@@ -3902,7 +3902,7 @@ Deno.test("replayPendingRuns: an entry whose record cannot be read is kept with 
     assertEquals([h.forgotten, h.webhookReplays], [[], []]);
     readable = true;
     await replayPendingRuns(h.deps);
-    // queued here from now on
+    // as the queue does with an entry a replay gives it
     if (!recorded) h.pendingRuns.held.add("a");
     await replayPendingRuns(h.deps);
     assertEquals(h.webhookReplays.length, recorded ? 0 : 1);

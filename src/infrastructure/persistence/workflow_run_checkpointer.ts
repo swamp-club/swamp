@@ -132,7 +132,7 @@ export class WorkflowRunCheckpointer implements RunCheckpointer {
   #closed = false;
   #warnedFailure = false;
   #onSaved: (() => void) | undefined;
-  /** the top-level run; published: a publish began after its record's commit */
+  /** the top-level run; published: a publish that succeeded covers its record */
   #accepted:
     | { readonly runId: string; committed: boolean; published: boolean }
     | undefined;
