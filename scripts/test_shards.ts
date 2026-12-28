@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { emptyDir } from "@std/fs";
-import { join, relative, SEPARATOR } from "@std/path";
+import { join, relative, SEPARATOR, toFileUrl } from "@std/path";
 import { TextLineStream } from "@std/streams";
 import { HELPER_TEMP_DIR_PREFIX } from "../src/infrastructure/runtime/helper_process_env.ts";
 
@@ -31,14 +31,35 @@ export const HEAVY_SECONDS = 10;
 export const OWN_PROCESS_FILES: readonly string[] = [
   "integration/command_routes_rules_test.ts",
 ];
-const HEAVY_CORES = 2;
+// small files that inspect state other files fill or change, such as a whole
+// registry or a shared command, so they are never grouped
+export const ISOLATED_FILES: readonly string[] = [
+  "integration/behavior_flag_spelling_test.ts",
+  "src/cli/commands/agent_setup_test.ts",
+  "src/cli/commands/extension_source_test.ts",
+  "src/cli/commands/worker_daemon_test.ts",
+  "src/domain/models/models_lifecycle_fields_test.ts",
+  "src/domain/models/worker_run_targets_test.ts",
+  "src/serve/handlers/model_handlers_test.ts",
+];
+const LOGTAPE_IMPORT = /import\s*\{([^}]*)\}\s*from\s*"@logtape\/logtape"/g;
+// the helpers reconfigure logging for the test files that import them
+const RESETS_LOGGING =
+  /\b_reset:\s*true\b|\/(?:remote_secrets_baseline_harness|unreadable_records_test_helpers)\.ts"/;
+const GROUP_COUNT = 160;
+const GROUPS_PER_PROCESS = 16;
 // one job makes deno test leave the file's name off each line, which the weights are read from
 const HEAVY_JOBS = 2;
 const SHARED_JOBS = 8;
 // what loading one test file's modules costs beside its tests
 const LOAD_SECONDS = 1;
+const GROUP_LOAD_SECONDS = 4;
 const MIN_QUEUE_CORES = 4;
-const MAX_AT_ONCE = 32;
+// a slow file mostly waits, so there can be one per core; a shared process loads
+// many module graphs at once and takes several times the memory, so few may overlap
+const MAX_HEAVY_AT_ONCE = 16;
+const MAX_SHARED_AT_ONCE = 2;
+const CORES_PER_SHARED = 8;
 
 const TEST_FILE = /(^|[_.])test\.(js|mjs|ts|mts|jsx|tsx)$/;
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -133,17 +154,17 @@ export interface WorkItem {
   label: string;
   /** undefined runs what the config includes */
   files: string[] | undefined;
+  /** the same files, split into the groups that each share one module graph */
+  groups?: string[][];
   flags: string[];
   jobs: number;
-  /** its share of the machine while it runs */
-  cores: number;
   /** a guess at its wall time, for the order only */
   seconds: number;
 }
 
-export interface WorkPlan {
+/** Items that run a limited number at once, beside the other lanes. */
+export interface Lane {
   items: WorkItem[];
-  cores: number;
   atOnce: number;
 }
 
@@ -154,6 +175,83 @@ export interface PlanOptions {
   denoJobs?: string;
   ownProcess: readonly string[];
   exclude: readonly string[];
+  isolated: readonly string[];
+  /** false gives every file its own module graph, and its own name in the output */
+  group: boolean;
+}
+
+/** by a hash of the path, so adding a file changes one group and not all */
+export function groupIndex(file: string): number {
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(file)) {
+    hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+  }
+  return hash % GROUP_COUNT;
+}
+
+function groupFiles(files: readonly string[]): string[][] {
+  const groups: string[][] = Array.from({ length: GROUP_COUNT }, () => []);
+  for (const file of files) groups[groupIndex(file)].push(file);
+  return groups.filter((group) => group.length > 0).map((group) => group.sort());
+}
+
+/**
+ * a test that reconfigures logging leaves none for the files after it, which
+ * swamp's logger still takes for initialized
+ */
+export function reconfiguresLogging(source: string): boolean {
+  return RESETS_LOGGING.test(source) ||
+    [...source.matchAll(LOGTAPE_IMPORT)].some(([, names]) =>
+      /\b(?:configure|reset)(?:Sync)?\b/.test(names)
+    );
+}
+
+async function isolatedFiles(
+  root: string,
+  files: readonly string[],
+): Promise<string[]> {
+  const isolated = [...ISOLATED_FILES];
+  for (const file of files) {
+    if (reconfiguresLogging(await Deno.readTextFile(join(root, file)))) {
+      isolated.push(file);
+    }
+  }
+  return isolated;
+}
+
+// deno test can start a test in the async context the one before it left, with
+// its mocked env, acting user and unit of work; run() is what fills a context
+const CLEAR_ASYNC_CONTEXT = `import { AsyncLocalStorage } from "node:async_hooks";
+const stores = new Set();
+const { run } = AsyncLocalStorage.prototype;
+AsyncLocalStorage.prototype.run = function (...args) {
+  stores.add(this);
+  return run.apply(this, args);
+};
+Deno.test.beforeEach(() => {
+  for (const store of stores) {
+    if (store.getStore() !== undefined) store.enterWith(undefined);
+  }
+});
+`;
+
+/**
+ * One module per group that loads its files in turn: static imports would run
+ * their top-level awaits side by side, and each would set up logging.
+ */
+export async function writeEntryModules(
+  dir: string,
+  root: string,
+  groups: readonly string[][],
+): Promise<string[]> {
+  return await Promise.all(groups.map(async (group) => {
+    const entry = join(dir, `g${groupIndex(group[0])}_test.js`);
+    const imports = group.map((file) =>
+      `await import(${JSON.stringify(toFileUrl(join(root, file)).href)});\n`
+    );
+    await Deno.writeTextFile(entry, CLEAR_ASYNC_CONTEXT + imports.join(""));
+    return entry;
+  }));
 }
 
 /**
@@ -170,7 +268,7 @@ function plainItems(
   const flags = alone.length === 0
     ? []
     : [`--ignore=${[...exclude.filter((e) => e !== ""), ...alone].join(",")}`];
-  const item = { jobs, cores: 1, seconds: 0 };
+  const item = { jobs, seconds: 0 };
   return [
     ...(alone.length === files.length
       ? []
@@ -184,47 +282,72 @@ export function planWork(
   files: readonly string[],
   weights: Readonly<Record<string, number>>,
   options: PlanOptions,
-): WorkPlan {
+): Lane[] {
   const { cores, ownProcess } = options;
   const fixed = Number.parseInt(options.denoJobs ?? "", 10);
   const fixedJobs = fixed > 0 ? fixed : undefined;
   const shards = options.shards ?? (cores < MIN_QUEUE_CORES ? 1 : undefined);
   if (shards === 1) {
     const items = plainItems(files, fixedJobs ?? cores, options);
-    return { items, cores: items.length, atOnce: Math.max(1, items.length) };
+    return items.length === 0 ? [] : [{ items, atOnce: items.length }];
   }
   const weight = (file: string) => weights[file] ?? DEFAULT_WEIGHT_SECONDS;
   const isHeavy = (file: string) =>
     ownProcess.includes(file) || weight(file) >= HEAVY_SECONDS;
-  const jobs = fixedJobs ??
-    Math.min(SHARED_JOBS, Math.max(2, Math.floor(cores / 2)));
-  const items: WorkItem[] = files.filter(isHeavy).map((file) => ({
+  const jobs = fixedJobs ?? Math.min(SHARED_JOBS, cores);
+  const heavy: WorkItem[] = files.filter(isHeavy).map((file) => ({
     label: file,
     files: [file],
     flags: [],
     jobs: HEAVY_JOBS,
-    cores: HEAVY_CORES,
     seconds: weight(file) + LOAD_SECONDS,
   }));
-  const shared = partition(
-    files.filter((file) => !isHeavy(file)),
+  const isSmall = (file: string) =>
+    options.group && !isHeavy(file) && weights[file] === undefined &&
+    !options.isolated.includes(file);
+  const shared: WorkItem[] = [];
+  const groups = groupFiles(files.filter(isSmall));
+  for (let i = 0; i < groups.length; i += GROUPS_PER_PROCESS) {
+    const part = groups.slice(i, i + GROUPS_PER_PROCESS);
+    const grouped = part.flat();
+    shared.push({
+      label: `grouped ${i / GROUPS_PER_PROCESS} (${grouped.length} files)`,
+      files: grouped,
+      groups: part,
+      flags: [],
+      jobs,
+      seconds: (part.length * GROUP_LOAD_SECONDS +
+        grouped.reduce((sum, file) => sum + weight(file), 0)) / jobs,
+    });
+  }
+  const parts = partition(
+    files.filter((file) => !isHeavy(file) && !isSmall(file)),
     weights,
-    Math.max(1, Math.floor(cores / SHARED_JOBS)),
+    Math.max(1, Math.floor(cores / CORES_PER_SHARED)),
   ).filter((group) => group.length > 0);
-  items.push(...shared.map((group, i) => ({
+  shared.push(...parts.map((group, i) => ({
     label: `shared ${i} (${group.length} files)`,
     files: group,
     flags: [],
     jobs,
-    cores: Math.min(jobs, cores),
     seconds: group.reduce((sum, f) => sum + weight(f) + LOAD_SECONDS, 0) / jobs,
   })));
-  assertRunsEachOnce(files, items.flatMap((item) => item.files ?? []));
-  return {
+  assertRunsEachOnce(files, [...heavy, ...shared].flatMap((i) => i.files ?? []));
+  const sharedAtOnce = Math.min(
+    MAX_SHARED_AT_ONCE,
+    Math.max(1, Math.floor((shards ?? cores) / CORES_PER_SHARED)),
+  );
+  const heavyAtOnce = Math.min(
+    MAX_HEAVY_AT_ONCE,
+    shards === undefined ? cores : shards - sharedAtOnce,
+  );
+  return [
+    { items: heavy, atOnce: heavyAtOnce },
+    { items: shared, atOnce: sharedAtOnce },
+  ].filter((lane) => lane.items.length > 0).map(({ items, atOnce }) => ({
     items: items.sort((a, b) => b.seconds - a.seconds),
-    cores,
-    atOnce: Math.min(MAX_AT_ONCE, items.length, shards ?? MAX_AT_ONCE),
-  };
+    atOnce: Math.min(atOnce, items.length),
+  }));
 }
 
 export function assertRunsEachOnce(
@@ -243,41 +366,21 @@ export function assertRunsEachOnce(
   }
 }
 
-/**
- * runs each item as soon as a slot and its cores are free, in order; an item
- * asking for more cores than there are runs by itself
- */
-export async function runQueue<T extends { cores: number }, R, S>(
+/** Runs each item in order, as soon as a slot is free. */
+export async function runQueue<T, R, S>(
   items: readonly T[],
-  cores: number,
   slots: readonly S[],
   run: (item: T, slot: S) => Promise<R>,
   stopped: () => boolean = () => false,
 ): Promise<R[]> {
   const pending = [...items];
-  const free = [...slots];
-  const running = new Set<Promise<void>>();
   const results: R[] = [];
-  let used = 0;
-  const start = (item: T, slot: S) => {
-    used += item.cores;
-    const run1 = run(item, slot).then((result) => {
-      results.push(result);
-      used -= item.cores;
-      free.unshift(slot);
-      running.delete(run1);
-    });
-    running.add(run1);
-  };
-  while (true) {
-    for (let i = 0; i < pending.length && free.length > 0 && !stopped();) {
-      if (running.size === 0 || used + pending[i].cores <= cores) {
-        start(pending.splice(i, 1)[0], free.shift()!);
-      } else i++;
+  await Promise.all(slots.map(async (slot) => {
+    while (pending.length > 0 && !stopped()) {
+      results.push(await run(pending.shift()!, slot));
     }
-    if (running.size === 0) return results;
-    await Promise.race(running);
-  }
+  }));
+  return results;
 }
 
 export interface TestTask {
@@ -693,6 +796,7 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
 interface ShardRun {
   index: number;
   label: string;
+  groups?: string[][];
   lines: string[];
   outcome: ShardOutcome;
   wallMs: number;
@@ -725,15 +829,19 @@ async function runShard(
   task: TestTask,
   passThrough: readonly string[],
   tmp: string,
+  entries: string,
   children: Set<Deno.ChildProcess>,
 ): Promise<ShardRun> {
+  const modules = item.groups === undefined
+    ? item.files ?? []
+    : await writeEntryModules(entries, root, item.groups);
   const started = Date.now();
   const encoder = new TextEncoder();
   const prefix = `[${index}] `;
   const lines: string[] = [];
   // deno by name, which is what the task's --allow-run=deno resolves
   const child = new Deno.Command("deno", {
-    args: ["test", ...task.flags, ...passThrough, ...item.flags, ...(item.files ?? [])],
+    args: ["test", ...task.flags, ...passThrough, ...item.flags, ...modules],
     cwd: root,
     env: {
       ...task.env,
@@ -768,6 +876,7 @@ async function runShard(
   return {
     index,
     label: item.label,
+    groups: item.groups,
     lines,
     outcome: { code: status.code, signal: status.signal, leftovers },
     wallMs: Date.now() - started,
@@ -788,6 +897,35 @@ export function slowShardWarnings(
       Math.round(run.wallMs / 1000)
     }s, over ${SLOW_SHARD_SECONDS}s: re-record ${WEIGHTS_FILE} on a quiet machine with deno task test-shards --record-weights`
   );
+}
+
+const FAILED_IN = / => (?:\.\/)?(\S+?):\d+:\d+$/;
+const FAILED_LOAD = /\bg(\d+)_test\.js \(uncaught error\)$/;
+
+/** what to do about a failure that only the shared global state may explain */
+export function groupedFailureHelp(
+  run: { groups?: string[][]; lines: readonly string[] },
+): string[] {
+  if (run.groups === undefined) return [];
+  const files = new Set<string>();
+  const out: string[] = [];
+  const failures = failureBlocks(run.lines);
+  for (const line of failures.slice(failures.lastIndexOf(" FAILURES ") + 1)) {
+    const load = FAILED_LOAD.exec(line);
+    const group = load &&
+      run.groups.find((g) => groupIndex(g[0]) === Number(load[1]));
+    if (group) out.push(`  ${load[0]} was loading: ${group.join(" ")}`);
+    const file = FAILED_IN.exec(line)?.[1];
+    // a helper can register the test, and only a test file can be run alone
+    if (file !== undefined && isTestFile(file.split("/").at(-1)!)) files.add(file);
+  }
+  if (files.size > 0) {
+    out.push(
+      "These files shared global state with others in their group. One that passes alone needs to restore what it changes, or an entry in ISOLATED_FILES in scripts/test_shards.ts:",
+      ...[...files].map((file) => `  deno run test ${file}`),
+    );
+  }
+  return out;
 }
 
 const SLOWEST_SHOWN = 10;
@@ -829,6 +967,7 @@ function printSummary(runs: readonly ShardRun[], wallMs: number): void {
         "",
         `shard ${run.index} failures (${run.label}):`,
         ...failureBlocks(run.lines),
+        ...groupedFailureHelp(run),
       );
     }
     if (run.outcome.leftovers.length > 0) {
@@ -852,29 +991,38 @@ async function runInTmpfs(
   args: readonly string[],
   base: string,
 ): Promise<number | undefined> {
-  const mount = await claimMountDir(base);
-  if (mount === undefined) return undefined;
-  const { dir } = mount;
+  let stopped = false;
+  let child: Deno.ChildProcess | undefined;
+  const closeStdin = () => child?.stdin.close().catch(() => {/* already closed */});
+  const stop = () => {
+    stopped = true;
+    closeStdin();
+  };
+  // Ctrl-C arrives twice, from the terminal and from deno task, so the signals stay
+  // handled until the folder is gone
+  for (const signal of STOP_SIGNALS) Deno.addSignalListener(signal, stop);
+  let mount: MountDir | undefined;
   try {
-    if (!(await runTempCommand("bwrap", tmpfsArgs(dir, ["true"]))).success) {
-      return undefined;
-    }
+    mount = await claimMountDir(base);
+    if (mount === undefined) return undefined;
+    const { dir } = mount;
+    const probe = await runTempCommand("bwrap", tmpfsArgs(dir, ["true"]));
+    if (stopped) return 130;
+    if (!probe.success) return undefined;
     // the copy stops its tests when its stdin closes, which happens however this
-    // process ends; bwrap's --die-with-parent would kill it before it could
-    const child = new Deno.Command("bwrap", {
+    // process ends; bwrap's --die-with-parent would kill it before it could, as would
+    // a Ctrl-C that reached bwrap, hence a process group of its own
+    child = new Deno.Command("bwrap", {
       args: tmpfsArgs(dir, innerRunCommand(denoJson, args, dir)),
       stdin: "piped",
+      detached: true,
     }).spawn();
-    const closeStdin = () => child.stdin.close().catch(() => {/* already closed */});
-    for (const signal of STOP_SIGNALS) Deno.addSignalListener(signal, closeStdin);
-    try {
-      return (await child.status).code;
-    } finally {
-      for (const signal of STOP_SIGNALS) Deno.removeSignalListener(signal, closeStdin);
-      await closeStdin();
-    }
+    const { code } = await child.status;
+    await closeStdin();
+    return code;
   } finally {
-    await mount.release();
+    await mount?.release();
+    for (const signal of STOP_SIGNALS) Deno.removeSignalListener(signal, stop);
   }
 }
 
@@ -929,14 +1077,17 @@ async function runSuite(
   const task = parseTestTask(denoJson);
   const config = testConfigFrom(denoJson);
   const files = await discoverTestFiles(root, config);
-  const plan = planWork(files, readWeights(root), {
+  const lanes = planWork(files, readWeights(root), {
     cores: navigator.hardwareConcurrency ?? 1,
     shards: Deno.build.os === "windows" ? 1 : options.shards,
     denoJobs: Deno.env.get("DENO_JOBS"),
     ownProcess: OWN_PROCESS_FILES,
     exclude: config.exclude,
+    isolated: await isolatedFiles(root, files),
+    // a grouped file's time is printed under its group's name
+    group: !options.recordWeights,
   });
-  if (plan.items.length === 0) throw new Error("test-shards found no test files");
+  if (lanes.length === 0) throw new Error("test-shards found no test files");
 
   const children = new Set<Deno.ChildProcess>();
   let interrupted = false;
@@ -972,19 +1123,32 @@ async function runSuite(
       console.error(`test-shards: deno task test-deps failed (exit ${installCode}); no shard was started`);
       return installCode;
     }
-    shardDirs = await allocateShardDirs(tmpBase, plan.atOnce);
+    const atOnce = lanes.reduce((sum, lane) => sum + lane.atOnce, 0);
+    shardDirs = await allocateShardDirs(tmpBase, atOnce + 1);
+    const [entries, ...slots] = shardDirs;
+    const processes = lanes.reduce((sum, lane) => sum + lane.items.length, 0);
     console.log(
-      `test-shards: ${files.length} files in ${plan.items.length} process(es), up to ${plan.atOnce} at once`,
+      `test-shards: ${files.length} files in ${processes} process(es), up to ${atOnce} at once`,
     );
     let index = 0;
-    const runs = await runQueue(
-      plan.items,
-      plan.cores,
-      shardDirs,
-      (item, dir) =>
-        runShard(index++, item, root, task, options.passThrough, dir, children),
-      () => interrupted,
-    );
+    const runs = (await Promise.all(lanes.map((lane) =>
+      runQueue(
+        lane.items,
+        slots.splice(0, lane.atOnce),
+        (item, dir) =>
+          runShard(
+            index++,
+            item,
+            root,
+            task,
+            options.passThrough,
+            dir,
+            entries,
+            children,
+          ),
+        () => interrupted,
+      )
+    ))).flat();
     printSummary(runs, Date.now() - started);
     if (options.recordWeights) {
       const weights = weightsFromLines(runs.flatMap((r) => r.lines));
@@ -998,12 +1162,12 @@ async function runSuite(
     return combinedExitCode(runs.map((r) => r.outcome));
   } finally {
     finished = true;
-    for (const signal of STOP_SIGNALS) Deno.removeSignalListener(signal, stop);
     await stdin?.cancel();
     await stdinClosed;
     await Promise.all(
       shardDirs.map((dir) => Deno.remove(dir, { recursive: true }).catch(() => {})),
     );
+    for (const signal of STOP_SIGNALS) Deno.removeSignalListener(signal, stop);
   }
 }
 

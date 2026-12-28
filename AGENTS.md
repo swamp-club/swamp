@@ -317,6 +317,10 @@ changes that aren't tied to a single building block:
   replicate pass a `privateRoot`, never the real `/tmp/swamp-<uid>`.
   `verify-build` runs the suite under a fresh `TMPDIR` and fails on anything
   left in it.
+- A test restores the global state it changes (registries, `console`, logging):
+  `test-shards` loads small test files into one module graph. A file that needs
+  fresh state goes in `ISOLATED_FILES` in `scripts/test_shards.ts`; see **Test
+  shards** in `scripts/README.md`.
 - A fixture path a test hands to code that reads or writes the disk is a temp
   dir of the test's own or a path no test creates, never a fixed shared path
   such as `/tmp/repo`: other processes on the host write there and leave files

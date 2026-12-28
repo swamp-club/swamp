@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { dirname, fromFileUrl, join } from "@std/path";
+import { basename, dirname, fromFileUrl, join, toFileUrl } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import fc from "fast-check";
 import {
@@ -31,9 +31,12 @@ import {
   detachStaleRamDisks,
   discoverTestFiles,
   failureBlocks,
+  groupedFailureHelp,
+  groupIndex,
   hasMemoryForTemp,
   HEAVY_SECONDS,
   innerRunCommand,
+  ISOLATED_FILES,
   isTestFile,
   MEMORY_TEMP_BYTES,
   parseCliArgs,
@@ -44,6 +47,7 @@ import {
   shardLeftovers,
   partition,
   planWork,
+  reconfiguresLogging,
   runQueue,
   SLOW_SHARD_SECONDS,
   slowShardWarnings,
@@ -52,6 +56,7 @@ import {
   tmpfsArgs,
   WEIGHTS_FILE,
   weightsFromLines,
+  writeEntryModules,
 } from "./test_shards.ts";
 
 const ROOT = join(dirname(fromFileUrl(import.meta.url)), "..");
@@ -128,19 +133,107 @@ Deno.test("partition: unlisted files share the default weight", () => {
   assertEquals(DEFAULT_WEIGHT_SECONDS > 0, true);
 });
 
-const PLAN = { cores: 64, ownProcess: ["alone_test.ts"], exclude: ["design"] };
+const PLAN = {
+  cores: 64,
+  ownProcess: ["alone_test.ts"],
+  exclude: ["design"],
+  isolated: ["fresh_test.ts"],
+  group: false,
+};
+
+const itemsOf = (...args: Parameters<typeof planWork>) =>
+  planWork(...args).flatMap((lane) => lane.items);
+
+const FILE_NAMES = fc.uniqueArray(
+  fc.stringMatching(/^[a-z]{1,8}(\/[a-z]{1,8})?$/).map((n) => `${n}_test.ts`),
+  { maxLength: 200 },
+);
+
+Deno.test("planWork: groups only files that are neither weighed, isolated nor own-process, and nothing when grouping is off", () => {
+  const small = Array.from({ length: 40 }, (_, i) => `f${i}_test.ts`);
+  const files = [...small, "alone_test.ts", "fresh_test.ts", "medium_test.ts"];
+  const weights = { "medium_test.ts": 2 };
+  const items = itemsOf(files, weights, { ...PLAN, group: true });
+  const grouped = items.flatMap((item) => item.groups?.flat() ?? []);
+  assertEquals(grouped.sort(), small.sort());
+  assertEquals(items.flatMap((item) => item.files!).sort(), files.sort());
+  const separate = itemsOf(files, weights, PLAN);
+  assertEquals(separate.every((item) => item.groups === undefined), true);
+});
+
+Deno.test("planWork: adding a small file changes only the group it joins", () => {
+  const groupsOf = (files: string[]) =>
+    itemsOf(files, {}, { ...PLAN, group: true })
+      .flatMap((item) => item.groups ?? []).map((group) => group.join());
+  fc.assert(fc.property(FILE_NAMES, (files) => {
+    const before = new Set(groupsOf(files));
+    const after = groupsOf([...files, "one/more_test.ts"]);
+    assertEquals(after.filter((group) => !before.has(group)).length, 1);
+  }));
+});
+
+Deno.test("writeEntryModules: each module loads exactly its group's files, one after the other", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
+  try {
+    const [entry] = await writeEntryModules(dir, dir, [["a b_test.ts", "c_test.ts"]]);
+    assertEquals(isTestFile(basename(entry)), true);
+    const lines = (await Deno.readTextFile(entry)).split(/(?<=\n)/);
+    assertEquals(lines.slice(-2), [
+      `await import("${toFileUrl(join(dir, "a b_test.ts")).href}");\n`,
+      `await import("${toFileUrl(join(dir, "c_test.ts")).href}");\n`,
+    ]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("reconfiguresLogging: true for a file that configures or resets LogTape, itself or through a helper, and not for one that only logs", () => {
+  for (
+    const source of [
+      'import { configure, reset } from "@logtape/logtape";',
+      'import {\n  getLogger,\n  resetSync,\n} from "@logtape/logtape";',
+      "await initializeLogging({ _reset: true });",
+      'import { captureLogs } from "./remote_secrets_baseline_harness.ts";',
+    ]
+  ) assertEquals(reconfiguresLogging(source), true, source);
+  for (
+    const source of [
+      'import { getLogger, type LogRecord } from "@logtape/logtape";\nreset();',
+      "await initializeLogging({});",
+    ]
+  ) assertEquals(reconfiguresLogging(source), false, source);
+});
+
+Deno.test("groupedFailureHelp: names the files to run alone, and the files of a group that did not load", () => {
+  const group = ["src/a_test.ts", "src/b_test.ts"];
+  const lines = [
+    " ERRORS ",
+    "x => ./src/not_listed_test.ts:1:1",
+    " FAILURES ",
+    "a: one => two => ./src/a_test.ts:3:6",
+    "b => ./src/fixtures.ts:3:6",
+    `./../t/g${groupIndex(group[0])}_test.js (uncaught error)`,
+    "FAILED | 1 passed | 2 failed (1s)",
+  ];
+  const help = groupedFailureHelp({ groups: [group], lines });
+  assertEquals(help[0].endsWith("was loading: src/a_test.ts src/b_test.ts"), true);
+  assertEquals(help.slice(2), ["  deno run test src/a_test.ts"]);
+  assertEquals(groupedFailureHelp({ lines }), []);
+});
 
 Deno.test("planWork: a heavy or own-process file runs alone, every other file in one shared process", () => {
   const files = Array.from({ length: 40 }, (_, i) => `f${i}_test.ts`);
   files.push("alone_test.ts", "heavy_test.ts", "medium_test.ts");
   const weights = { "heavy_test.ts": HEAVY_SECONDS, "medium_test.ts": 9.9 };
-  const { items } = planWork(files, weights, PLAN);
+  const items = itemsOf(files, weights, PLAN);
   const alone = items.filter((item) => item.label === item.files![0])
     .flatMap((item) => item.files!);
   assertEquals(alone.sort(), ["alone_test.ts", "heavy_test.ts"]);
   assertEquals(items.flatMap((item) => item.files!).sort(), [...files].sort());
-  const seconds = items.map((item) => item.seconds);
-  assertEquals(seconds, seconds.toSorted((a, b) => b - a));
+  for (const lane of planWork(files, weights, PLAN)) {
+    const seconds = lane.items.map((item) => item.seconds);
+    assertEquals(seconds, seconds.toSorted((a, b) => b - a));
+  }
 });
 
 Deno.test("planWork: one shard, or too few cores for a queue, runs from the config with no file list, ignoring the own-process file and every configured exclude", () => {
@@ -148,49 +241,53 @@ Deno.test("planWork: one shard, or too few cores for a queue, runs from the conf
   files.push("alone_test.ts");
   const exclude = ["design", "", "x/y_test.ts"];
   for (const options of [{ cores: 64, shards: 1 }, { cores: 3 }]) {
-    const { items } = planWork(files, {}, { ...PLAN, ...options, exclude });
+    const items = itemsOf(files, {}, { ...PLAN, ...options, exclude });
     assertEquals(items.map(({ files, flags }) => ({ files, flags })), [
       { files: undefined, flags: ["--ignore=design,x/y_test.ts,alone_test.ts"] },
       { files: ["alone_test.ts"], flags: [] },
     ]);
   }
   // nothing to set apart: the plain run, exactly as without own-process files
-  const plain = planWork(files, {}, { ...PLAN, shards: 1, ownProcess: [] });
-  assertEquals(plain.items.map((i) => [i.files, i.flags]), [[undefined, []]]);
+  const plain = itemsOf(files, {}, { ...PLAN, shards: 1, ownProcess: [] });
+  assertEquals(plain.map((i) => [i.files, i.flags]), [[undefined, []]]);
 });
 
 Deno.test("planWork: never makes an item with an empty file list, which would run every test", () => {
   for (const shards of [undefined, 1]) {
-    const only = planWork(["alone_test.ts"], {}, { ...PLAN, shards });
-    assertEquals(only.items.map((i) => i.files), [["alone_test.ts"]]);
-    assertEquals(planWork([], {}, { ...PLAN, shards }).items, []);
+    const only = itemsOf(["alone_test.ts"], {}, { ...PLAN, shards });
+    assertEquals(only.map((i) => i.files), [["alone_test.ts"]]);
+    assertEquals(planWork([], {}, { ...PLAN, shards }), []);
   }
 });
 
-Deno.test("planWork: --shards bounds the processes at once and DENO_JOBS the files at once in a shared one", () => {
-  const files = Array.from({ length: 200 }, (_, i) => `f${i}_test.ts`);
+Deno.test("planWork: slow files and shared processes have a limit each, --shards bounds them together, and DENO_JOBS sets the files at once in a shared one", () => {
+  const files = Array.from({ length: 4000 }, (_, i) => `f${i}_test.ts`);
   const weights = Object.fromEntries(files.slice(0, 60).map((f) => [f, 20]));
-  assertEquals(planWork(files, weights, { ...PLAN, shards: 3 }).atOnce, 3);
-  assertEquals(planWork(files, weights, PLAN).atOnce, 32);
-  const jobs = planWork(files, {}, { ...PLAN, denoJobs: "6" }).items.map((i) => i.jobs);
-  assertEquals(new Set(jobs), new Set([6]));
-  assertEquals(planWork(files, {}, { ...PLAN, denoJobs: "nope" }).items[0].jobs, 8);
-  // a laptop still runs heavy files beside a shared process
-  const laptop = planWork(files, weights, { ...PLAN, cores: 10 });
-  assertEquals(laptop.items.some((i) => i.files!.length > 1 && i.cores < 10), true);
+  const limits = (options: Partial<typeof PLAN> & { shards?: number }) =>
+    planWork(files, weights, { ...PLAN, group: true, ...options })
+      .map((lane) => lane.atOnce);
+  assertEquals(limits({}), [16, 2]);
+  assertEquals(limits({ cores: 10 }), [10, 1]);
+  assertEquals(limits({ shards: 2 }), [1, 1]);
+  assertEquals(limits({ shards: 12 }), [11, 1]);
+  assertEquals(limits({ shards: 99 }), [16, 2]);
+  const jobs = (denoJobs: string) =>
+    new Set(itemsOf(files, {}, { ...PLAN, denoJobs }).map((i) => i.jobs));
+  assertEquals(jobs("6"), new Set([6]));
+  assertEquals(jobs("nope"), new Set([8]));
 });
 
 Deno.test("planWork: random file lists and weights run each file exactly once", () => {
   fc.assert(fc.property(
-    fc.uniqueArray(fc.stringMatching(/^[a-z]{1,8}(\/[a-z]{1,8})?$/), { maxLength: 200 }),
+    FILE_NAMES,
     fc.array(fc.double({ min: 0, max: 300, noNaN: true }), { maxLength: 200 }),
     fc.integer({ min: 4, max: 128 }),
-    (names, seconds, cores) => {
-      const files = names.map((name) => `${name}_test.ts`);
+    fc.boolean(),
+    (files, seconds, cores, group) => {
       const weights = Object.fromEntries(
         seconds.slice(0, files.length).map((s, i) => [files[i], s]),
       );
-      const { items } = planWork(files, weights, { ...PLAN, cores });
+      const items = itemsOf(files, weights, { ...PLAN, cores, group });
       assertEquals(items.flatMap((i) => i.files!).sort(), files.toSorted());
       assertEquals(items.every((i) => i.files!.length > 0), true);
     },
@@ -207,47 +304,42 @@ Deno.test("assertRunsEachOnce: refuses a plan that drops, repeats or adds a file
   }
 });
 
-Deno.test("runQueue: starts items in order within the cores and slots, and reuses a freed slot", async () => {
-  const items = [4, 4, 3, 1, 9].map((cores, id) => ({ id, cores }));
+Deno.test("runQueue: starts items in order, one per slot, and reuses a freed slot", async () => {
   const started: [number, string][] = [];
-  const gates = items.map(() => Promise.withResolvers<void>());
-  let used = 0;
-  const done = runQueue(items, 8, ["a", "b", "c"], async (item, slot) => {
-    started.push([item.id, slot]);
-    used += item.cores;
-    assertEquals(used <= 8 || used === item.cores, true);
-    await gates[item.id].promise;
-    used -= item.cores;
-    return item.id;
+  const gates = [0, 1, 2, 3].map(() => Promise.withResolvers<void>());
+  const done = runQueue([0, 1, 2, 3], ["a", "b"], async (id, slot) => {
+    started.push([id, slot]);
+    await gates[id].promise;
+    return id;
   });
   assertEquals(started, [[0, "a"], [1, "b"]]);
   gates[1].resolve();
-  await waitFor(() => started.length === 4, "two more items to start");
-  assertEquals(started.slice(2), [[2, "b"], [3, "c"]]);
+  await waitFor(() => started.length === 3, "one more item to start");
+  assertEquals(started[2], [2, "b"]);
   for (const gate of gates) gate.resolve();
-  assertEquals((await done).sort(), [0, 1, 2, 3, 4]);
+  assertEquals((await done).sort(), [0, 1, 2, 3]);
 });
 
 Deno.test("runQueue: starts nothing more once stopped, and fails when an item throws", async () => {
   let stopped = false;
-  const ran = await runQueue([1, 2, 3].map((id) => ({ id, cores: 1 })), 8, ["a"], (item) => {
+  const ran = await runQueue([1, 2, 3], ["a"], (id) => {
     stopped = true;
-    return Promise.resolve(item.id);
+    return Promise.resolve(id);
   }, () => stopped);
   assertEquals(ran, [1]);
   await assertRejects(
-    () => runQueue([{ cores: 1 }], 8, ["a"], () => Promise.reject(new Error("boom"))),
+    () => runQueue([1], ["a"], () => Promise.reject(new Error("boom"))),
     Error,
     "boom",
   );
 });
 
-Deno.test("OWN_PROCESS_FILES: names only test files that exist", async () => {
+Deno.test("OWN_PROCESS_FILES and ISOLATED_FILES: name only test files that exist", async () => {
   assertEquals(OWN_PROCESS_FILES.length > 0, true);
   const files = await discoverTestFiles(ROOT, testConfigFrom(
     JSON.parse(await Deno.readTextFile(join(ROOT, "deno.json"))),
   ));
-  for (const file of OWN_PROCESS_FILES) {
+  for (const file of [...OWN_PROCESS_FILES, ...ISOLATED_FILES]) {
     assertEquals(files.includes(file), true, file);
   }
 });
