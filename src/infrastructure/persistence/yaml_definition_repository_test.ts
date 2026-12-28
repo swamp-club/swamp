@@ -26,7 +26,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { ensureDir } from "@std/fs";
-import { dirname, join } from "@std/path";
+import { basename, dirname, join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 import { createAutoDefinitionLock } from "./auto_definition_lock.ts";
@@ -4147,7 +4147,13 @@ Deno.test("YamlDefinitionRepository.findById: with an id index attached, an auto
       join(autoDir, testType.toDirectoryPath(), "run-3.yaml"),
     );
 
-    // without an index the lookup reads the directory until it finds the id
+    // without an index the lookup reads the directory until it finds the id,
+    // so look for the file listed last, whatever order the filesystem lists in
+    let last = "";
+    for await (
+      const entry of Deno.readDir(join(autoDir, testType.toDirectoryPath()))
+    ) last = basename(entry.name, ".yaml");
+    const lastId = ids[Number(last.replace("run-", ""))];
     const scanning = new YamlDefinitionRepository(
       dir,
       undefined,
@@ -4155,7 +4161,7 @@ Deno.test("YamlDefinitionRepository.findById: with an id index attached, an auto
       autoDir,
     );
     const scanned = await filesRead(async () => {
-      assertEquals((await scanning.findById(testType, ids[3]))?.name, "run-3");
+      assertEquals((await scanning.findById(testType, lastId))?.name, last);
     });
     assert(scanned > 1, `scan read ${scanned} files`);
   });

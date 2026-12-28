@@ -775,6 +775,8 @@ export async function refuseServe<T>(
 
 export interface ServeRefusal extends Disposable {
   refuse(): void;
+  /** every request let through so far has been answered or has failed */
+  answered(): Promise<void>;
   admit(): void;
 }
 
@@ -782,16 +784,26 @@ export interface ServeRefusal extends Disposable {
 export function refuseServeWhile(origin: string): ServeRefusal {
   const before = globalThis.fetch;
   let refusing = false;
+  const sent = new Set<Promise<Response>>();
   const refusingFetch: typeof fetch = (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
     if (refusing && new URL(url).origin === origin) {
       return Promise.reject(refusedConnect(url));
     }
-    return before(input, init);
+    const response = before(input, init);
+    if (new URL(url).origin === origin) {
+      sent.add(response);
+      const done = () => sent.delete(response);
+      response.then(done, done);
+    }
+    return response;
   };
   globalThis.fetch = refusingFetch;
   return {
     refuse: () => refusing = true,
+    answered: async () => {
+      await Promise.allSettled(sent);
+    },
     admit: () => refusing = false,
     [Symbol.dispose]: () => {
       if (globalThis.fetch !== refusingFetch) {
