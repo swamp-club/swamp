@@ -289,6 +289,18 @@ Deno.test("definition approval: someone nothing keeps from the vaults yet is ref
   }
 });
 
+Deno.test("definition approval: naming the same secret in the run's own inputs does not get past that refusal", async () => {
+  await withAgent(
+    async ({ bobRuns, given }) => {
+      const reply = await bobRuns({ inputs: { prompt: vaultRef("agents") } });
+      assertStringIncludes(reply, NOT_SET_UP);
+      assertEquals(given, []);
+    },
+    true,
+    GRANTS.filter((one) => !isVault(one)),
+  );
+});
+
 Deno.test("definition approval: an ordinary type is left to the vault rules, whatever is set up", async () => {
   await withAgent(
     async ({ bobRuns, given }) => {

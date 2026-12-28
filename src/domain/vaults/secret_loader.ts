@@ -25,6 +25,7 @@ import {
 } from "./secret_bag_registry.ts";
 import { secretReferenceError } from "./secret_reference_errors.ts";
 import type { ProbeRedactor } from "./secret_reference_check.ts";
+import { currentVaultAccess } from "./run_vault_access.ts";
 import { VaultSecretBag } from "./vault_secret_bag.ts";
 import type { VaultService } from "./vault_service.ts";
 
@@ -138,15 +139,15 @@ export class SecretLoader {
   async load(bag: VaultSecretBag, data: unknown): Promise<VaultSecretBag> {
     const references = new Map<string, ReferenceOnlyEntry>();
     const unscoped = new Set<string>();
+    const approved = new Set<string>();
     const walk = (value: unknown, keys: readonly (string | number)[]): void => {
       if (typeof value === "string") {
         for (const match of value.matchAll(VaultSecretBag.SENTINEL_PATTERN)) {
           const entry = bag.registry.entryOf(match[0]);
           if (entry && isIssuedEntry(entry) && !holdsValue(entry)) {
             references.set(match[0], entry);
-            if (!this.#scope?.holdsKeys(keys)) {
-              unscoped.add(secretReadKey(entry.reference));
-            }
+            const held = this.#scope?.holdsKeys(keys) === true;
+            (held ? approved : unscoped).add(secretReadKey(entry.reference));
           }
         }
       } else if (Array.isArray(value)) {
@@ -169,6 +170,22 @@ export class SecretLoader {
     const own = [...reads].filter(([id]) => unscoped.has(id));
     const scoped = [...reads].filter(([id]) => !unscoped.has(id));
     const read = await this.#read(bag, new Map(own));
+    // one named in an approved place too must also be allowed there
+    for (const [id, { reference, location }] of own) {
+      if (scope === undefined || !approved.has(id)) continue;
+      const { vaultName, key } = reference;
+      try {
+        await scope.within(() =>
+          currentVaultAccess()?.check(vaultName, "read", "get", key)
+        );
+      } catch (error) {
+        throw secretReferenceError(
+          `Failed to load secret '${key}' from vault '${vaultName}' (at ${location})`,
+          error,
+          reference,
+        );
+      }
+    }
     if (scope !== undefined && scoped.length > 0) {
       const more = await scope.within(() => this.#read(bag, new Map(scoped)));
       for (const [id, value] of more) read.set(id, value);
