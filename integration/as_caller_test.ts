@@ -95,11 +95,9 @@ interface Setup {
 
 interface Fixture {
   readonly repo: ServeRepo;
-  /** what serve's audit log was told */
   readonly audit: AuditEvent[];
   readonly running: RunningAgents;
   ask(grants: Grant[] | undefined): Promise<Frame[]>;
-  /** as swamp model method run does, with no serve */
   askLocally(): Promise<void>;
   /** as a schedule, a webhook or a resume does: a run held to a scope */
   askWithin(
@@ -449,7 +447,7 @@ Deno.test("asCaller: a tool's settings can't be changed, nor a new behavior made
   }, async ({ repo, ask }) => {
     await ask([ADMIN]);
     assertStringIncludes(messages[0], "cannot change the settings of 'tool'");
-    assertStringIncludes(messages[1], "runs an existing behavior");
+    assertStringIncludes(messages[1], "needs an existing behavior");
     assertEquals(
       await repo.repoContext.definitionRepo.findByNameGlobal("new"),
       null,

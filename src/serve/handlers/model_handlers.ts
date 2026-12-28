@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { ModelMethodRunInput } from "../../libswamp/models/run.ts";
 import {
   adminDefinedTypes,
   approveAdminDefinition,
@@ -806,55 +807,71 @@ function isAccessAdmin(
   requestId: string,
   principal: Principal | null,
   ctx: ConnectionContext,
+  of?: AccessResource,
 ): boolean {
   return isAuthorized(
     socket,
     requestId,
     principal,
     "admin",
-    { kind: "access", name: "*", fields: {} },
+    { kind: "access", name: "*", fields: of?.fields ?? {} },
     ctx,
   );
 }
 
-// a direct run that creates or changes its definition is decided as
-// model.create and model.edit are, whatever run allowed
-async function definitionSaveAllowed(
+/** what serve asks and records when a direct run saves its definition */
+function directRunSaves(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
-  found: DefinitionLookupResult,
-  created: boolean,
   ctx: ConnectionContext,
-): Promise<boolean> {
-  const resource = modelAccessResource(found);
+): Required<
+  Pick<ModelMethodRunInput, "authorizeDefinitionSave" | "definitionSaved">
+> {
   const adminDefined = adminDefinedTypes();
-  const allowed =
-    await adminDefined(found.type.normalized) || isAdminOnlyModelType(
-        undefined,
-        found.type.normalized,
-        ctx.authConfig.restrictedModelTypes,
-      )
-      ? isAuthorized(socket, requestId, principal, "admin", {
-        kind: "access",
-        name: "*",
-        fields: resource.fields,
-      }, ctx)
-      : isAuthorized(socket, requestId, principal, "write", resource, ctx) &&
+  return {
+    // decided as model.create and model.edit are, whatever run allowed
+    authorizeDefinitionSave: async (type, definition, created) => {
+      const resource = modelAccessResource({ definition, type });
+      if (
+        await adminDefined(type.normalized) ||
+        isAdminOnlyModelType(
+          undefined,
+          type.normalized,
+          ctx.authConfig.restrictedModelTypes,
+        )
+      ) {
+        return isAccessAdmin(socket, requestId, principal, ctx, resource);
+      }
+      return isAuthorized(
+        socket,
+        requestId,
+        principal,
+        "write",
+        resource,
+        ctx,
+      ) &&
         (!created ||
-          creationTagResources(resource, found.definition.tags).every((
-            tagged,
-          ) => isAuthorized(socket, requestId, principal, "tag", tagged, ctx)));
-  if (allowed) {
-    await approveAdminDefinition(
-      ctx,
-      found.type.normalized,
-      found.definition,
-      adminDefined,
-      () => isAccessAdmin(socket, requestId, principal, ctx),
-    );
-  }
-  return allowed;
+          creationTagResources(resource, definition.tags).every((tagged) =>
+            isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
+          ));
+    },
+    definitionSaved: (type, definition) =>
+      approveAdminDefinition(
+        ctx,
+        type.normalized,
+        definition,
+        adminDefined,
+        () =>
+          isAccessAdmin(
+            socket,
+            requestId,
+            principal,
+            ctx,
+            modelAccessResource({ definition, type }),
+          ),
+      ),
+  };
 }
 
 /**
@@ -1268,15 +1285,7 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
-                      authorizeDefinitionSave: (type, definition, created) =>
-                        definitionSaveAllowed(
-                          socket,
-                          requestId,
-                          principal,
-                          { definition, type },
-                          created,
-                          ctx,
-                        ),
+                      ...directRunSaves(socket, requestId, principal, ctx),
                       skipAllReports: payload.skipAllReports ||
                         isDirectExecution,
                       skipReportNames: payload.skipReportNames,
@@ -1670,15 +1679,7 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
-                      authorizeDefinitionSave: (type, definition, created) =>
-                        definitionSaveAllowed(
-                          socket,
-                          requestId,
-                          principal,
-                          { definition, type },
-                          created,
-                          ctx,
-                        ),
+                      ...directRunSaves(socket, requestId, principal, ctx),
                       skipAllReports: payload.skipAllReports ||
                         isDirectExecution,
                       skipReportNames: payload.skipReportNames,
@@ -3817,7 +3818,29 @@ export async function handleModelEdit(
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(
-          modelEdit(libCtx, deps, {
+          modelEdit(libCtx, {
+            ...deps,
+            updateFromStdin: async (stored, type, ...rest) => {
+              const saved = await deps.updateFromStdin(stored, type, ...rest);
+              if (saved) {
+                await approveAdminDefinition(
+                  ctx,
+                  type.normalized,
+                  saved,
+                  adminDefined,
+                  () =>
+                    isAccessAdmin(
+                      socket,
+                      requestId,
+                      principal,
+                      ctx,
+                      modelAccessResource({ definition: saved, type }),
+                    ),
+                );
+              }
+              return saved;
+            },
+          }, {
             modelIdOrName: resolved.definition.id,
             byId: true,
             expectedName: resolved.definition.name,
@@ -3880,16 +3903,7 @@ export async function handleModelEdit(
                 ),
                 "allowed",
               );
-              if (!refusal) {
-                await approveAdminDefinition(
-                  ctx,
-                  resolved.type.normalized,
-                  after,
-                  adminDefined,
-                  () => isAccessAdmin(socket, requestId, principal, ctx),
-                );
-                return true;
-              }
+              if (!refusal) return true;
               sendError(socket, requestId, "unauthorized", refusal.message);
               return false;
             },

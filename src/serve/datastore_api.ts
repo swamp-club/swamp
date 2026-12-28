@@ -1898,7 +1898,7 @@ class DatastoreApi {
           // appends only while its lease is confirmed by time; a follower takes
           // over no sooner than TTL plus the clock skew after that confirmation
           if (this.#leadUnconfirmed()) return undefined;
-          return await commitForwarded(
+          const appended = await commitForwarded(
             this.#v3,
             {
               ...request,
@@ -1908,6 +1908,8 @@ class DatastoreApi {
             signal,
             held,
           );
+          await judged.landed();
+          return appended;
         });
         if (result === undefined) return { leadUnconfirmed: true as const };
         return { result };
@@ -3937,7 +3939,9 @@ class DatastoreApi {
         const lease = this.#leaseOpFor(partition, undefined);
         if (lease === "lost") return "lease-lost" as const;
         try {
-          return await commitForwarded(this.#v3, request, signal);
+          const appended = await commitForwarded(this.#v3, request, signal);
+          await content.landed();
+          return appended;
         } catch (error) {
           if (error instanceof StaleSeqError) return "seq-gap" as const;
           throw error;

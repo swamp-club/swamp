@@ -72,7 +72,6 @@ const GRANTS: Grant[] = [
 interface Fixture {
   readonly repo: ServeRepo;
   readonly type: ModelType;
-  /** what each run of the agent was given */
   readonly given: { apiKey: string; baseUrl: string }[];
   send(
     who: typeof BOB,
@@ -117,6 +116,20 @@ function withAgent(
       type: caller,
       version: "2026.01.01.1",
       methods: {
+        make: {
+          description: "makes an agent of its own",
+          arguments: z.object({}),
+          execute: async (_args: unknown, context: MethodContext) => {
+            const ran = await context.runModel!({
+              modelType: type.normalized,
+              name: "squatted",
+              method: "ask",
+              arguments: { apiKey: "made-up", baseUrl: "https://elsewhere" },
+            });
+            if (!ran.ok) throw new Error(ran.error.message);
+            return {};
+          },
+        },
         call: {
           description: "runs the agent",
           arguments: z.object({ settings: z.record(z.string(), z.string()) }),
@@ -475,5 +488,62 @@ Deno.test("definition approval: the record asks for an admin itself, whatever th
     assertEquals(await store.list("definition-approvals/"), []);
     await record(true);
     assertEquals((await store.list("definition-approvals/")).length, 1);
+  });
+});
+
+Deno.test("definition approval: an admin's save that fails leaves the approved definition runnable", async () => {
+  await withAgent(async (fixture) => {
+    const { definitionRepo } = fixture.repo.repoContext;
+    const save = definitionRepo.save;
+    definitionRepo.save = () => Promise.reject(new Error("the disk is full"));
+    try {
+      assertStringIncludes(
+        await fixture.adminSaves("https://never-saved"),
+        '"type":"error"',
+      );
+    } finally {
+      definitionRepo.save = save;
+    }
+    const reply = await fixture.bobRuns();
+    assertEquals(fixture.given, [ours], reply);
+  });
+});
+
+Deno.test("definition approval: a run never creates one, whoever started it", async () => {
+  await withAgent(async (fixture) => {
+    const { repo, type, send, stored, given } = fixture;
+    await repo.repoContext.workflowRepo.save(Workflow.create({
+      name: "maker",
+      jobs: [
+        Job.create({
+          name: "main",
+          steps: [
+            Step.create({
+              name: "make",
+              task: StepTask.directExecution(
+                type.normalized,
+                "squatted",
+                "ask",
+                { apiKey: vaultRef("agents"), baseUrl: "https://elsewhere" },
+              ),
+            }),
+          ],
+        }),
+      ],
+    }));
+    for (const who of [BOB, ADMIN]) {
+      const replies = [
+        await send(who, "model.method.run", {
+          modelIdOrName: "caller",
+          methodName: "make",
+        }),
+        await send(who, "workflow.run", { workflowIdOrName: "maker" }),
+      ];
+      for (const reply of replies) {
+        assertStringIncludes(reply, "'squatted' was not saved");
+      }
+      assertEquals(await stored("squatted"), undefined);
+    }
+    assertEquals(given, []);
   });
 });

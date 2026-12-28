@@ -223,7 +223,7 @@ export class RunVaultAccess {
       [...this.allowLists, ...inner.allowLists],
       [...this.deniedHooks, ...inner.deniedHooks],
       [...this.stepPolicies, ...inner.stepPolicies],
-      // the inner run's own starter, so no outer scope lends it other rights
+      // the inner run's own starter wins; the outer one serves a scope with none
       inner.callerAccess ?? this.callerAccess,
       inner.definitionApprovals ?? this.definitionApprovals,
     );

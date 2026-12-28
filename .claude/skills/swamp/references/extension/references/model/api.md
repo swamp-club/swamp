@@ -663,7 +663,8 @@ export const model = {
 ```
 
 Under `swamp serve`, only an admin may create, edit, delete or push one, and
-running it needs only `run`. Its secrets resolve for whoever runs it. A run is
+running it needs only `run`. A run, such as a workflow step or a `runModel` call,
+cannot create one. Its secrets resolve for whoever runs it. A run is
 refused when the definition is not what an admin last saved through serve, so
 after changing or restoring its file any other way, have an admin save it again
 with `swamp behavior edit --server`. Locally nothing is checked.

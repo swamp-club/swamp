@@ -2668,8 +2668,8 @@ differently from others in three ways.
 - **Writing.** Creating, editing, deleting, pushing, or saving one through a
   direct run needs `admin` on `access:*`. Running one stays an ordinary `run`
   grant.
-- **Approval.** When an admin writes one, serve records a digest of its content
-  in the control-plane store. A run is refused with `definition_not_approved`
+- **Approval.** Once an admin's write of one is saved, serve records a digest of
+  its content in the control-plane store. A run is refused with `definition_not_approved`
   when the content differs from the last one recorded, whatever changed it: a
   file edited by hand, an older release, a push made before the type was
   installed. Only the last recorded content counts, so **an admin who restores
@@ -2677,6 +2677,9 @@ differently from others in three ways.
   own upgrade of an approved definition stays approved.
 - **Secrets.** Its secrets resolve by that approval, not by the vault grants of
   whoever runs it. A workflow's `vaults:` list still applies.
+
+A run never creates one or changes its global arguments, through `runModel` or a
+workflow step, whoever started it: nobody would have approved the result.
 
 A run from the last evaluated definition is refused, and so is a `runModel`
 call that changes its global arguments: neither is the content an admin saved.

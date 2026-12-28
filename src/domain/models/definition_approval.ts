@@ -84,10 +84,26 @@ export async function definitionSecrets(
   ) {
     throw refused(
       definition,
-      "its content is not what an admin last saved through this server",
+      "its content is not what an admin last saved through this server, or it was saved before its type was installed here",
     );
   }
   return { within: runForDefinition };
+}
+
+/**
+ * a run's own save is no admin's, so a definition of such a type it wrote could
+ * never run; refused before it takes the name
+ */
+export function refuseSaveInRun(
+  modelDef: ModelDefinition,
+  name: string,
+): void {
+  if (modelDef.definedBy !== "admin") return;
+  if ((currentVaultAccess()?.policies.length ?? 0) === 0) return;
+  throw new UserError(
+    `'${name}' was not saved: only an admin may define a behavior of its type, so a run cannot create it or change its settings. An admin can create it through the server first.`,
+    "definition_not_approved",
+  );
 }
 
 function refused(definition: Definition, reason: string): UserError {

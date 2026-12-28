@@ -46,6 +46,7 @@ function context(stored: Record<string, string>): ContentCheckContext {
     } as ContentCheckContext["deps"],
     authority: { allows: () => true, allowsAll: () => true },
     adminDefined: () => Promise.resolve(false),
+    whenLanded: () => {},
     bytesOf: (op: PutOp) =>
       Promise.resolve(
         Uint8Array.from(

@@ -21,6 +21,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   type DefinitionSecrets,
   definitionSecrets,
+  refuseSaveInRun,
 } from "../../domain/models/definition_approval.ts";
 import type { FiringAnchor } from "../../domain/models/firing_anchor.ts";
 import { isContentRef } from "../../domain/data/log_content_ref.ts";
@@ -466,6 +467,8 @@ export interface ModelMethodRunInput {
     definition: Definition,
     created: boolean,
   ) => boolean | Promise<boolean>;
+  /** called once a save authorizeDefinitionSave allowed is written */
+  definitionSaved?: (type: ModelType, definition: Definition) => Promise<void>;
   runtimeTags?: Record<string, string>;
   skipCheckNames?: string[];
   skipCheckLabels?: string[];
@@ -684,7 +687,10 @@ export async function* modelMethodRun(
                     },
                     getModelDef: deps.getModelDef,
                     saveDefinition: authorizeSave === undefined
-                      ? save
+                      ? (type, definition) => {
+                        refuseSaveInRun(resolvedModelDef, definition.name);
+                        return save(type, definition);
+                      }
                       : async (type, definition) => {
                         const created = !lookedUp.has(definition.id);
                         if (!await authorizeSave(type, definition, created)) {
@@ -695,6 +701,7 @@ export async function* modelMethodRun(
                           );
                         }
                         await save(type, definition);
+                        await input.definitionSaved?.(type, definition);
                       },
                     getDefinitionPath: deps.getDefinitionPath,
                     findOrphanedOwners: deps.findOrphanedOwners,

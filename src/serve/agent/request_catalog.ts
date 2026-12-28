@@ -98,10 +98,8 @@ const DEFAULT_TAIL = 100;
 const LOG_REPLY_BYTES = 16 * 1024;
 
 /**
- * Every request serve answers, and whether an agent may send it. A new request
- * type does not compile until it is listed here. This table decides what the
- * model is offered; the agent's ceiling and its caller's grants decide what
- * each call may read
+ * decides which requests an agent is offered; its ceiling and its caller's
+ * grants decide what each call may read
  */
 export const REQUEST_CATALOG: RequestCatalog = {
   "data.query": {

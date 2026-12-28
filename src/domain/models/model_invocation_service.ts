@@ -21,6 +21,7 @@ import { UserError } from "../errors.ts";
 import {
   type DefinitionSecrets,
   definitionSecrets,
+  refuseSaveInRun,
 } from "./definition_approval.ts";
 import { currentConfinement } from "./caller_access.ts";
 import { getLogger } from "@logtape/logtape";
@@ -1098,6 +1099,11 @@ export class ModelInvocationService {
       }
       const uncreated = await recheck(undefined);
       if (uncreated) return uncreated;
+      try {
+        refuseSaveInRun(modelDef, options.name);
+      } catch (error) {
+        return failureOf(error);
+      }
       definition = Definition.create({
         name: options.name,
         type: modelDef.type.normalized,

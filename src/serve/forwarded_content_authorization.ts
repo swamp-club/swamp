@@ -23,6 +23,7 @@
  * digest so unchanged() detects moves under the lock
  */
 
+import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   type AdminDefinedTypes,
   adminDefinedTypes,
@@ -102,6 +103,8 @@ import {
 } from "./forwarded_run_content.ts";
 import { checkDataPut } from "./forwarded_data_content.ts";
 
+const logger = getSwampLogger(["serve", "datastore"]);
+
 export const MAX_CHECKED_CONTENT_BYTES = 16 * 1024 * 1024;
 
 export interface ForwardedContentDeps {
@@ -125,6 +128,8 @@ export interface ContentCheckContext {
   readonly deps: ForwardedContentDeps;
   readonly authority: RequestAuthority;
   readonly adminDefined: AdminDefinedTypes;
+  /** once the commit has landed, and only then */
+  whenLanded(fn: () => Promise<void>): void;
   bytesOf(op: PutOp): Promise<Uint8Array | ContentRefusal>;
   prior(partition: PartitionKey, key: string): Promise<PriorRecord>;
   digest(partition: PartitionKey, key: string): Promise<string | null>;
@@ -149,6 +154,7 @@ export class ForwardedContentAuthority implements ContentAuthority {
   readonly #deps: ForwardedContentDeps;
   readonly #authority: RequestAuthority;
   readonly #adminDefined = adminDefinedTypes();
+  readonly #whenLanded: (() => Promise<void>)[] = [];
   readonly #read = new Map<
     string,
     { partition: PartitionKey; key: string; sha256: string | null }
@@ -228,6 +234,21 @@ export class ForwardedContentAuthority implements ContentAuthority {
     return this.#predicate;
   }
 
+  /**
+   * called under the lock the commit landed under, so two commits record in the
+   * order they landed. A commit that landed is not failed by it
+   */
+  async landed(): Promise<void> {
+    for (const record of this.#whenLanded) {
+      try {
+        await record();
+      } catch (error) {
+        logger
+          .warn`A pushed behavior landed, but recording an admin's approval of it failed, so it will not run until an admin saves it again: ${error}`;
+      }
+    }
+  }
+
   runIdsJudged(): readonly string[] {
     return [...this.#runIds];
   }
@@ -239,6 +260,7 @@ export class ForwardedContentAuthority implements ContentAuthority {
       deps,
       authority: this.#authority,
       adminDefined: this.#adminDefined,
+      whenLanded: (fn) => void this.#whenLanded.push(fn),
       bytesOf: (op) => readPutBytes(deps, op),
       prior: async (partition, key) => {
         const v3 = deps.v3;
@@ -636,24 +658,22 @@ async function checkBehaviorDefinition(
     if (name !== undefined) return refused(op, name);
   }
   return await behaviorEditRefusal(context, op, after, before) ??
-    await approved(context, after);
+    approved(context, after);
 }
 
-/** nothing to refuse, so an admin's content is recorded as what they saved */
-async function approved(
-  context: ContentCheckContext,
-  after: Definition,
-): Promise<undefined> {
+/** nothing to refuse, so an admin's content is recorded once it lands */
+function approved(context: ContentCheckContext, after: Definition): undefined {
   const { type } = declaredDefinition(after);
-  if (type !== undefined) {
-    await approveAdminDefinition(
+  if (type === undefined) return;
+  context.whenLanded(() =>
+    approveAdminDefinition(
       context.deps.ctx,
       type,
       after,
       context.adminDefined,
       () => context.authority.allows("admin", ADMIN_RESOURCE),
-    );
-  }
+    )
+  );
 }
 
 async function mayDefineType(
@@ -1019,7 +1039,7 @@ async function checkAutoDefinition(
     (before !== undefined && withoutGlobals(before) === withoutGlobals(after));
   if (!directShape) {
     return await behaviorEditRefusal(context, op, after, before) ??
-      await approved(context, after);
+      approved(context, after);
   }
   if (
     !isAdminOnlyModelType(
@@ -1062,7 +1082,7 @@ async function checkAutoDefinition(
       `sensitive global arguments ${leaked.join(", ")} hold literal values`,
     );
   }
-  return await approved(context, after);
+  return approved(context, after);
 }
 
 /**

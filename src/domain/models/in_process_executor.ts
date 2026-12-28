@@ -282,7 +282,10 @@ export class InProcessExecutor {
         if (runModel === undefined || !("definition" in target)) {
           return {
             ok: false,
-            error: { message: "asCaller.runModel runs an existing behavior" },
+            error: {
+              message:
+                "asCaller.runModel needs an existing behavior: pass { definition, method }",
+            },
           };
         }
         const result = await runConfined(

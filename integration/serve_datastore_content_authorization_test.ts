@@ -282,6 +282,25 @@ Deno.test({
         assertEquals(await refusal(server), true);
         await push(server, "after");
         assertEquals(await refusal(server), false);
+        // one commit, so the good definition in it does not land either
+        const answer = await forward(server, behaviorPartition("web"), [
+          webEdit(
+            server,
+            editedWeb(server, (data) => {
+              data.tags = { env: "never-landed" };
+            }),
+          ),
+          put(
+            {
+              kind: "definition.edit",
+              definition: { kind: "model", name: "web" },
+            },
+            `config/models/${server.modelType.normalized}/web.yaml`,
+            new TextEncoder().encode("not: [a definition"),
+          ),
+        ]);
+        assert(answer.status >= 400, JSON.stringify(answer.json));
+        assertEquals(await refusal(server), false);
       },
       undefined,
       MANAGED,

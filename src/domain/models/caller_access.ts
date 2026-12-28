@@ -37,7 +37,7 @@ export interface AsCallerOptions {
 
 /** what a method may do as whoever started its run, within its own ceiling */
 export interface AsCaller {
-  /** runs an existing behavior's method; its reads are the caller's too */
+  /** what the method it runs reads is held to the caller too */
   runModel(options: RunModelByDefinition): Promise<RunModelResult>;
   /** sends one of swamp's read requests, answered as the caller would be */
   request(
