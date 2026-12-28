@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { approveAdminDefinition } from "../src/serve/admin_defined_types.ts";
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 import { Definition } from "../src/domain/definitions/definition.ts";
@@ -38,6 +38,12 @@ import { runOutsideAmbientContext } from "../src/infrastructure/runtime/ambient_
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { modelMethodRun } from "../src/libswamp/models/run.ts";
 import { createModelMethodRunDeps } from "../src/serve/deps.ts";
+import {
+  createRunVaultScope,
+  runVaultScopeContext,
+} from "../src/serve/run_vault_access_policy.ts";
+import { runGeneratorWithVaultAccess } from "../src/domain/vaults/run_vault_access.ts";
+import type { ServerToken } from "../src/domain/models/access/server_token_model.ts";
 import "../src/domain/models/models.ts";
 import {
   createVault,
@@ -597,6 +603,26 @@ const SUPPLIED: Record<
       inputs: { text: prompt },
     });
   },
+  "a nested workflow's input": async (fixture, prompt) => {
+    await saveStep(fixture, { prompt: "${{ inputs.text }}" });
+    await fixture.repo.repoContext.workflowRepo.save(Workflow.create({
+      name: "outer",
+      jobs: [
+        Job.create({
+          name: "main",
+          steps: [
+            Step.create({
+              name: "nest",
+              task: StepTask.workflow("asks", { text: prompt }),
+            }),
+          ],
+        }),
+      ],
+    }));
+    return await fixture.send(BOB, "workflow.run", {
+      workflowIdOrName: "outer",
+    });
+  },
   "a method that runs it": ({ send }, prompt) =>
     send(BOB, "model.method.run", {
       modelIdOrName: "caller",
@@ -750,5 +776,116 @@ Deno.test("definition approval: a deleted definition put back unchanged is refus
     await fixture.adminSaves("https://ours");
     const reply = await fixture.bobRuns();
     assertEquals(given, [ours], reply);
+  });
+});
+
+Deno.test("definition approval: a runner's inputs cannot send the approved secret to an address of their own", async () => {
+  await withAgent(async (fixture) => {
+    const elsewhere = { baseUrl: "https://elsewhere" };
+    const replies = [
+      await fixture.bobRuns({ inputs: elsewhere }),
+      await fixture.bobRuns({
+        inputs: elsewhere,
+        typeArg: fixture.type.normalized,
+        definitionName: "agent",
+      }),
+    ];
+    await saveStep(fixture, elsewhere);
+    replies.push(
+      await fixture.send(BOB, "workflow.run", { workflowIdOrName: "asks" }),
+    );
+    for (const { baseUrl } of fixture.given) {
+      assertEquals(baseUrl, ours.baseUrl, replies.join("\n"));
+    }
+    assertEquals(
+      (await fixture.stored())!.globalArguments.baseUrl,
+      ours.baseUrl,
+    );
+  });
+});
+
+Deno.test("definition approval: a workflow's vaults list still bounds an approved secret", async () => {
+  await withAgent(async (fixture) => {
+    for (const vaults of [["agents"], ["others"]]) {
+      await fixture.repo.repoContext.workflowRepo.save(Workflow.create({
+        name: `lists-${vaults[0]}`,
+        vaults,
+        jobs: [
+          Job.create({
+            name: "main",
+            steps: [
+              Step.create({
+                name: "ask",
+                task: StepTask.modelMethod("agent", "ask"),
+              }),
+            ],
+          }),
+        ],
+      }));
+    }
+    const run = (name: string) =>
+      fixture.send(BOB, "workflow.run", { workflowIdOrName: name });
+    const listed = await run("lists-agents");
+    assertEquals(fixture.given, [ours], listed);
+    assertStringIncludes(await run("lists-others"), "vaults list of workflow");
+    assertEquals(fixture.given.length, 1);
+  });
+});
+
+Deno.test("definition approval: a run whose token is revoked no longer reads the approved secret", async () => {
+  await withAgent(async ({ repo, given }) => {
+    const binding = {
+      name: "bobs",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      principalId: "user:bob",
+    };
+    const ctx = createServeCtx(repo, GRANTS);
+    ctx.controlPlaneStore = new FileSystemControlPlaneStore(
+      `${repo.repoDir}/.swamp`,
+    );
+    const runWith = async (state: ServerToken["state"]) => {
+      const scope = createRunVaultScope({
+        ...runVaultScopeContext(ctx),
+        tokenTtlMs: 0,
+        readTokenRecord: () =>
+          Promise.resolve({
+            ...binding,
+            state,
+            collectives: [],
+            groups: [],
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            vaultName: "_token-secrets",
+            secretKey: "server-token-bobs",
+          } as unknown as ServerToken),
+      }, {
+        source: "token",
+        principal: BOB,
+        tokenBinding: binding,
+        idpGroups: [],
+        collectives: [],
+      })!;
+      const deps = await createModelMethodRunDeps(
+        repo.repoDir,
+        repo.repoContext,
+      );
+      const events = [];
+      for await (
+        const event of runGeneratorWithVaultAccess(
+          scope.access,
+          () =>
+            modelMethodRun(createLibSwampContext(), deps, {
+              modelIdOrName: "agent",
+              methodName: "ask",
+              inputs: {},
+              lastEvaluated: false,
+            }),
+        )
+      ) events.push(event);
+      return JSON.stringify(events);
+    };
+    const active = await runWith("active");
+    assertEquals(given, [ours], active);
+    await assertRejects(() => runWith("revoked"), Error, "no longer valid");
+    assertEquals(given.length, 1);
   });
 });

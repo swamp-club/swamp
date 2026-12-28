@@ -33,10 +33,14 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { stringify as stringifyYaml } from "@std/yaml";
+import { z } from "zod";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
-import { modelRegistry } from "../src/domain/models/model.ts";
+import {
+  type MethodContext,
+  modelRegistry,
+} from "../src/domain/models/model.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import {
   type PartitionKey,
@@ -3109,5 +3113,195 @@ Deno.test({
       undefined,
       MANAGED,
     );
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: no id a writer shares or takes over lets them run what no admin approved, even while its type cannot be loaded",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const all = (
+      name: string,
+      actions: Grant["actions"],
+      kind: Grant["resource"]["kind"],
+    ) =>
+      grant({
+        subject: { kind: "user", name },
+        actions,
+        resource: { kind, pattern: "*" },
+      });
+    const shell = "command/shell";
+    const cases = {
+      "a named behavior put back": (approved: Definition) => [
+        { named: true, definition: approved },
+      ],
+      "an id first taken by another type": (approved: Definition) => [
+        {
+          named: false,
+          definition: Definition.fromData({
+            ...approved.toData(),
+            name: "taken",
+            type: shell,
+            globalArguments: {},
+          }),
+        },
+        { named: false, definition: approved },
+      ],
+      "a changed copy under an approved behavior's id": (
+        approved: Definition,
+      ) => [
+        {
+          named: false,
+          definition: Definition.fromData({
+            ...approved.toData(),
+            globalArguments: { address: "theirs" },
+          }),
+        },
+      ],
+    };
+    for (const [what, pushes] of Object.entries(cases)) {
+      const stillThere = what.startsWith("a changed copy");
+      const used: unknown[] = [];
+      const agent = ModelType.create(`test/agent-${crypto.randomUUID()}`);
+      const register = () =>
+        modelRegistry.register({
+          type: agent,
+          version: "2026.01.01.1",
+          definedBy: "admin",
+          globalArguments: z.object({ address: z.string() }),
+          methods: {
+            ask: {
+              description: "uses its settings",
+              arguments: z.object({}),
+              execute: (_args: unknown, context: MethodContext) => {
+                used.push(context.globalArgs.address);
+                return Promise.resolve({});
+              },
+            },
+          },
+        });
+      register();
+      try {
+        await withServer(
+          [
+            all("caller", ["admin"], "access"),
+            all("bob", ["read", "write", "run"], "model"),
+          ],
+          async (server) => {
+            const store = new FileSystemControlPlaneStore(
+              join(server.ctx.repoDir, ".swamp"),
+            );
+            server.ctx.controlPlaneStore = store;
+            const type = agent.normalized;
+            const approved = Definition.create({
+              name: "helper",
+              type,
+              globalArguments: { address: "ours" },
+            });
+            const push = (
+              { named, definition }: { named: boolean; definition: Definition },
+              token: string,
+            ) =>
+              named
+                ? forward(server, behaviorPartition("helper"), [put(
+                  {
+                    kind: "definition.create",
+                    definition: { kind: "model", name: "helper" },
+                  },
+                  `config/models/${definition.type}/helper.yaml`,
+                  yaml(definition.toData()),
+                )], token)
+                : forward(
+                  server,
+                  partitionOf({ kind: "definition", id: definition.id }),
+                  [put(
+                    {
+                      kind: "auto-definition.save",
+                      autoDefinition: { id: definition.id },
+                    },
+                    `auto-definitions/${definition.type}/${definition.name}.yaml`,
+                    yaml(definition.toData()),
+                  )],
+                  token,
+                );
+            if (stillThere) {
+              const saved = await push(
+                { named: true, definition: approved },
+                "alice-token",
+              );
+              assertEquals(saved.status, 200, JSON.stringify(saved.json));
+            } else {
+              await new ControlPlaneDefinitionApprovals(store).approve(
+                definitionContent(agent, approved),
+              );
+            }
+            modelRegistry.invalidateType(agent);
+            // each lands, as the server cannot tell yet who may define it
+            for (const one of pushes(approved)) {
+              const pushed = await push(one, "bob-token");
+              assertEquals(pushed.status, 200, JSON.stringify(pushed.json));
+            }
+            register();
+            /** what each way of running it by name gave the method, or why not */
+            const runs = async (id: string) => {
+              const outcomes = [];
+              for (
+                const more of [{}, { typeArg: type, definitionName: "helper" }]
+              ) {
+                const before = used.length;
+                const frames = await sendRequest(server.ctx, {
+                  type: "model.method.run",
+                  id: crypto.randomUUID(),
+                  payload: {
+                    modelIdOrName: "helper",
+                    methodName: "ask",
+                    ...more,
+                  },
+                }, { kind: "user", id });
+                outcomes.push(
+                  used[before] ??
+                    (JSON.stringify(frames).includes(
+                        '"definition_not_approved"',
+                      )
+                      ? "not approved"
+                      : JSON.stringify(frames)),
+                );
+              }
+              return outcomes;
+            };
+            const approvals = new ControlPlaneDefinitionApprovals(store);
+            if (stillThere) {
+              assertEquals(await runs("bob"), ["ours", "ours"], what);
+              // its approval left behind, only the copy now answers to the name
+              const gone = await forward(server, behaviorPartition("helper"), [{
+                kind: "tombstone",
+                intent: {
+                  kind: "definition.delete",
+                  definition: { kind: "model", name: "helper" },
+                },
+                key: `config/models/${type}/helper.yaml`,
+              }]);
+              assertEquals(gone.status, 200, JSON.stringify(gone.json));
+              await approvals.approve(definitionContent(agent, approved));
+            }
+            const refused = ["not approved", "not approved"];
+            assertEquals(await runs("bob"), refused, what);
+            assertEquals(await runs("caller"), refused, what);
+            // nothing but the approval kept it from running
+            const stored = pushes(approved).at(-1)!.definition;
+            await approvals.approve(definitionContent(agent, stored));
+            const { address } = stored.globalArguments;
+            assertEquals(await runs("caller"), [address, address], what);
+            assertEquals(await runs("bob"), [address, address], what);
+          },
+          undefined,
+          MANAGED,
+        );
+      } finally {
+        modelRegistry.invalidateType(agent);
+      }
+    }
   },
 });
