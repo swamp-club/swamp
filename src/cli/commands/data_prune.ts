@@ -62,7 +62,10 @@ export const dataPruneCommand = withRemoteOptions(
       "Reclaim orphaned data whose owning behavior definition no longer exists.\n" +
         "Unlike `data gc` (which enforces each behavior's declared lifetime and\n" +
         "version-cap), prune removes data left behind when a behavior definition is\n" +
-        "deleted or migrated away. Deletion is irreversible; use --dry-run first.",
+        "deleted or migrated away. Deletion is irreversible; use --dry-run first.\n\n" +
+        "Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes\n" +
+        'this command reports (match on "code", not the message):\n\n' +
+        "    definitions_unreadable  A definition or workflow file that may own the data is empty or cannot be read; nothing was deleted",
     )
     .example(
       "Preview orphaned data that would be reclaimed",

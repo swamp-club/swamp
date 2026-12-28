@@ -745,17 +745,24 @@ Deno.test("Data Prune: an unreadable definition file does not stop a prune with 
 });
 
 Deno.test("Data Prune: an injected repository refuses for a definition the datastore could not materialise, with or without serve's id index", async () => {
-  for (const indexed of [true, false]) {
+  const id = crypto.randomUUID();
+  for (
+    const [indexed, file] of [
+      [true, "lost.yaml"],
+      [false, "lost.yaml"],
+      [true, `${id}.yaml`],
+      [false, `${id}.yaml`],
+    ] as const
+  ) {
     await withTempDir(async (repoDir) => {
       const type = ModelType.create("test/prune");
-      const id = crypto.randomUUID();
       const dataRepo = openDataRepo(repoDir);
       await writeData(dataRepo, type, id, "state", 2);
       const lost = join(
         swampPath(repoDir, SWAMP_SUBDIRS.autoDefinitions),
         "test",
         "prune",
-        "lost.yaml",
+        file,
       );
       const definitionRepo = new YamlDefinitionRepository(
         repoDir,
@@ -771,7 +778,7 @@ Deno.test("Data Prune: an injected repository refuses for a definition the datas
 
       await assertPruneRefuses(
         createDataPruneDeps(repoDir, undefined, undefined, definitionRepo),
-        ["lost.yaml (missing or damaged in the datastore)"],
+        [`${file} (missing or damaged in the datastore)`],
       );
       assertEquals((await dataRepo.listVersions(type, id, "state")).length, 2);
     });
@@ -823,6 +830,34 @@ Deno.test("Data Prune: an unreadable workflow file holds back workflow reports o
       ),
       [workflowId],
     );
+  });
+});
+
+Deno.test("Data Prune: the workflow files are checked once per pass, however many reports are orphaned", async () => {
+  await withTempDir(async (repoDir) => {
+    const dataRepo = openDataRepo(repoDir);
+    for (let i = 0; i < 3; i++) {
+      await writeData(
+        dataRepo,
+        ModelType.create("workflow"),
+        crypto.randomUUID(),
+        "report",
+        1,
+      );
+    }
+    const scan = YamlWorkflowRepository.prototype.findUnreadableWorkflows;
+    let scans = 0;
+    YamlWorkflowRepository.prototype.findUnreadableWorkflows = function () {
+      scans++;
+      return scan.call(this);
+    };
+    try {
+      const orphans = await createDataPruneDeps(repoDir).findOrphanedData();
+      assertEquals(orphans.length, 3);
+      assertEquals(scans, 1);
+    } finally {
+      YamlWorkflowRepository.prototype.findUnreadableWorkflows = scan;
+    }
   });
 });
 

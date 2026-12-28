@@ -17,10 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/** A definition or workflow file that is there but yields nothing. */
 export interface UnreadableConfigFile {
   readonly path: string;
-  /** the directory it was listed under */
+  /** what path is shown relative to when it lies outside the repository */
   readonly root: string;
   /** empty covers a file holding only comments */
   readonly reason: "empty" | "broken" | "not_materialised";

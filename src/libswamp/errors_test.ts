@@ -35,6 +35,7 @@ import {
   wordedError,
   wordedText,
 } from "../domain/behavior_wording.ts";
+import { sanitizeErrorForClient } from "../serve/handlers/shared.ts";
 import { StepStartUnrecordedError } from "../domain/workflows/step_start.ts";
 import {
   ServeLeaseLapsedLatch,
@@ -351,10 +352,24 @@ Deno.test("behaviorOrphaned: while a definition file cannot be read, it is named
       assertEquals(error.message.includes("reconnect"), false);
       assertEquals(
         error.message.endsWith(
-          "The definition may be in a file that could not be read: models/sh1.yaml (empty). Fix or restore the file, then run the command again.",
+          "The definition may be in a file that could not be read: models/sh1.yaml (empty). Fix or restore each file, then run the command again.",
         ),
         true,
       );
     }
   }
+});
+
+Deno.test("behaviorOrphaned: serve passes the message naming an unreadable file on to its client", () => {
+  const { message } = behaviorOrphaned(
+    "sh1",
+    [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }],
+    false,
+    false,
+    {
+      text: ".swamp/auto-definitions/command/shell/sh1.yaml (empty)",
+      paths: [".swamp/auto-definitions/command/shell/sh1.yaml"],
+    },
+  );
+  assertEquals(sanitizeErrorForClient(new Error(message)), message);
 });

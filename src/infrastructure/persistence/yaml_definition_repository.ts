@@ -1182,7 +1182,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   async findUnreadableDefinitions(): Promise<UnreadableConfigFile[]> {
-    // the lookup that led here has already warned about each file
+    // the caller names these files itself, so none is warned about
     const { byPath } = await this.readSnapshotFiles(false);
     return await this.unreadableAmong(byPath);
   }

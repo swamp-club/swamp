@@ -69,10 +69,11 @@ swamp data prune --dry-run                      # the shadow's data, now orphane
 Not available on a format 3 (v3) datastore, which never creates shadows.
 
 **If the message names a file that could not be read** (empty, or with merge
-conflict markers): the definition is probably in it, and its data is intact. Do
-not prune or delete the file. Restore it, for example with
-`git checkout -- <file>`, or resolve the conflict, then run the command again.
-`swamp data prune` refuses (`definitions_unreadable`) until then.
+conflict markers): the definition is probably in it, and its data is intact.
+Resolve the conflict, or restore an empty file with `git checkout -- <file>`,
+then run the command again. `swamp data prune` refuses
+(`definitions_unreadable`) until then. Remove the file only if the behavior's
+data may be deleted too.
 
 ### "Method not found"
 

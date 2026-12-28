@@ -19,8 +19,6 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { basename, join, resolve } from "@std/path";
 import type { UnreadableConfigFile } from "../domain/unreadable_config_file.ts";
-import { sanitizeErrorForClient } from "../serve/handlers/shared.ts";
-import { behaviorOrphaned } from "./errors.ts";
 import { describeUnreadableFiles } from "./unreadable_definitions.ts";
 
 const repoDir = resolve("/home/someone/repo");
@@ -55,16 +53,4 @@ Deno.test("describeUnreadableFiles: names a few files and counts the rest", () =
   assertStringIncludes(described, "4.yaml");
   assertEquals(described.includes("5.yaml"), false);
   assertStringIncludes(described, "and 3 more");
-});
-
-Deno.test("behaviorOrphaned: a client of serve is told which file may hold the definition", () => {
-  const swampDir = join(repoDir, ".swamp", "auto-definitions");
-  const error = behaviorOrphaned(
-    "sh1",
-    [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }],
-    false,
-    false,
-    describeUnreadableFiles([fileIn(swampDir, "sh1.yaml")], repoDir),
-  );
-  assertEquals(sanitizeErrorForClient(new Error(error.message)), error.message);
 });

@@ -166,7 +166,8 @@ export function behaviorOrphaned(
   // the definition may be on a datastore this checkout could not reach, so
   // nothing that deletes data is suggested
   datastoreUnchecked = false,
-  // files that may hold the definition, so again nothing that deletes data
+  // one of these files may hold the definition, so nothing that deletes data
+  // is suggested
   unreadable?: UnreadableFilesText,
 ): SwampError {
   const byId = owners.some((o) => o.modelId === idOrName);
@@ -182,7 +183,8 @@ export function behaviorOrphaned(
           `recorded under ${listed}, which no definition holds. `) +
       (unreadable !== undefined
         ? `The definition may be in a file that could not be read: ` +
-          `${unreadable.text}. Fix or restore the file, then run the command again.`
+          `${unreadable.text}. Fix or restore each file, then run the ` +
+          `command again.`
         : datastoreUnchecked
         ? `This checkout could not reach the datastore, so the definition ` +
           `may be there: run the command again once the datastore is reachable.`

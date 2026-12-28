@@ -285,7 +285,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     const root = this.getWorkflowsDir();
     const unreadable: UnreadableConfigFile[] = [];
     await this.readAll(undefined, (path, reason) => {
-      unreadable.push({ path, root, reason });
+      if (reason !== "gone") unreadable.push({ path, root, reason });
     });
     return unreadable;
   }
@@ -384,7 +384,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     mayMatch?: (content: string) => boolean,
     onUnreadable?: (
       path: string,
-      reason: "empty" | "broken",
+      // gone: deleted between the listing and the read
+      reason: "empty" | "broken" | "gone",
       content: string | undefined,
     ) => void,
   ): Promise<Workflow[]> {
@@ -409,7 +410,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
             workflows.push(workflow);
           } catch (error) {
             this.skipUnreadable(path, error);
-            onUnreadable?.(path, "broken", content);
+            const gone = error instanceof Deno.errors.NotFound;
+            onUnreadable?.(path, gone ? "gone" : "broken", content);
           }
         }
       }

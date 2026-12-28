@@ -159,8 +159,8 @@ export function createDataPruneDeps(
     if (files.length === 0) return;
     const unreadable = describeUnreadableFiles(files, repoDir);
     const error = new UserError(
-      `Nothing was deleted: data can only be told orphaned once every ` +
-        `${kind} file can be read, and these cannot: ` +
+      `Nothing was deleted: data only counts as orphaned once every ` +
+        `${kind} file can be read, and some cannot: ` +
         `${unreadable.text}. Fix or restore each ` +
         `file, or remove it if its data may be deleted, then run the ` +
         `command again.`,
@@ -193,9 +193,7 @@ export function createDataPruneDeps(
       const id = createDefinitionId(modelId);
       const definition = await view.find(type, id).catch((error) => {
         // the parser's own error names no file and quotes the one it read
-        if (!(error instanceof UserError)) {
-          refuseIfUnreadable(view.unreadable, "definition");
-        }
+        refuseIfUnreadable(view.unreadable, "definition");
         throw error;
       });
       const live = definition === null
@@ -208,6 +206,7 @@ export function createDataPruneDeps(
 
   const isModelLive = (): IsModelLive => {
     const definitionIsLive = definitionLiveness();
+    let unreadableWorkflows: Promise<UnreadableConfigFile[]> | undefined;
     return async (type, modelId) => {
       // Control-plane definitions are minted by `swamp serve` and exist only in
       // the serve's repo, so a client-side scan can never resolve them: they
@@ -216,10 +215,8 @@ export function createDataPruneDeps(
 
       if (type.toDirectoryPath() === "workflow") {
         if (await workflowRepo.findById(createWorkflowId(modelId))) return true;
-        refuseIfUnreadable(
-          await workflowRepo.findUnreadableWorkflows(),
-          "workflow",
-        );
+        unreadableWorkflows ??= workflowRepo.findUnreadableWorkflows();
+        refuseIfUnreadable(await unreadableWorkflows, "workflow");
         return false;
       }
 
