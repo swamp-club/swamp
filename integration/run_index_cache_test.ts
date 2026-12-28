@@ -35,6 +35,7 @@ import {
   compactRunIndex,
   getIndexPath,
   readRunIndex,
+  RUNS_INDEX_REPAIR_FILENAME,
   withIndexQueue,
 } from "../src/infrastructure/persistence/workflow_run_index.ts";
 import { withCapturedSpans } from "../src/infrastructure/tracing/span_test_helpers.ts";
@@ -506,12 +507,16 @@ for (
   Deno.test(`run index repair: concurrent search, summary, two approvals and two running-run scans, ${scenario} (swamp-club#3857)`, async () => {
     await withRepoDir(async (dir) => {
       const workflowRepo = new YamlWorkflowRepository(dir);
+      const startedAt = Date.now();
       const runRepo = new YamlWorkflowRunRepository(
         dir,
         undefined,
         undefined,
         undefined,
-        scenario === "recent-stamp" ? undefined : () => Date.now() + 60_000,
+        // stopped, so the records' stamps stay recent however slow the host is
+        scenario === "recent-stamp"
+          ? () => startedAt
+          : () => Date.now() + 60_000,
       );
       const workflow = workflowNamed(`cohort-${crypto.randomUUID()}`);
       await workflowRepo.save(workflow);
@@ -519,6 +524,7 @@ for (
       for (let i = 0; i < 4; i++) runs.push(await startRun(runRepo, workflow));
       const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
       const indexPath = getIndexPath(runsDir);
+      const parkedPath = join(runsDir, RUNS_INDEX_REPAIR_FILENAME);
       const changedPath = runRepo.getPath(workflow.id, runs[0].id);
       await Deno.remove(indexPath);
       const deps = {
@@ -561,7 +567,8 @@ for (
         try {
           return await originalReadFile(...args);
         } finally {
-          if (String(args[0]) === indexPath) indexReads++;
+          // a reader's last file access before it joins a repair
+          if (String(args[0]) === parkedPath) indexReads++;
         }
       };
       Deno.stat = async (...args: Parameters<typeof originalStat>) => {
@@ -613,12 +620,12 @@ for (
           ];
           reading.push(summary, ...approvals, ...scans);
           // One initial index read per uncached consumer, plus the repair's
-          // read once its queue is acquired. A settled snapshot shares search
-          // and summary; the real clock may conservatively load both.
+          // read once its queue is acquired. A settled snapshot shares search,
+          // summary and approvals; a recent one is loaded by each.
           const expectedReads = scenario === "queued"
             ? 3
             : scenario === "recent-stamp"
-            ? 5
+            ? 7
             : 4;
           await waitFor(
             () => Promise.resolve(indexReads >= expectedReads),

@@ -109,14 +109,53 @@ const SERVICE_RUN: Grant = grant({
   resource: { kind: "workflow", pattern: "*" },
 });
 
+interface Settling {
+  activeRunRegistry: ActiveRunRegistry;
+  /** calls into the ctx's repositories still under way */
+  calls: { readonly pending: number };
+}
+
+type TrackedCtx = ConnectionContext & Settling;
+
+function tracked<T extends object>(target: T, calls: { pending: number }): T {
+  return new Proxy(target, {
+    get(of, name) {
+      const member = Reflect.get(of, name, of);
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => {
+        const result = member.apply(of, args);
+        if (!(result instanceof Promise)) return result;
+        calls.pending++;
+        return result.finally(() => calls.pending--);
+      };
+    },
+  });
+}
+
 function serveCtx(
   repo: ServeRepo,
   grants: Grant[],
   audit?: AuditEvent[],
-): ConnectionContext & { activeRunRegistry: ActiveRunRegistry } {
+): TrackedCtx {
+  const calls = { pending: 0 };
+  const waits = repo.repoContext.signalWaits;
+  assert(waits?.supported);
   return {
-    ...ctxWith(repo, grants, audit ? { audit } : {}),
+    ...ctxWith(
+      {
+        ...repo,
+        repoContext: {
+          ...repo.repoContext,
+          workflowRepo: tracked(repo.repoContext.workflowRepo, calls),
+          workflowRunRepo: tracked(repo.repoContext.workflowRunRepo, calls),
+          signalWaits: { ...waits, store: tracked(waits.store, calls) },
+        },
+      },
+      grants,
+      audit ? { audit } : {},
+    ),
     activeRunRegistry: new ActiveRunRegistry(),
+    calls,
   };
 }
 
@@ -178,10 +217,11 @@ async function runsOf(
   );
 }
 
-async function settled(ctx: { activeRunRegistry: ActiveRunRegistry }) {
+/** a run leaves the registry before its launch has released its item */
+async function settled(ctx: Settling) {
   await waitFor(
-    () => ctx.activeRunRegistry.list().length === 0,
-    "every run a signal started has left the registry",
+    () => ctx.activeRunRegistry.list().length === 0 && ctx.calls.pending === 0,
+    "every run a signal started has left the registry and released its item",
   );
 }
 

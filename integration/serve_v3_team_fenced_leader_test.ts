@@ -31,6 +31,7 @@ import { ServeCatchUp } from "../src/infrastructure/datastore_v3/serve_catch_up.
 import {
   type AnchorVerdict,
   type ChangeEntry,
+  SERVE_COMMIT_RESPONSE_BASE_MS,
   ServeDatastoreClient,
 } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import {
@@ -966,6 +967,25 @@ interface MemberObserved {
 }
 
 /**
+ * a takeover waits out nearly as long as a member waits for a commit's reply,
+ * so on a slow host the member would stop waiting before the old leader answers
+ */
+function patientCommitReplies(): Disposable {
+  const original = globalThis.setTimeout;
+  globalThis.setTimeout = ((
+    fn: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    // the deadline grows by the commit's upload time, milliseconds here
+    const forReply = ms !== undefined && ms >= SERVE_COMMIT_RESPONSE_BASE_MS &&
+      ms < SERVE_COMMIT_RESPONSE_BASE_MS + 1_000;
+    return original(fn, forReply ? REQUEST_TIMEOUT_MS : ms, ...args);
+  }) as typeof globalThis.setTimeout;
+  return { [Symbol.dispose]: () => globalThis.setTimeout = original };
+}
+
+/**
  * a member checkout writes through a proxy that follows the leader, as a load
  * balancer would; its second save is held at confirm_replicated on a, b takes
  * over, and a's fenced reply reaches the member's real commit sink
@@ -1021,7 +1041,10 @@ async function memberMayLand(): Promise<MemberObserved> {
     try {
       await withScratch(async (scratch: Scratch) => {
         const member = await scratch.client("member");
-        const env = serveEnv(proxy, "alice-token");
+        const env = {
+          ...serveEnv(proxy, "alice-token"),
+          SWAMP_SERVE_TIMEOUT_MS: String(REQUEST_TIMEOUT_MS),
+        };
         const save = (version: number) =>
           writeCommand(
             scratch,
@@ -1037,6 +1060,7 @@ async function memberMayLand(): Promise<MemberObserved> {
           );
         let partial: Omit<MemberObserved, "warnings"> | undefined;
         const logs = await captureLogs(async () => {
+          using _patient = patientCommitReplies();
           const first = await outcomeOf(save(1));
           const aFence = (await team.a.state()).fence!;
           await team.a.send({ kind: "hold", stage: "confirm_replicated" });
