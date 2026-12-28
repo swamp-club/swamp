@@ -251,6 +251,7 @@ const FULL_MARKER: RepoMarkerData = {
   reportsDir: "automation/reports",
   webhooksDir: "automation/webhooks",
   auditSinksDir: "automation/audit-sinks",
+  eventSourcesDir: "automation/event-sources",
   repoId: "04ac3106-3066-4972-b113-d91a2ae22b0d",
   telemetryEndpoint: "https://telemetry.example.invalid",
   telemetryDisabled: true,

@@ -51,6 +51,7 @@ export const SWAMP_SUBDIRS = {
   reportBundles: "report-bundles",
   webhookBundles: "webhook-bundles",
   auditSinkBundles: "audit-sink-bundles",
+  eventSourceBundles: "event-source-bundles",
   autoDefinitions: "auto-definitions",
   audit: "audit",
   resources: "resources",
@@ -61,6 +62,7 @@ export const SWAMP_SUBDIRS = {
   pulledReports: "pulled-extensions/reports",
   pulledWebhooks: "pulled-extensions/webhooks",
   pulledAuditSinks: "pulled-extensions/auditSinks",
+  pulledEventSources: "pulled-extensions/eventSources",
   pulledSkills: "pulled-extensions/skills",
 } as const;
 
@@ -73,6 +75,7 @@ const BUNDLE_ARTIFACT_PREFIXES: readonly string[] = [
   SWAMP_SUBDIRS.reportBundles,
   SWAMP_SUBDIRS.webhookBundles,
   SWAMP_SUBDIRS.auditSinkBundles,
+  SWAMP_SUBDIRS.eventSourceBundles,
 ].map((subdir) => `.swamp/${subdir}/`);
 
 export function isBundleArtifactPath(relPath: string): boolean {
@@ -272,6 +275,7 @@ export const EXTENSION_BUNDLE_KINDS = [
   { sourceKind: "reports", bundleKind: "report-bundles" },
   { sourceKind: "webhooks", bundleKind: "webhook-bundles" },
   { sourceKind: "auditSinks", bundleKind: "audit-sink-bundles" },
+  { sourceKind: "eventSources", bundleKind: "event-source-bundles" },
 ] as const;
 
 export interface ExtensionBundleRoot {

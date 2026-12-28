@@ -45,7 +45,8 @@ export type SourceArchiveKind =
   | "datastores"
   | "reports"
   | "webhooks"
-  | "auditSinks";
+  | "auditSinks"
+  | "eventSources";
 
 export interface SourceArchiveKindInput {
   kind: SourceArchiveKind;
@@ -108,8 +109,10 @@ const RESERVED_ROOT_NAMES: ReadonlySet<string> = new Set([
   "report-bundles",
   "webhooks",
   "auditSinks",
+  "eventSources",
   "webhook-bundles",
   "audit-sink-bundles",
+  "event-source-bundles",
   "skills",
   "apps",
   "files",

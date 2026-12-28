@@ -390,6 +390,7 @@ export class ExtensionApiClient {
         reports: detail.reports ?? [],
         webhooks: detail.webhooks ?? [],
         auditSinks: detail.auditSinks ?? [],
+        ...(detail.eventSources ? { eventSources: detail.eventSources } : {}),
         skills: detail.skills ?? [],
         ...(acceptances ? { acceptances } : {}),
       },

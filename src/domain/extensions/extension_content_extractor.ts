@@ -25,6 +25,7 @@ import type {
   ExtractedArgument,
   ExtractedAuditSink,
   ExtractedDatastore,
+  ExtractedEventSource,
   ExtractedExtension,
   ExtractedFile,
   ExtractedMethod,
@@ -98,6 +99,8 @@ export async function extractContentMetadata(
   webhooksDir = "",
   auditSinkFiles: string[] = [],
   auditSinksDir = "",
+  eventSourceFiles: string[] = [],
+  eventSourcesDir = "",
   sources?: ListingSources,
 ): Promise<ExtensionContentMetadata> {
   const models: ExtractedModel[] = [];
@@ -108,6 +111,7 @@ export async function extractContentMetadata(
   const reports: ExtractedReport[] = [];
   const webhooks: ExtractedWebhook[] = [];
   const auditSinks: ExtractedAuditSink[] = [];
+  const eventSources: ExtractedEventSource[] = [];
 
   for (const filePath of modelFiles) {
     try {
@@ -205,6 +209,21 @@ export async function extractContentMetadata(
       // Non-fatal: skip files that can't be read or parsed
     }
   }
+  for (const filePath of eventSourceFiles) {
+    try {
+      const content = await readSourceText(filePath);
+      const eventSource = extractEventSourceFromSource(
+        content,
+        filePath,
+        eventSourcesDir,
+      );
+      if (eventSource) {
+        eventSources.push(eventSource);
+      }
+    } catch {
+      // Non-fatal: skip files that can't be read or parsed
+    }
+  }
 
   return {
     models,
@@ -215,6 +234,7 @@ export async function extractContentMetadata(
     reports,
     webhooks,
     auditSinks,
+    ...(eventSources.length > 0 ? { eventSources } : {}),
     skills: [],
   };
 }
@@ -2661,6 +2681,38 @@ function extractAuditSinkFromSource(
 
   return {
     fileName: contentFileName(auditSinksDir, filePath),
+    type: typeMatch[1],
+    name: nameMatch ? nameMatch[1] : "",
+    description: descMatch ? (descMatch[1] ?? descMatch[2] ?? "") : "",
+  };
+}
+
+function extractEventSourceFromSource(
+  content: string,
+  filePath: string,
+  eventSourcesDir: string,
+): ExtractedEventSource | null {
+  const eventSourceMatch = content.match(
+    /export\s+const\s+eventSource\s*(?::[^=]*)?=\s*\{/,
+  );
+  if (!eventSourceMatch || eventSourceMatch.index === undefined) return null;
+
+  const eventSourceStart = eventSourceMatch.index + eventSourceMatch[0].length;
+  const eventSourceBody = extractBalancedBraces(content, eventSourceStart);
+  if (!eventSourceBody) return null;
+  // read inside the export: create is too common a word to look for in the file
+  if (!/(?<![.\w])create\s*[:(,]/.test(eventSourceBody)) return null;
+
+  const typeMatch = eventSourceBody.match(/type:\s*["']([^"']+)["']/);
+  if (!typeMatch) return null;
+
+  const nameMatch = eventSourceBody.match(/(?<![.\w])name:\s*["']([^"']+)["']/);
+  const descMatch = eventSourceBody.match(
+    /(?<![.\w])description:\s*(?:"([^"]*?)"|'([^']*?)')/,
+  );
+
+  return {
+    fileName: contentFileName(eventSourcesDir, filePath),
     type: typeMatch[1],
     name: nameMatch ? nameMatch[1] : "",
     description: descMatch ? (descMatch[1] ?? descMatch[2] ?? "") : "",

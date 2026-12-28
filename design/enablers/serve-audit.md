@@ -231,7 +231,7 @@ Sinks receive events only while audit is on, which needs at least one entry in
 ## Extension sinks
 
 An `audit.sinks` entry whose `type` is `@collective/name` is an extension's
-[audit sink type](../primitives/extensions.md#vaults-datastores-reports-webhooks-and-audit-sinks):
+[audit sink type](../primitives/extensions.md#vaults-datastores-reports-webhooks-audit-sinks-and-event-sources):
 
 ```yaml
 audit:

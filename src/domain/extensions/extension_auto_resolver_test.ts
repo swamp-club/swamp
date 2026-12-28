@@ -212,6 +212,9 @@ function createMockInstaller(
     hotLoadAuditSinks() {
       return Promise.resolve();
     },
+    hotLoadEventSources() {
+      return Promise.resolve();
+    },
     findFailedLocalSource(typeNormalized: string) {
       const match = failedLocalSourceTypes.find((t) =>
         typeNormalized.includes(t) || t.includes(typeNormalized)
@@ -1363,6 +1366,7 @@ Deno.test("ExtensionAutoResolver - installs once when two types from one extensi
     hotLoadDatastores: () => Promise.resolve(),
     hotLoadWebhooks: () => Promise.resolve(),
     hotLoadAuditSinks: () => Promise.resolve(),
+    hotLoadEventSources: () => Promise.resolve(),
     findFailedLocalSource: () => null,
   };
   const output = createMockOutput();
@@ -1410,6 +1414,7 @@ const ONE_PASSWORD_METADATA = {
   reports: [],
   webhooks: [],
   auditSinks: [],
+  eventSources: [],
   skills: [],
 };
 
@@ -1523,6 +1528,7 @@ function metadataProviding(
     reports: [],
     webhooks: [],
     auditSinks: [],
+    eventSources: [],
     skills: [],
   };
   for (const type of types) {

@@ -704,6 +704,8 @@ export async function detectConflicts(
   webhookBundlesDir?: string,
   auditSinksDir?: string,
   auditSinkBundlesDir?: string,
+  eventSourcesDir?: string,
+  eventSourceBundlesDir?: string,
 ): Promise<string[]> {
   const conflicts: string[] = [];
 
@@ -831,12 +833,32 @@ export async function detectConflicts(
       }
     }
   }
+  if (eventSourcesDir) {
+    const eventSourcesSrc = join(extractDir, "eventSources");
+    for (const file of await listFiles(eventSourcesSrc)) {
+      const relPath = relative(eventSourcesSrc, file);
+      const destPath = join(eventSourcesDir, relPath);
+      if (await fileExists(destPath)) {
+        conflicts.push(lockfileRelative(repoDir, destPath));
+      }
+    }
+  }
 
   if (auditSinkBundlesDir) {
     const auditSinkBundlesSrc = join(extractDir, "audit-sink-bundles");
     for (const file of await listFiles(auditSinkBundlesSrc)) {
       const relPath = relative(auditSinkBundlesSrc, file);
       const destPath = join(auditSinkBundlesDir, relPath);
+      if (await fileExists(destPath)) {
+        conflicts.push(lockfileRelative(repoDir, destPath));
+      }
+    }
+  }
+  if (eventSourceBundlesDir) {
+    const eventSourceBundlesSrc = join(extractDir, "event-source-bundles");
+    for (const file of await listFiles(eventSourceBundlesSrc)) {
+      const relPath = relative(eventSourceBundlesSrc, file);
+      const destPath = join(eventSourceBundlesDir, relPath);
       if (await fileExists(destPath)) {
         conflicts.push(lockfileRelative(repoDir, destPath));
       }
@@ -1760,6 +1782,9 @@ async function extractArchive(args: {
     const auditSinkTsFiles = (
       await listFiles(join(extractDir, "auditSinks"))
     ).filter((f) => f.endsWith(".ts"));
+    const eventSourceTsFiles = (
+      await listFiles(join(extractDir, "eventSources"))
+    ).filter((f) => f.endsWith(".ts"));
     // archive-root shared sources are scanned whole, data modules included, as
     // push scans them.
     const rootSourceFiles = rootSources.map((source) =>
@@ -1772,6 +1797,7 @@ async function extractArchive(args: {
       ...reportTsFiles,
       ...webhookTsFiles,
       ...auditSinkTsFiles,
+      ...eventSourceTsFiles,
       ...rootSourceFiles,
     ];
     if (tsFiles.length > 0) {
@@ -2156,6 +2182,7 @@ const EXTENSION_ROOT_ENTRIES = new Set([
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
   "files",
   "manifest.yaml",
 ]);
@@ -2256,6 +2283,7 @@ export async function applyInstall(
   const absoluteReportsDir = join(absoluteExtRoot, "reports");
   const absoluteWebhooksDir = join(absoluteExtRoot, "webhooks");
   const absoluteAuditSinksDir = join(absoluteExtRoot, "auditSinks");
+  const absoluteEventSourcesDir = join(absoluteExtRoot, "eventSources");
   const absoluteFilesDir = join(absoluteExtRoot, "files");
   const absoluteAppsDir = join(absoluteExtRoot, "apps");
   const bundleRootOf = (sourceKind: string): string => {
@@ -2271,6 +2299,7 @@ export async function applyInstall(
   const reportBundlesDir = bundleRootOf("reports");
   const webhookBundlesDir = bundleRootOf("webhooks");
   const auditSinkBundlesDir = bundleRootOf("auditSinks");
+  const eventSourceBundlesDir = bundleRootOf("eventSources");
 
   const conflicts = await detectConflicts(
     extractDir,
@@ -2289,6 +2318,8 @@ export async function applyInstall(
     webhookBundlesDir,
     absoluteAuditSinksDir,
     auditSinkBundlesDir,
+    absoluteEventSourcesDir,
+    eventSourceBundlesDir,
   );
   for (
     const conflict of await detectRootSourceConflicts(
@@ -2533,6 +2564,8 @@ export async function applyInstall(
     await stage("webhook-bundles", webhookBundlesDir);
     await stage("auditSinks", absoluteAuditSinksDir);
     await stage("audit-sink-bundles", auditSinkBundlesDir);
+    await stage("eventSources", absoluteEventSourcesDir);
+    await stage("event-source-bundles", eventSourceBundlesDir);
     await stage("files", absoluteFilesDir);
     await stage("apps", absoluteAppsDir);
     // shared sources push placed at the archive root go to the same path under
@@ -2702,6 +2735,7 @@ export async function applyInstall(
       absoluteReportsDir,
       absoluteWebhooksDir,
       absoluteAuditSinksDir,
+      absoluteEventSourcesDir,
     );
 
     extractedFiles.push(

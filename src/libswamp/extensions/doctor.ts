@@ -50,7 +50,7 @@ import {
 
 /**
  * extension is a sub-kind of the model loader and folds into the model row, so
- * only five registries are user-facing
+ * it is no registry of its own here
  */
 export type DoctorRegistryName =
   | "model"
@@ -58,7 +58,8 @@ export type DoctorRegistryName =
   | "datastore"
   | "report"
   | "webhook"
-  | "auditSink";
+  | "auditSink"
+  | "eventSource";
 
 export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "model",
@@ -67,6 +68,7 @@ export const DOCTOR_REGISTRY_ORDER: ReadonlyArray<DoctorRegistryName> = [
   "report",
   "webhook",
   "auditSink",
+  "eventSource",
 ];
 
 export interface DoctorRegistryResult {

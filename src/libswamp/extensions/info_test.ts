@@ -94,6 +94,7 @@ function makeVersionDetail(
       reports: [],
       webhooks: [],
       auditSinks: [],
+      eventSources: [],
       skills: [],
     },
     ...overrides,

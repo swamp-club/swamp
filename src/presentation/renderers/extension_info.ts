@@ -123,6 +123,13 @@ function renderContentMetadata(
       logger.info`  ${s.type} — ${s.description || s.name}`;
     }
   }
+  if (meta.eventSources && meta.eventSources.length > 0) {
+    logger.info``;
+    logger.info`Event sources (${meta.eventSources.length}):`;
+    for (const s of meta.eventSources) {
+      logger.info`  ${s.type} — ${s.description || s.name}`;
+    }
+  }
 
   if (meta.skills.length > 0) {
     logger.info``;

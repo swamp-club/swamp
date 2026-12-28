@@ -39,6 +39,7 @@ export type PulledExtensionType =
   | "reports"
   | "webhooks"
   | "auditSinks"
+  | "eventSources"
   | "files";
 
 /**

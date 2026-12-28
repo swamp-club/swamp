@@ -62,6 +62,7 @@ Deno.test("registryContentTypes: accepts every kind an extension can ship", () =
     [...EXTENSION_CONTENT_TYPES],
   );
   assertEquals(registryContentTypes(["audit-sinks"]), ["auditSinks"]);
+  assertEquals(registryContentTypes(["event-sources"]), ["eventSources"]);
   assertEquals(registryContentTypes(["behaviors", "apps"]), ["models", "apps"]);
 });
 

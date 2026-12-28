@@ -45,6 +45,7 @@ export const PULLED_TYPE_DIRS: ReadonlySet<string> = new Set([
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
   "skills",
   "apps",
   "files",
@@ -63,6 +64,7 @@ export const PER_EXTENSION_SCAFFOLD_DIRS: readonly string[] = [
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
   "apps",
   "files",
 ];
@@ -170,6 +172,7 @@ export function extractTopLevelRoot(
     "report-bundles",
     "webhook-bundles",
     "audit-sink-bundles",
+    "event-source-bundles",
   ];
   for (const kind of BUNDLE_KINDS) {
     const prefix = `${SWAMP_DATA_DIR}/${kind}/`;
@@ -216,6 +219,7 @@ export function extractTopLevelRootMulti(
     "report-bundles",
     "webhook-bundles",
     "audit-sink-bundles",
+    "event-source-bundles",
   ];
   for (const kind of BUNDLE_KINDS) {
     const prefix = `${SWAMP_DATA_DIR}/${kind}/`;

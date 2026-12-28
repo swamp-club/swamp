@@ -76,6 +76,7 @@ function recordingInstaller(): ExtensionInstallerPort & { installs: string[] } {
     hotLoadDatastores: () => Promise.resolve(),
     hotLoadWebhooks: () => Promise.resolve(),
     hotLoadAuditSinks: () => Promise.resolve(),
+    hotLoadEventSources: () => Promise.resolve(),
     findFailedLocalSource: () => null,
     withInstallLock: (fn) => fn(),
     providesType: () => Promise.resolve(installs.length > 0),

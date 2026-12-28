@@ -67,6 +67,7 @@ import { datastoreKindAdapter } from "../../domain/extensions/datastore_kind_ada
 import { reportKindAdapter } from "../../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../../domain/extensions/webhook_kind_adapter.ts";
 import { auditSinkKindAdapter } from "../../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../../domain/extensions/event_source_kind_adapter.ts";
 import type { DenoRuntime } from "../../domain/runtime/deno_runtime.ts";
 import { createDenoInfoModuleGraphReader } from "../../infrastructure/runtime/deno_info_module_graph_reader.ts";
 import { withSpan } from "../../infrastructure/tracing/mod.ts";
@@ -78,6 +79,7 @@ const KIND_DIRS = [
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
 ] as const;
 
 type KindDir = typeof KIND_DIRS[number];
@@ -375,7 +377,8 @@ export class InstallExtensionService {
           | "datastore"
           | "report"
           | "webhook"
-          | "auditSink";
+          | "auditSink"
+          | "eventSource";
         typeNormalized: string;
         bundlePath: string;
         fingerprint: string;
@@ -443,6 +446,17 @@ export class InstallExtensionService {
         return new ExtensionLoader(
           this.denoRuntime,
           auditSinkKindAdapter,
+          repoDir,
+          undefined,
+          this.repository,
+          this.bundleProber,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
+      case "eventSources":
+        return new ExtensionLoader(
+          this.denoRuntime,
+          eventSourceKindAdapter,
           repoDir,
           undefined,
           this.repository,

@@ -82,6 +82,7 @@ function installerWaitingOn(dir: string): ExtensionInstallerPort {
     hotLoadDatastores: () => Promise.resolve(),
     hotLoadWebhooks: () => Promise.resolve(),
     hotLoadAuditSinks: () => Promise.resolve(),
+    hotLoadEventSources: () => Promise.resolve(),
     findFailedLocalSource: () => null,
     providesType: () => Promise.resolve(false),
     async withInstallLock<T>(fn: () => Promise<T>): Promise<T> {

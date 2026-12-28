@@ -365,6 +365,12 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
         this.namedLine(s);
       }
     }
+    if (data.eventSources.length > 0) {
+      this.logger.info`Event sources (${data.eventSources.length}):`;
+      for (const s of data.eventSources) {
+        this.namedLine(s);
+      }
+    }
     if (data.skills.length > 0) {
       this.logger.info`Skills (${data.skills.length}):`;
       for (const s of data.skills) {
@@ -640,6 +646,9 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
         if (e.data.auditSinkCount > 0) {
           parts.push(`Audit sinks: ${e.data.auditSinkCount}`);
         }
+        if (e.data.eventSourceCount > 0) {
+          parts.push(`Event sources: ${e.data.eventSourceCount}`);
+        }
         if (e.data.appCount > 0) {
           parts.push(`Apps: ${e.data.appCount}`);
         }
@@ -740,6 +749,10 @@ class JsonExtensionPushRenderer implements ExtensionPushRenderer {
       reports: data.reports.map((r) => ({ ...r, fileName: abs(r.fileName) })),
       webhooks: data.webhooks.map((w) => ({ ...w, fileName: abs(w.fileName) })),
       auditSinks: data.auditSinks.map((s) => ({
+        ...s,
+        fileName: abs(s.fileName),
+      })),
+      eventSources: data.eventSources.map((s) => ({
         ...s,
         fileName: abs(s.fileName),
       })),

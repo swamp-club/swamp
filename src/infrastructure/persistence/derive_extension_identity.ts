@@ -90,6 +90,7 @@ const KIND_SEGMENTS = new Set([
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
   "workflows",
   "skills",
 ]);

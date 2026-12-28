@@ -27,6 +27,7 @@ import { datastoreKindAdapter } from "../../domain/extensions/datastore_kind_ada
 import { reportKindAdapter } from "../../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../../domain/extensions/webhook_kind_adapter.ts";
 import { auditSinkKindAdapter } from "../../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../../domain/extensions/event_source_kind_adapter.ts";
 import type { KindAdapter } from "../../domain/extensions/kind_adapter.ts";
 import type { DenoRuntime } from "../../domain/runtime/deno_runtime.ts";
 import type { RuntimeContentType } from "../../domain/extensions/extension_collective_validator.ts";
@@ -42,6 +43,7 @@ export const EXTENSION_KIND_DIRS = [
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
 ] as const;
 
 export type ExtensionKindDir = typeof EXTENSION_KIND_DIRS[number];
@@ -53,6 +55,7 @@ const ADAPTERS: Record<ExtensionKindDir, KindAdapter> = {
   reports: reportKindAdapter,
   webhooks: webhookKindAdapter,
   auditSinks: auditSinkKindAdapter,
+  eventSources: eventSourceKindAdapter,
 };
 
 export interface ExtensionTreeSource {
@@ -229,6 +232,7 @@ const INDEXED_KINDS: ReadonlySet<string> = new Set<BundleIndexResult["kind"]>([
   "report",
   "webhook",
   "auditSink",
+  "eventSource",
 ]);
 
 export function toStoredArchiveIndex(

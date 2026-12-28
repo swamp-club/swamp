@@ -310,7 +310,7 @@ Deno.test({
         });
         assertEquals((await service.execute()).applied, true);
 
-        catalog.invalidate("webhook");
+        catalog.invalidate("eventSource");
         assertEquals(repository.anyKindNeedsInvalidation(), true);
 
         const dry = await service.execute({ dryRun: true });

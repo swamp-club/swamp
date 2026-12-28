@@ -97,6 +97,11 @@ async function adapterFor(kind: LoaderKind): Promise<KindAdapter> {
         "../../domain/extensions/audit_sink_kind_adapter.ts"
       ))
         .auditSinkKindAdapter;
+    case "eventSource":
+      return (await import(
+        "../../domain/extensions/event_source_kind_adapter.ts"
+      ))
+        .eventSourceKindAdapter;
   }
 }
 

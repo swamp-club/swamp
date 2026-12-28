@@ -116,6 +116,13 @@ export interface ExtractedAuditSink {
   description: string;
 }
 
+export interface ExtractedEventSource {
+  fileName: string;
+  type: string;
+  name: string;
+  description: string;
+}
+
 export interface ExtractedApp {
   /** The app's folder under the archive's `apps/`. */
   folder: string;
@@ -153,6 +160,8 @@ export interface ExtensionContentMetadata {
   reports: ExtractedReport[];
   webhooks: ExtractedWebhook[];
   auditSinks: ExtractedAuditSink[];
+  /** absent when the extension ships none, so its push request is unchanged */
+  eventSources?: ExtractedEventSource[];
   skills: ExtractedSkill[];
   /** filled by push from each app's descriptor; absent when it ships no apps */
   apps?: ExtractedApp[];

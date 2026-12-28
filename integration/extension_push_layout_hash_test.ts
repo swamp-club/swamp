@@ -106,6 +106,7 @@ async function hashFrom(
     reportFilePaths: resolved.allReportFiles,
     webhookFilePaths: resolved.allWebhookFiles,
     auditSinkFilePaths: resolved.allAuditSinkFiles,
+    eventSourceFilePaths: resolved.allEventSourceFiles,
     workflowFilePaths: resolved.workflowFiles.map((w) => w.sourcePath),
     additionalFilePaths: resolved.additionalFilePaths,
     binaryFilePaths: resolved.binaryFilePaths,

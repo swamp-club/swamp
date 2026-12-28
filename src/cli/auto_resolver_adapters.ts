@@ -76,6 +76,7 @@ import { vaultKindAdapter } from "../domain/extensions/vault_kind_adapter.ts";
 import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
 import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import type { DatastorePathResolver } from "../domain/datastore/datastore_path_resolver.ts";
 import type { ExtensionRepository } from "../infrastructure/persistence/extension_repository.ts";
 import { modelRegistry } from "../domain/models/model.ts";
@@ -83,6 +84,7 @@ import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
 import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../domain/event_sources/event_source_type_registry.ts";
 import { FileLock } from "../infrastructure/persistence/file_lock.ts";
 import type { OutputMode } from "../presentation/output/output.ts";
 import {
@@ -554,6 +556,29 @@ export function createAutoResolveInstallerAdapter(
         additionalDirs: rest,
       });
     },
+    async hotLoadEventSources() {
+      const pulledDirs = await enumeratePulledExtensionDirs(
+        lockfilePath,
+        repoDir,
+        "eventSources",
+      );
+      if (pulledDirs.length === 0) return;
+      const loader = new ExtensionLoader(
+        denoRuntime,
+        eventSourceKindAdapter,
+        repoDir,
+        datastoreResolver,
+        repository,
+        undefined,
+        createDenoInfoModuleGraphReader,
+        VERSION,
+      );
+      const [primary, ...rest] = pulledDirs;
+      await loader.load(primary, {
+        skipAlreadyRegistered: true,
+        additionalDirs: rest,
+      });
+    },
 
     async withInstallLock<T>(fn: () => Promise<T>): Promise<T> {
       const lock = new FileLock(swampPath(repoDir), {
@@ -579,7 +604,9 @@ export function createAutoResolveInstallerAdapter(
       await webhookTypeRegistry.ensureTypeLoaded(normalizedType);
       if (webhookTypeRegistry.has(normalizedType)) return true;
       await auditSinkTypeRegistry.ensureTypeLoaded(normalizedType);
-      return auditSinkTypeRegistry.has(normalizedType);
+      if (auditSinkTypeRegistry.has(normalizedType)) return true;
+      await eventSourceTypeRegistry.ensureTypeLoaded(normalizedType);
+      return eventSourceTypeRegistry.has(normalizedType);
     },
 
     // Read from the catalog, since hot-loaded types are registered without the
@@ -650,6 +677,7 @@ const TYPE_READERS: Readonly<
   datastore: datastoreKindAdapter,
   webhook: webhookKindAdapter,
   auditSink: auditSinkKindAdapter,
+  eventSource: eventSourceKindAdapter,
 };
 
 /** an add-on names the type it extends, so it does not define it */

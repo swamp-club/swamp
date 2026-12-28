@@ -21,7 +21,8 @@
  * @swamp-club/swamp-testing — Test utilities for swamp extensions.
  *
  * Provides test factories and conformance suites for all extension types:
- * models, vaults, datastores, reports, webhooks, and audit sinks.
+ * models, vaults, datastores, reports, webhooks, audit sinks, and event
+ * sources.
  *
  * - **Factories** create in-memory fakes for unit testing without infrastructure
  * - **Conformance suites** verify that real implementations satisfy their contracts
@@ -159,6 +160,29 @@ export type {
   AuditSinkExport,
   AuditSinkExportConformanceOptions,
 } from "./audit_sink_conformance.ts";
+
+// --- Event sources ---
+
+export type {
+  EventSource,
+  EventSourceRunContext,
+  SourceEvent,
+} from "./event_source_types.ts";
+
+export { assertEventSourceExportConformance } from "./event_source_conformance.ts";
+
+export type {
+  EventSourceExport,
+  EventSourceExportConformanceOptions,
+} from "./event_source_conformance.ts";
+
+export { createFakeEventUpstream } from "./fake_event_upstream.ts";
+
+export type {
+  EventUpstream,
+  FakeEventUpstream,
+  FakeUpstreamMessage,
+} from "./fake_event_upstream.ts";
 
 // --- Datastores ---
 

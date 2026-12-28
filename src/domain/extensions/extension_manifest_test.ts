@@ -321,8 +321,21 @@ version: "2026.02.26.1"
   const error = assertThrows(() => parseExtensionManifest(yaml));
   assertStringIncludes(
     (error as Error).message,
-    "at least one behavior, workflow, vault, datastore, report, webhook, audit sink, skill, or app",
+    "at least one behavior, workflow, vault, datastore, report, webhook, audit sink, event source, skill, or app",
   );
+});
+
+Deno.test("parseExtensionManifest accepts a manifest with only event sources, and rejects unsafe paths in it", () => {
+  const manifest = (path: string) =>
+    parseExtensionManifest(`
+manifestVersion: 1
+name: "@myuser/myext"
+version: "2026.02.26.1"
+eventSources:
+  - ${path}
+`);
+  assertEquals(manifest("kafka.ts").eventSources, ["kafka.ts"]);
+  assertThrows(() => manifest("../kafka.ts"));
 });
 
 Deno.test("parseExtensionManifest accepts webhook-only manifest", () => {

@@ -32,6 +32,7 @@ export type ExtensionKind =
   | "reports"
   | "webhooks"
   | "auditSinks"
+  | "eventSources"
   | "workflows";
 
 export const EXTENSION_KINDS: readonly ExtensionKind[] = [
@@ -41,6 +42,7 @@ export const EXTENSION_KINDS: readonly ExtensionKind[] = [
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
   "workflows",
 ] as const;
 
@@ -88,6 +90,7 @@ export interface ResolvedSourceDirs {
   reportsDir?: string;
   webhooksDir?: string;
   auditSinksDir?: string;
+  eventSourcesDir?: string;
   workflowsDir?: string;
 }
 
@@ -98,6 +101,7 @@ const ExtensionKindSchema = z.enum([
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
   "workflows",
 ]);
 
@@ -162,6 +166,7 @@ export const EXTENSION_EXPORT_NAMES: Record<
   reports: ["report"],
   webhooks: ["webhook"],
   auditSinks: ["auditSink"],
+  eventSources: ["eventSource"],
 } as const;
 
 /**

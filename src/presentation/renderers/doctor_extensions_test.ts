@@ -90,6 +90,7 @@ function buildPassReport(): DoctorExtensionsReport {
       report: passResult("report"),
       webhook: passResult("webhook"),
       auditSink: passResult("auditSink"),
+      eventSource: passResult("eventSource"),
     },
     orphanFiles: [],
     recentTransitions: [],
@@ -109,6 +110,7 @@ function buildFailReport(): DoctorExtensionsReport {
       report: passResult("report"),
       webhook: passResult("webhook"),
       auditSink: passResult("auditSink"),
+      eventSource: passResult("eventSource"),
     },
     orphanFiles: [],
     recentTransitions: [],
@@ -118,7 +120,7 @@ function buildFailReport(): DoctorExtensionsReport {
   };
 }
 
-Deno.test("doctor_extensions json renderer: emits all six registry keys on pass", async () => {
+Deno.test("doctor_extensions json renderer: emits all seven registry keys on pass", async () => {
   const out = await captureStdout(async () => {
     const r = createDoctorExtensionsRenderer("json");
     const handlers = r.handlers();
@@ -131,6 +133,7 @@ Deno.test("doctor_extensions json renderer: emits all six registry keys on pass"
   assertEquals(keys, [
     "auditSink",
     "datastore",
+    "eventSource",
     "model",
     "report",
     "vault",
@@ -141,7 +144,7 @@ Deno.test("doctor_extensions json renderer: emits all six registry keys on pass"
   }
 });
 
-Deno.test("doctor_extensions json renderer: emits all six registry keys on fail", async () => {
+Deno.test("doctor_extensions json renderer: emits all seven registry keys on fail", async () => {
   const out = await captureStdout(async () => {
     const r = createDoctorExtensionsRenderer("json");
     const handlers = r.handlers();
@@ -154,6 +157,7 @@ Deno.test("doctor_extensions json renderer: emits all six registry keys on fail"
   assertEquals(keys, [
     "auditSink",
     "datastore",
+    "eventSource",
     "model",
     "report",
     "vault",
@@ -194,6 +198,7 @@ Deno.test("doctor_extensions json renderer: stable key ordering", async () => {
       registries: {
         webhook: passResult("webhook"),
         auditSink: passResult("auditSink"),
+        eventSource: passResult("eventSource"),
         report: passResult("report"),
         datastore: passResult("datastore"),
         vault: passResult("vault"),
@@ -256,6 +261,7 @@ Deno.test(
           report: passResult("report"),
           webhook: passResult("webhook"),
           auditSink: passResult("auditSink"),
+          eventSource: passResult("eventSource"),
         },
         orphanFiles: [
           {
@@ -297,6 +303,7 @@ Deno.test(
           report: passResult("report"),
           webhook: passResult("webhook"),
           auditSink: passResult("auditSink"),
+          eventSource: passResult("eventSource"),
         },
         orphanFiles: [
           {
@@ -636,7 +643,7 @@ Deno.test("doctor_extensions log renderer: a missing pinned extension renders as
   assertStringIncludes(out, "@example/later");
   assertStringIncludes(
     out,
-    "6 passed, 0 failed, 1 missing pinned extension(s) — OVERALL: FAIL",
+    "7 passed, 0 failed, 1 missing pinned extension(s) — OVERALL: FAIL",
   );
 });
 
@@ -652,7 +659,7 @@ Deno.test("doctor_extensions log renderer: no missing extensions leaves the summ
   );
 
   assertFalse(out.includes("pinned extension"));
-  assertStringIncludes(out, "6 passed, 0 failed — OVERALL: PASS");
+  assertStringIncludes(out, "7 passed, 0 failed — OVERALL: PASS");
 });
 
 Deno.test("doctor_extensions json renderer: missingExtensions is always present, after the existing keys", async () => {
@@ -824,7 +831,7 @@ Deno.test("doctor_extensions log renderer: the summary counts lifecycle refusals
   });
   assertStringIncludes(
     stripAnsiCode(out),
-    "6 passed, 0 failed, 1 lifecycle refusal(s) — OVERALL: FAIL",
+    "7 passed, 0 failed, 1 lifecycle refusal(s) — OVERALL: FAIL",
   );
 });
 

@@ -28,6 +28,7 @@ import { reportRegistry } from "../domain/reports/report_registry.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
 import { auditSinkTypeRegistry } from "../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../domain/event_sources/event_source_type_registry.ts";
 import type { WebhookApplyContext, WebhookUpdater } from "./webhook_reload.ts";
 import { ExtensionCatalogStore } from "../infrastructure/persistence/extension_catalog_store.ts";
 import { ExtensionRepository } from "../infrastructure/persistence/extension_repository.ts";
@@ -85,6 +86,7 @@ import { datastoreKindAdapter } from "../domain/extensions/datastore_kind_adapte
 import { reportKindAdapter } from "../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts";
 import { auditSinkKindAdapter } from "../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../domain/extensions/event_source_kind_adapter.ts";
 import type { KindAdapter } from "../domain/extensions/kind_adapter.ts";
 import { pulledExtensionsLock } from "../infrastructure/persistence/pulled_extensions_lock.ts";
 import { transitionalInstalledNames } from "../infrastructure/persistence/installed_entries.ts";
@@ -712,6 +714,16 @@ export async function reloadPulledExtensions(
             });
             await auditSinkTypeRegistry.ensureTypeLoaded(row.type_normalized);
             reloadedCount++;
+          } else if (kind === "eventSource") {
+            eventSourceTypeRegistry.invalidateType(row.type_normalized);
+            eventSourceTypeRegistry.registerLazy({
+              type: row.type_normalized,
+              bundlePath: row.bundle_path,
+              sourcePath: row.source_path,
+              version: row.version,
+            });
+            await eventSourceTypeRegistry.ensureTypeLoaded(row.type_normalized);
+            reloadedCount++;
           }
         } catch (err) {
           logger.warn(
@@ -1164,6 +1176,7 @@ export function createExtensionDiscoverer(
       { type: "reports", adapter: reportKindAdapter },
       { type: "webhooks", adapter: webhookKindAdapter },
       { type: "auditSinks", adapter: auditSinkKindAdapter },
+      { type: "eventSources", adapter: eventSourceKindAdapter },
     ];
 
     const catalog = new ExtensionCatalogStore(

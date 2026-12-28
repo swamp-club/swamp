@@ -762,6 +762,7 @@ import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../../domain/webhooks/webhook_type_registry.ts";
 import { auditSinkTypeRegistry } from "../../domain/serve_audit/audit_sink_type_registry.ts";
+import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
 import {
   resolveAuditSinkType,
   resolveWebhookType,
@@ -3265,6 +3266,7 @@ export const serveCommand = new Command()
       reportRegistry.ensureLoaded(),
       webhookTypeRegistry.ensureLoaded(),
       auditSinkTypeRegistry.ensureLoaded(),
+      eventSourceTypeRegistry.ensureLoaded(),
     ]);
     await recordPulledTypes();
     // the first check of local models records their current state so the first

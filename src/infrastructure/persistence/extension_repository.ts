@@ -312,6 +312,7 @@ export class ExtensionRepository {
       "report",
       "webhook",
       "auditSink",
+      "eventSource",
     ];
     try {
       this.catalog.runInTransaction(() => {
@@ -337,6 +338,7 @@ export class ExtensionRepository {
       "report",
       "webhook",
       "auditSink",
+      "eventSource",
     ];
     for (const kind of kinds) {
       if (!this.catalog.isPopulated(kind)) return true;

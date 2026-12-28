@@ -123,6 +123,7 @@ export const ENTRYPOINT_FIELDS = [
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
 ] as const;
 
 /** A manifest entrypoint that resolves outside the manifest root. */

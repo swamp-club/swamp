@@ -78,6 +78,7 @@ import { datastoreKindAdapter } from "../../domain/extensions/datastore_kind_ada
 import { reportKindAdapter } from "../../domain/extensions/report_kind_adapter.ts";
 import { webhookKindAdapter } from "../../domain/extensions/webhook_kind_adapter.ts";
 import { auditSinkKindAdapter } from "../../domain/extensions/audit_sink_kind_adapter.ts";
+import { eventSourceKindAdapter } from "../../domain/extensions/event_source_kind_adapter.ts";
 import type { DenoRuntime } from "../../domain/runtime/deno_runtime.ts";
 import {
   collectDirsForKind,
@@ -98,6 +99,7 @@ const KIND_DIRS = [
   "reports",
   "webhooks",
   "auditSinks",
+  "eventSources",
 ] as const;
 
 type KindDir = typeof KIND_DIRS[number];
@@ -872,7 +874,8 @@ export class ReconcileFromDiskService {
           | "datastore"
           | "report"
           | "webhook"
-          | "auditSink";
+          | "auditSink"
+          | "eventSource";
         typeNormalized: string;
         bundlePath: string;
         fingerprint: string;
@@ -947,6 +950,17 @@ export class ReconcileFromDiskService {
           createDenoInfoModuleGraphReader,
           VERSION,
         );
+      case "eventSources":
+        return new ExtensionLoader(
+          this.denoRuntime,
+          eventSourceKindAdapter,
+          this.repoDir,
+          undefined,
+          this.repository,
+          this.bundleProber,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
     }
   }
 
@@ -958,6 +972,7 @@ export class ReconcileFromDiskService {
       "report",
       "webhook",
       "auditSink",
+      "eventSource",
     ];
     this.repository.setLayoutVersion(BUNDLE_LAYOUT_VERSION);
     for (const kind of kinds) {
