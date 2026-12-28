@@ -19,11 +19,22 @@
 
 import { assertEquals } from "@std/assert";
 import { LifecycleDefinitionSchema } from "../domain/models/lifecycle.ts";
-import type { ModelRegistry } from "../domain/models/model.ts";
+import { Definition } from "../domain/definitions/definition.ts";
+import { type ModelRegistry, modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { ModelMethodRunEvent } from "../libswamp/models/run.ts";
+import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
+import {
+  attachedType,
+  lookDuringLoad,
+  withAttachedTypes,
+} from "./held_type_load_test_helpers.ts";
+import { LifecycleTimerIndex } from "./lifecycle_timer_index.ts";
+import { LifecycleTimerService } from "./lifecycle_timer_service.ts";
 import {
   fireAsRegisteredRun,
+  lifecycleTimerIndexDeps,
+  loadedTimerTypes,
   registryTimerTypes,
   timerFireOutcome,
   timerFiringSubject,
@@ -267,4 +278,71 @@ Deno.test("fireAsRegisteredRun: the service's stop signal aborts the run; before
     },
   );
   assertEquals(outcome.kind, "retry");
+});
+
+const TIMERS = [{ in: "waiting", after: "1h", run: "begin" }];
+
+Deno.test("LifecycleTimerService: a timer already due fires when serve first looks while the extension attaching its lifecycle is still loading", async () => {
+  const held = attachedType("held", { timers: TIMERS });
+  await withAttachedTypes([held], async () => {
+    const waiting = Definition.create({ name: "a", globalArguments: {} });
+    const repoContext = {
+      definitionRepo: {
+        findAllIncludingAuto: () => Promise.resolve([waiting]),
+      },
+    } as unknown as RepositoryContext;
+    const fired: string[] = [];
+    const service = new LifecycleTimerService({
+      index: new LifecycleTimerIndex({
+        ...lifecycleTimerIndexDeps(modelRegistry, repoContext),
+        readRecord: () =>
+          Promise.resolve({
+            kind: "read",
+            version: 1,
+            value: {
+              state: "waiting",
+              previousState: null,
+              method: null,
+              lifecycleOwner: "@test/process",
+              transitionedAt: "2026-12-28T00:00:00.000Z",
+            },
+          }),
+      }),
+      leads: () => true,
+      now: () => new Date("2026-12-28T02:00:00.000Z"),
+      claim: () => Promise.resolve("claimed"),
+      release: () => Promise.resolve(),
+      authorize: () =>
+        Promise.resolve({
+          allowed: true,
+          behaviorIdOrName: waiting.id,
+          action: "run",
+          resource: { kind: "model", name: "a", fields: {} },
+          decision: null,
+        }),
+      onDenied: () => {},
+      fire: (due) => {
+        fired.push(due.entry.behavior.name);
+        return Promise.resolve({ kind: "ran", runId: "r1" });
+      },
+      audit: () => {},
+      reap: () => Promise.resolve(0),
+    });
+    await lookDuringLoad(held, () => service.atLead());
+    assertEquals(fired, ["a"]);
+    await service.stop();
+  });
+});
+
+Deno.test("loadedTimerTypes: finds a lifecycle attached to a type registered at startup that nothing has used yet", async () => {
+  const builtIn = attachedType("built-in", { timers: TIMERS });
+  await withAttachedTypes([builtIn], async () => {
+    builtIn.register();
+    modelRegistry.setExtensionAttacher(() => {
+      builtIn.attach();
+      return Promise.resolve();
+    });
+    const types = await loadedTimerTypes(modelRegistry);
+    assertEquals(types.includes(builtIn.type.normalized), true);
+  });
 });
