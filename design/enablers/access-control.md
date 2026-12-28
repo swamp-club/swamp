@@ -2819,8 +2819,14 @@ run. Each decision is the caller's own grants and also the
   `asCaller`, and no change to the target's global arguments.
 
 The rights end with the method. They end sooner when the caller's token is
-revoked, within the time serve takes to re-check a token in a run. A
-workflow's step acts for whoever started the workflow, a scheduled run for the
+revoked: serve re-reads the token at most every 30 seconds
+(`TOKEN_REVALIDATION_TTL_MS`), so within 30 seconds of the node that runs the
+method seeing the revocation, each request and run it makes is refused. The
+method itself is not stopped. Two things do not end them, as for vault use in a
+run: a token that only expires, until token GC removes its record, and the end
+of an OAuth session, which records no token to re-check.
+
+A workflow's step acts for whoever started the workflow, a scheduled run for the
 scheduler, and a resumed run for its starter, unless someone else resumed it, in
 which case it is refused. So is a run with no recorded starter, one on a remote
 worker, and one on a serve with no authentication. Run by the CLI with no
