@@ -97,6 +97,22 @@ import {
 import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { resolve } from "@std/path";
+import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
+import { CompositeWorkflowRepository } from "../../infrastructure/persistence/composite_workflow_repository.ts";
+import { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
+import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
+import {
+  checkEventSources,
+  type EventSourceCheck,
+} from "../../serve/event_sources/event_source_check.ts";
+import { configuredEventSources } from "../../serve/event_sources/event_source_config.ts";
+import {
+  loadTrustedCollectives,
+  resolveLockfilePath,
+} from "../../serve/extension_reload.ts";
+import { refreshExtensionWorkflowDirs } from "../repo_context.ts";
+import { resolveWorkflowsDir } from "../resolve_workflows_dir.ts";
 import { webhookRouteExtensionDirs } from "./serve_startup_settings.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -149,6 +165,41 @@ async function checkWebhookRouteFiles(
       message: shadowedRouteFileMessage(shadow),
     })),
   };
+}
+
+async function checkConfiguredEventSources(
+  repoDir: string,
+  merged: MergedServeOptions,
+): Promise<EventSourceCheck> {
+  const entries = configuredEventSources(merged);
+  if (entries.length === 0) return { errors: [], warnings: [] };
+  let marker: RepoMarkerData | null = null;
+  try {
+    marker = await new RepoMarkerRepository().read(RepoPath.create(repoDir));
+  } catch {
+    // no marker: the default directories apply, as in serve
+  }
+  const extensionWorkflows = new ExtensionWorkflowRepository(
+    resolve(repoDir, resolveWorkflowsDir(marker)),
+  );
+  await refreshExtensionWorkflowDirs(
+    extensionWorkflows,
+    repoDir,
+    await resolveLockfilePath(repoDir),
+  );
+  return await checkEventSources(entries, {
+    loadType: async (type) => {
+      await eventSourceTypeRegistry.ensureLoaded();
+      await eventSourceTypeRegistry.ensureTypeLoaded(type);
+    },
+    trustedCollectives: () => loadTrustedCollectives(repoDir),
+    openVault: () => VaultService.fromRepository(repoDir),
+    workflowRepo: new CompositeWorkflowRepository(
+      new YamlWorkflowRepository(repoDir),
+      extensionWorkflows,
+    ),
+    workflowsMayBeElsewhere: marker?.datastore?.managedConfig === true,
+  });
 }
 
 async function checkTokenSecretsKey(
@@ -254,7 +305,7 @@ async function upgradeServeConfig(
 export const checkConfigCommand = new Command()
   .name("check-config")
   .description(
-    "Check a serve config's auth settings and token secrets key without starting the server.\n\n" +
+    "Check a serve config's auth settings, token secrets key and event sources without starting the server.\n\n" +
       "For a version 1 serve.yaml it also lists every key version 2 would refuse; " +
       "--upgrade then stamps version: 2 on the file, keeping every other line. " +
       "Loads the auth settings the same way 'swamp serve' does (flags, env vars, then the " +
@@ -272,7 +323,13 @@ export const checkConfigCommand = new Command()
       "'@' that is not a built-in type is a warning, since extension types are " +
       "not loaded here: write an extension type with its '@'. In token mode an " +
       "idp-group admin is a warning, since token-mode tokens carry IdP groups " +
-      "only on a hosted workspace whose root signs users in with OAuth. Apart from a " +
+      "only on a hosted workspace whose root signs users in with OAuth. With " +
+      "event-sources it also checks that each source's extension type is installed " +
+      "and trusted, that its config fits the type, and that its workflow loads and " +
+      "declares the signal key; it reads the vault, environment or file values the " +
+      "config refers to without printing them, and leaves the config unchecked, with " +
+      "a warning, when one cannot be read here. Serve would start with such a source " +
+      "stopped. Apart from a " +
       "--grants-file or --grants-dir outside the repository, it reads only this " +
       "repository's files and never contacts the " +
       "datastore, so it cannot tell whether a control plane was already moved to a " +
@@ -280,9 +337,9 @@ export const checkConfigCommand = new Command()
       "datastore must be synced first; serve checks both at startup. Nothing is " +
       "written to the vault. Nothing is written to the repository either, except " +
       "the serve.yaml that --upgrade stamps, and except " +
-      "that checking a token-secrets key loads vault extensions, which can create " +
+      "that checking a token-secrets key or event sources loads extensions, which can create " +
       "or refresh swamp's extension catalog (.swamp/_extension_catalog.db) and, " +
-      "when the vault's type is not installed, install its extension.",
+      "when a vault's type is not installed, install its extension.",
   )
   .example("Check the repository's serve config", "swamp serve check-config")
   .example(
@@ -448,7 +505,16 @@ export const checkConfigCommand = new Command()
     const webhookWarnings = routeFileCheck.warnings;
     const routeFilesLoad = routeFileCheck.errors.length === 0 &&
       routeFileCheck.directoryError === undefined;
-    const webhookReport = {
+    const eventSourceCheck = await checkConfiguredEventSources(repoDir, merged);
+    const eventSourcesRun = eventSourceCheck.errors.length === 0;
+    // advisory for a start: serve starts with such a source or route left out
+    const extrasReport = {
+      ...(eventSourcesRun
+        ? {}
+        : { eventSourceErrors: eventSourceCheck.errors }),
+      ...(eventSourceCheck.warnings.length > 0
+        ? { eventSourceWarnings: eventSourceCheck.warnings }
+        : {}),
       ...(webhookWarnings.length > 0 ? { webhookWarnings } : {}),
       ...(routeFileCheck.errors.length > 0
         ? { webhookRouteFileErrors: routeFileCheck.errors }
@@ -475,7 +541,7 @@ export const checkConfigCommand = new Command()
         refusal: unnamedType.message,
         restrictionWarnings,
         ...grantReport,
-        ...webhookReport,
+        ...extrasReport,
       }, ctx.outputMode);
       Deno.exitCode = 1;
       return;
@@ -518,7 +584,7 @@ export const checkConfigCommand = new Command()
       });
       renderServeCheckConfig({
         ...versionReport,
-        passed: starts && routeFilesLoad,
+        passed: starts && routeFilesLoad && eventSourcesRun,
         authMode: authConfig.mode,
         entries: [],
         allowedCollectives: [],
@@ -526,10 +592,10 @@ export const checkConfigCommand = new Command()
         restrictionWarnings,
         ...(adminWarnings.length > 0 ? { adminWarnings } : {}),
         ...grantReport,
-        ...webhookReport,
+        ...extrasReport,
         ...(tokenSecretsKey ? { tokenSecretsKey } : {}),
       }, ctx.outputMode);
-      if (!starts || !routeFilesLoad) Deno.exitCode = 1;
+      if (!starts || !routeFilesLoad || !eventSourcesRun) Deno.exitCode = 1;
       return;
     }
 
@@ -625,7 +691,7 @@ export const checkConfigCommand = new Command()
     );
     const wouldStart = check.wouldStart && clientSecretRefusal === undefined;
     const passed = wouldStart && notFound.length === 0 && keyUsable &&
-      grantsLoad && routeFilesLoad;
+      grantsLoad && routeFilesLoad && eventSourcesRun;
 
     renderServeCheckConfig({
       ...versionReport,
@@ -649,7 +715,7 @@ export const checkConfigCommand = new Command()
         : {}),
       restrictionWarnings,
       ...grantReport,
-      ...webhookReport,
+      ...extrasReport,
       ...(tokenSecretsKey ? { tokenSecretsKey } : {}),
     }, ctx.outputMode);
 

@@ -2359,8 +2359,8 @@ Trust also gates use, not only installation: `swamp serve` refuses a webhook
 route whose extension scheme is a pulled type from an untrusted collective,
 however the extension was installed (see the webhook section of
 [serve](serve.md)). The same rule (`evaluateExtensionTypeTrust`,
-`src/domain/extensions/extension_type_trust.ts`) covers audit sink types, and
-is the one a host of event sources must apply. Local extensions are always
+`src/domain/extensions/extension_type_trust.ts`) covers audit sink types and
+event source types, checked on every event. Local extensions are always
 trusted.
 
 Membership collectives are cached in `auth.json` during `auth login` and

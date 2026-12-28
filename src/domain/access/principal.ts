@@ -33,6 +33,7 @@ export const SERVICE_PRINCIPAL_IDS = [
   "lifecycle-timer",
   "lifecycle-trigger",
   "signal-trigger",
+  "event-source",
 ] as const;
 
 export function isServicePrincipalId(id: string): boolean {

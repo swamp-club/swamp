@@ -1,0 +1,141 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { z } from "zod";
+import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
+import { Job } from "../../domain/workflows/job.ts";
+import { Step } from "../../domain/workflows/step.ts";
+import { StepTask } from "../../domain/workflows/step_task.ts";
+import { Workflow } from "../../domain/workflows/workflow.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  checkEventSources,
+  type EventSourceCheckDeps,
+} from "./event_source_check.ts";
+import type { EventSourceConfigEntry } from "./event_source_config.ts";
+import { sourceEntry } from "./event_source_test_helpers.ts";
+
+const workflow = Workflow.create({
+  name: "fulfil-order",
+  jobs: [Job.create({
+    name: "main",
+    steps: [Step.create({
+      name: "wait",
+      task: StepTask.waitForSignal(
+        60,
+        { type: "object", properties: {} },
+        "order-event",
+      ),
+    })],
+  })],
+});
+
+async function check(
+  overrides: Partial<EventSourceConfigEntry>,
+  deps: Partial<EventSourceCheckDeps> = {},
+) {
+  const type = `@acme/checked-${crypto.randomUUID().slice(0, 8)}`;
+  let created = 0;
+  eventSourceTypeRegistry.register({
+    type,
+    name: "Checked",
+    description: "Checked",
+    configSchema: z.object({ topic: z.string() }),
+    create: () => {
+      created++;
+      return { run: () => Promise.resolve() };
+    },
+    origin: { kind: "pulled", extensionName: type },
+  });
+  try {
+    const result = await checkEventSources(
+      [sourceEntry({ type, config: { topic: "orders" }, ...overrides })],
+      {
+        loadType: () => Promise.resolve(),
+        trustedCollectives: () => Promise.resolve(["acme"]),
+        openVault: () => Promise.reject(new Error("no vault is needed")),
+        workflowRepo: {
+          findByName: (name) =>
+            Promise.resolve(name === workflow.name ? workflow : null),
+          findById: () => Promise.resolve(null),
+        },
+        workflowsMayBeElsewhere: false,
+        ...deps,
+      },
+    );
+    assertEquals(created, 0, "a check never creates a source");
+    const messages = (found: readonly { message: string }[]) =>
+      found.map(({ message }) => message);
+    return {
+      errors: messages(result.errors),
+      warnings: messages(result.warnings),
+    };
+  } finally {
+    eventSourceTypeRegistry.invalidateType(type);
+  }
+}
+
+Deno.test("checkEventSources: a source serve could run has no findings", async () => {
+  assertEquals(await check({}), { errors: [], warnings: [] });
+});
+
+Deno.test("checkEventSources: a type no extension provides, or that does not load", async () => {
+  const unknown = await check({ type: "@acme/absent" });
+  assertEquals(unknown.errors.length, 1);
+  assertStringIncludes(unknown.errors[0], "not provided by any installed");
+  const broken = await check({}, {
+    loadType: () => Promise.reject(new Error("bad export")),
+  });
+  assertStringIncludes(broken.errors[0], "could not be loaded: bad export");
+});
+
+Deno.test("checkEventSources: an untrusted collective and a config the schema refuses are both said", async () => {
+  const found = await check({ config: { topic: 3 } }, {
+    trustedCollectives: () => Promise.resolve([]),
+  });
+  assertEquals(found.errors.length, 2);
+  assertStringIncludes(found.errors[0], "swamp extension trust add acme");
+  assertStringIncludes(found.errors[1], "topic");
+});
+
+Deno.test("checkEventSources: a reference that cannot be read here is a warning, since serve's machine may have it", async () => {
+  const found = await withMockedEnv(
+    { EVENT_ABSENT: undefined },
+    () => check({ config: { topic: "@env=EVENT_ABSENT" } }),
+  );
+  assertEquals(found.errors, []);
+  assertStringIncludes(found.warnings[0], "was not checked");
+});
+
+Deno.test("checkEventSources: a missing workflow is an error, or a warning where workflows come from the datastore", async () => {
+  const signal = { workflow: "absent", key: "order-event" };
+  const missing = await check({ signal });
+  assertStringIncludes(missing.errors[0], 'the name or id "absent"');
+  const elsewhere = await check({ signal }, { workflowsMayBeElsewhere: true });
+  assertEquals(elsewhere.errors, []);
+  assertStringIncludes(elsewhere.warnings[0], "may be in the datastore");
+});
+
+Deno.test("checkEventSources: a key the workflow never takes", async () => {
+  const found = await check({
+    signal: { workflow: "fulfil-order", key: "other" },
+  });
+  assertStringIncludes(found.errors[0], 'declares the key "other" neither');
+});

@@ -53,6 +53,7 @@ import {
   SIGNAL_START_ABSENT_GRACE_MS,
   SIGNAL_START_REMOVAL_CAPABILITY,
   SIGNAL_START_REMOVALS_PER_PASS,
+  signalRunRecorded,
   signalStartSweeper,
   type SignalStartSweepOptions,
   sweepSignalStarts,
@@ -878,4 +879,21 @@ Deno.test("sweepSignalStarts: an old item is kept while a lost run waits to be s
   await f.waits.removeSignalStartPayload(f.started[0].start);
   await sweepWith(f, later, full);
   assertEquals(f.waits.signalStartRecords.size, 0);
+});
+
+Deno.test("signalRunRecorded: a repository that knows of commits decides, and one that fails is not taken for a record", async () => {
+  const run = { workflowId: crypto.randomUUID(), runId: crypto.randomUUID() };
+  const answers = (isRunCommitted?: () => Promise<boolean>) =>
+    signalRunRecorded({
+      repoContext: {
+        workflowRunRepo: {
+          findById: () => Promise.resolve({ status: "running" }),
+          isRunCommitted,
+        },
+      },
+    } as unknown as ConnectionContext, run);
+  assertEquals(await answers(() => Promise.resolve(false)), false);
+  assertEquals(await answers(() => Promise.resolve(true)), true);
+  assertEquals(await answers(() => Promise.reject(new Error("x"))), false);
+  assertEquals(await answers(undefined), true);
 });

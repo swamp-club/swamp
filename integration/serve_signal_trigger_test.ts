@@ -39,7 +39,7 @@ import {
   SIGNAL_START_RETENTION_MS,
 } from "../src/domain/workflows/signal_start_claim.ts";
 import { SIGNAL_TRIGGER_PRINCIPAL } from "../src/domain/access/service_principal.ts";
-import { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
+import type { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
 import {
   createSignalRunStarter,
   sweepSignalStarts,
@@ -64,7 +64,7 @@ import {
   type ServeRepo,
   withServeRepo,
 } from "./serve_request_harness.ts";
-import { ctxWith, workflowGrant } from "./serve_signal_harness.ts";
+import { serveCtx, settled, workflowGrant } from "./serve_signal_harness.ts";
 import { startProcessHost } from "./process_host.ts";
 
 await initializeLogging({});
@@ -110,56 +110,6 @@ const SERVICE_RUN: Grant = grant({
   actions: ["run", "read", "write"],
   resource: { kind: "workflow", pattern: "*" },
 });
-
-interface Settling {
-  activeRunRegistry: ActiveRunRegistry;
-  /** calls into the ctx's repositories still under way */
-  calls: { readonly pending: number };
-}
-
-type TrackedCtx = ConnectionContext & Settling;
-
-function tracked<T extends object>(target: T, calls: { pending: number }): T {
-  return new Proxy(target, {
-    get(of, name) {
-      const member = Reflect.get(of, name, of);
-      if (typeof member !== "function") return member;
-      return (...args: unknown[]) => {
-        const result = member.apply(of, args);
-        if (!(result instanceof Promise)) return result;
-        calls.pending++;
-        return result.finally(() => calls.pending--);
-      };
-    },
-  });
-}
-
-function serveCtx(
-  repo: ServeRepo,
-  grants: Grant[],
-  audit?: AuditEvent[],
-): TrackedCtx {
-  const calls = { pending: 0 };
-  const waits = repo.repoContext.signalWaits;
-  assert(waits?.supported);
-  return {
-    ...ctxWith(
-      {
-        ...repo,
-        repoContext: {
-          ...repo.repoContext,
-          workflowRepo: tracked(repo.repoContext.workflowRepo, calls),
-          workflowRunRepo: tracked(repo.repoContext.workflowRunRepo, calls),
-          signalWaits: { ...waits, store: tracked(waits.store, calls) },
-        },
-      },
-      grants,
-      audit ? { audit } : {},
-    ),
-    activeRunRegistry: new ActiveRunRegistry(),
-    calls,
-  };
-}
 
 function signalByKey(
   ctx: ConnectionContext,
@@ -216,14 +166,6 @@ async function runsOf(
 ): Promise<WorkflowRun[]> {
   return await repo.repoContext.workflowRunRepo.findAllByWorkflowId(
     createWorkflowId(workflow.id),
-  );
-}
-
-/** a run leaves the registry before its launch has released its item */
-async function settled(ctx: Settling) {
-  await waitFor(
-    () => ctx.activeRunRegistry.list().length === 0 && ctx.calls.pending === 0,
-    "every run a signal started has left the registry and released its item",
   );
 }
 

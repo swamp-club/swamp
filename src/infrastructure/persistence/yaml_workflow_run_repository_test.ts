@@ -5957,6 +5957,56 @@ Deno.test("YamlWorkflowRunRepository.withdrawSettledStepStarts: keeps the start 
   }
 });
 
+Deno.test("YamlWorkflowRunRepository.isRunCommitted: false while the record's file is written and its commit is not", async () => {
+  await withTempDir(async (dir) => {
+    let stored: PutExpect = "absent";
+    let admitted = true;
+    const { markDirty, uow } = typedRecordingUnitOfWork();
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      markDirty,
+    );
+    const asked: string[] = [];
+    bindCommitLogEngine(markDirty, {
+      admitsKey: () => admitted,
+      storedVersion: (_partition: unknown, key: string) => {
+        asked.push(key);
+        return Promise.resolve(stored);
+      },
+    } as unknown as CommitLogEngine);
+    const workflow = createTestWorkflow();
+    const run = WorkflowRun.create(workflow);
+    const committed = () => repo.isRunCommitted(workflow.id, run.id);
+
+    stored = { sha256: "0".repeat(64) };
+    assertEquals(await committed(), false, "no record at all");
+    stored = "absent";
+    await runInUnitOfWork(uow, () => repo.save(workflow.id, run));
+    assertEquals(await committed(), false);
+    assertStringIncludes(asked[0], `workflow-run-${run.id}.yaml`);
+    stored = { sha256: "0".repeat(64) };
+    assertEquals(await committed(), true);
+
+    // a key the datastore leaves out is never committed
+    stored = "absent";
+    admitted = false;
+    assertEquals(await committed(), true);
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.isRunCommitted: off v3 the saved file is enough", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = WorkflowRun.create(workflow);
+    assertEquals(await repo.isRunCommitted(workflow.id, run.id), false);
+    await repo.save(workflow.id, run);
+    assertEquals(await repo.isRunCommitted(workflow.id, run.id), true);
+  });
+});
+
 Deno.test("YamlWorkflowRunRepository.withdrawSettledStepStarts: off v3 it withdraws nothing", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlWorkflowRunRepository(dir);

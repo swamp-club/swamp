@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  type EventSourceConfigEntry,
+  validateEventSources,
+} from "./event_sources/event_source_config.ts";
 import { AUDIT_SINK_TYPE_PATTERN } from "../domain/serve_audit/audit_sink_type_registry.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { dirname, join, resolve } from "@std/path";
@@ -173,6 +177,8 @@ export interface ServeConfigFile {
   schedule?: boolean;
   "lifecycle-timers"?: boolean;
   "lifecycle-triggers"?: boolean;
+  "event-sources"?: EventSourceConfigEntry[];
+  "event-sources-enabled"?: boolean;
   "hot-reload"?: boolean;
   "detach-runs"?: boolean;
   "trust-proxy"?: boolean;
@@ -322,6 +328,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "schedule",
   "lifecycle-timers",
   "lifecycle-triggers",
+  "event-sources",
+  "event-sources-enabled",
   "hot-reload",
   "detach-runs",
   "trust-proxy",
@@ -899,7 +907,13 @@ function validateConfigValues(
     );
   }
 
-  for (const key of ["lifecycle-timers", "lifecycle-triggers"] as const) {
+  for (
+    const key of [
+      "lifecycle-timers",
+      "lifecycle-triggers",
+      "event-sources-enabled",
+    ] as const
+  ) {
     if (raw[key] !== undefined && typeof raw[key] !== "boolean") {
       throw configError(
         path,
@@ -907,6 +921,12 @@ function validateConfigValues(
       );
     }
   }
+
+  validateEventSources(raw["event-sources"], {
+    refused: (message) => configError(path, `${message} (in ${path})`),
+    checkKeys: (value, known, prefix) =>
+      checkUnknownKeys(value, known, path, prefix, policy),
+  });
 
   if (raw.schedule !== undefined && typeof raw.schedule !== "boolean") {
     throw configError(
@@ -1597,6 +1617,9 @@ export interface MergedServeOptions {
   schedule: boolean;
   lifecycleTimers: boolean;
   lifecycleTriggers: boolean;
+  eventSourcesEnabled: boolean;
+  /** config may hold a secret, so only shownEventSource leaves the process */
+  eventSources?: readonly EventSourceConfigEntry[];
   certFile?: string;
   keyFile?: string;
   caCert?: string;
@@ -1822,6 +1845,13 @@ export function mergeServeOptions(
     "lifecycle-triggers",
     cliOptions.lifecycleTriggers as boolean,
     config?.["lifecycle-triggers"],
+    true,
+  );
+
+  const eventSourcesEnabled = resolveBoolean(
+    "event-sources",
+    cliOptions.eventSources as boolean,
+    config?.["event-sources-enabled"],
     true,
   );
 
@@ -2287,6 +2317,10 @@ export function mergeServeOptions(
     schedule,
     lifecycleTimers,
     lifecycleTriggers,
+    eventSourcesEnabled,
+    ...(config?.["event-sources"]?.length
+      ? { eventSources: config["event-sources"] }
+      : {}),
     certFile,
     keyFile,
     grantsFile,

@@ -96,6 +96,8 @@ without it the default file is optional.
 | `--no-schedule` / `schedule` | — | `true` | Disables cron triggers. A reload turns scheduling on or off: off drains the scheduler (queued runs stay pending for replay, runs in flight finish), on builds a new one with the file's triggers. A reload that arrives before boot has replayed pending runs is reported as not applied, and the next reload applies it |
 | `--no-lifecycle-timers` / `lifecycle-timers` | — | `true` | Off, the lifecycle timer service is never built: no index, tick, catalog load or firing. Manual method runs are unaffected. Startup logs one line when it is off. A reload does not change it; restart serve. A timer due while it was off fires once after it is turned back on, its lateness audited |
 | `--no-lifecycle-triggers` / `lifecycle-triggers` | — | `true` | Off, the lifecycle trigger service is never built, so no trigger fires; manual method runs are unaffected. Startup logs one line when it is off. A reload does not change it; restart serve |
+| `--no-event-sources` / `event-sources-enabled` | — | `true` | Off, the sources in `event-sources` do not run. Startup logs one line when it is off. A reload applies it |
+| `event-sources[]` | — | none | yaml only: extensions that watch an external system, each event sent as a workflow signal. A reload starts, stops and replaces them. See [event sources](../enablers/event-sources.md) |
 | `--max-concurrent-scheduled-runs` / `max-concurrent-scheduled-runs` | `SWAMP_MAX_CONCURRENT_SCHEDULED_RUNS` | `1` | Scheduled runs in flight at once; a workflow never overlaps itself. Separate from `--max-concurrent-runs`. A reload applies it: a raised limit starts queued runs at once, a lowered one stops no run in flight |
 | `--webhook <route:workflow:secret[:scheme[:header[:prefix]]]>` / `webhooks[]` | — | none | Flags replace the file list entirely and are fixed until restart; only the file list reloads |
 | `--webhook-routes-dir` / `webhook-routes-dir` | `SWAMP_WEBHOOK_ROUTES_DIR` | `webhook-routes` | Directory of route files, one route per YAML file, read at startup and on every reload, flag mode included. A relative path resolves against the repository; a directory that is or sits inside the webhook extensions dir, `extensions/` or `.swamp/` loads no file routes and is reported as an error (see Webhooks) |
@@ -2825,7 +2827,7 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   with no routes, so a reload can add the first one. Routes from `--webhook`
   flags are process arguments and never reload; when the config file also
   lists `webhooks`, the reload response carries a `warnings` entry saying the
-  list was ignored (`src/serve/webhook_reload.ts`). Route files reload as well, in either mode. The admin health snapshot and the dashboard show each route's `source` (`config`, `flag` or `file`, with the route file's name in `file`), and log and reload text name a file route `file:<name>`. Once serve is listening, the config poller's
+  list was ignored (`src/serve/webhook_reload.ts`). Route files reload as well, in either mode. The admin health snapshot and the dashboard show each route's `source` (`config`, `flag` or `file`, with the route file's name in `file`), and log and reload text name a file route `file:<name>`. Event sources are reconciled last, so they find the reloaded types, trust list and settings; the response counts those in force as `eventSources` ([event sources](../enablers/event-sources.md#running-stopping-and-reloading)). Once serve is listening, the config poller's
   extension reload uses the same options, so it re-reads triggers, webhooks and
   settings too.
 
@@ -2861,7 +2863,7 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   Config](../enablers/datastores.md#managed-config-deployment-architecture) for
   the full deployment guide.
 - **Graceful shutdown.** SIGINT/SIGTERM, and end of file on stdin under
-  `--exit-on-stdin-close`, run the sequence above, closing the
+  `--exit-on-stdin-close`, stop the event sources, then run the sequence above, closing the
   listener once runs drain and the listener grace has passed, then stop the
   heartbeat, worker gateway, pollers and telemetry and remove the PID file. In `--json` mode each phase is emitted as a
   `{ status: "stopping" | "aborting" | "interrupted" | "stopped" }` line, and a

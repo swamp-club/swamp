@@ -26,6 +26,7 @@ import {
   DEFAULT_STALE_TTL_MS,
   InstanceHeartbeatService,
 } from "../instance_heartbeat.ts";
+import { shownEventSource } from "../event_sources/event_source_config.ts";
 import type { MergedServeOptions } from "../serve_config.ts";
 import {
   type ActiveRun,
@@ -3677,6 +3678,10 @@ export function redactServeOptions(
       workflow: wh.workflow,
       scheme: wh.scheme ?? "github",
     })),
+    eventSources: {
+      enabled: opts.eventSourcesEnabled,
+      sources: (opts.eventSources ?? []).map(shownEventSource),
+    },
     webhookRoutesDir: opts.webhookRoutesDir ?? null,
     webhookRoutesPoll: opts.webhookRoutesPoll ?? null,
     maxConcurrentRuns: opts.maxConcurrentRuns ?? null,

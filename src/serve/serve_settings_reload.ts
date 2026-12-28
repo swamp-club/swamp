@@ -261,6 +261,8 @@ export const SETTING_CATALOGUE = {
   queueTimeout: applied("queue-timeout", "queue-timeout"),
   triggerOverrides: applied("triggers"),
   webhookConfigs: applied("webhooks", "webhook"),
+  eventSources: applied("event-sources"),
+  eventSourcesEnabled: applied("event-sources-enabled", "event-sources"),
   webhook: {
     setting: "--webhook",
     flag: "webhook",

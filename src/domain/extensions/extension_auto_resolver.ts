@@ -27,6 +27,7 @@ import type { ExtensionContentMetadata } from "./extension_content.ts";
 import { vaultTypeRegistry } from "../vaults/vault_type_registry.ts";
 import { datastoreTypeRegistry } from "../datastore/datastore_type_registry.ts";
 import { webhookTypeRegistry } from "../webhooks/webhook_type_registry.ts";
+import { eventSourceTypeRegistry } from "../event_sources/event_source_type_registry.ts";
 import { auditSinkTypeRegistry } from "../serve_audit/audit_sink_type_registry.ts";
 import {
   type LockInfo,
@@ -860,6 +861,18 @@ export async function resolveAuditSinkType(
 ): Promise<boolean> {
   await auditSinkTypeRegistry.ensureTypeLoaded(type);
   if (auditSinkTypeRegistry.has(type)) return true;
+  if (!resolver) return false;
+  if (!type.startsWith("@")) return false;
+
+  return await resolver.resolve(type);
+}
+
+export async function resolveEventSourceType(
+  type: string,
+  resolver: ExtensionAutoResolver | null,
+): Promise<boolean> {
+  await eventSourceTypeRegistry.ensureTypeLoaded(type);
+  if (eventSourceTypeRegistry.has(type)) return true;
   if (!resolver) return false;
   if (!type.startsWith("@")) return false;
 

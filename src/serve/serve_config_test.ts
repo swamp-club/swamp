@@ -4323,3 +4323,72 @@ Deno.test("loadServeConfig: version 2 refuses a setting beside config on an exte
     "audit.sinks[0].topic",
   );
 });
+
+Deno.test("mergeServeOptions: event sources come from the file, and --no-event-sources or event-sources-enabled: false turns them off", () => {
+  const sources = [{
+    name: "orders",
+    type: "@acme/kafka",
+    signal: { workflow: "w", key: "k" },
+  }];
+  const merge = (
+    config: Parameters<typeof mergeServeOptions>[0],
+    cli: Record<string, unknown>,
+    flags: string[],
+  ) =>
+    mergeServeOptions(config, cli, parseExplicitFlags(flags), () => undefined);
+  const plain = merge({ "event-sources": sources }, { eventSources: true }, []);
+  assertEquals(plain.eventSources, sources);
+  assertEquals(plain.eventSourcesEnabled, true);
+  assertEquals("eventSources" in merge(null, {}, []), false);
+  assertEquals(
+    merge(
+      { "event-sources": sources, "event-sources-enabled": true },
+      { eventSources: false },
+      ["--no-event-sources"],
+    ).eventSourcesEnabled,
+    false,
+  );
+  assertEquals(
+    merge({ "event-sources-enabled": false }, { eventSources: true }, [])
+      .eventSourcesEnabled,
+    false,
+  );
+});
+
+Deno.test("loadServeConfig: a bad event source is refused, and its unknown key follows the file's version", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const file = join(dir, "serve.yaml");
+    const load = (text: string) => {
+      Deno.writeTextFileSync(file, text);
+      return loadServeConfig(file, dir);
+    };
+    const source = (extra: string) =>
+      `event-sources:\n  - name: orders\n    type: "@acme/kafka"\n${extra}`;
+    const signal =
+      '    signal:\n      workflow: w\n      key: k\n      filter: ${{ event.attributes.kind == "created" }}\n';
+    assertEquals(
+      load(source(signal))?.["event-sources"]?.[0].signal.filter,
+      '${{ event.attributes.kind == "created" }}',
+    );
+    assertThrows(
+      () => load(source("")),
+      Error,
+      "Invalid event-sources[0].signal",
+    );
+    assertThrows(
+      () => load("event-sources-enabled: 1\n"),
+      Error,
+      "Invalid event-sources-enabled",
+    );
+    const unknown = source(`    topic: x\n${signal}`);
+    assertEquals(load(unknown)?.["event-sources"]?.length, 1);
+    assertThrows(
+      () => load(`version: 2\n${unknown}`),
+      Error,
+      "event-sources[0].topic",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});

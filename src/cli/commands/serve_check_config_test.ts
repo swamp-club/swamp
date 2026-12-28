@@ -270,3 +270,24 @@ Deno.test("checkConfigCommand: a version 2 webhooks entry may be optional, and o
     "optional must be true or false",
   );
 });
+
+const eventSourcesYaml = (extra = "") =>
+  "version: 2\n" + extra +
+  "event-sources:\n" +
+  "  - name: orders\n" +
+  "    type: '@acme/not-installed'\n" +
+  "    signal: { workflow: absent, key: order-event }\n";
+
+Deno.test("checkConfigCommand: an event source serve could not run fails the check though serve would start, unless event sources are off", async () => {
+  const data = await checkConfigJson(eventSourcesYaml());
+  assertEquals(data.passed, false);
+  assertEquals(data.wouldStart, true);
+  const issues = data.eventSourceErrors as { source: string }[];
+  assertEquals(issues.map(({ source }) => source), ["orders", "orders"]);
+
+  const off = await checkConfigJson(
+    eventSourcesYaml("event-sources-enabled: false\n"),
+  );
+  assertEquals(off.passed, true);
+  assertEquals("eventSourceErrors" in off, false);
+});

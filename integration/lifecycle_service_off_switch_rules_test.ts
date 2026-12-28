@@ -46,3 +46,25 @@ for (
     );
   });
 }
+
+Deno.test("serve: event sources reach their host only through configuredEventSources, so the off switch leaves none to run", async () => {
+  const wiring = fromFileUrl(
+    new URL(
+      "../src/serve/event_sources/event_source_wiring.ts",
+      import.meta.url,
+    ),
+  );
+  const built = await Deno.readTextFile(wiring);
+  assertEquals([...built.matchAll(/new EventSourceHost\(/g)].length, 1);
+  assert(
+    /new EventSourceHost\(configuredEventSources\(/.test(built),
+    "the host is built from configuredEventSources",
+  );
+  const serve = await Deno.readTextFile(SERVE);
+  const reconciles = [...serve.matchAll(/eventSources\.reconcile\(/g)];
+  assertEquals(reconciles.length, 1);
+  assert(
+    /eventSources\.reconcile\(\s*configuredEventSources\(/.test(serve),
+    "a reload hands it configuredEventSources too",
+  );
+});

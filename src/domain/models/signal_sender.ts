@@ -28,7 +28,8 @@ export interface SignalSendRequest {
   readonly payload: Record<string, unknown>;
   readonly idempotencyKey: string;
   readonly sender: Principal;
-  readonly chain: LifecycleChain;
+  /** absent for a signal no lifecycle transition caused, which starts none */
+  readonly chain?: LifecycleChain;
 }
 
 export type SignalSendOutcome =

@@ -22,11 +22,13 @@ import { parsePrincipal, principalToString } from "./principal.ts";
 import { parseSubject } from "./subject.ts";
 import {
   assertAuthenticatablePrincipal,
+  EVENT_SOURCE_PRINCIPAL,
   isServicePrincipal,
   LIFECYCLE_TIMER_PRINCIPAL,
   LIFECYCLE_TRIGGER_PRINCIPAL,
   parseCredentialPrincipal,
   SCHEDULER_PRINCIPAL,
+  SIGNAL_TRIGGER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "./service_principal.ts";
 
@@ -107,6 +109,8 @@ Deno.test("service principals: every one serve acts as can be named as a grant s
       WEBHOOK_PRINCIPAL,
       LIFECYCLE_TIMER_PRINCIPAL,
       LIFECYCLE_TRIGGER_PRINCIPAL,
+      SIGNAL_TRIGGER_PRINCIPAL,
+      EVENT_SOURCE_PRINCIPAL,
     ]
   ) {
     const text = principalToString(principal);

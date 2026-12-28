@@ -55,6 +55,12 @@ export const SIGNAL_TRIGGER_PRINCIPAL: Principal = Object.freeze({
   id: "signal-trigger",
 });
 
+/** sends an event source's events as signals; it holds no signal grant by default */
+export const EVENT_SOURCE_PRINCIPAL: Principal = Object.freeze({
+  kind: "service",
+  id: "event-source",
+});
+
 export function isServicePrincipal(principal: Principal): boolean {
   return principal.kind === "service";
 }

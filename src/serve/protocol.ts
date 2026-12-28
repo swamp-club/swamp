@@ -1920,6 +1920,8 @@ export interface ServeReloadResponse {
   webhooksReloaded?: number;
   /** audit sinks in force after the reload, when serve has an audit pipeline */
   auditSinks?: number;
+  /** event sources in force after the reload that are not stopped */
+  eventSources?: number;
   /** what the serve.yaml edit changed, setting by setting */
   settings?: ServeReloadSettingsReport;
   /** serve.yaml failed the startup checks, so nothing in it was applied */

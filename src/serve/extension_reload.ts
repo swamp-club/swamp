@@ -848,6 +848,13 @@ export interface ServeReloadOptions {
   auditSinkReloader?: (
     config: ServeConfigFile | null | undefined,
   ) => Promise<number>;
+  /**
+   * makes the running event sources those of the settings now in force; last,
+   * so it finds the reloaded types, trust list, workflows and settings
+   */
+  eventSourceReloader?: () => Promise<
+    { readonly active: number; readonly warnings: readonly string[] }
+  >;
   /** called once the reload has ended, failed or not; it must not throw or block */
   onReloaded?: () => void;
 }
@@ -1095,6 +1102,20 @@ async function runServeReload(
       }
     }
 
+    let eventSources: number | undefined;
+    if (options?.eventSourceReloader && !configReadFailed) {
+      try {
+        const reloaded = await options.eventSourceReloader();
+        eventSources = reloaded.active;
+        for (const warning of reloaded.warnings) warnings.push(warning);
+      } catch (err) {
+        errors.push(
+          "Failed to reload event sources: " +
+            (err instanceof Error ? err.message : String(err)),
+        );
+      }
+    }
+
     return {
       success: !localRefreshFailed,
       ...(localRefreshFailed ? { localRefreshFailed: true } : {}),
@@ -1103,6 +1124,7 @@ async function runServeReload(
       workflowsReloaded,
       webhooksReloaded,
       ...(auditSinks !== undefined ? { auditSinks } : {}),
+      ...(eventSources !== undefined ? { eventSources } : {}),
       ...(settings ? { settings } : {}),
       ...(configRejected ? { configRejected: true } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),

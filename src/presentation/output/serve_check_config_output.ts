@@ -89,6 +89,15 @@ export interface ServeCheckConfigData {
   readonly webhookRouteFileErrors?: readonly WebhookRouteFileError[];
   /** the routes directory is unusable; serve starts with no file routes */
   readonly webhookRoutesDirError?: string;
+  /** serve would start with these sources stopped; any one fails the check */
+  readonly eventSourceErrors?: readonly EventSourceIssue[];
+  /** advisory: what could not be checked on this machine */
+  readonly eventSourceWarnings?: readonly EventSourceIssue[];
+}
+
+export interface EventSourceIssue {
+  readonly source: string;
+  readonly message: string;
 }
 
 export interface WebhookRouteFileError {
@@ -317,6 +326,19 @@ export function renderServeCheckConfig(
     }
   }
 
+  const sourceErrors = data.eventSourceErrors ?? [];
+  const sourceWarnings = data.eventSourceWarnings ?? [];
+  if (sourceErrors.length > 0 || sourceWarnings.length > 0) {
+    lines.push("");
+    lines.push(cyan("Event sources:"));
+    for (const { source, message } of sourceErrors) {
+      lines.push(`  ${red(CROSS)} ${esc(source)}: ${esc(message)}`);
+    }
+    for (const { source, message } of sourceWarnings) {
+      lines.push(`  ${yellow("!")} ${esc(source)}: ${esc(message)}`);
+    }
+  }
+
   const grantErrors = data.grantErrors ?? [];
   const grantWarnings = data.grantWarnings ?? [];
   if (
@@ -377,6 +399,13 @@ export function renderServeCheckConfig(
         : []),
       ...(routeFileErrors.length > 0
         ? [`${routeFileErrors.length} webhook route file(s) refused`]
+        : []),
+      ...(sourceErrors.length > 0
+        ? [
+          `${
+            new Set(sourceErrors.map((issue) => issue.source)).size
+          } event source(s) that cannot run`,
+        ]
         : []),
     ];
     const why = data.refusal !== undefined || tokenKey?.status === "failed" ||

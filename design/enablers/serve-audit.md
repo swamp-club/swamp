@@ -638,6 +638,16 @@ workflow as the resource:
   `errorCode` and `message`. The payload is never recorded. Outcome `failure`
   only for `refused`. A signal that is sent again after a passing refusal is
   audited here once, with its last outcome.
+- `workflow.event_source.start` and `workflow.event_source.stop`: an
+  [event source](event-sources.md) began or ended, as `service:event-source`,
+  with its workflow as the resource. Detail carries `source` and `type`, and for
+  a stop `reason` (`ended`, `returned`, `failed` or `stopped`), `errorCode` and
+  `event`. Only `failed` and `stopped` have outcome `failure`.
+- `workflow.event_source.refused`: an event was refused for a reason that may
+  pass, so its source waits and sends it again; once per event. Detail carries
+  `source`, `type`, `errorCode` and `event`, never the
+  payload. Each signal a source sends is audited as any other signal is, one
+  event per send, so an event that waits has one for every try.
 - `behavior.lifecycle.trigger.versions_skipped`: a look found more new
   versions of a behavior's lifecycle record than it offers (the newest 50), so
   the older ones were never offered to its triggers. Outcome `failure`; detail

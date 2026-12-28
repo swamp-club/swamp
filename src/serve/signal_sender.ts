@@ -107,7 +107,10 @@ function requestRefusal(
       `Signal refused: the idempotency key must be ${IDEMPOTENCY_KEY_FORM}`,
     );
   }
-  if (!SignalChainSchema.safeParse(request.chain).success) {
+  if (
+    request.chain !== undefined &&
+    !SignalChainSchema.safeParse(request.chain).success
+  ) {
     return refused(
       "invalid_request",
       "Signal refused: the chain needs an id and a positive whole depth",
@@ -148,7 +151,9 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
           holdEarly: true,
           acceptsReceipt: true,
           idempotencyKey: request.idempotencyKey,
-          chain: { id: request.chain.id, depth: request.chain.depth },
+          ...(request.chain !== undefined
+            ? { chain: { id: request.chain.id, depth: request.chain.depth } }
+            : {}),
         },
         { principal: request.sender },
         {

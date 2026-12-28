@@ -30,6 +30,7 @@ import type {
   ScheduledRunAuthorizer,
 } from "../libswamp/workflows/scheduled_execution.ts";
 import {
+  EVENT_SOURCE_PRINCIPAL,
   LIFECYCLE_TIMER_PRINCIPAL,
   LIFECYCLE_TRIGGER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
@@ -38,6 +39,8 @@ import {
 import type { TimerSkipReason } from "../domain/models/lifecycle_timer.ts";
 import type { TriggerSkipReason } from "../domain/models/lifecycle_trigger_firing.ts";
 import type { SignalSendOutcome } from "../domain/models/signal_sender.ts";
+import type { EventSourceConfigEntry } from "./event_sources/event_source_config.ts";
+import type { EventSourceNotice } from "./event_sources/event_source_runner.ts";
 import type { WebhookEvent, WebhookRunAuthorizer } from "./webhook.ts";
 import type { WebhookRejectionCoalescer } from "./webhook_audit_coalescer.ts";
 import type {
@@ -305,6 +308,42 @@ export function createWebhookRunAuthorizer(
     }
     return authorization;
   };
+}
+
+/** the message is left out: it is text for the operator, and an extension's error is never audited */
+export function auditEventSourceNotice(
+  ctx: TriggerAuditContext,
+  entry: EventSourceConfigEntry,
+  notice: EventSourceNotice,
+): void {
+  const audit = (
+    action: string,
+    outcome: AuditOutcome,
+    detail: TriggerAudit["detail"],
+  ) =>
+    emitTriggerAuditEvent(ctx, {
+      principal: EVENT_SOURCE_PRINCIPAL,
+      action: `workflow.event_source.${action}`,
+      outcome,
+      workflowName: entry.signal.workflow,
+      sourceIp: LOCAL_SOURCE_IP,
+      detail: { source: entry.name, type: entry.type, ...detail },
+    });
+  switch (notice.kind) {
+    case "started":
+      return audit("start", "success", {});
+    case "ended":
+      return audit("stop", notice.reason === "ended" ? "success" : "failure", {
+        reason: notice.reason,
+        errorCode: notice.code,
+        event: notice.event,
+      });
+    case "refused":
+      return audit("refused", "failure", {
+        errorCode: notice.code,
+        event: notice.event,
+      });
+  }
 }
 
 export type LifecycleTimerAuditEvent =

@@ -500,3 +500,31 @@ Deno.test("renderServeCheckConfig: log mode shows each MCP client allowlist warn
   );
   assertEquals(json.mcpOAuthClientWarnings, data.mcpOAuthClientWarnings);
 });
+
+Deno.test("renderServeCheckConfig: event source errors and warnings are shown in log and json, escaped", () => {
+  const data = {
+    ...tokenMode,
+    passed: false,
+    eventSourceErrors: [
+      { source: "orders", message: "not provided\u001b[2J by any extension" },
+      { source: "orders", message: "no workflow" },
+    ],
+    eventSourceWarnings: [{ source: "audit", message: "was not checked" }],
+  };
+  const output = stripAnsiCode(
+    captureLogs(() => renderServeCheckConfig(data, "log")),
+  );
+  assertStringIncludes(output, "Event sources:");
+  assertStringIncludes(output, "✗ orders: not provided");
+  assertEquals(output.includes("\u001b"), false);
+  assertStringIncludes(output, "! audit: was not checked");
+  assertStringIncludes(
+    output,
+    "Result: FAILED (1 event source(s) that cannot run; swamp serve would start without them)",
+  );
+  const json = JSON.parse(
+    captureLogs(() => renderServeCheckConfig(data, "json")),
+  );
+  assertEquals(json.eventSourceErrors, data.eventSourceErrors);
+  assertEquals(json.eventSourceWarnings, data.eventSourceWarnings);
+});
