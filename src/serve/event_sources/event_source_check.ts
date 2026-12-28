@@ -98,7 +98,8 @@ async function checkType(
     info.origin,
     await deps.trustedCollectives(),
   );
-  if (!trust.trusted) error(untrustedMessage(type, trust.collective));
+  // its schema is its own code, which must not see what the config refers to
+  if (!trust.trusted) return error(untrustedMessage(type, trust.collective));
 
   const subject = `event source '${type}'`;
   const redactor = new SecretRedactor();

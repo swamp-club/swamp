@@ -388,7 +388,8 @@ event-sources:
   `degraded` and names it. Fix the cause, or have `filter` leave the event out,
   then run `swamp serve reload`.
 - `swamp serve check-config` checks the type, config, workflow and key first.
-  `--no-event-sources` runs none.
+  `swamp serve --no-event-sources` runs none; the check still reads them unless
+  the file sets `event-sources-enabled: false`.
 
 To write one, see
 [event-source/api.md](../extension/references/event-source/api.md).

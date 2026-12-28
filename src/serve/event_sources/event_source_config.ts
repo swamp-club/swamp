@@ -104,7 +104,7 @@ export function validateEventSources(
     for (const field of ["filter", "scope"] as const) {
       if (signal[field] !== undefined && typeof signal[field] !== "string") {
         throw refused(
-          `Invalid ${at}.signal.${field}: expected one ${{}} expression`,
+          `Invalid ${at}.signal.${field}: expected one \${{ ... }} expression`,
         );
       }
     }

@@ -246,6 +246,16 @@ Deno.test("EventSignalEmitter: a lease lost while the run is published rejects a
   assertEquals(f.stops, []);
 });
 
+Deno.test("EventSignalEmitter: a lease already lost before the send stands the source down and sends nothing", async () => {
+  const sender = new ScriptedSender();
+  const f = fixture(sender, {
+    publisher: () => Promise.reject(new WriterFencedError(1, 2)),
+  });
+  await assertRejects(() => f.emitter.emit(orderEvent()));
+  assertEquals(f.told, { delivered: 0, fenced: 1 });
+  assertEquals([sender.sent, f.waits, f.stops], [[], [], []]);
+});
+
 Deno.test("EventSignalEmitter: an instance that does not lead sends nothing, and one that lost the lead meanwhile does not resolve", async () => {
   const idle = new ScriptedSender();
   const follower = fixture(idle, { leads: () => false });

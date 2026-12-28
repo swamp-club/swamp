@@ -50,6 +50,7 @@ const workflow = Workflow.create({
 async function check(
   overrides: Partial<EventSourceConfigEntry>,
   deps: Partial<EventSourceCheckDeps> = {},
+  configSchema: z.ZodTypeAny = z.object({ topic: z.string() }),
 ) {
   const type = `@acme/checked-${crypto.randomUUID().slice(0, 8)}`;
   let created = 0;
@@ -57,7 +58,7 @@ async function check(
     type,
     name: "Checked",
     description: "Checked",
-    configSchema: z.object({ topic: z.string() }),
+    configSchema,
     create: () => {
       created++;
       return { run: () => Promise.resolve() };
@@ -106,13 +107,25 @@ Deno.test("checkEventSources: a type no extension provides, or that does not loa
   assertStringIncludes(broken.errors[0], "could not be loaded: bad export");
 });
 
-Deno.test("checkEventSources: an untrusted collective and a config the schema refuses are both said", async () => {
-  const found = await check({ config: { topic: 3 } }, {
+Deno.test("checkEventSources: a config the schema refuses", async () => {
+  const found = await check({ config: { topic: 3 } });
+  assertEquals(found.errors.length, 1);
+  assertStringIncludes(found.errors[0], "topic");
+});
+
+Deno.test("checkEventSources: an untrusted collective's schema is given nothing, and no reference is read for it", async () => {
+  let opened = 0;
+  let parsed = 0;
+  const found = await check({ config: { topic: "@vault=main/topic" } }, {
     trustedCollectives: () => Promise.resolve([]),
-  });
-  assertEquals(found.errors.length, 2);
+    openVault: () => {
+      opened++;
+      return Promise.reject(new Error("no vault is needed"));
+    },
+  }, z.object({ topic: z.string() }).refine(() => ++parsed > 0));
+  assertEquals(found.errors.length, 1);
   assertStringIncludes(found.errors[0], "swamp extension trust add acme");
-  assertStringIncludes(found.errors[1], "topic");
+  assertEquals([found.warnings, opened, parsed], [[], 0, 0]);
 });
 
 Deno.test("checkEventSources: a reference that cannot be read here is a warning, since serve's machine may have it", async () => {

@@ -217,11 +217,12 @@ function eventSourcesComponent(
   sources: readonly HealthSnapshotEventSource[],
 ): ComponentHealth {
   const stopped = sources.filter((source) => source.state === "stopped");
+  const retrying = sources.filter((source) => source.state === "retrying");
   return {
     name: "event-sources",
     healthy: stopped.length === 0,
     message: stopped.length === 0
-      ? `none of ${sources.length} stopped`
+      ? `none of ${sources.length} stopped, ${retrying.length} retrying`
       : `${stopped.length} of ${sources.length} stopped: ${
         stopped.map((source) => source.name).join(", ")
       }`,

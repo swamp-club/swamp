@@ -336,14 +336,19 @@ export function auditEventSourceNotice(
       return audit("stop", notice.reason === "ended" ? "success" : "failure", {
         reason: notice.reason,
         errorCode: notice.code,
-        event: notice.event,
+        event: auditedEventId(notice.event),
       });
     case "refused":
       return audit("refused", "failure", {
         errorCode: notice.code,
-        event: notice.event,
+        event: auditedEventId(notice.event),
       });
   }
+}
+
+/** detail is key=value pairs parted by spaces, and the id is text the upstream chose */
+function auditedEventId(shown: string | undefined): string | undefined {
+  return shown?.replaceAll(" ", "\\u0020").replaceAll("=", "\\u003d");
 }
 
 export type LifecycleTimerAuditEvent =

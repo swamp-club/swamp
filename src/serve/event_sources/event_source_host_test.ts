@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { vaultlessRefusingEvaluate } from "../../domain/expressions/expression_evaluation_service.ts";
 import type { EventSourceBuild } from "./event_source_builder.ts";
 import type { EventSourceConfigEntry } from "./event_source_config.ts";
@@ -175,6 +176,36 @@ Deno.test("EventSourceHost.reconcile: code that will not return holds up its own
   );
   for (const { source } of f.made) source.finish();
   await f.host.stop();
+});
+
+Deno.test("EventSourceHost.reconcile: a source added back while its removal ends is still one the host can stop", async () => {
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<unknown>();
+  let held = false;
+  const f = fixture([A], {
+    waitMs: 20,
+    currentCode: () => {
+      if (!held) return Promise.resolve(undefined);
+      asked.resolve();
+      return answer.promise;
+    },
+  }, true);
+  f.host.lead();
+  await waitFor(() => f.running().length === 1, "the source runs");
+  await f.host.reconcile([]);
+  held = true;
+  const added = f.host.reconcile([A]);
+  await asked.promise;
+  f.made[0].source.finish();
+  await waitFor(() => f.host.status().length === 0, "the removal ends");
+  answer.resolve(undefined);
+  assertEquals(await added, { active: 1, warnings: [] });
+  assertEquals(f.host.status().map((s) => s.name), ["a"]);
+  assertEquals(f.made.length, 2);
+  const stopped = f.host.stop();
+  await assertRejects(() => f.made[1].source.emit());
+  f.made[1].source.finish();
+  await stopped;
 });
 
 Deno.test("EventSourceHost.stop: waits a bounded time and starts nothing afterwards", async () => {

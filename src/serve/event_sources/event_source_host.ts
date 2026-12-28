@@ -162,6 +162,12 @@ export class EventSourceHost {
     if (entry !== undefined) {
       const code = await this.#deps.currentCode(entry.type)
         .catch(() => undefined);
+      if (this.#closed) return undefined;
+      // an earlier reload's removal may have ended meanwhile and taken the slot:
+      // a runner started on it would be one that nothing can stop
+      if (this.#slots.get(name) !== slot) {
+        return await this.#reconcileOne(name, entry);
+      }
       if (slot.runner.isCurrent(entry, code)) return undefined;
     }
     if (this.#closed) return undefined;

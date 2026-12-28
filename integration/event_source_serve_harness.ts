@@ -65,11 +65,11 @@ export const EVENT_GRANTS: Grant[] = [
 /** one run per order, which then waits, so what an event started stays to be counted */
 export async function orderWorkflow(
   repo: Pick<ServeRepo, "repoContext">,
-  name = `fulfil-${crypto.randomUUID().slice(0, 8)}`,
+  autoResume = false,
 ): Promise<Workflow> {
   const workflow = Workflow.create({
-    name,
-    autoResume: false,
+    name: `fulfil-${crypto.randomUUID().slice(0, 8)}`,
+    autoResume,
     inputs: {
       required: ["order", "total"],
       properties: { order: { type: "string" }, total: { type: "number" } },
@@ -118,6 +118,7 @@ export interface EventSourceSpec {
   readonly workflow: string;
   readonly config?: Record<string, unknown>;
   readonly filter?: string;
+  readonly key?: string;
 }
 
 /** settings as serve reads them from a serve.yaml with these sources */
@@ -138,7 +139,7 @@ export async function eventSettings(
         ...(spec.config ? { config: spec.config } : {}),
         signal: {
           workflow: spec.workflow,
-          key: ORDER_KEY,
+          key: spec.key ?? ORDER_KEY,
           ...(spec.filter !== undefined ? { filter: spec.filter } : {}),
           scope: "${{ event.attributes.orderId }}",
           payload: { total: "${{ event.body.total }}" },

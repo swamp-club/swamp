@@ -40,7 +40,7 @@ const logger = getSwampLogger(["serve", "event-sources"]);
 export const FIRST_RESTART_MS = 1_000;
 export const LONGEST_RESTART_MS = 5 * 60_000;
 const STANDBY_CHECK_MS = 1_000;
-/** a start commonly takes a moment to be recorded, which is not worth a line */
+/** told of any sooner, every start still being recorded would be a refusal */
 const QUIET_WAIT_MS = 5_000;
 
 /**

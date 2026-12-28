@@ -189,6 +189,10 @@ export class EventSignalEmitter {
         }, signal);
       } catch (error) {
         if (signal.aborted) throw endedError();
+        if (isLeaseLost(error)) {
+          this.#deps.onFenced();
+          throw endedError();
+        }
         // the error's text may hold the payload, so only its class is said
         logger.debug(
           "Sending an event of source {source} failed: {error}",

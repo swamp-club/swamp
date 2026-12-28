@@ -17,10 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
 import "../src/domain/models/models.ts";
+import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { eventSourceHealth } from "../src/serve/event_sources/event_source_wiring.ts";
 import {
   EVENT_GRANTS,
@@ -31,9 +34,12 @@ import {
   runsOf,
 } from "./event_source_serve_harness.ts";
 import { withServeRepo } from "./serve_request_harness.ts";
+import { settled } from "./serve_signal_harness.ts";
+import { sweepSignalStarts } from "../src/serve/signal_start.ts";
 
 await initializeLogging({});
 
+const MARKER = "zqmarker";
 const opts = { sanitizeOps: false, sanitizeResources: false };
 
 Deno.test({
@@ -173,68 +179,205 @@ Deno.test({
 
 Deno.test({
   name:
-    "event source in serve: a refusal stops the source, and no event or config text reaches health, audit or the JSON line",
+    "event source in serve: an event wakes the run that waits for it, and one for an order whose run goes on is held for the next run",
+  ...opts,
+  fn: () =>
+    withServeRepo(async (repo) => {
+      const workflow = await orderWorkflow(repo, true);
+      using orders = registerUpstreamType();
+      using shipped = registerUpstreamType();
+      const settings = await eventSettings(repo.repoDir, [
+        { name: "orders", type: orders.type, workflow: workflow.name },
+        {
+          name: "shipped",
+          type: shipped.type,
+          workflow: workflow.name,
+          key: "shipped",
+        },
+      ]);
+      await using serve = eventServe(repo, settings);
+      serve.host.lead();
+      orders.upstream.publish({ total: 3 }, { orderId: "o-1" });
+      await waitFor(
+        async () => (await runsOf(repo, workflow))[0]?.status === "suspended",
+        "the run waits for its shipment",
+      );
+      orders.upstream.publish({ total: 4 }, { orderId: "o-1" });
+      await waitFor(
+        () => orders.upstream.acknowledged() === 2,
+        "the second event of the order is held",
+      );
+      assertEquals((await runsOf(repo, workflow)).length, 1);
+
+      shipped.upstream.publish({ total: 0 }, { orderId: "o-1" });
+      await waitFor(
+        () => shipped.upstream.acknowledged() === 1,
+        "the shipment is acknowledged",
+      );
+      const runs = async () =>
+        (await runsOf(repo, workflow))
+          .map((run) => `${run.inputs?.total} ${run.status}`).sort();
+      await waitFor(
+        async () => (await runs()).join() === "3 succeeded",
+        "the woken run ends",
+      );
+      await settled(serve.ctx);
+      await sweepSignalStarts(serve.ctx);
+      await waitFor(
+        async () => (await runs()).join() === "3 succeeded,4 suspended",
+        "the held event starts the next run",
+      );
+    }),
+});
+
+Deno.test({
+  name:
+    "event source in serve: an instance that lost the lead delivers nothing, and does again once it leads",
   ...opts,
   fn: () =>
     withServeRepo(async (repo) => {
       const workflow = await orderWorkflow(repo);
-      const marker = "zqmarker";
-      for (
-        const { grants, code } of [
-          { grants: [EVENT_GRANTS[1]], code: "forbidden" },
-          {
-            grants: [
-              EVENT_GRANTS[0],
-              {
-                ...EVENT_GRANTS[1],
-                id: crypto.randomUUID(),
-                effect: "deny" as const,
-              },
-            ],
-            code: "start_denied",
-            trusted: ["acme"],
-          },
-          {
-            grants: EVENT_GRANTS,
-            code: "invalid_payload",
-          },
-        ]
-      ) {
-        using source = registerUpstreamType();
-        const settings = await eventSettings(repo.repoDir, [{
-          name: `orders-${code.replaceAll("_", "-")}`,
-          type: source.type,
-          workflow: workflow.name,
-          config: { password: marker },
-        }]);
-        await using serve = eventServe(repo, settings, { grants });
-        serve.host.lead();
-        source.upstream.publish(
-          { total: code === "invalid_payload" ? marker : 3, note: marker },
-          { orderId: `o-${code}` },
-        );
-        await waitFor(
-          () => serve.host.status()[0].state === "stopped",
-          `the source stops on ${code}`,
-        );
-        assertEquals(source.upstream.acknowledged(), 0);
-        const [line] = serve.jsonLines.map((text) => JSON.parse(text));
-        assertEquals(line.status, "event_source_stopped");
-        assertEquals(line.code, code);
-        assertEquals(line.event, "1");
-        const shown = JSON.stringify([
-          eventSourceHealth(serve.host.status()),
-          serve.audit,
-          serve.jsonLines,
-        ]);
-        assertEquals(shown.includes(marker), false, shown);
-        assert(
-          serve.audit.some((event) =>
-            event.action === "workflow.event_source.stop" &&
-            event.principalId === "event-source"
-          ),
-        );
-      }
+      using source = registerUpstreamType();
+      const settings = await eventSettings(repo.repoDir, [{
+        type: source.type,
+        workflow: workflow.name,
+      }]);
+      await using serve = eventServe(repo, settings);
+      serve.host.lead();
+      const state = () => serve.host.status()[0].state;
+      await waitFor(() => state() === "running", "the source runs");
+      serve.leads = false;
+      source.upstream.publish({ total: 3 }, { orderId: "o-1" });
+      await waitFor(() => state() === "standby", "the source stands by");
+      assertEquals(source.upstream.acknowledged(), 0);
       assertEquals(await runsOf(repo, workflow), []);
+
+      serve.leads = true;
+      await waitFor(() => state() === "running", "the source runs again");
+      source.upstream.redeliver();
+      await waitFor(
+        () => source.upstream.acknowledged() === 1,
+        "the event that came again is acknowledged",
+      );
+      assertEquals((await runsOf(repo, workflow)).length, 1);
+    }),
+});
+
+/** one row per way an event or a run of a source can fail */
+const FAILURES: {
+  readonly code: string;
+  readonly grants?: Grant[];
+  readonly total?: unknown;
+  readonly filter?: string;
+  readonly throws?: boolean;
+}[] = [
+  { code: "forbidden", grants: [EVENT_GRANTS[1]] },
+  {
+    code: "start_denied",
+    grants: [
+      EVENT_GRANTS[0],
+      { ...EVENT_GRANTS[1], id: crypto.randomUUID(), effect: "deny" },
+    ],
+  },
+  { code: "invalid_payload", total: MARKER },
+  { code: "mapping_failed", total: "${{ " + MARKER + " }}" },
+  { code: "mapping_failed", filter: "${{ event.body.note > 1 }}" },
+  { code: "failed", throws: true },
+];
+
+Deno.test({
+  name:
+    "event source in serve: however an event fails, no event or config text reaches a log, health, audit or the JSON line",
+  ...opts,
+  fn: () =>
+    withServeRepo(async (repo) => {
+      const workflow = await orderWorkflow(repo);
+      const records: LogRecord[] = [];
+      await configure({
+        sinks: { capture: (record: LogRecord) => records.push(record) },
+        loggers: [
+          { category: [], lowestLevel: "debug", sinks: ["capture"] },
+          { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+        ],
+        reset: true,
+      });
+      try {
+        for (const [i, failure] of FAILURES.entries()) {
+          const { code } = failure;
+          using source = registerUpstreamType((inner) =>
+            failure.throws
+              ? {
+                run: () =>
+                  Promise.reject(new Error(`refused password ${MARKER}`)),
+              }
+              : inner
+          );
+          const settings = await eventSettings(repo.repoDir, [{
+            name: `orders-${i}`,
+            type: source.type,
+            workflow: workflow.name,
+            config: { password: "@env=EVENT_PASSWORD" },
+            ...(failure.filter !== undefined ? { filter: failure.filter } : {}),
+          }]);
+          await withMockedEnv({ EVENT_PASSWORD: MARKER }, async () => {
+            await using serve = eventServe(repo, settings, {
+              ...(failure.grants ? { grants: failure.grants } : {}),
+            });
+            serve.host.lead();
+            source.upstream.publish(
+              { total: failure.total ?? 3, note: MARKER },
+              { orderId: `o-${i}` },
+            );
+            const last = () => serve.host.status()[0];
+            await waitFor(
+              () => last().state === (failure.throws ? "retrying" : "stopped"),
+              `row ${i} (${code}) fails`,
+            );
+            assertEquals(source.created, [{ password: MARKER }]);
+            assertEquals(source.upstream.acknowledged(), 0);
+            const audited = serve.audit.filter((event) =>
+              event.action === "workflow.event_source.stop"
+            );
+            assertEquals(audited.length, 1);
+            assertEquals(audited[0].principalId, "event-source");
+            const lines = serve.jsonLines.map((text) => JSON.parse(text));
+            if (failure.throws) {
+              assertEquals(lines, []);
+              assertStringIncludes(last().lastError ?? "", "refused password");
+              assertEquals(
+                JSON.stringify(serve.audit).includes("refused password"),
+                false,
+              );
+            } else {
+              assertEquals(
+                lines.map(({ status, code, event }) => [status, code, event]),
+                [["event_source_stopped", code, "1"]],
+              );
+            }
+            const surfaces = {
+              health: eventSourceHealth(serve.host.status()),
+              audit: serve.audit,
+              lines: serve.jsonLines,
+              logs: records.map((record) => [
+                record.message.map(String).join(""),
+                Deno.inspect(record.properties, { depth: 10 }),
+              ]),
+            };
+            for (const [where, held] of Object.entries(surfaces)) {
+              const text = JSON.stringify(held);
+              const at = text.indexOf(MARKER);
+              assertEquals(
+                at < 0 ? "" : text.slice(Math.max(0, at - 200), at),
+                "",
+                `row ${i} (${code}): ${where} holds event or config text`,
+              );
+            }
+          });
+        }
+        assert(records.length > 0);
+        assertEquals(await runsOf(repo, workflow), []);
+      } finally {
+        await reset();
+      }
     }),
 });

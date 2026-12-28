@@ -82,8 +82,14 @@ Deno.test("validateEventSources: refuses each bad part by its path", () => {
     [[entry({ signal: undefined })], "event-sources[0].signal"],
     [[signal({ workflow: 3 })], "event-sources[0].signal.workflow"],
     [[signal({ key: undefined })], "event-sources[0].signal.key"],
-    [[signal({ filter: true })], "event-sources[0].signal.filter"],
-    [[signal({ scope: 1 })], "event-sources[0].signal.scope"],
+    [
+      [signal({ filter: true })],
+      "event-sources[0].signal.filter: expected one ${{ ... }} expression",
+    ],
+    [
+      [signal({ scope: 1 })],
+      "event-sources[0].signal.scope: expected one ${{ ... }} expression",
+    ],
     [[signal({ payload: "x" })], "event-sources[0].signal.payload"],
     [[signal({ scope: "${{ [HOST-1] }}" })], "scope may read only event"],
     [[signal({ filter: "${{ event. }}" })], "filter holds an expression"],

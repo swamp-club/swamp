@@ -699,11 +699,12 @@ Deno.test("auditEventSourceNotice: starts, ends and refusals are recorded on the
   audit({ kind: "started" });
   audit({ kind: "ended", reason: "ended" });
   audit({ kind: "ended", reason: "failed" });
+  audit({ kind: "ended", reason: "returned" });
   audit({
     kind: "ended",
     reason: "stopped",
     code: "forbidden",
-    event: '"e 1"',
+    event: '"e reason=ended"',
     message: "zq",
   });
   audit({ kind: "refused", code: "busy", event: '"e-2"' });
@@ -728,7 +729,12 @@ Deno.test("auditEventSourceNotice: starts, ends and refusals are recorded on the
       [
         "workflow.event_source.stop",
         "failure",
-        'source=orders type=@acme/kafka reason=stopped errorCode=forbidden event="e 1"',
+        "source=orders type=@acme/kafka reason=returned",
+      ],
+      [
+        "workflow.event_source.stop",
+        "failure",
+        'source=orders type=@acme/kafka reason=stopped errorCode=forbidden event="e\\u0020reason\\u003dended"',
       ],
       [
         "workflow.event_source.refused",

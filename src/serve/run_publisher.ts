@@ -46,7 +46,7 @@ export interface ServeRunPublisherDeps {
   /** the run's own: a cancel or serve's shutdown ends the wait */
   readonly signal?: AbortSignal;
   readonly onLeaseLost: (listener: () => void) => () => void;
-  /** absent, those of a workflow step */
+  /** absent: the notices a workflow step gives */
   readonly notices?: SlowPublishNotices;
   /** the fence this process writes under now */
   readonly fence: () => number | undefined;
