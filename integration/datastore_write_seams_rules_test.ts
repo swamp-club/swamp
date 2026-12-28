@@ -342,7 +342,7 @@ function hookReferencesOutsideSignalChange(
           );
           const after = source.slice(start + match[0].length);
           if (
-            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|commitNowOrStage|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|forwardsToServe)\(\s*$/
+            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|commitNowOrStage|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|liveVersionsOf|forwardsToServe)\(\s*$/
               .test(
                 before,
               ) &&
@@ -1273,7 +1273,8 @@ Deno.test("datastore write seams: repositories reference their hook only as sign
       "or looks up its unit's version floor\n" +
       "with versionFloorSource(this.<hook>), its filter with\n" +
       "unitAdmitsKey(this.<hook>, key), or reads a key's committed version\n" +
-      "or whether it forwards with storedVersionOf(this.<hook>, …) or\n" +
+      "or a name's live ones, or whether it forwards, with\n" +
+      "storedVersionOf(this.<hook>, …), liveVersionsOf(this.<hook>, …) or\n" +
       "forwardsToServe(this.<hook>), so the unit of work sees every\n" +
       "change.\n" +
       "Do not call the hook, pass it on, or store it.",

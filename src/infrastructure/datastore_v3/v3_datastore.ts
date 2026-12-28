@@ -3089,6 +3089,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           );
           return sha256 === undefined ? "absent" : { sha256 };
         },
+        liveVersions: (partition, dataName) =>
+          commitStore.liveDataVersions(
+            unitNamespace.toString(),
+            partition,
+            dataName,
+          ),
         async staleConfigEdits(partition) {
           const ns = unitNamespace.toString();
           const stale = [];

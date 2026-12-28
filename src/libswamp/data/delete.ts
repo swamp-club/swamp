@@ -125,6 +125,7 @@ export interface DataDeleteDeps {
   preview: (
     target: DataOwnerTarget,
     dataName: string,
+    version?: number,
   ) => Promise<DeletePreview>;
   batchDelete: (
     target: DataOwnerTarget,
@@ -259,8 +260,8 @@ export function createDataDeleteDeps(
     ),
     delete: ({ ref, ...owner }, dataName, version, force) =>
       service.delete(ref, dataName, version, { ...owner, force }),
-    preview: ({ ref, ...owner }, dataName) =>
-      service.previewDelete(ref, dataName, owner),
+    preview: ({ ref, ...owner }, dataName, version) =>
+      service.previewDelete(ref, dataName, { ...owner, version }),
     batchDelete: ({ ref, ...owner }, filter, force) =>
       service.batchDelete(ref, filter, { ...owner, force }),
     batchPreview: ({ ref, ...owner }, filter) =>
@@ -271,7 +272,7 @@ export function createDataDeleteDeps(
 export async function dataDeletePreview(
   ctx: LibSwampContext,
   deps: DataDeleteDeps,
-  input: DataOwnerTargetInput & { dataName: string },
+  input: DataOwnerTargetInput & { dataName: string; version?: number },
 ): Promise<DataDeletePreview> {
   ctx.logger
     .debug`Previewing data delete: model=${input.modelIdOrName}, dataName=${input.dataName}`;
@@ -283,7 +284,11 @@ export async function dataDeletePreview(
   if (!resolved.ok) {
     throw new Error(resolved.error.message, { cause: resolved.error });
   }
-  const preview = await deps.preview(resolved.target, input.dataName);
+  const preview = await deps.preview(
+    resolved.target,
+    input.dataName,
+    input.version,
+  );
   return {
     modelId: preview.modelId,
     modelName: preview.modelName,

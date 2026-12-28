@@ -96,6 +96,11 @@ export interface CommitLogEngine {
     fn: (root: CommitLogRootView) => Promise<T>,
   ): Promise<T>;
   storedVersion?(partition: PartitionKey, key: string): Promise<PutExpect>;
+  /** the versions of a data name the log counts as live, held or not */
+  liveVersions?(
+    partition: PartitionKey,
+    dataName: string,
+  ): Promise<readonly number[]>;
   /** true when commits go to serve, which decides each on its sender's grants */
   readonly forwardsToServe?: boolean;
   configLoaded?(partition: PartitionKey): void;
@@ -491,6 +496,16 @@ export async function storedVersionOf(
 ): Promise<PutExpect | undefined> {
   if (markDirty === undefined) return undefined;
   return await engines.get(markDirty)?.storedVersion?.(partition, key);
+}
+
+export async function liveVersionsOf(
+  markDirty: MarkDirtyHook | undefined,
+  partition: PartitionKey,
+  dataName: string,
+): Promise<readonly number[]> {
+  if (markDirty === undefined) return [];
+  return await engines.get(markDirty)?.liveVersions?.(partition, dataName) ??
+    [];
 }
 
 export function lastOpenUnitCheckpointAt(

@@ -587,7 +587,10 @@ What each removal keeps:
   through the catalog's rename forwards
   ([data-query.md](../enablers/data-query.md#rename-forwards)). A name whose
   latest version is such a tombstone is refused, naming the name its data has
-  now, so a tombstone always carries the name it is stored under.
+  now, so a tombstone always carries the name it is stored under. Stores an
+  older swamp let rename a name twice are found and repaired as
+  [datastores.md](../enablers/datastores.md#what-a-second-rename-left-behind)
+  describes.
 
 `gc`, `prune` and `delete` take the global datastore lock. On a remote
 datastore they push their deletions in the same sync. `gc --dry-run` and
