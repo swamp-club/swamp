@@ -2056,6 +2056,7 @@ async function captureWithheldErrors(fn: () => void): Promise<LogRecord[]> {
 for (
   const [label, message] of [
     ["an absolute Unix path", "deno bundle failed for /tmp/abc/m.ts"],
+    ["a path on a macOS volume", "Invalid vault config in /Volumes/w/r/a.yaml"],
     ["a .swamp path", "cannot read repo/.swamp/data/x/raw"],
     ["a Windows path", "cannot open C:\\Users\\me\\m.ts"],
   ]
