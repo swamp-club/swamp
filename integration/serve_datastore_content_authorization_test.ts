@@ -3305,3 +3305,75 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name:
+    "forwarded content: a version an admin replaced while its type could not be loaded is no longer approved",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const all = (
+      name: string,
+      actions: Grant["actions"],
+      kind: Grant["resource"]["kind"],
+    ) =>
+      grant({
+        subject: { kind: "user", name },
+        actions,
+        resource: { kind, pattern: "*" },
+      });
+    await withServer(
+      [
+        all("caller", ["admin"], "access"),
+        all("bob", ["read", "write", "run", "tag"], "model"),
+      ],
+      async (server) => {
+        server.ctx.controlPlaneStore = new FileSystemControlPlaneStore(
+          join(server.ctx.repoDir, ".swamp"),
+        );
+        const model = modelRegistry.get(server.modelType)!;
+        model.definedBy = "admin";
+        const push = async (env: string, token: string) => {
+          const answer = await forward(server, behaviorPartition("web"), [
+            webEdit(
+              server,
+              editedWeb(server, (data) => {
+                data.tags = { env };
+              }),
+            ),
+          ], token);
+          assertEquals(answer.status, 200, JSON.stringify(answer.json));
+        };
+        const bobRuns = async () => {
+          const reply = JSON.stringify(
+            await sendRequest(server.ctx, {
+              type: "model.method.run",
+              id: crypto.randomUUID(),
+              payload: { modelIdOrName: "web", methodName: "noop" },
+            }, { kind: "user", id: "bob" }),
+          );
+          if (reply.includes('"definition_not_approved"')) {
+            return "not approved";
+          }
+          return reply.includes('"type":"error"') ? reply : "ran";
+        };
+        await push("first", "alice-token");
+        assertEquals(await bobRuns(), "ran");
+        modelRegistry.invalidateType(server.modelType);
+        // the same content again replaces nothing
+        await push("first", "bob-token");
+        modelRegistry.register(model);
+        assertEquals(await bobRuns(), "ran");
+        modelRegistry.invalidateType(server.modelType);
+        await push("second", "alice-token");
+        await push("first", "bob-token");
+        modelRegistry.register(model);
+        assertEquals(await bobRuns(), "not approved");
+        await push("first", "alice-token");
+        assertEquals(await bobRuns(), "ran");
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});

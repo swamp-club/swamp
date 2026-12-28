@@ -2683,9 +2683,12 @@ differently from others in three ways.
 
 Deleting one through serve removes its approval, so an identical copy put back
 later does not run until an admin saves it. If its approval was left behind, a
-push that puts it back by someone who is not an admin removes it. Grants protect serve only: someone who
-can write the repository's files directly can remove a definition without serve,
-which leaves its approval in place, and put the same content back.
+push that puts it back by someone who is not an admin removes it. A change saved
+while the type cannot be loaded, whoever makes it, also ends the last approval.
+
+Grants protect serve only: someone who can write the repository's files directly
+can remove a definition without serve, which leaves its approval in place, and
+put the same content back.
 
 The approval covers a secret, never a run. It holds only for a `vault.get` whose
 vault and key are written out in the approved global arguments, and only for the

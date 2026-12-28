@@ -84,7 +84,8 @@ export function definitionApprovals(
 
 /**
  * records what an admin saves. It asks for itself whether the writer is one, so
- * no write path can forget to. With no authentication nobody is known to be
+ * no write path can forget to. With no authentication nobody is known to be.
+ * Any other change ends the last approval, unless a copy only shares its id
  */
 export async function approveAdminDefinition(
   ctx: Pick<ConnectionContext, "controlPlaneStore" | "authConfig">,
@@ -92,10 +93,18 @@ export async function approveAdminDefinition(
   definition: Definition,
   adminDefined: AdminDefinedTypes,
   byAdmin: () => boolean,
+  copyOfNamed = false,
 ): Promise<void> {
-  if (ctx.authConfig.mode === "none" || !await adminDefined(type)) return;
-  if (!byAdmin()) return;
-  await definitionApprovals(ctx)?.approve(
-    definitionContent(ModelType.create(type), definition),
-  );
+  const approvals = definitionApprovals(ctx);
+  if (approvals === undefined || ctx.authConfig.mode === "none") return;
+  const modelType = ModelType.create(type);
+  if (await adminDefined(type) && byAdmin()) {
+    await approvals.approve(definitionContent(modelType, definition));
+    return;
+  }
+  const loaded = modelRegistry.get(modelType);
+  const ordinary = loaded !== undefined && loaded.definedBy !== "admin";
+  if (ordinary || copyOfNamed) return;
+  const content = definitionContent(modelType, definition);
+  if (!await approvals.isApproved(content)) await approvals.revoke(content);
 }

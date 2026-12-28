@@ -706,6 +706,7 @@ async function approved(
   context: ContentCheckContext,
   after: Definition,
   before: Definition | undefined,
+  copyOfNamed = false,
 ): Promise<undefined> {
   const { type } = declaredDefinition(after);
   if (type === undefined) return;
@@ -729,7 +730,14 @@ async function approved(
     }
   }
   context.whenLanded(() =>
-    approveAdminDefinition(ctx, type, after, context.adminDefined, byAdmin)
+    approveAdminDefinition(
+      ctx,
+      type,
+      after,
+      context.adminDefined,
+      byAdmin,
+      copyOfNamed,
+    )
   );
 }
 
@@ -1082,7 +1090,7 @@ async function checkAutoDefinition(
     (before !== undefined && withoutGlobals(before) === withoutGlobals(after));
   if (!directShape) {
     return await behaviorEditRefusal(context, op, after, before) ??
-      await approved(context, after, before);
+      await approved(context, after, before, namedHolder !== null);
   }
   if (
     !isAdminOnlyModelType(
@@ -1125,7 +1133,7 @@ async function checkAutoDefinition(
       `sensitive global arguments ${leaked.join(", ")} hold literal values`,
     );
   }
-  return await approved(context, after, before);
+  return await approved(context, after, before, namedHolder !== null);
 }
 
 /**
