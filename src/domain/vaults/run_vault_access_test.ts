@@ -523,3 +523,19 @@ Deno.test("RunVaultAccess.forDefinition: refused while either the starter or the
   await RunVaultAccess.create({ policy: limited }).forDefinition("helper")
     .check("agents", "read", "get", "key");
 });
+
+Deno.test("RunVaultAccess.forDefinition: an approval overrides a refusal by grants, never one for want of a known runner", async () => {
+  const refusing = (notByApproval?: string): VaultPrincipalPolicy => ({
+    principal: "user:bob",
+    decide: () => ({ allowed: false, notByApproval, reason: "refused" }),
+  });
+  const read = (policy: VaultPrincipalPolicy) =>
+    RunVaultAccess.create({ policy }).forDefinition("helper")
+      .check("agents", "read", "get", "key");
+  await read(refusing());
+  const error = await assertRejects(
+    () => read(refusing("no longer known")),
+    VaultAccessDeniedError,
+  );
+  assertEquals(error.code, "vault_access_denied");
+});

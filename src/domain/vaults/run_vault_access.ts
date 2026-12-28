@@ -259,8 +259,9 @@ export class RunVaultAccess {
   }
 
   /**
-   * for secrets a definition may read whoever runs it, so long as it is
-   * known who that is and they could not read any vault themselves; a workflow's list still holds
+   * for secrets a definition may read whoever runs it, so long as it is known
+   * who that is and they could not read any vault themselves; a workflow's list
+   * still holds
    */
   forDefinition(definition: string): RunVaultAccess {
     return new RunVaultAccess(
