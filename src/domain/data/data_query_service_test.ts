@@ -39,6 +39,7 @@ import {
 import { withSpan } from "../../infrastructure/tracing/mod.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import {
+  assertDataQueryArguments,
   computeLatestFlags,
   createQueryEnvironment,
   type DataQueryOptions,
@@ -9629,4 +9630,37 @@ Deno.test("DataQueryService.queryPage: a record include rejects is never counted
 
   assertEquals(page.results, ["run-1"]);
   assertEquals(page.specCollisions, undefined);
+});
+
+Deno.test("assertDataQueryArguments: refuses what query() refuses without resolvers, in the same words", async () => {
+  using t = setupTest();
+  const cases: [string, string?][] = [
+    ["name == 5"],
+    ["name =="],
+    ["nosuch == 5"],
+    ["name"],
+    ["now() > createdAt"],
+    ['workflowRunId == latestRun("w")'],
+    ['model("m") && name == 5'],
+    ["isLatest", 'latestRun("w")'],
+    ["isLatest", 'behavior("b")'],
+    ["isLatest", "name + 5"],
+    ["isLatest", "name +"],
+    ["nosuch == 5", "name +"],
+  ];
+  for (const [predicate, select] of cases) {
+    const expected = await assertRejects(() =>
+      t.service.query(predicate, { select })
+    ) as Error;
+    const actual = assertThrows(() =>
+      assertDataQueryArguments(createQueryEnvironment(), { predicate, select })
+    ) as Error;
+    assertEquals(actual.message, expected.message, `${predicate} | ${select}`);
+  }
+  for (
+    const [predicate, select] of [["size > 1", "[name] + [size]"], ["true", ""]]
+  ) {
+    await t.service.query(predicate, { select });
+    assertDataQueryArguments(createQueryEnvironment(), { predicate, select });
+  }
 });

@@ -17,9 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { Environment } from "cel-js";
-import { typedQueryEnvironment } from "./query_field_types.ts";
+import { checkFieldTypes, typedQueryEnvironment } from "./query_field_types.ts";
 
 function queryEnvironment(): Environment {
   return new Environment({
@@ -82,5 +82,67 @@ Deno.test("typedQueryEnvironment: leaves the given environment as it was and ref
     () => typed.parse("size == 5")({ size: 5 }),
     Error,
     "only checks expressions",
+  );
+});
+
+Deno.test("checkFieldTypes: accepts a number field beside an int inside a list or map", () => {
+  const env = queryEnvironment();
+  for (
+    const expression of [
+      "2 in [version]",
+      "[version] == [2]",
+      "[2] != [version]",
+      '{"s": size} == {"s": 100}',
+      "size in {100: true}",
+      "size in {100u: true}",
+      "{size: 1} == {100u: 1}",
+      "[[size]] == [[100]]",
+      "[size] in [[100]]",
+      "[1, 2].exists(v, [v] == [version])",
+      "([version]) == ([2]) && {'s': [size]} == {'s': [100]}",
+      "[1, 2, 3][version] == 3",
+      '([name] + [size]) == ["log", 14]',
+      "isLatest == (size == 5) && [version] == [2]",
+    ]
+  ) {
+    assertEquals(checkFieldTypes(env, expression).type, "bool", expression);
+  }
+  for (const expression of ["[name] + [size]", "[size] + [1]"]) {
+    assertEquals(checkFieldTypes(env, expression).valid, true, expression);
+  }
+});
+
+Deno.test("checkFieldTypes: rejects a list or map comparison that no record matches", () => {
+  const env = queryEnvironment();
+  for (
+    const expression of [
+      "5 in [name]",
+      "[name] == [5]",
+      "2u in [version]",
+      "[version] == [2u]",
+      '{"s": size} == {"s": 100u}',
+      '{"s": name} == {"s": 5}',
+      "name in {5: true}",
+      "null in [name]",
+      "[size] == [null]",
+      "[size] == {0: 100}",
+      '[1, 2, 3]["a"] == 1',
+      "[size] + 1 == [100, 1]",
+      '["x"] in tags',
+    ]
+  ) {
+    assertEquals(checkFieldTypes(env, expression).valid, false, expression);
+  }
+});
+
+Deno.test("checkFieldTypes: a mismatch beside an accepted container is refused, quoting the source as written", () => {
+  const message = checkFieldTypes(
+    queryEnvironment(),
+    "([version]) == [2] && size in {100: true} && name == 5",
+  ).error?.message ?? "";
+  assertStringIncludes(message, "no such overload: string == int");
+  assertStringIncludes(
+    message,
+    "([version]) == [2] && size in {100: true} && name == 5",
   );
 });

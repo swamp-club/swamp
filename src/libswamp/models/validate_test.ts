@@ -240,6 +240,59 @@ Deno.test(
   },
 );
 
+Deno.test("createModelValidateDeps: a data.query() that fails on any data fails Expression paths, one built at run time does not", async () => {
+  await withTempDir(async (dir) => {
+    const type = ModelType.create("test/query-validate");
+    const modelDef: ModelDefinition = defineModel({
+      type,
+      version: "2026.01.01.1",
+      methods: {
+        execute: {
+          description: "Run",
+          arguments: z.object({ run: z.string() }),
+          execute: () => Promise.resolve({ dataHandles: [] }),
+        },
+      },
+    });
+    const store = new CatalogStore(":memory:");
+    try {
+      const deps = createModelValidateDeps(
+        dir,
+        undefined,
+        undefined,
+        new FileSystemUnifiedDataRepository(dir, undefined, store),
+        store,
+      );
+      const expressionPaths = async (run: string) => {
+        const { results } = await deps.validateModel(
+          Definition.create({
+            name: "c",
+            methods: { execute: { arguments: { run } } },
+          }),
+          modelDef,
+          type,
+        );
+        return results.find((r) => r.name === "Expression paths");
+      };
+      const refused = await expressionPaths(
+        "${{ data.query('name == 5').size() }}",
+      );
+      assertEquals(refused?.passed, false);
+      assertStringIncludes(
+        refused?.error ?? "",
+        'at "methods.execute.arguments.run" fails whatever data it reads: ' +
+          "Invalid query predicate: no such overload: string == int",
+      );
+      const built = await expressionPaths(
+        "${{ data.query('name == ' + self.name).size() }}",
+      );
+      assertEquals(built?.passed, true, built?.error);
+    } finally {
+      store.close();
+    }
+  });
+});
+
 function makeDeps(
   overrides?: Partial<ModelValidateDeps>,
 ): ModelValidateDeps {

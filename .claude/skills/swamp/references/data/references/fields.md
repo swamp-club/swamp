@@ -39,7 +39,11 @@ when a `name == "..."` query finds nothing but data with that spec name exists,
 Comparing a field with a value of another type (`name == 5`, `size > "a"`) fails
 the query with `no such overload`. `size` and `version` compare with int
 literals, but integer arithmetic needs a cast: `int(size) % 2 == 0`. `== null`
-always passes the check.
+always passes the check. To compare across types on purpose, wrap one side in
+`dyn()`: `dyn(name) != 5` is true for every row. `dyn()` does not make
+arithmetic or ordering work. `swamp workflow validate` and
+`swamp behavior validate` report a literal `data.query()` predicate or select
+that would fail this way.
 
 `garbageCollection` is a number for a count policy and a string for a duration.
 Equality across the two types is simply false, but an ordering comparison

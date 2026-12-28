@@ -614,6 +614,34 @@ Deno.test("assertTypeChecks: integer arithmetic on size names the cast, and a cl
   );
 });
 
+Deno.test("assertTypeChecks: a refused equality names dyn(), and a refusal that dyn() would not help does not", () => {
+  const advice = "wrap one side in dyn(), e.g. dyn(name) != 5";
+  for (
+    const expression of [
+      "name == 5",
+      'isLatest != "yes"',
+      "name in [5]",
+      "5 in tags",
+      "[name] == [5]",
+    ]
+  ) {
+    assertStringIncludes(refusalOf(expression), advice);
+  }
+  for (
+    const expression of [
+      "size % 2 == 0",
+      "name > 5",
+      '"x" in name',
+      "name + 5 == name",
+      "nosuchfn(name)",
+      "1/0 == 1",
+      "name",
+    ]
+  ) {
+    assertEquals(refusalOf(expression).includes("dyn("), false, expression);
+  }
+});
+
 Deno.test("validateFieldReferences: unknown-field error names the query functions", () => {
   const error = assertThrows(
     () => validateFieldReferences(["nope"]),

@@ -22,6 +22,7 @@ import {
   indirectVaultUse,
   type VaultCallAnalysis,
 } from "../../domain/expressions/vault_call_syntax.ts";
+import { checkDataQueries } from "./data_query_check.ts";
 import {
   checkEnvironment,
   firstLine,
@@ -31,10 +32,15 @@ import {
 
 /**
  * cel-js type-checks a whole expression before evaluating it, so a refusal here
- * is one every run of the expression hits. Text that does not parse, indirect
- * vault use and secret refusals are left to the checks that already report them.
+ * is one every run of the expression hits; a data.query() it holds is checked as
+ * the query checks it. Text that does not parse, indirect vault use and secret
+ * refusals are left to the checks that already report them.
  */
 export function checkExpressionTypes(expression: string): string | undefined {
+  return outerTypeRefusal(expression) ?? checkDataQueries(expression);
+}
+
+function outerTypeRefusal(expression: string): string | undefined {
   let analysis: VaultCallAnalysis;
   try {
     analysis = analyzeVaultCalls(expression);

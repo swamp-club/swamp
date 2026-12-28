@@ -338,7 +338,9 @@ inputs match required method/workflow arguments.
    swamp does not provide, or with arguments no overload accepts
    (`${{ range(1, 9) }}`, `${{ 'a' + 1 }}`), fails validation, since every run
    of it would. Variables check as `dyn`, so a type error that depends on a
-   runtime value is still caught only by the run.
+   runtime value is still caught only by the run. A `data.query()` with a
+   literal predicate or select is checked as the query checks it (an unknown
+   field, `isLatest != "yes"`); one built at run time is not.
 10. Task keys: a key inside a step's `task` that is not a field of that task
     type (`tags`, a misspelt `inptus`) is ignored, and the step runs without it.
     To tag the behavior a step creates, use `definitionTags`. Validate reports a

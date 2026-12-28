@@ -175,6 +175,10 @@ const arbOperand = fc.constantFrom(
   "[5u]",
   '["x"]',
   '{"env": "prod"}',
+  "[size]",
+  "[name, size]",
+  "{size: 1}",
+  '{"s": version}',
 );
 
 const arbOperator = fc.constantFrom(
@@ -243,5 +247,118 @@ Deno.test("assertTypeChecks: a mismatch is refused beside any nesting of ternari
       const mismatched = `${expression} == null || name == 5`;
       assertEquals(passesTypeCheck(mismatched), false, mismatched);
     }),
+  );
+});
+
+const arbSmallRecord = fc.record(
+  Object.fromEntries(
+    TYPED_FIELDS.map(([field, type]) => [
+      field,
+      type === "string"
+        ? fc.constantFrom("x", "prod")
+        : type === "double"
+        ? fc.constantFrom(1, 5)
+        : FIELD_VALUES[type],
+    ]),
+  ),
+);
+
+const arbAtom = fc.constantFrom(
+  "name",
+  "size",
+  "version",
+  "isLatest",
+  "tags.env",
+  '"x"',
+  "1",
+  "5",
+  "5.0",
+  "5u",
+  "true",
+  "null",
+);
+
+const arbShape = fc.constantFrom<(value: string) => string>(
+  (value) => value,
+  (value) => `[${value}]`,
+  (value) => `[[${value}]]`,
+  (value) => `{"s": ${value}}`,
+  (value) => `{"s": [${value}]}`,
+  (value) => `{${value}: 1}`,
+);
+
+function valueOn(record: Record<string, unknown>, expression: string): unknown {
+  try {
+    return env.parse(expression)(record);
+  } catch {
+    return undefined;
+  }
+}
+
+Deno.test("assertTypeChecks: an equality or membership that holds on a record is never refused", () => {
+  fc.assert(
+    fc.property(
+      arbSmallRecord,
+      arbAtom,
+      arbAtom,
+      arbShape,
+      fc.constantFrom<(a: string, b: string) => string>(
+        (a, b) => `${a} == ${b}`,
+        (a, b) => `${a} in [${b}]`,
+        (a, b) => `${a} in [${b}, name]`,
+      ),
+      (record, a, b, shape, relate) => {
+        const expression = relate(shape(a), shape(b));
+        fc.pre(valueOn(record, expression) === true);
+        assertEquals(passesTypeCheck(expression), true, expression);
+      },
+    ),
+    { numRuns: 1000 },
+  );
+});
+
+Deno.test("assertTypeChecks: a map key, list concatenation or list index that evaluates on a record is never refused", () => {
+  fc.assert(
+    fc.property(
+      arbSmallRecord,
+      arbAtom,
+      arbAtom,
+      fc.constantFrom<(a: string, b: string) => string>(
+        (a, b) => `${a} in {${b}: true} ? 1 : null`,
+        (a, b) => `[${a}] + [${b}]`,
+        (a, b) => `[${b}, 2, 3, 4, 5, 6][${a}]`,
+      ),
+      (record, a, b, combine) => {
+        const expression = combine(a, b);
+        const value = valueOn(record, expression);
+        fc.pre(value !== undefined && value !== null);
+        assertEquals(passesTypeCheck(expression), true, expression);
+      },
+    ),
+    { numRuns: 1000 },
+  );
+});
+
+Deno.test("assertTypeChecks: where a refusal advises dyn(), taking the advice passes and evaluates", () => {
+  fc.assert(
+    fc.property(
+      arbTypedRecord,
+      arbOperand,
+      fc.constantFrom("==", "!=", "in", "<", "+", "%"),
+      arbOperand,
+      (record, left, operator, right) => {
+        let refusal = "";
+        try {
+          assertTypeChecks(env, `${left} ${operator} ${right}`, "--select");
+        } catch (error) {
+          refusal = String(error);
+        }
+        fc.pre(refusal.includes("dyn("));
+        const advised = `dyn(${left}) ${operator} ${right}`;
+        assertEquals(passesTypeCheck(advised), true, advised);
+        assertEquals(typeof valueOn(record, advised), "boolean", advised);
+      },
+    ),
+    { numRuns: 500 },
   );
 });

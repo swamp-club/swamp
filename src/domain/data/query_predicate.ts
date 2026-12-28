@@ -20,10 +20,7 @@
 import type { Environment } from "cel-js";
 import { UserError } from "../errors.ts";
 import { celString } from "./data_query_command.ts";
-import {
-  QUERY_FIELD_TYPES,
-  typedQueryEnvironment,
-} from "./query_field_types.ts";
+import { checkFieldTypes, QUERY_FIELD_TYPES } from "./query_field_types.ts";
 import {
   BEHAVIOR_QUERY_FUNCTION,
   BEHAVIOR_QUERY_NAME_FIELD,
@@ -688,10 +685,9 @@ function typeCheckFailure(
   const result = env.check(expression);
   if (!result.valid) return result.error?.message ?? "type check failed";
   const ast = env.parse(expression).ast as ASTNode;
-  const typedEnv = typedQueryEnvironment(env);
-  let typed = typedEnv.check(expression);
+  let typed = checkFieldTypes(env, expression);
   if (typed.error?.code === "incompatible_ternary_branches") {
-    typed = typedEnv.check(withDynTernaryBranches(expression, ast));
+    typed = checkFieldTypes(env, withDynTernaryBranches(expression, ast));
   }
   if (!typed.valid) return typed.error?.message ?? "type check failed";
   const division = literalZeroDivision(ast);
@@ -706,6 +702,9 @@ function typeCheckFailure(
 const INTEGER_ARITHMETIC_ON_DOUBLE =
   /\bdouble [-+*/%] int\b|\bint [-+*/%] double\b/;
 
+// dyn() does not help the other operators: they fail on the values as well
+const REFUSED_EQUALITY = /^no such overload: .+ (?:[!=]=|in (?:list|map)<)/;
+
 function typeCheckHint(reason: string): string {
   if (reason.includes("'now(")) {
     return "\nA query cannot read the clock; compare timestamp(createdAt) " +
@@ -714,6 +713,10 @@ function typeCheckHint(reason: string): string {
   if (INTEGER_ARITHMETIC_ON_DOUBLE.test(reason)) {
     return "\nsize and version are doubles in a query; use int(size) or " +
       "int(version) for integer arithmetic.";
+  }
+  if (REFUSED_EQUALITY.test(reason)) {
+    return "\nValues of these types are never equal; to compare them anyway, " +
+      "wrap one side in dyn(), e.g. dyn(name) != 5.";
   }
   return "";
 }
