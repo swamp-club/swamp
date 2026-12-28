@@ -44,6 +44,8 @@ export type AgentRequester = (
 export function exposedRequest(
   type: ServerRequestType,
 ): ExposedRequest | undefined {
+  // a method names the type at run time, so it may be any string
+  if (!Object.hasOwn(REQUEST_CATALOG, type)) return undefined;
   const entry = REQUEST_CATALOG[type];
   return entry.access === "withheld" ? undefined : entry;
 }

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { isConsentRefusal } from "../../domain/access/grant_based_access_decision_service.ts";
 import type { DelegationStore } from "../delegation_store.ts";
 import type { ContinuedScheduledRuns } from "../continued_scheduled_runs.ts";
@@ -402,6 +403,8 @@ export interface ConnectionContext {
   /** null outside OAuth mode; absent only in contexts built without serve */
   tokenAdmission?: import("../token_admission.ts").TokenAdmissionChecker | null;
   integrationDirectory?: IntegrationDirectory;
+  /** the lookup the decision service was given, or an ended run would still decide */
+  runningAgents?: RunningAgents;
   delegationDirectory?: DelegationDirectory;
   /** the leader's locked writer of delegation records, for an operator's end */
   delegationStore?: DelegationStore;

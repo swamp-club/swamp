@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { currentConfinement } from "./caller_access.ts";
 import { getLogger } from "@logtape/logtape";
 import { hostname } from "node:os";
 import { Definition } from "../definitions/definition.ts";
@@ -514,6 +515,21 @@ export class ModelInvocationService {
         routed.globalArgs,
       );
       if (refused) return refused;
+      // a definition's settings are its author's, not the asker's
+      if (
+        currentConfinement() !== undefined &&
+        Object.keys(routed.globalArgs).length > 0
+      ) {
+        return {
+          ok: false,
+          error: {
+            message:
+              `asCaller.runModel cannot change the settings of '${definition.name}': ${
+                Object.keys(routed.globalArgs).join(", ")
+              }`,
+          },
+        };
+      }
       routedGlobalArgs = routed.globalArgs;
       routedMethodArgs = routed.methodArgs;
     }

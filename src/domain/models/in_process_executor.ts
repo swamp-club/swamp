@@ -18,6 +18,17 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { ExecutionOutputNames } from "./execution_output_names.ts";
+import {
+  type AsCaller,
+  type AsCallerOptions,
+  type CallerAccess,
+  currentCallerAccessPort,
+  currentConfinement,
+  runConfined,
+} from "./caller_access.ts";
+import { confineContext } from "./confined_context.ts";
+import { runWithVaultAccess } from "../vaults/run_vault_access.ts";
+import { UserError } from "../errors.ts";
 import { errorPaths, userErrorCode } from "../errors.ts";
 import type { Logger } from "@logtape/logtape";
 import type {
@@ -230,6 +241,45 @@ export class InProcessExecutor {
     private readonly resourceAttributeCapBytes = RESOURCE_ATTRIBUTE_CAP_BYTES,
   ) {}
 
+  #asCaller(options: AsCallerOptions, opened: Set<CallerAccess>): AsCaller {
+    const port = currentCallerAccessPort();
+    if (port === undefined) {
+      throw new UserError(
+        "context.asCaller is not available in this run: nothing here knows who started it",
+        "caller_access_unavailable",
+      );
+    }
+    const access = port.open({
+      behavior: {
+        name: this.definition.name,
+        version: this.definition.version,
+      },
+      ceiling: options.ceiling,
+      signal: this.context.signal,
+    });
+    opened.add(access);
+    const runModel = this.contextWithWriters?.runModel;
+    return {
+      request: (type, payload = {}) => access.request(type, payload),
+      runModel: (target) => {
+        if (runModel === undefined || !("definition" in target)) {
+          return Promise.resolve({
+            ok: false,
+            error: { message: "asCaller.runModel runs an existing behavior" },
+          });
+        }
+        return runConfined(
+          access,
+          () => runWithVaultAccess(access.runScope, () => runModel(target)),
+        );
+      },
+      close: () => {
+        opened.delete(access);
+        access.close();
+      },
+    };
+  }
+
   async execute(
     request: ExecutionRequest,
   ): Promise<ExecutionResult> {
@@ -414,6 +464,18 @@ export class InProcessExecutor {
       ) => gateSvc.reject(options, callerInfo, signal, logger);
     }
 
+    const confinedBy = currentConfinement();
+    const opened = new Set<CallerAccess>();
+    if (confinedBy !== undefined) {
+      this.contextWithWriters = confineContext(
+        this.contextWithWriters,
+        confinedBy,
+      );
+    } else {
+      this.contextWithWriters.asCaller = (options) =>
+        this.#asCaller(options, opened);
+    }
+
     try {
       const result = await processTraceEnv.run(
         request.traceHeaders,
@@ -432,6 +494,7 @@ export class InProcessExecutor {
                   await Promise.allSettled(nestedRuns);
                 }
                 callerEnded = true;
+                for (const access of opened) access.close();
               }
             },
             logs,
