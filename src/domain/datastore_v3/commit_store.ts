@@ -298,8 +298,9 @@ export interface CompactHistoryOptions {
    */
   readonly pruneTxnsBefore?: Date;
   /**
-   * forgets base rows removed before this instant; each partition's difference
-   * horizon rises past them, so no difference is ever served across the gap
+   * forgets base rows removed before this instant, and deleted files'
+   * ownership with them; each partition's difference horizon rises past them,
+   * so no difference is ever served across the gap
    */
   readonly pruneRemovedBefore?: Date;
   /**

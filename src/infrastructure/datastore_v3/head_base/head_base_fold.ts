@@ -19,6 +19,7 @@
 
 import { join } from "@std/path";
 import type { CommitChange } from "../../../domain/datastore_v3/commit_store.ts";
+import { DEFAULT_COMPACTION_POLICY } from "../../../domain/datastore_v3/compaction_policy.ts";
 import type { ObservedBaseEntry } from "../../../domain/datastore_v3/observed_base.ts";
 import {
   type ObservedBaseFileRows,
@@ -149,6 +150,9 @@ export class HeadBaseFolder {
     await store.compactHistory(this.#head, {
       fence: store.writerFence(),
       signal,
+      pruneRemovedBefore: new Date(
+        Date.now() - DEFAULT_COMPACTION_POLICY.retainMs,
+      ),
     });
     // closing checkpoints the WAL, so the copy is the whole fold
     await store.close();

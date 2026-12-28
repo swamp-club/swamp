@@ -183,6 +183,15 @@ export function partitionOf(identity: AggregateIdentity): PartitionKey {
 /** every run partition key sorts at or after `from` and before `to` */
 export const RUN_PARTITION_RANGE = { from: "run--", to: "run-." } as const;
 
+/**
+ * the config and definition partitions, where a rename lets two write one
+ * record key; a model's or a run's keys are its own
+ */
+export const SHARED_KEY_PARTITION_RANGE = {
+  from: "config--",
+  to: "definition-.",
+} as const;
+
 export function runPartitionsPrefix(workflowId: string): string {
   return `run--${canonicalUuid(workflowId, "workflow id")}--`;
 }

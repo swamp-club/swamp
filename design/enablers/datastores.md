@@ -5603,7 +5603,9 @@ production compacted until the opt-in wired it into the writer
    catches up through the store-wide feed, and file ownership marks
    (swamp-club#3256) compare feed positions across partitions. With no commit
    at or below the point left, every later put is newer in the feed than
-   every mark in the base, so ownership after a load matches a replay.
+   every mark in the base, so ownership after a load matches a replay. A
+   deleted file's ownership is forgotten in time (decision 2), and having none
+   decides every later commit the same way.
    Reconciling means:
    - the files the state shows present, and the removal candidates a reset
      kept, that the base does not show, are removed;
@@ -5630,8 +5632,32 @@ production compacted until the opt-in wired it into the writer
    how old a retry can be, and compaction prunes rows past that bound
    (**v3 commit outbox**).
 
+   A fold keeps a deleted file's `base_files` row (`present` 0), and
+   compaction forgets it when the difference horizon of its partition passes
+   the commit that removed it, so with the partition's `base_removed` rows, a
+   day after the fold (swamp-club#6427). No difference is served across the
+   horizon, so no copy misses the change. One row stays longer: a definition's,
+   while another partition still holds a record at its key (a rename whose
+   second commit never landed). A copy may have installed the new name's
+   partition and not the old one's, and a fresh read model of it replays the
+   old name's put, which only the mark refuses.
+
+   A batch spends about 10 ms on this, in its last transaction, so the rows an
+   older swamp left go over many batches. It reads them through
+   `base_files_removed`, a partial index of the rows with `present` 0 by owner
+   and removing seq, and forgets nothing without it. The walk goes from one
+   partition with such rows to the next, never over every partition that has a
+   horizon, and the next batch goes on where it stopped. Serve builds the index
+   with `base_files_by_owner`; a store no serve opens builds it before its first
+   due fold (about 0.7 s for 820 k file rows locally). The head base's fold
+   forgets by the same rule, but each fold walks from the first partition again,
+   so on a store with thousands of such partitions a joining member may still be
+   sent some of these rows, which change nothing for it.
+
    Litestream replicates the deletes as page changes. Freed pages are reused
-   and never vacuumed: `VACUUM` rewrites the whole file into the WAL.
+   and never vacuumed: `VACUUM` rewrites the whole file into the WAL. So a
+   `commits.db` that has grown stops growing when rows expire, and does not
+   shrink.
 3. **GC reference rule.** `chunk_refs` becomes a count of the stored commits,
    and the base records, that name each chunk (each commit or record counted
    once).
@@ -5945,7 +5971,15 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   versions. It records the rows a fold deletes in `base_removed`, and keeps a
   **difference horizon** per partition.
   - `base_removed` is pruned after the retention age, or under a size cap, and
-    the horizon moves with it.
+    the horizon moves with it. The `base_files` rows of files deleted at or
+    below the horizon go too ("v3 history compaction", decision 2).
+  - A copy that installs by difference is never told of that, so it forgets
+    them itself. It stamps each such row with the seq it had installed when it
+    next installs, and drops the row once a reply's horizon has reached that
+    seq. So it keeps a row at least as long as serve does. An idle partition
+    keeps its rows until its next install, and a definition's partition until
+    it is installed whole: the old name's put its mark refuses may be in a
+    commit the copy has not folded, where the base does not show it.
   - A difference request below the horizon answers "gone", and the copy
     installs the partition whole.
 - **Serve's API**, read-only and behind the per-caller filter:
@@ -10845,6 +10879,9 @@ twice.
   full rebuild clears `rebuild_progress`, which only restarts the walk. A file
   left the same way after the flag stays until the reboot check (which expects
   any `present 0` key still listed unsynced absent) or a rebuild removes it.
+  A base load brings no row for a file whose deletion the base has forgotten
+  ("v3 history compaction", decision 2), so the walk then takes that file for
+  local work and keeps it.
 - **A recovery shows the checkout's own queued writes again.** Every read-model
   recovery, targeted or full, ends by re-projecting the outbox's still-queued
   entries (marked offline, not abandoned, not landed) in outbox order: each
