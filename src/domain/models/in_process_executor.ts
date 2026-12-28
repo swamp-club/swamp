@@ -18,10 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { ExecutionOutputNames } from "./execution_output_names.ts";
+import type { CallerAccess } from "../vaults/run_scope_ports.ts";
 import {
   type AsCaller,
   type AsCallerOptions,
-  type CallerAccess,
   currentCallerAccessPort,
   currentConfinement,
   runConfined,
@@ -292,7 +292,7 @@ export class InProcessExecutor {
           access,
           () => runWithVaultAccess(access.runScope, () => runModel(target)),
         );
-        access.ran(target, result);
+        access.ran(target, result.ok);
         return result;
       },
       close: () => {

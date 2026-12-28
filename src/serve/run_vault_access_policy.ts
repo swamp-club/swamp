@@ -28,9 +28,9 @@ import {
   actingAgentOf,
 } from "../domain/agents/running_agents.ts";
 import { currentConfinement } from "../domain/models/caller_access.ts";
-import type { DefinitionApprovals } from "../domain/models/definition_approval.ts";
+import type { DefinitionApprovals } from "../domain/vaults/run_scope_ports.ts";
 import { definitionApprovals } from "./admin_defined_types.ts";
-import type { CallerAccessPort } from "../domain/models/caller_access.ts";
+import type { CallerAccessPort } from "../domain/vaults/run_scope_ports.ts";
 import {
   memberMembershipIndexFor,
   tokenMemberships,

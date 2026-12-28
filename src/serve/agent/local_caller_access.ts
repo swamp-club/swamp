@@ -27,7 +27,7 @@ import {
   principalToString,
 } from "../../domain/access/principal.ts";
 import { RunningAgents } from "../../domain/agents/running_agents.ts";
-import type { CallerAccessPort } from "../../domain/models/caller_access.ts";
+import type { CallerAccessPort } from "../../domain/vaults/run_scope_ports.ts";
 import type { ConnectionContext } from "../handlers/shared.ts";
 import { callerAccessPort } from "./caller_access.ts";
 

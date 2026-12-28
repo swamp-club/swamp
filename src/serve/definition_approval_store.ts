@@ -19,13 +19,11 @@
 
 import { z } from "zod";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
-import type { Definition } from "../domain/definitions/definition.ts";
-import {
-  type DefinitionApprovals,
-  definitionDigest,
-} from "../domain/models/definition_approval.ts";
 import { sha256Hex } from "../domain/serve/federation_secret.ts";
-import type { ModelType } from "../domain/models/model_type.ts";
+import type {
+  DefinitionApprovals,
+  DefinitionContent,
+} from "../domain/vaults/run_scope_ports.ts";
 
 const PREFIX = "definition-approvals/";
 
@@ -42,27 +40,27 @@ export class ControlPlaneDefinitionApprovals implements DefinitionApprovals {
     this.#store = store;
   }
 
-  async approve(type: ModelType, definition: Definition): Promise<void> {
-    const record = { digest: definitionDigest(type, definition) };
+  async approve(content: DefinitionContent): Promise<void> {
+    const record = { digest: content.digest };
     await this.#store.put(
-      keyOf(type, definition),
+      keyOf(content),
       new TextEncoder().encode(JSON.stringify(record)),
     );
   }
 
-  async isApproved(type: ModelType, definition: Definition): Promise<boolean> {
-    const bytes = await this.#store.get(keyOf(type, definition));
+  async isApproved(content: DefinitionContent): Promise<boolean> {
+    const bytes = await this.#store.get(keyOf(content));
     if (bytes === null) return false;
     const record = ApprovalSchema.safeParse(
       JSON.parse(new TextDecoder().decode(bytes)),
     );
     return record.success &&
-      record.data.digest === definitionDigest(type, definition);
+      record.data.digest === content.digest;
   }
 }
 
 /** hashed, since a pushed definition's id is its writer's own text */
-function keyOf(type: ModelType, definition: Definition): string {
-  const name = JSON.stringify([type.normalized, definition.id]);
+function keyOf(content: DefinitionContent): string {
+  const name = JSON.stringify([content.type, content.id]);
   return `${PREFIX}${sha256Hex(name)}.json`;
 }

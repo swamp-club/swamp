@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../errors.ts";
-import type { CallerAccess } from "./caller_access.ts";
+import type { CallerAccess } from "../vaults/run_scope_ports.ts";
 import type { MethodContext } from "./model.ts";
 
 type Treatment = "kept" | "filtered" | "withheld";

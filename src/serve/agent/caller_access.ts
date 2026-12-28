@@ -35,12 +35,12 @@ import {
   type RunningAgents,
 } from "../../domain/agents/running_agents.ts";
 import { buildAuditEvent } from "../../domain/serve_audit/audit_event_builder.ts";
-import type { DataRecord } from "../../domain/data/data_record.ts";
 import { UserError } from "../../domain/errors.ts";
 import type {
   CallerAccess,
   CallerAccessPort,
-} from "../../domain/models/caller_access.ts";
+  DataOwner,
+} from "../../domain/vaults/run_scope_ports.ts";
 import { RunVaultAccess } from "../../domain/vaults/run_vault_access.ts";
 import {
   servedLatestRunResolver,
@@ -200,9 +200,9 @@ function openAccess(
   setConnectionAgent(socket, agent.key);
   const readable = resourceDecider(socket, principal, "read", ctx);
   const canonical = canonicalResources(ctx, signal);
-  const mayRead = async (record: DataRecord) => {
+  const mayRead = async (owner: DataOwner) => {
     await standing();
-    return (await canonical.dataOwners(record)).every(readable);
+    return (await canonical.dataOwners(owner)).every(readable);
   };
   const accessPrincipal: AccessPrincipal = {
     principal,
@@ -222,12 +222,12 @@ function openAccess(
   };
   return {
     agent: agent.key,
-    ran: (target, result) => {
+    ran: (target, succeeded) => {
       ctx.auditEmitter?.emit(buildAuditEvent({
         instanceId: ctx.instanceId ?? "unknown",
         category: "execution",
         stage: "response",
-        outcome: result.ok ? "success" : "failure",
+        outcome: succeeded ? "success" : "failure",
         action: "model.method.run",
         resourceKind: "model",
         resourceName: target.definition,

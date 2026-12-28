@@ -133,9 +133,7 @@ Deno.test("agent rules: only a person's or serve's own caller leaves the agent u
 
 Deno.test("agent rules: a definition's approval is recorded only where the writer is checked to be an admin", async () => {
   assertPinnedSet(
-    await sites(
-      /\.approve\(\s*\w*[tT]ype\b|\.approve\(\s*ModelType\b|\.approve\(modelDef\b/g,
-    ),
+    await sites(/\.approve\(\s*definitionContent\b/g),
     [
       // an installed type's upgrade of content already approved
       "src/domain/models/definition_approval.ts#1",

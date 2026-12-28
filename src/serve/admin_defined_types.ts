@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Definition } from "../domain/definitions/definition.ts";
-import type { DefinitionApprovals } from "../domain/models/definition_approval.ts";
+import { definitionContent } from "../domain/models/definition_approval.ts";
+import type { DefinitionApprovals } from "../domain/vaults/run_scope_ports.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { ControlPlaneDefinitionApprovals } from "./definition_approval_store.ts";
@@ -95,5 +96,7 @@ export async function approveAdminDefinition(
 ): Promise<void> {
   if (ctx.authConfig.mode === "none" || !await adminDefined(type)) return;
   if (!byAdmin()) return;
-  await definitionApprovals(ctx)?.approve(ModelType.create(type), definition);
+  await definitionApprovals(ctx)?.approve(
+    definitionContent(ModelType.create(type), definition),
+  );
 }

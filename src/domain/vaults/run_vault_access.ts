@@ -25,8 +25,10 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { UserError } from "../errors.ts";
-import type { CallerAccessPort } from "../models/caller_access.ts";
-import type { DefinitionApprovals } from "../models/definition_approval.ts";
+import type {
+  CallerAccessPort,
+  DefinitionApprovals,
+} from "./run_scope_ports.ts";
 import {
   StepAccessDeniedError,
   type StepAccessDeniedHook,

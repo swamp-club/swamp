@@ -17,10 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  type CallerAccessPort,
-  runWithCallerAccessPort,
-} from "../domain/models/caller_access.ts";
+import type { CallerAccessPort } from "../domain/vaults/run_scope_ports.ts";
+import { runWithCallerAccessPort } from "../domain/models/caller_access.ts";
 import type { LocalRepo } from "../serve/agent/local_caller_access.ts";
 
 /**

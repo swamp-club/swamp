@@ -21,6 +21,7 @@ import type { Definition } from "../definitions/definition.ts";
 import { sha256Hex } from "../serve/federation_secret.ts";
 import { UserError } from "../errors.ts";
 import { canonicalJson } from "../expressions/expression_references.ts";
+import type { DefinitionContent } from "../vaults/run_scope_ports.ts";
 import {
   currentVaultAccess,
   runForDefinition,
@@ -28,22 +29,17 @@ import {
 import type { ModelDefinition } from "./model.ts";
 import type { ModelType } from "./model_type.ts";
 
-/**
- * serve's own record of the content an admin last saved for a definition. Any
- * other write changes the content, so it no longer matches
- */
-export interface DefinitionApprovals {
-  approve(type: ModelType, definition: Definition): Promise<void>;
-  isApproved(type: ModelType, definition: Definition): Promise<boolean>;
-}
-
-/** what the content says, whatever its version number and stored form */
-export function definitionDigest(
+/** its digest is of what it says, whatever its version number and stored form */
+export function definitionContent(
   type: ModelType,
   definition: Definition,
-): string {
+): DefinitionContent {
   const { type: _type, version: _version, ...content } = definition.toData();
-  return sha256Hex(canonicalJson({ type: type.normalized, content }));
+  return {
+    type: type.normalized,
+    id: definition.id,
+    digest: sha256Hex(canonicalJson({ type: type.normalized, content })),
+  };
 }
 
 /** how a run reads the secrets its definition names */
@@ -80,7 +76,9 @@ export async function definitionSecrets(
     );
   }
   if (
-    !await access.definitionApprovals.isApproved(modelDef.type, definition)
+    !await access.definitionApprovals.isApproved(
+      definitionContent(modelDef.type, definition),
+    )
   ) {
     throw refused(
       definition,
@@ -122,7 +120,7 @@ export async function carryApproval(
 ): Promise<void> {
   if (modelDef.definedBy !== "admin") return;
   const approvals = currentVaultAccess()?.definitionApprovals;
-  if (await approvals?.isApproved(modelDef.type, before)) {
-    await approvals?.approve(modelDef.type, after);
+  if (await approvals?.isApproved(definitionContent(modelDef.type, before))) {
+    await approvals?.approve(definitionContent(modelDef.type, after));
   }
 }
