@@ -1537,6 +1537,20 @@ Deno.test("AuditQueryService.verify: chains whose start retention removed verify
   assertEquals([lost.valid, lost.brokenAt], [false, 10]);
 });
 
+Deno.test("AuditQueryService.verify: a second copy of the lowest event of a partial range is not named as another unchecked event", async () => {
+  const chain = new AuditChainState();
+  await serveWrites(chain, "a", 3);
+  const events = await serveWrites(chain, "a", 3, "2026-03-02");
+  const result = await verifyDays(
+    storeOfBatches(events, events.slice(0, 1)),
+    "2026-03-02",
+  );
+  assertEquals(
+    result.message,
+    "Chain integrity verified: 2 events, sequences 4-6",
+  );
+});
+
 Deno.test("AuditQueryService.verify: on the oldest day an event lost before a new instance continued the chain is found", async () => {
   const chain = new AuditChainState();
   await serveWrites(chain, "a", 3);

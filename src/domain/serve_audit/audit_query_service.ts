@@ -605,12 +605,15 @@ export class AuditQueryService {
 
     if (broken.length === 0) {
       const several = chains > 1 ? ` in ${chains} chains` : "";
-      const skipped = unchecked.length > 1
-        ? `; ${unchecked.length} events (sequences ${
-          unchecked.slice(0, MAX_NAMED_SEQUENCES).map((e) => e.sequence)
+      const unlinked = [
+        ...new Map(unchecked.map((e) => [e.digest, e])).values(),
+      ];
+      const skipped = unlinked.length > 1
+        ? `; ${unlinked.length} events (sequences ${
+          unlinked.slice(0, MAX_NAMED_SEQUENCES).map((e) => e.sequence)
             .join(", ")
         }${
-          unchecked.length > MAX_NAMED_SEQUENCES ? ", ..." : ""
+          unlinked.length > MAX_NAMED_SEQUENCES ? ", ..." : ""
         }) follow events that are not in the range or are no longer stored, and could not be checked`
         : "";
       return {

@@ -155,10 +155,18 @@ What verify cannot see:
 - The digest has no key, so someone who can write to the store can add a chain
   that verifies. The chain count shows it.
 
-Two untouched logs still read as broken: one where a serve wrote nothing for so
-long that retention removed its last event while others kept writing, and one
-where, on the oldest day left by retention, a chain ended before a cut chain
-with higher sequences wrote its second event.
+The lookback has no cap on what it reads: past a cap, an edited event would have
+to be left unchecked. A quiet serve beside a busy one can make a short range read
+every day back to the quiet serve's last event.
+
+An untouched log still reads as broken in these cases:
+
+- A serve writes again after more than 90 days, or after retention removed its
+  last event, while others kept writing.
+- On the oldest day left by retention, a chain ended before a cut chain with
+  higher sequences wrote its second event.
+- The only event left of a cut chain is on that day.
+- A chain started over at sequence 1 on that day, beside a cut chain.
 
 ## Delivery to sinks
 
