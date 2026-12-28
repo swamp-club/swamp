@@ -203,6 +203,23 @@ export function replayPendingMarkerWarnings(
   for (const { path, message } of queued) warnOnce(path, message);
 }
 
+export class EmptyRepoMarkerError extends UserError {
+  constructor(path: string) {
+    super(
+      `${path} holds no settings, so swamp cannot tell which datastore this ` +
+        "repository uses. Restore the file from version control. If you have " +
+        "no copy, 'swamp repo init --force' writes a new one, but it does not " +
+        "reconnect a shared datastore.",
+    );
+    markErrorPaths(this, [path]);
+  }
+}
+
+function holdsSettings(parsed: unknown): parsed is RepoMarkerData {
+  return typeof parsed === "object" && parsed !== null &&
+    !Array.isArray(parsed) && Object.keys(parsed).length > 0;
+}
+
 export class RepoMarkerRepository {
   getMarkerPath(repoPath: RepoPath): string {
     return swampMarkerPath(repoPath.value);
@@ -221,12 +238,13 @@ export class RepoMarkerRepository {
     }
   }
 
+  /** null only when the file is missing: one without settings is refused */
   async read(repoPath: RepoPath): Promise<RepoMarkerData | null> {
     const path = this.getMarkerPath(repoPath);
     try {
       const content = await Deno.readTextFile(path);
-      const data = parseYaml(content) as RepoMarkerData | null;
-      if (!data) return null;
+      const data = parseYaml(content);
+      if (!holdsSettings(data)) throw new EmptyRepoMarkerError(path);
       rejectRemovedDriverFields(data, path);
       warnAboutKeys(data, path);
       validateGarbageCollection(data, path);
@@ -236,6 +254,16 @@ export class RepoMarkerRepository {
       if (error instanceof Deno.errors.NotFound) {
         return null;
       }
+      throw error;
+    }
+  }
+
+  /** for init, which may replace a file without settings; others use read() */
+  async readUnlessEmpty(repoPath: RepoPath): Promise<RepoMarkerData | null> {
+    try {
+      return await this.read(repoPath);
+    } catch (error) {
+      if (error instanceof EmptyRepoMarkerError) return null;
       throw error;
     }
   }

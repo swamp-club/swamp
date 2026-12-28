@@ -366,6 +366,41 @@ Deno.test("RepoService.init --force sets up the vault when managedConfig is an e
   assertEquals(marker.defaultVault, "default");
 });
 
+Deno.test("RepoService.init --force on a .swamp.yaml that is an empty mapping or a list writes a new marker", async () => {
+  for (const content of ["{}\n", "- a\n"]) {
+    await withTempDir(async (tempDir) => {
+      const service = testService("0.1.0", tempDir);
+      const repoPath = RepoPath.create(tempDir);
+      await Deno.writeTextFile(join(tempDir, ".swamp.yaml"), content);
+
+      await service.init(repoPath, { force: true, tools: [] });
+
+      const marker = await service.getMarker(repoPath);
+      assertEquals(marker?.swampVersion, "0.1.0");
+      assertEquals(typeof marker?.repoId, "string");
+    });
+  }
+});
+
+Deno.test("RepoService: init without --force and upgrade refuse an empty .swamp.yaml and leave it as it is", async () => {
+  await withTempDir(async (tempDir) => {
+    const service = testService("0.1.0", tempDir);
+    const repoPath = RepoPath.create(tempDir);
+    const markerPath = join(tempDir, ".swamp.yaml");
+    await Deno.writeTextFile(markerPath, "");
+
+    for (
+      const attempt of [
+        () => service.init(repoPath, { tools: [] }),
+        () => service.upgrade(repoPath),
+      ]
+    ) {
+      await assertRejects(attempt, UserError, "holds no settings");
+      assertEquals(await Deno.readTextFile(markerPath), "");
+    }
+  });
+});
+
 Deno.test("RepoService.init --force on an empty .swamp.yaml writes a new marker", async () => {
   await withTempDir(async (tempDir) => {
     const service = testService("0.1.0", tempDir);
