@@ -41,7 +41,7 @@ export interface EventSourceStatus extends EventSourceRunnerStatus {
 }
 
 export interface EventSourceReloadResult {
-  /** sources that serve.yaml asks for and that are not stopped */
+  /** sources that serve.yaml asks for, that are not stopped and whose events no grant is known to refuse */
   readonly active: number;
   readonly warnings: readonly string[];
 }
@@ -106,13 +106,18 @@ export class EventSourceHost {
       const warnings = await Promise.all(
         [...names].map((name) => this.#reconcileOne(name, wanted.get(name))),
       );
+      const refused = await this.#foreseenRefusals();
       return {
         active: [...this.#slots.values()].filter(({ wanted, runner }) =>
-          wanted !== undefined && runner.status().state !== "stopped"
+          wanted !== undefined && runner.status().state !== "stopped" &&
+          !refused.has(wanted.name)
         ).length,
-        warnings: warnings.filter((warning) =>
-          warning !== undefined
-        ),
+        warnings: [
+          ...warnings.filter((warning) =>
+            warning !== undefined
+          ),
+          ...refused.values(),
+        ],
       };
     } finally {
       this.#reconciling = false;
@@ -138,6 +143,23 @@ export class EventSourceHost {
       ...shownEventSource(runner.entry),
       ...runner.status(),
     }));
+  }
+
+  /** running sources only: one that is stopped or retrying has said why */
+  async #foreseenRefusals(): Promise<Map<string, string>> {
+    const running = [...this.#slots.values()].flatMap(({ wanted, runner }) =>
+      wanted !== undefined && runner.status().state === "running"
+        ? [wanted]
+        : []
+    );
+    const found = await Promise.all(running.map(async (entry) => {
+      const reason = await this.#deps.foreseenRefusal(entry);
+      return reason === undefined ? undefined : [
+        entry.name,
+        `Event source ${entry.name} stops at its next event: ${reason}`,
+      ] as const;
+    }));
+    return new Map(found.filter((entry) => entry !== undefined));
   }
 
   #add(entry: EventSourceConfigEntry): Slot {

@@ -64,6 +64,7 @@ function fixture(
     sender: new ScriptedSender(),
     evaluate: vaultlessRefusingEvaluate(),
     publisher: () => Promise.resolve(undefined),
+    foreseenRefusal: () => Promise.resolve(undefined),
     clock,
     onNotice: (_entry, notice) => notices.push(notice),
     ...overrides,

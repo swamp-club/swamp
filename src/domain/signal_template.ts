@@ -35,6 +35,20 @@ export interface SignalTemplate {
   readonly payload?: Readonly<Record<string, unknown>>;
 }
 
+/** CEL's own names for types, which a check of a value's type compares with and which read nothing */
+const CEL_TYPE_NAMES: ReadonlySet<string> = new Set([
+  "bool",
+  "bytes",
+  "double",
+  "int",
+  "list",
+  "map",
+  "null_type",
+  "string",
+  "type",
+  "uint",
+]);
+
 /** the names a template's expressions may start from, in the order messages give them */
 export type TemplateRoots = readonly string[];
 
@@ -162,7 +176,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function rootsOutside(cel: string, roots: TemplateRoots): string[] {
   return [...(expressionRoots(cel) ?? ["(unparsed)"])]
-    .filter((root) => !roots.includes(root)).sort();
+    .filter((root) => !roots.includes(root) && !CEL_TYPE_NAMES.has(root))
+    .sort();
 }
 
 /** the context's keys are the roots; a failure names the expression at fault */

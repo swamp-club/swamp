@@ -84,6 +84,7 @@ import {
   checkServeGrantFiles,
   checkServeGrantFileUsernames,
   readServeGrantFiles,
+  type ServeGrantFiles,
 } from "../../domain/access/grant_file_loader.ts";
 import {
   unresolvableUsernames,
@@ -105,6 +106,7 @@ import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_wo
 import {
   checkEventSources,
   type EventSourceCheck,
+  grantFilesAllowSignal,
 } from "../../serve/event_sources/event_source_check.ts";
 import { configuredEventSources } from "../../serve/event_sources/event_source_config.ts";
 import {
@@ -170,6 +172,7 @@ async function checkWebhookRouteFiles(
 async function checkConfiguredEventSources(
   repoDir: string,
   merged: MergedServeOptions,
+  grantFiles: ServeGrantFiles,
 ): Promise<EventSourceCheck> {
   const entries = configuredEventSources(merged);
   if (entries.length === 0) return { errors: [], warnings: [] };
@@ -198,6 +201,11 @@ async function checkConfiguredEventSources(
       new YamlWorkflowRepository(repoDir),
       extensionWorkflows,
     ),
+    ...((merged.authMode ?? "none") === "none" ? {} : {
+      grantFilesAllow: grantFilesAllowSignal(grantFiles, {
+        signalRequiresExplicitGrant: merged.signalRequiresExplicitGrant,
+      }),
+    }),
     workflowsMayBeElsewhere: marker?.datastore?.managedConfig === true,
   });
 }
@@ -326,7 +334,8 @@ export const checkConfigCommand = new Command()
       "only on a hosted workspace whose root signs users in with OAuth. With " +
       "event-sources it also checks that each source's extension type is installed " +
       "and trusted, that its config fits the type, and that its workflow loads and " +
-      "declares the signal key; it reads the vault, environment or file values the " +
+      "declares the signal key, and warns when no grant file lets service:event-source " +
+      "signal it; it reads the vault, environment or file values the " +
       "config refers to without printing them, and leaves the config unchecked, with " +
       "a warning, when one cannot be read here. Serve would start with such a source " +
       "stopped. event-sources-enabled: false in the file skips these checks. Apart from a " +
@@ -505,7 +514,11 @@ export const checkConfigCommand = new Command()
     const webhookWarnings = routeFileCheck.warnings;
     const routeFilesLoad = routeFileCheck.errors.length === 0 &&
       routeFileCheck.directoryError === undefined;
-    const eventSourceCheck = await checkConfiguredEventSources(repoDir, merged);
+    const eventSourceCheck = await checkConfiguredEventSources(
+      repoDir,
+      merged,
+      checkedGrantFiles,
+    );
     const eventSourcesRun = eventSourceCheck.errors.length === 0;
     // advisory for a start: serve starts with such a source or route left out
     const extrasReport = {

@@ -87,6 +87,10 @@ export interface EventSourceRunnerDeps {
   readonly publisher: (
     signal: AbortSignal,
   ) => Promise<RunPublisher | undefined>;
+  /** why the source's next event would be refused, as far as can be told now */
+  readonly foreseenRefusal: (
+    entry: EventSourceConfigEntry,
+  ) => Promise<string | undefined>;
   readonly clock: EventSourceClock;
   readonly onNotice: (
     entry: EventSourceConfigEntry,
@@ -222,6 +226,14 @@ export class EventSourceRunner {
 
   async #runOnce(built: BuiltEventSource): Promise<RunEnd> {
     const { clock, leads } = this.#deps;
+    const refusal = await this.#deps.foreseenRefusal(this.entry);
+    if (this.#ending.signal.aborted) return { kind: "ended" };
+    if (refusal !== undefined) {
+      logger.warn(
+        "Event source {source} stops at its next event unless this is put right first: {reason}",
+        { source: this.entry.name, reason: refusal },
+      );
+    }
     this.#built = built;
     const run = new AbortController();
     const signal = AbortSignal.any([this.#ending.signal, run.signal]);

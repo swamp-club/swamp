@@ -76,7 +76,10 @@ event-sources:
     signal:
       workflow: fulfil-order
       key: order-event
-      filter: "${{ has(event.body.total) && event.body.total > 0 }}"
+      filter: >-
+        ${{ has(event.body.total) && type(event.body.total) == double &&
+        has(event.attributes.orderId) &&
+        event.attributes.orderId.matches('^[A-Za-z0-9-]{1,64}$') }}
       scope: "${{ event.attributes.orderId }}"
       payload:
         total: "${{ event.body.total }}"
@@ -93,7 +96,8 @@ event-sources:
 - An entry whose form is wrong stops serve from starting and a reload from
   applying. An entry whose type is missing, untrusted or refuses its config stops
   that source alone. `swamp serve check-config` finds both, and a workflow that is
-  missing or never takes the key.
+  missing or never takes the key. It warns when no grant file allows the signal;
+  stored grants are in the datastore, which it never reads.
 
 The principal is `service:event-source`. It needs an `allow` for `signal` on the
 workflow; the run a signal starts is decided for `service:signal-trigger` as for
@@ -110,7 +114,9 @@ trigger's signal, in `src/domain/signal_template.ts`.
 
 An event the filter leaves out is acknowledged and sends nothing. An expression
 that fails, such as one that reads a field the event lacks, stops the source; use
-`has()` for a field that may be absent. A value that itself holds the `${{`
+`has()` for a field that may be absent. CEL's type names (`double`, `string`, `map`
+and so on) may be compared with, since they read nothing; a JSON number is a
+`double`. A value that itself holds the `${{`
 delimiter is refused and never evaluated.
 
 The idempotency key is a hash of the source's name and the event's `id`. The
@@ -149,6 +155,11 @@ runs every source.
 - An operator's mistake (a refused event, a bad config, an untrusted collective)
   stops the source. `swamp serve reload` starts it again, whether or not its entry
   changed.
+- A serve reload reads no grants, so a new one in a grant file counts only after
+  `swamp access reload`. `foreseenSignalRefusal` asks the policy in force, without
+  an audit event, whether the next event would be refused: a start logs it, and a
+  reload warns and does not count the source as in force. The source still runs,
+  since the grant may come before the event does.
 - A reload reconciles sources last, after types, trust, workflows and settings. A
   source with the same entry and the same loaded code keeps running. For any
   other, the old code must have returned before the new code starts, so two never
@@ -178,8 +189,9 @@ author put in it.
 - A signal's payload may be 16 KiB. Map the fields the workflow needs, not the
   whole event.
 - Anyone who can write to the upstream can send an event that is refused, and so
-  stop the source. Filter strictly, with `has()`, and leave out what the workflow
-  would refuse.
+  stop the source. Filter strictly and leave out what the workflow would refuse:
+  `has()` accepts `null` and text, so compare the type too, and match the form of a
+  scope.
 - A signal held for a wait can lapse after its event was acknowledged. Start runs
   with `trigger.signal` where every event must be worked on.
 - A `trigger.signal` without a scope has one run at a time, so the next event waits

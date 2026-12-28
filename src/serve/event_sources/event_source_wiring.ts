@@ -35,6 +35,7 @@ import {
   buildEventSource,
   currentEventSourceCode,
 } from "./event_source_builder.ts";
+import { foreseenSignalRefusal } from "./event_source_access.ts";
 import { configuredEventSources } from "./event_source_config.ts";
 import {
   EventSourceHost,
@@ -87,6 +88,8 @@ export function createServeEventSources(
         resumed: () =>
           logger.info`The datastore's bucket answers again; the event goes on`,
       }),
+    foreseenRefusal: (entry) =>
+      foreseenSignalRefusal(ctx, entry.signal.workflow),
     clock: { now: Date.now, sleep: sleepFor },
     onNotice: (entry, notice) => {
       auditEventSourceNotice(ctx, entry, notice);

@@ -22,6 +22,8 @@ import fc from "fast-check";
 import { vaultlessRefusingEvaluate } from "./expressions/expression_evaluation_service.ts";
 import {
   evaluateSignalTemplate,
+  evaluateTemplateExpression,
+  expressionProblem,
   payloadTemplateProblem,
   scopeTemplateProblem,
   soleExpression,
@@ -55,6 +57,28 @@ Deno.test("scopeTemplateProblem: one expression that starts from a given root", 
   assertEquals(
     scopeTemplateProblem("${{ event. }}", ROOTS),
     "holds an expression that does not parse",
+  );
+});
+
+Deno.test("expressionProblem: a type name may be compared with and is no root, and any other name still is", async () => {
+  const cel = "type(event.body) == map && type(event.body.total) == double";
+  assertEquals(expressionProblem(cel, ["event"]), undefined);
+  const evaluate = vaultlessRefusingEvaluate();
+  for (
+    const [total, expected] of [[3, true], [null, false], ["abc", false]]
+  ) {
+    assertEquals(
+      await evaluateTemplateExpression(
+        cel,
+        { event: { body: { total } } },
+        evaluate,
+      ),
+      expected,
+    );
+  }
+  assertEquals(
+    expressionProblem("type(event.body) == vault", ["event"]),
+    "may read only event, not vault",
   );
 });
 

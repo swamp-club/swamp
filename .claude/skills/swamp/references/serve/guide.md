@@ -369,16 +369,25 @@ event-sources:
     signal:
       workflow: fulfil-order
       key: order-event # its trigger.signal key, or a wait_for_signal key
-      filter: "${{ has(event.body.total) && has(event.attributes.orderId) }}"
+      filter: >-
+        ${{ has(event.body.total) && type(event.body.total) == double &&
+        has(event.attributes.orderId) &&
+        event.attributes.orderId.matches('^[A-Za-z0-9-]{1,64}$') }}
       scope: "${{ event.attributes.orderId }}"
       payload: { total: "${{ event.body.total }}" }
 ```
 
 - Expressions read only `event` (`id`, `body`, `attributes`, `source`). Each
   value is a literal or one whole expression, never text around one.
+- `filter` decides what one bad event can do: it is skipped if the filter leaves
+  it out, and stops the source if the workflow then refuses it. `has()` alone
+  lets `null` and text through, so check the type and form of each value you
+  send: `type(x) == double` for any JSON number, or `string`, `bool`, `list`,
+  `map`, and `matches()` for the scope, which must not be empty.
 - Outside `--auth-mode none`, allow `service:event-source` to `signal` the
   workflow:
-  `swamp access grant create --subject service:event-source --allow signal --on workflow:fulfil-order`.
+  `swamp access grant create --subject service:event-source --allow signal --on workflow:fulfil-order --server wss://...`.
+  After adding it to a grant file, run `swamp access reload --server wss://...`.
 - An event is acknowledged upstream once its run is recorded, so none is lost
   and one may come twice; a repeat starts nothing.
 - Prefer a workflow with `trigger.signal` and a `scope`. Without a scope one run
@@ -386,8 +395,11 @@ event-sources:
 - An event swamp refuses for good (no grant, a payload the workflow does not
   take, an expression that fails) stops the source. Admin health turns
   `degraded` and names it. Fix the cause, or have `filter` leave the event out,
-  then run `swamp serve reload`.
-- `swamp serve check-config` checks the type, config, workflow and key first.
+  then run `swamp serve reload`. That reads no grants: for a missing one, put
+  the grant in force first as above. A reload warns of a source whose grant is
+  still missing and leaves it out of "Event sources in force".
+- `swamp serve check-config` checks the type, config, workflow and key first,
+  and warns when no grant file allows the signal.
   `swamp serve --no-event-sources` runs none; the check still reads them unless
   the file sets `event-sources-enabled: false`.
 

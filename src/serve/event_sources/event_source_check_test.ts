@@ -19,6 +19,7 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
+import { parseGrantFile } from "../../domain/access/grant_file.ts";
 import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
@@ -28,6 +29,7 @@ import { withMockedEnv } from "../../infrastructure/persistence/path_test_helper
 import {
   checkEventSources,
   type EventSourceCheckDeps,
+  grantFilesAllowSignal,
 } from "./event_source_check.ts";
 import type { EventSourceConfigEntry } from "./event_source_config.ts";
 import { sourceEntry } from "./event_source_test_helpers.ts";
@@ -151,4 +153,45 @@ Deno.test("checkEventSources: a key the workflow never takes", async () => {
     signal: { workflow: "fulfil-order", key: "other" },
   });
   assertStringIncludes(found.errors[0], 'declares the key "other" neither');
+});
+
+Deno.test("checkEventSources: a workflow no grant file opens to event sources is a warning, and none is due where no grant is needed", async () => {
+  const refused = await check({}, { grantFilesAllow: () => false });
+  assertEquals(refused.errors, []);
+  assertEquals(refused.warnings.length, 1);
+  assertStringIncludes(
+    refused.warnings[0],
+    'no grant file lets service:event-source signal workflow "fulfil-order"',
+  );
+  const allowed = await check({}, { grantFilesAllow: () => true });
+  assertEquals(allowed, { errors: [], warnings: [] });
+});
+
+Deno.test("grantFilesAllowSignal: decides on the files' own grants, a deny and the explicit rule included", () => {
+  const allows = (yaml: string, signalRequiresExplicitGrant = false) =>
+    grantFilesAllowSignal({
+      repo: new Map([["a.yaml", parseGrantFile("a.yaml", yaml)]]),
+    }, { signalRequiresExplicitGrant })(workflow);
+  const grant = (
+    actions: string,
+    { subject = "service:event-source", effect = "allow", on = "fulfil-*" } =
+      {},
+  ) =>
+    `  - { subject: "${subject}", effect: ${effect}, actions: [${actions}], resource: "workflow:${on}" }\n`;
+  assertEquals(allows("grants:\n" + grant("signal")), true);
+  assertEquals(allows("grants:\n" + grant("signal", { on: "other" })), false);
+  assertEquals(
+    allows("grants:\n" + grant("signal", { subject: "user:adam" })),
+    false,
+  );
+  assertEquals(
+    allows("grants:\n" + grant("signal") + grant("signal", { effect: "deny" })),
+    false,
+  );
+  assertEquals(allows("grants:\n" + grant("run")), true);
+  assertEquals(allows("grants:\n" + grant("run"), true), false);
+  assertEquals(
+    allows("grants:\n" + grant("signal", { subject: "username:adam" })),
+    false,
+  );
 });

@@ -18,12 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { parse } from "@std/yaml";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
 import "../src/domain/models/models.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { configuredEventSources } from "../src/serve/event_sources/event_source_config.ts";
 import { eventSourceHealth } from "../src/serve/event_sources/event_source_wiring.ts";
 import {
   EVENT_GRANTS,
@@ -34,7 +36,7 @@ import {
   runsOf,
 } from "./event_source_serve_harness.ts";
 import { withServeRepo } from "./serve_request_harness.ts";
-import { settled } from "./serve_signal_harness.ts";
+import { serveCtx, settled } from "./serve_signal_harness.ts";
 import { sweepSignalStarts } from "../src/serve/signal_start.ts";
 
 await initializeLogging({});
@@ -379,5 +381,118 @@ Deno.test({
       } finally {
         await reset();
       }
+    }),
+});
+
+Deno.test({
+  name:
+    "event source in serve: a reload says the grant is missing until the policy in force has it, and then the event goes through",
+  ...opts,
+  fn: () =>
+    withServeRepo(async (repo) => {
+      const workflow = await orderWorkflow(repo);
+      using source = registerUpstreamType();
+      const settings = await eventSettings(repo.repoDir, [{
+        type: source.type,
+        workflow: workflow.name,
+      }]);
+      await using serve = eventServe(repo, settings, {
+        grants: [EVENT_GRANTS[1]],
+      });
+      const reload = () =>
+        serve.host.reconcile(configuredEventSources(settings));
+      serve.host.lead();
+      for (let i = 0; i < 2; i++) {
+        const refused = await reload();
+        assertEquals(refused.active, 0);
+        assertEquals(refused.warnings.length, 1);
+        assertStringIncludes(
+          refused.warnings[0],
+          `signal action on workflow:${workflow.name}`,
+        );
+        assertStringIncludes(refused.warnings[0], "swamp access reload");
+      }
+      assertEquals(
+        serve.audit.filter(({ outcome }) => outcome !== "success"),
+        [],
+      );
+      source.upstream.publish({ total: 3 }, { orderId: "o-1" });
+      await waitFor(
+        () => serve.host.status()[0].state === "stopped",
+        "the event stops the source",
+      );
+      assertStringIncludes(
+        serve.host.status()[0].lastError ?? "",
+        "swamp access reload",
+      );
+
+      Object.assign(serve.ctx, {
+        policySnapshotLoader: serveCtx(repo, EVENT_GRANTS).policySnapshotLoader,
+      });
+      assertEquals(await reload(), { active: 1, warnings: [] });
+      source.upstream.redeliver();
+      await waitFor(
+        () => source.upstream.acknowledged() === 1,
+        "the event is acknowledged",
+      );
+    }),
+});
+
+/** the filter of the serve guide's example */
+async function guideFilter(): Promise<string> {
+  const guide = await Deno.readTextFile(
+    new URL(
+      "../.claude/skills/swamp/references/serve/guide.md",
+      import.meta.url,
+    ),
+  );
+  const found = parse(
+    guide.slice(guide.indexOf("event-sources:\n")).split("```")[0],
+  ) as { "event-sources": { signal: { filter: string } }[] };
+  return found["event-sources"][0].signal.filter;
+}
+
+Deno.test({
+  name:
+    "event source in serve: the guide's filter leaves out what the workflow would refuse, so a bad event never stops the source",
+  ...opts,
+  fn: () =>
+    withServeRepo(async (repo) => {
+      const workflow = await orderWorkflow(repo);
+      using source = registerUpstreamType();
+      const settings = await eventSettings(repo.repoDir, [{
+        type: source.type,
+        workflow: workflow.name,
+        filter: await guideFilter(),
+      }]);
+      await using serve = eventServe(repo, settings);
+      serve.host.lead();
+      const order = { orderId: "o-1" };
+      const bad: [unknown, Record<string, string>][] = [
+        [{ total: null }, order],
+        [{ total: "abc" }, order],
+        [{ total: [1] }, order],
+        [{}, order],
+        [null, order],
+        ["abc", order],
+        [[1], order],
+        [{ total: 1 }, {}],
+        [{ total: 1 }, { orderId: "" }],
+        [{ total: 1 }, { orderId: "a\nb" }],
+        [{ total: 1 }, { orderId: "x".repeat(300) }],
+        [{ total: 1 }, { orderId: "${{ event.id }}" }],
+      ];
+      for (const [body, attributes] of bad) {
+        source.upstream.publish(body, attributes);
+      }
+      source.upstream.publish({ total: 3 }, order);
+      await waitFor(
+        () =>
+          source.upstream.acknowledged() === bad.length + 1 ||
+          serve.host.status()[0].state === "stopped",
+        "every event is dealt with",
+      );
+      assertEquals(serve.host.status()[0].lastError, undefined);
+      assertEquals((await runsOf(repo, workflow)).length, 1);
     }),
 });

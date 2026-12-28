@@ -94,6 +94,7 @@ Deno.test("EventSourceHost: whatever happens to it, a source never runs twice at
           sender: new ScriptedSender(),
           evaluate: vaultlessRefusingEvaluate(),
           publisher: () => Promise.resolve(undefined),
+          foreseenRefusal: () => Promise.resolve(undefined),
           clock: new SkippingClock(),
           onNotice: () => {},
         });

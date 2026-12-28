@@ -17,10 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { workflowAccessResource } from "../../domain/access/access_resources.ts";
+import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
+import {
+  serveGrantFileEntries,
+  type ServeGrantFiles,
+} from "../../domain/access/grant_file_loader.ts";
+import { buildFileGrant } from "../../domain/access/grant_file_reconciler.ts";
+import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
+import { createConditionEvaluator } from "../../domain/access/policy_snapshot_loader.ts";
+import { EVENT_SOURCE_PRINCIPAL } from "../../domain/access/service_principal.ts";
 import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
 import { evaluateExtensionTypeTrust } from "../../domain/extensions/extension_type_trust.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
+import type { Workflow } from "../../domain/workflows/workflow.ts";
 import { findWorkflowByIdOrName } from "../../domain/workflows/workflow_lookup.ts";
 import {
   messageOf,
@@ -50,6 +61,8 @@ export interface EventSourceCheckDeps {
   readonly openVault: () => Promise<VaultSecretResolver>;
   readonly workflowRepo: Pick<WorkflowRepository, "findByName" | "findById">;
   /** workflows may arrive through a datastore this check does not read */
+  /** whether the grant files let a source signal it; absent where no grant is needed */
+  readonly grantFilesAllow?: (workflow: Workflow) => boolean;
   readonly workflowsMayBeElsewhere: boolean;
 }
 
@@ -154,4 +167,40 @@ async function checkWorkflow(
       `workflow "${workflow.name}" declares the key "${signal.key}" neither on a wait_for_signal step nor as trigger.signal`,
     );
   }
+  if (deps.grantFilesAllow?.(workflow) === false) {
+    warn(
+      `no grant file lets service:event-source signal workflow "${workflow.name}", and without a grant the first event stops the source; a grant made with 'swamp access grant create' is not read here`,
+    );
+  }
+}
+
+/** decided on the grant files alone, as serve would if it held no other grant */
+export function grantFilesAllowSignal(
+  files: ServeGrantFiles,
+  options: { readonly signalRequiresExplicitGrant: boolean },
+): (workflow: Workflow) => boolean {
+  const grants = serveGrantFileEntries(files).flatMap(
+    ({ subject, ...entry }) =>
+      subject.kind === "username"
+        ? []
+        : [buildFileGrant({ ...entry, subject }, "checked")],
+  );
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot(grants, [], createConditionEvaluator()),
+    { runImpliesSignal: !options.signalRequiresExplicitGrant },
+  );
+  const principal = {
+    principal: EVENT_SOURCE_PRINCIPAL,
+    collectives: [],
+    groups: [],
+    client: undefined,
+    delegation: undefined,
+  };
+  return (workflow) =>
+    (service.decide(principal, "signal", workflowAccessResource(workflow)) ??
+      service.decide(principal, "admin", {
+        kind: "access",
+        name: "*",
+        fields: {},
+      }))?.effect === "allow";
 }

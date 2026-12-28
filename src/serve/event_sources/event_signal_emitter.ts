@@ -273,18 +273,26 @@ function endedError(): Error {
   return new Error("the source was stopped before the event was delivered");
 }
 
+/** serve reload applies no grant, so a source started again too early stops again */
+const NEW_GRANT_NOTE =
+  "a new grant counts once 'swamp access reload --server <url>' has applied it, which 'swamp serve reload' does not do";
+
+export function missingSignalGrantText(workflow: string): string {
+  return `service:event-source may not signal workflow ${workflow}: allow it the signal action on workflow:${workflow}; ${NEW_GRANT_NOTE}`;
+}
+
 /** the refusal's own message may repeat the payload, so it is not used */
 function refusalText(code: string, workflow: string, key: string): string {
   switch (code) {
     case "forbidden":
-      return `service:event-source may not signal workflow ${workflow}: allow it the signal action on workflow:${workflow}`;
+      return missingSignalGrantText(workflow);
     case "not_found":
     case "unknown":
       return `no workflow has the name or id ${workflow}`;
     case "invalid_payload":
       return `workflow ${workflow} refuses the payload for key ${key}`;
     case "start_denied":
-      return `the run this signal starts of workflow ${workflow} is not allowed: a grant or the access settings refuse service:signal-trigger the run action on it`;
+      return `the run this signal starts of workflow ${workflow} is not allowed: a grant or the access settings refuse service:signal-trigger the run action on it; ${NEW_GRANT_NOTE}`;
     case "scope_mismatch":
       return `workflow ${workflow} does not take this scope for key ${key}`;
     case "invalid_request":

@@ -61,6 +61,7 @@ function fixture(
     sender: new ScriptedSender(),
     evaluate: vaultlessRefusingEvaluate(),
     publisher: () => Promise.resolve(undefined),
+    foreseenRefusal: () => Promise.resolve(undefined),
     clock: new SkippingClock(),
     onNotice: () => {},
     ...overrides,
@@ -149,6 +150,26 @@ Deno.test("EventSourceHost.reconcile: reports a source that cannot start", async
     active: 0,
     warnings: ["Event source a is stopped: not installed"],
   });
+  await f.host.stop();
+});
+
+Deno.test("EventSourceHost.reconcile: a running source whose next event would be refused is a warning and not in force, until it is put right", async () => {
+  let reason: string | undefined = "no grant";
+  const f = fixture([A, B], {
+    foreseenRefusal: ({ name }) =>
+      Promise.resolve(name === "a" ? reason : undefined),
+  });
+  f.host.lead();
+  const refused = {
+    active: 1,
+    warnings: ["Event source a stops at its next event: no grant"],
+  };
+  assertEquals(await f.host.reconcile([A, B]), refused);
+  assertEquals(await f.host.reconcile([A, B]), refused);
+  assertEquals(f.running().sort(), ["a", "b"]);
+  reason = undefined;
+  assertEquals(await f.host.reconcile([A, B]), { active: 2, warnings: [] });
+  assertEquals(f.made.length, 2);
   await f.host.stop();
 });
 
