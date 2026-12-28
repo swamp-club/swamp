@@ -444,6 +444,10 @@ for (
       [{ kind: "delete_name", model: 0, name: 1 }],
     ],
     [
+      "a renamed name whose second rename is refused",
+      [{ kind: "rename", model: 0, name: 0, to: 2 }],
+    ],
+    [
       "a name renamed twice over",
       [{ kind: "rename", model: 0, name: 1, to: 2 }],
     ],

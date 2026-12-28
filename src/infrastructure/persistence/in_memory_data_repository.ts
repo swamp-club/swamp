@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { alreadyRenamedError } from "../../domain/data/already_renamed_error.ts";
 import { Data, isReservedDataName } from "../../domain/data/data.ts";
 import type { DataId } from "../../domain/data/data_id.ts";
 import {
@@ -969,6 +970,12 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     const oldContent = this.contentMap.get(oldKey);
     if (!oldData || !oldContent) {
       throw new Error(`No existing data found for "${oldName}"`);
+    }
+    if (oldData.isDeleted) {
+      throw alreadyRenamedError(
+        oldName,
+        this.findByNameSync(type, modelId, oldName),
+      );
     }
 
     const newVersion = this.nextVersion(type, modelId, newName);
