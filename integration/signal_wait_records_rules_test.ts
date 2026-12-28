@@ -33,6 +33,11 @@ import {
 } from "../src/domain/workflows/signal_wait_records.ts";
 import { WAIT_KEY_RECORD_PREFIX } from "../src/domain/workflows/wait_key_claim.ts";
 import { PENDING_SIGNAL_PREFIX } from "../src/domain/workflows/pending_signal.ts";
+import {
+  SIGNAL_OPEN_PREFIX,
+  SIGNAL_START_PREFIX,
+} from "../src/domain/workflows/signal_start_claim.ts";
+import { SIGNAL_START_FLOOR_PREFIX } from "../src/domain/workflows/signal_start_floor.ts";
 
 function mentions(source: string, pattern: RegExp): boolean {
   return source.split("\n").some((line) =>
@@ -113,6 +118,41 @@ Deno.test("signal wait rules: the key families are what the pattern looks for", 
   assertEquals(
     mentions('const P = "wait-pending/";', KEY_RECORD_LITERAL),
     false,
+  );
+});
+
+const SIGNAL_START_LITERAL = /["'`]signal-(?:starts|open|start-floors)\//;
+
+Deno.test("signal wait rules: the families of signal starts are what the pattern looks for", () => {
+  for (
+    const prefix of [
+      SIGNAL_START_PREFIX,
+      SIGNAL_OPEN_PREFIX,
+      SIGNAL_START_FLOOR_PREFIX,
+    ]
+  ) {
+    assertEquals(
+      mentions(`const P = "${prefix}";`, SIGNAL_START_LITERAL),
+      true,
+    );
+  }
+  assertEquals(
+    mentions('const P = "signal-start-payloads/";', SIGNAL_START_LITERAL),
+    false,
+  );
+});
+
+Deno.test("only the claim and its floor name the families of signal starts", async () => {
+  assertPinnedSet(
+    await filesMentioning(SIGNAL_START_LITERAL),
+    [
+      "src/domain/workflows/signal_start_claim.ts",
+      "src/domain/workflows/signal_start_floor.ts",
+    ],
+    "signal start family literals",
+    "Read or write the records of a signal trigger's item through a " +
+      "SignalWaitStore and the functions of signal_start_claim.ts, so an " +
+      "item is removed only behind a floor and a retired record.",
   );
 });
 

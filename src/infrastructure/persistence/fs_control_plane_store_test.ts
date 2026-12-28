@@ -494,3 +494,26 @@ Deno.test("FileSystemControlPlaneStore: put rejects with NotFound once a parent 
     assertEquals(await store.get("pending-runs/new"), null);
   });
 });
+
+Deno.test("FileSystemControlPlaneStore: list keeps every other record when a directory it walks is removed meanwhile", async () => {
+  await withTempDir(async (dir) => {
+    const store = new FileSystemControlPlaneStore(dir);
+    const kept = Array.from({ length: 20 }, (_, i) => `items/kept-${i}/1`);
+    for (const key of kept) await store.put(key, encoder.encode("kept"));
+    const gone = Array.from({ length: 200 }, (_, i) => `items/gone-${i}/1`);
+    for (const key of gone) await store.put(key, encoder.encode("gone"));
+
+    const removing = Promise.all(gone.map((key) => store.delete(key)));
+    const listings = await Promise.all(
+      Array.from({ length: 50 }, () => store.list("items/")),
+    );
+    await removing;
+
+    for (const listed of listings) {
+      assertEquals(
+        listed.filter((key) => key.startsWith("items/kept-")),
+        [...kept].sort(),
+      );
+    }
+  });
+});

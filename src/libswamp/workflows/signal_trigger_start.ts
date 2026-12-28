@@ -32,6 +32,7 @@ import {
   endSignalStart,
   findSignalStart,
   findUnrecordedStarts,
+  releaseUnrecordedSignalStart,
   sentBy,
   type SignalStart,
 } from "../../domain/workflows/signal_start_claim.ts";
@@ -45,6 +46,7 @@ import type {
 } from "../../domain/workflows/pending_signal.ts";
 import {
   sameScopedWaitKey,
+  type ScopedWaitKey,
   scopedWaitKey,
 } from "../../domain/workflows/wait_scope.ts";
 import { signalTriggerInputs } from "../../domain/workflows/signal_trigger_inputs.ts";
@@ -102,11 +104,13 @@ const logger = getSwampLogger(["workflow", "signal"]);
 export async function releaseSignalStart(
   deps: SignalTriggerStartDeps,
   start: SignalStart,
+  options: { unrecorded?: boolean } = {},
 ): Promise<void> {
   const ended = await endSignalStart(
     deps.store,
     start,
     deps.now?.() ?? new Date(),
+    options,
   );
   if (ended === "unreadable") {
     logger.warn(
@@ -119,18 +123,25 @@ export async function releaseSignalStart(
 }
 
 /**
- * a start whose run was never recorded counts as none, so a retry of its signal
- * starts a run; kept when its payload is left for the sweep to restart it from
+ * a start whose run was never recorded counts as none; kept when its payload is
+ * left for the sweep to restart it from. Without mayRemove the caller must be
+ * the claimant: another serve has to look whether the start held the item
  */
 export async function releaseUnrecordedStart(
   store: SignalWaitStore,
   start: SignalStart,
   now: Date,
-  options: { restart: boolean },
+  options: { restart: boolean; mayRemove?: () => Promise<boolean> },
 ): Promise<"kept" | "freed" | "unreadable"> {
   // before the item is freed, so stopping between the two loses no signal
   const kept = options.restart && await markSignalStartLost(store, start);
-  const ended = await endSignalStart(store, start, now, { notStarted: true });
+  const { mayRemove } = options;
+  const ended = mayRemove
+    ? await releaseUnrecordedSignalStart(store, start, now, {
+      notStarted: true,
+      mayRemove,
+    })
+    : await endSignalStart(store, start, now, { notStarted: true });
   if (ended === "unreadable") return "unreadable";
   if (kept) return "kept";
   await dropStartPayload(store, start);
@@ -195,6 +206,34 @@ export async function startHeldSignals(
   ended: Pick<SignalStart, "workflowId" | "workflowName" | "key" | "scope">,
 ): Promise<number> {
   return (await startHeldSignalsOf(deps, ended)).started;
+}
+
+/**
+ * for an item with no start or end left to name its workflow: a signal can be
+ * held for a run whose item is removed in the same moment
+ */
+export async function startHeldSignalsOfItem(
+  deps: SignalTriggerStartDeps,
+  at: ScopedWaitKey,
+): Promise<number> {
+  const slots = new Set(
+    (await deps.store.listPendingAddresses(at)).map((address) => address.slot),
+  );
+  for (const slot of slots) {
+    const head = await deps.store.highestPendingRecord({ ...at, slot });
+    if (head.kind !== "found" || head.record.kind !== "pending") continue;
+    const hold = head.record;
+    if (hold.forRun === undefined) continue;
+    const workflowName = hold.authorizedFor ??
+      (await deps.findWorkflowById(at.workflowId))?.name;
+    return await startHeldSignals(deps, {
+      workflowId: at.workflowId,
+      workflowName: workflowName ?? at.workflowId,
+      key: at.key,
+      ...(hold.scope !== undefined ? { scope: hold.scope } : {}),
+    });
+  }
+  return 0;
 }
 
 /** as startHeldSignals, also counting the holds still waiting to start a run */

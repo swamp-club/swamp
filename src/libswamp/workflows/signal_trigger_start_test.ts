@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { raiseSignalStartFloor } from "../../domain/workflows/signal_start_floor.ts";
 import {
   assert,
   assertEquals,
@@ -492,12 +493,12 @@ Deno.test("workflowSignal: a copy sent at once whose idempotency lookup missed t
   const first = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
   assert(first.kind === "started");
   // the copy's lookup ran before the first one's claim was written
-  const real = h.waits.highestSignalStartRecord.bind(h.waits);
+  const real = h.waits.listSignalStartGenerations.bind(h.waits);
   let stale = true;
-  h.waits.highestSignalStartRecord = (at) => {
+  h.waits.listSignalStartGenerations = (at) => {
     if (!stale) return real(at);
     stale = false;
-    return Promise.resolve({ kind: "none" });
+    return Promise.resolve([]);
   };
   const copy = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
   assert(copy.kind === "started", `got ${copy.kind}`);
@@ -796,18 +797,34 @@ Deno.test("releaseUnrecordedStart: with no payload kept the item is freed, and a
   const h = harness(triggered());
   await signal(h, PR_1);
   const { start } = h.started[0];
-  const highest = h.waits.highestSignalStartRecord.bind(h.waits);
-  h.waits.highestSignalStartRecord = () =>
-    Promise.resolve({ kind: "unreadable", generation: 1 });
+  const find = h.waits.findSignalStartRecord.bind(h.waits);
+  h.waits.findSignalStartRecord = () => Promise.resolve({ kind: "unreadable" });
   assertEquals(
     await releaseUnrecordedStart(h.waits, start, NOW, { restart: true }),
     "unreadable",
   );
-  h.waits.highestSignalStartRecord = highest;
+  h.waits.findSignalStartRecord = find;
   assertEquals(
     await releaseUnrecordedStart(h.waits, start, NOW, { restart: true }),
     "freed",
   );
+});
+
+Deno.test("releaseUnrecordedStart: only a caller that did not claim the start looks whether it held the item", async () => {
+  for (const claimant of [true, false]) {
+    const h = harness(triggered());
+    await signal(h, PR_1);
+    const { start } = h.started[0];
+    await raiseSignalStartFloor(h.waits, start.workflowId, 8);
+    assertEquals(
+      await releaseUnrecordedStart(h.waits, start, NOW, {
+        restart: false,
+        ...(claimant ? {} : { mayRemove: () => Promise.resolve(true) }),
+      }),
+      "freed",
+    );
+    assertEquals(h.waits.signalStartRecords.size, claimant ? 2 : 0);
+  }
 });
 
 Deno.test("workflowSignal: a signal accepted again under its key replaces its lost run, whether it starts a run or is held", async () => {

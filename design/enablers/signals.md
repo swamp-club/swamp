@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [workflows, behaviors, serve]
-last-verified: 2026-12-23 @ 4fe7652f6
+last-verified: 2026-12-28 @ f1216bdea
 ---
 
 # Signals
@@ -340,9 +340,8 @@ about line 270); serve's `startRun` where it builds its signal deps
   names the run, and an `end` releases it. Only runs a signal started hold an
   item, so a run started by hand or a schedule never blocks one. Each end prunes
   the item to its last four records, the ones a repeated idempotency key is
-  looked for in; the highest is never removed, since the next claim builds on
-  its generation, so an item keeps a few records for as long as the workflow
-  exists, as a wait key does.
+  looked for in. The records of an item that ended more than 7 days ago are
+  removed (see [Removing old items](#removing-old-items)).
 - **Held for a run.** A signal for a busy item is a pending signal tagged with
   the run it waits for (`forRun`). A step that waits on the trigger key claims
   its key with `acceptEarly: 0` when it declares none, so its wait reads that
@@ -375,8 +374,11 @@ about line 270); serve's `startRun` where it builds its signal deps
 - **Bounded.** At most `--max-concurrent-signal-runs` (default 20)
   signal-started runs execute at once on an instance, and about 1000 items of
   one workflow are held by runs that have not ended (`MAX_OPEN_SIGNAL_STARTS`,
-  counted from record names before the claim, so signals for new scopes at one
-  moment can pass it by a few); past either a signal is refused `busy`.
+  counted before the claim, so signals for new scopes at one moment can pass it
+  by a few); past either a signal is refused `busy`. The items are counted from
+  a marker each open item has under `signal-open/`, so a start costs the same
+  however many items have finished. A marker says nothing about who holds an
+  item, and the sweep adds one that is missing and deletes one left over.
 - **What a signal is checked against.** A signal that would start a run must map
   onto the inputs. One held for a busy run must map too, since it starts the
   next run if that run never takes it, and is also checked against the waiting
@@ -480,6 +482,66 @@ about line 270); serve's `startRun` where it builds its signal deps
   validation as foreign text, as with `webhook`.
 
 **Size.** Medium.
+
+### Removing old items
+
+The continuation sweep removes the records of an item that ended more than 7
+days ago (`SIGNAL_START_RETENTION_MS`), on every control plane. An item with a
+running or suspended run, with a signal held for it, or with a lost run still to
+be started again, is never removed.
+
+**The limit bounds idempotency keys.** A retry under a key is answered with the
+run it started only while the item's records exist. Sent after they are removed,
+it starts a new run. A sender that may retry later than 7 days must detect the
+repeat itself.
+
+A control-plane store has no conditional delete, so a delete that arrives late
+removes whatever is under its name by then. An item therefore never uses a
+generation twice, and a removal follows this order:
+
+1. **Floor.** Raise the workflow's floor (`signal-start-floors/`,
+   `src/domain/workflows/signal_start_floor.ts`) past the item's generations. It
+   only rises. An item with no records starts above it.
+2. **Retire.** Create a `retired` record at the generation after the end. A
+   claimant wants the same generation, so exactly one of them gets it. If the
+   claimant does, the removal stops. A retired record reads as an empty item, so
+   a removal cut off here blocks nobody and the next sweep finishes it.
+3. **Delete.** Remove the records lowest first and the retired one last, so the
+   generation after an end is never free while that end is still there.
+
+A claimant can read the item before a removal and create its start after it. So
+it reads the item again after its create, and gives its start up unless:
+
+- its start is the item's highest record that counts. A start names the run of
+  the end it was claimed over (`after`), and one whose end is gone counts for
+  nothing, for every reader;
+- for an item with no records, the floor is still the one it read before the
+  item. A floor that moved may have let another claimant start above it.
+
+The claimant of a start with no run record may have stopped before that second
+look, and nothing may be claimed over a start that never held the item. So
+another serve that releases such a start ("A run its serve lost" above, or an
+hour after the claim) looks for it (`releaseUnrecordedSignalStart`). If the start
+held the item it is ended, and otherwise the item is retired. A claimant that
+releases its own start, as after a failed launch, has looked already and ends
+it. Two serves can release one start at once and one be slow, so every end made
+for a run with no record is marked `unrecorded` and counts only while its start
+is still under it, and so does a start claimed over that end.
+
+- **Bounded passes.** A pass removes at most 100 items and reads at most 500
+  ended ones it has not read before. While some are left, the next continuation
+  pass goes on instead of waiting for the sweep's interval.
+- **Mixed versions.** An older serve does not look again after its create, and
+  cannot read a retired record. Nothing is removed while a live instance does
+  not advertise `signal-start-removal-1`. This cannot see an older serve that
+  starts later, or one on a shared filesystem datastore, which keeps no
+  heartbeats: once items have been removed, do not run an older serve on the
+  same datastore as a newer one.
+- **Where the sweep does not run.** With `--continuation-sweep-interval 0`
+  nothing is removed, and on a synced datastore whose run records cannot be
+  compared with the remote it happens only at boot. Until the first sweep after
+  an upgrade, items already open have no marker, so the limit of 1000 can be
+  passed.
 
 ## S3: one waiting run per item
 

@@ -42,6 +42,7 @@ export const SERVE_INSTANCE_CAPABILITIES: readonly string[] = [
   "delegation-links-3",
   "delegation-oauth-1",
   "lifecycle-signals-1",
+  "signal-start-removal-1",
 ];
 
 export interface HeartbeatRecord {

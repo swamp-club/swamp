@@ -654,6 +654,7 @@ export {
   type SignalRunStartResult,
   type SignalTriggerStartDeps,
   startHeldSignals,
+  startHeldSignalsOfItem,
 } from "./workflows/signal_trigger_start.ts";
 export {
   createWorkflowWaitsDeps,
