@@ -315,7 +315,12 @@ Deno.test("captureExtraHeaders: refuses headers worker connect would refuse", ()
   assertThrows(
     () => captureExtraHeaders(() => "no colon here"),
     UserError,
-    "Invalid header format",
+    "Invalid header format on line 1",
+  );
+  assertThrows(
+    () => captureExtraHeaders(() => "Tunnel-Token abc:def"),
+    UserError,
+    "Invalid header name on line 1",
   );
 });
 

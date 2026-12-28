@@ -29,58 +29,53 @@ const RESERVED_HEADER_NAMES = new Set([
 // deno-lint-ignore no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
+const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+/**
+ * a refused line is never quoted: a misplaced separator can put the secret in
+ * any part of it, the header name included
+ */
 export function parseExtraHeaders(
   raw: string,
 ): Record<string, string> {
   const headers: Record<string, string> = {};
-  for (const line of raw.split("\n")) {
+  for (const [index, line] of raw.split("\n").entries()) {
     const trimmed = line.trim();
     if (trimmed === "") continue;
 
+    const where = `line ${index + 1} of SWAMP_SERVE_EXTRA_HEADERS`;
     const colonIndex = trimmed.indexOf(":");
     if (colonIndex < 1) {
       throw new UserError(
-        `Invalid header format: expected "Name: value", got ${
-          JSON.stringify(trimmed)
-        }`,
+        `Invalid header format on ${where}: expected "Name: value"`,
       );
     }
 
     const name = trimmed.slice(0, colonIndex).trim();
     const value = trimmed.slice(colonIndex + 1).trim();
 
-    validateHeaderName(name);
-    validateHeaderValue(name, value);
+    if (!HEADER_NAME_RE.test(name)) {
+      throw new UserError(
+        `Invalid header name on ${where}: a name may hold only letters, ` +
+          "digits and !#$%&'*+-.^_`|~",
+      );
+    }
+    if (RESERVED_HEADER_NAMES.has(name.toLowerCase())) {
+      throw new UserError(
+        `Header name ${
+          JSON.stringify(name)
+        } on ${where} is reserved and cannot be overridden`,
+      );
+    }
+    if (CONTROL_CHAR_RE.test(value)) {
+      throw new UserError(
+        `Header value on ${where} contains control characters`,
+      );
+    }
 
     headers[name] = value;
   }
   return headers;
-}
-
-function validateHeaderName(name: string): void {
-  if (name === "") {
-    throw new UserError("Header name must not be empty");
-  }
-  if (CONTROL_CHAR_RE.test(name)) {
-    throw new UserError(
-      `Header name ${JSON.stringify(name)} contains control characters`,
-    );
-  }
-  if (RESERVED_HEADER_NAMES.has(name.toLowerCase())) {
-    throw new UserError(
-      `Header name ${
-        JSON.stringify(name)
-      } is reserved and cannot be overridden`,
-    );
-  }
-}
-
-function validateHeaderValue(name: string, value: string): void {
-  if (CONTROL_CHAR_RE.test(value)) {
-    throw new UserError(
-      `Value for header ${JSON.stringify(name)} contains control characters`,
-    );
-  }
 }
 
 export function resolveExtraHeaders(

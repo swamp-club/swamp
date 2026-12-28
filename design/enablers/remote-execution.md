@@ -447,7 +447,9 @@ service enabled with sudo needs `sudo -E` or
 
 Reserved names (`Authorization`, `Host`, `Upgrade`, `Connection`) are rejected
 so they cannot clash with swamp's protocol headers. Values with control
-characters are rejected to prevent header injection.
+characters are rejected to prevent header injection. A name must be a valid
+HTTP header name. A refused line is reported by its line number, never its
+content, because a misplaced separator can put the secret in the name.
 
 ## No execution drivers
 
