@@ -723,13 +723,18 @@ export class ReconcileFromDiskService {
           trustPulledCache: originType === "pulled",
         });
         if (!out) continue;
+        // the row still describes the bundle in use; recording the new source
+        // would make it read as fresh and never be retried
+        if (out.bundleKept && existingSource?.state.tag === "Indexed") continue;
 
-        const fp = await computeSourceFingerprint(
-          absolutePath,
-          baseDir,
-          this.repository.getCatalogStore(),
-          cache,
-        );
+        const fp = out.bundleKept
+          ? out.fingerprint
+          : await computeSourceFingerprint(
+            absolutePath,
+            baseDir,
+            this.repository.getCatalogStore(),
+            cache,
+          );
         const bundle = makeBundleLocation(out.bundlePath, fp);
         const fromState = existingSource?.state.tag ?? null;
         const previousState = existingSource?.state;
@@ -879,6 +884,7 @@ export class ReconcileFromDiskService {
         typeNormalized: string;
         bundlePath: string;
         fingerprint: string;
+        bundleKept?: boolean;
       }
       | null
     >;

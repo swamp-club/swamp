@@ -43,6 +43,7 @@ import {
   type DoctorRescanSkipped,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "../../libswamp/extensions/doctor.ts";
 import {
@@ -513,6 +514,8 @@ export const doctorExtensionsCommand = withRemoteOptions(
             },
             getRecentTransitions: () => reconcileTransitions,
             getWarnings: () => toDoctorWarnings(getExtensionLoadWarnings()),
+            getKeptBundles: () =>
+              toDoctorKeptBundles(getExtensionLoadWarnings()),
             resetWarnings: resetExtensionLoadWarnings,
             ...extensionMemberDoctorDeps(sharedCatalog),
             openSignalTriggerContext: () =>

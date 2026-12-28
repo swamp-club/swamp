@@ -981,3 +981,33 @@ Deno.test("doctor_extensions renderers: a signal trigger finding and a skipped c
   assertEquals(json.warnings, [warning]);
   assertEquals(json.overallStatus, "pass");
 });
+
+Deno.test("doctor_extensions renderers: list kept bundles in log and json mode", async () => {
+  const report: DoctorExtensionsReport = {
+    ...buildFailReport(),
+    keptBundles: [{
+      sourcePath: "/repo/extensions/models/mine.ts",
+      registry: "model",
+      error: "the source no longer bundles",
+    }],
+  };
+  const render = (mode: "log" | "json", r: DoctorExtensionsReport) =>
+    captureStdout(() =>
+      createDoctorExtensionsRenderer(mode, {}).handlers().completed({
+        kind: "completed",
+        report: r,
+      })
+    );
+  const log = stripAnsiCode(await render("log", report));
+  assertStringIncludes(log, "1 source(s) running an older build:");
+  assertStringIncludes(log, "/repo/extensions/models/mine.ts");
+  assertStringIncludes(log, "Fix the bundler error");
+  assertEquals(
+    JSON.parse(await render("json", report)).keptBundles,
+    report.keptBundles,
+  );
+  assertEquals(
+    JSON.parse(await render("json", buildPassReport())).keptBundles,
+    [],
+  );
+});

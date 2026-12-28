@@ -227,6 +227,14 @@ The error string identifies the cause. Most failures fall into these buckets:
 | Syntax / unresolvable import           | Fix the file so `~/.swamp/deno/deno check` passes                                                                         |
 | `<registry> loader>: …`                | The loader itself threw — read the message; usually a config issue in the source's `deno.json` or a missing native binary |
 
+### Sources running an older build
+
+`keptBundles` (always present in JSON) lists each local source that no longer
+bundles while an earlier build of it exists. Swamp keeps running that earlier
+build, so runs succeed with the old code. Each entry has `sourcePath`,
+`registry` and `error`, and fails that registry. Fix the bundler error in the
+source and run doctor again; deleting the bundle does not help.
+
 ### Missing pinned extensions
 
 `missingExtensions` (always present in JSON) lists each lockfile entry whose

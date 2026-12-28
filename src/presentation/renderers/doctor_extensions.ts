@@ -358,6 +358,28 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           }
         }
 
+        const keptBundles = e.report.keptBundles ?? [];
+        if (keptBundles.length > 0) {
+          writeOutput(
+            `\n${red("✗")} ${
+              bold(`${keptBundles.length} source(s) running an older build:`)
+            }`,
+          );
+          for (const kept of keptBundles) {
+            writeOutput(
+              `    ${red("•")} ${dim(esc(kept.registry))} ${
+                esc(kept.sourcePath)
+              }`,
+            );
+            writeOutput(`      ${dim(esc(kept.error))}`);
+          }
+          writeOutput(
+            dim(
+              "  Fix the bundler error in the source, then run doctor again.",
+            ),
+          );
+        }
+
         renderMissingExtensionsLog(e.report.missingExtensions);
 
         if (e.report.orphanFiles.length > 0) {
@@ -601,6 +623,7 @@ class JsonDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         output.loaderErrors = e.report.loaderErrors ?? {};
         output.warnings = e.report.warnings;
         output.memberCollisions = e.report.memberCollisions;
+        output.keptBundles = e.report.keptBundles ?? [];
         output.lifecycleRefusals = e.report.lifecycleRefusals ?? [];
         if (e.report.lifecycleFindings) {
           output.lifecycleFindings = e.report.lifecycleFindings;

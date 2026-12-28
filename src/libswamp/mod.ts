@@ -1592,6 +1592,7 @@ export {
   type DoctorExtensionsDeps,
   type DoctorExtensionsEvent,
   type DoctorExtensionsReport,
+  type DoctorKeptBundle,
   type DoctorMemberCollision,
   type DoctorMissingExtension,
   type DoctorMissingExtensionRemedy,
@@ -1604,6 +1605,7 @@ export {
   type DoctorWarning,
   extensionMemberDoctorDeps,
   missingExtensionsDoctorDep,
+  toDoctorKeptBundles,
   toDoctorWarnings,
 } from "./extensions/doctor.ts";
 

@@ -34,7 +34,8 @@ export type ExtensionKind =
 export type ExtensionLoadWarningCategory =
   | "TypeExtractionFailed"
   | "MemberCollision"
-  | "LifecycleUnknownField";
+  | "LifecycleUnknownField"
+  | "RebundleFailed";
 
 export interface EmitterOptions {
   writer?: (line: string) => void;
@@ -46,6 +47,7 @@ export interface ExtensionLoadWarningEvent {
   readonly file: string;
   readonly error: string;
   readonly category?: ExtensionLoadWarningCategory;
+  readonly pulled?: boolean;
 }
 
 interface EmitterState {
@@ -127,6 +129,7 @@ export function emitExtensionLoadWarning(
     file: string;
     error: string;
     category?: ExtensionLoadWarningCategory;
+    pulled?: boolean;
   },
   options: EmitterOptions = {},
 ): void {
@@ -139,6 +142,7 @@ export function emitExtensionLoadWarning(
     file: warning.file,
     error: warning.error,
     ...(warning.category ? { category: warning.category } : {}),
+    ...(warning.pulled ? { pulled: true } : {}),
   });
 
   if (isSilenced(options)) return;

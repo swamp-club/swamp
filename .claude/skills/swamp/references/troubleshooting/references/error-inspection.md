@@ -94,6 +94,11 @@ The emitter is at `src/infrastructure/logging/extension_load_warnings.ts`.
 `swamp doctor extensions` consumes the same emitter and folds warnings into a
 structured report — prefer the doctor command when triaging multiple warnings.
 
+A line containing `its previous build is still used` means the source no longer
+bundles and the run used the old code, even though it succeeded. In log mode the
+same case logs `Rebundle failed for` or `Bundle could not be regenerated for`.
+Fix the bundler error; `swamp doctor extensions` fails until then.
+
 ## Recipe: extension not in `behavior type search`
 
 Symptom: a behavior file at `extensions/models/<name>.ts` doesn't appear in
