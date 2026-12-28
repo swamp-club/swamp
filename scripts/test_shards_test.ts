@@ -21,11 +21,17 @@ import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { dirname, fromFileUrl, join } from "@std/path";
 import {
   allocateShardDirs,
+  attachRamDisk,
+  claimMountDir,
   combinedExitCode,
   DEFAULT_WEIGHT_SECONDS,
+  detachStaleRamDisks,
   discoverTestFiles,
   failureBlocks,
+  hasMemoryForTemp,
+  innerRunCommand,
   isTestFile,
+  MEMORY_TEMP_BYTES,
   parseCliArgs,
   parseResultLine,
   parseTestDepsTask,
@@ -37,7 +43,9 @@ import {
   shardPlan,
   SLOW_SHARD_SECONDS,
   slowShardWarnings,
+  type TempCommand,
   testConfigFrom,
+  tmpfsArgs,
   WEIGHTS_FILE,
   weightsFromLines,
 } from "./test_shards.ts";
@@ -386,4 +394,141 @@ Deno.test("slowShardWarnings: names each shard past the bound, and none at or un
     ],
   );
   assertEquals(slowShardWarnings([{ index: 0, wallMs: bound }]), []);
+});
+
+Deno.test("hasMemoryForTemp: asks for room for two runs' temp files", () => {
+  assertEquals(hasMemoryForTemp(2 * MEMORY_TEMP_BYTES), true);
+  assertEquals(hasMemoryForTemp(2 * MEMORY_TEMP_BYTES - 1), false);
+});
+
+Deno.test("tmpfsArgs: the size cap comes right before the tmpfs it limits, and the command last", () => {
+  const args = tmpfsArgs("/t/0", ["deno", "run", "x.ts"]);
+  const at = args.indexOf("--size");
+  assertEquals(args.slice(at), [
+    "--size",
+    String(MEMORY_TEMP_BYTES),
+    "--tmpfs",
+    "/t/0",
+    "deno",
+    "run",
+    "x.ts",
+  ]);
+  assertEquals(args.includes("--die-with-parent"), false);
+});
+
+Deno.test("claimMountDir: leaves a held folder and one with files alone, and reuses one its run did not remove", {
+  ignore: Deno.build.os === "windows",
+}, async () => {
+  const base = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
+  try {
+    await Deno.mkdir(join(base, "A"));
+    await Deno.writeTextFile(join(base, "A", "kept"), "");
+    await Deno.mkdir(join(base, "B"));
+    const first = await claimMountDir(base);
+    assertEquals(first!.dir, join(base, "B"));
+    const second = await claimMountDir(base);
+    assertEquals(second!.dir, join(base, "C"));
+    await first!.release();
+    await second!.release();
+    const left = [];
+    for await (const entry of Deno.readDir(base)) left.push(entry.name);
+    assertEquals(left, ["A"]);
+  } finally {
+    await Deno.remove(base, { recursive: true });
+  }
+});
+
+Deno.test("innerRunCommand: repeats the test-shards task with its arguments and the memory dir, which parseCliArgs reads back", async () => {
+  const denoJson = JSON.parse(await Deno.readTextFile(join(ROOT, "deno.json")));
+  const command = innerRunCommand(denoJson, ["--no-check"], "/t/0");
+  const task = denoJson.tasks["test-shards"].split(" ");
+  assertEquals(command, [...task, "--no-check", "--memory-dir=/t/0"]);
+  assertEquals(parseCliArgs(command.slice(task.length)), {
+    recordWeights: false,
+    memoryDir: "/t/0",
+    passThrough: ["--no-check"],
+  });
+  assertThrows(() => innerRunCommand({ tasks: {} }, [], "/t"), Error, "no test-shards task");
+});
+
+/** Stands in for hdiutil and diskutil: formatting makes the volume's folder. */
+function fakeRamDisks(
+  volumes: string,
+  fails?: "attach" | "eraseVolume",
+): { run: TempCommand; calls: string[][] } {
+  const calls: string[][] = [];
+  const run: TempCommand = async (command, args) => {
+    calls.push([command, ...args]);
+    if (args[0] === fails) return { success: false, stdout: "" };
+    if (args[0] === "eraseVolume") await Deno.mkdir(join(volumes, args[2]));
+    return {
+      success: true,
+      stdout: args[0] === "attach" ? "/dev/disk7          \t\n" : "",
+    };
+  };
+  return { run, calls };
+}
+
+Deno.test("attachRamDisk: makes a volume that a second run leaves alone until it is detached", async () => {
+  const volumes = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
+  try {
+    const { run, calls } = fakeRamDisks(volumes);
+    const disk = await attachRamDisk(run, volumes);
+    assertEquals(dirname(disk!.dir), volumes);
+    assertEquals(calls[0], [
+      "hdiutil",
+      "attach",
+      "-nomount",
+      `ram://${MEMORY_TEMP_BYTES / 512}`,
+    ]);
+    assertEquals(calls[1].at(-1), "/dev/disk7");
+
+    const later = Date.now() + 24 * 3_600_000;
+    assertEquals(await detachStaleRamDisks(run, volumes, later), []);
+    assertEquals(calls.length, 2);
+
+    await disk!.detach();
+    assertEquals(calls[2], ["hdiutil", "detach", "/dev/disk7", "-force"]);
+    // the fake leaves the folder, as a force-killed run would leave its volume
+    assertEquals(await detachStaleRamDisks(run, volumes), [disk!.dir]);
+    assertEquals(calls[3], ["hdiutil", "detach", "/dev/disk7", "-force"]);
+  } finally {
+    await Deno.remove(volumes, { recursive: true });
+  }
+});
+
+Deno.test("attachRamDisk: gives nothing when a step fails, and detaches what it attached", async () => {
+  const volumes = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
+  try {
+    const refused = fakeRamDisks(volumes, "attach");
+    assertEquals(await attachRamDisk(refused.run, volumes), undefined);
+    assertEquals(refused.calls.length, 1);
+    const unformatted = fakeRamDisks(volumes, "eraseVolume");
+    assertEquals(await attachRamDisk(unformatted.run, volumes), undefined);
+    assertEquals(unformatted.calls.at(-1), [
+      "hdiutil",
+      "detach",
+      "/dev/disk7",
+      "-force",
+    ]);
+  } finally {
+    await Deno.remove(volumes, { recursive: true });
+  }
+});
+
+Deno.test("detachStaleRamDisks: leaves other volumes and one still being set up", async () => {
+  const volumes = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
+  try {
+    await Deno.mkdir(join(volumes, "Backup"));
+    const starting = join(volumes, "swamp-ts-ab12");
+    await Deno.mkdir(starting);
+    const { run, calls } = fakeRamDisks(volumes);
+    assertEquals(await detachStaleRamDisks(run, volumes), []);
+    assertEquals(calls, []);
+    const later = Date.now() + 3_600_000;
+    assertEquals(await detachStaleRamDisks(run, volumes, later), [starting]);
+    assertEquals(calls, [["hdiutil", "detach", starting, "-force"]]);
+  } finally {
+    await Deno.remove(volumes, { recursive: true });
+  }
 });

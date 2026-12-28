@@ -203,14 +203,21 @@ export function parseTestDepsTask(denoJson: unknown): string[] {
 }
 
 // the test task reads npm packages from node_modules, so they are installed before any shard starts
-async function installTestDeps(root: string, args: readonly string[]): Promise<number> {
-  const { code } = await new Deno.Command("deno", {
+async function installTestDeps(
+  root: string,
+  args: readonly string[],
+  children: Set<Deno.ChildProcess>,
+): Promise<number> {
+  const child = new Deno.Command("deno", {
     args: [...args],
     cwd: root,
     stdin: "null",
     stdout: "inherit",
     stderr: "inherit",
-  }).spawn().status;
+  }).spawn();
+  children.add(child);
+  const { code } = await child.status;
+  children.delete(child);
   return code;
 }
 
@@ -344,9 +351,207 @@ export async function allocateShardDirs(
   return dirs;
 }
 
+export type TempCommand = (
+  command: string,
+  args: readonly string[],
+) => Promise<{ success: boolean; stdout: string }>;
+
+const runTempCommand: TempCommand = async (command, args) => {
+  try {
+    const { success, stdout } = await new Deno.Command(command, {
+      args: [...args],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    return { success, stdout: new TextDecoder().decode(stdout) };
+  } catch (error) {
+    if (
+      error instanceof Deno.errors.NotFound ||
+      error instanceof Deno.errors.NotCapable
+    ) return { success: false, stdout: "" };
+    throw error;
+  }
+};
+
+export const MEMORY_TEMP_BYTES = 4 * 1024 ** 3;
+
+// a second run can start beside this one, so one cap must fit in what is left
+export function hasMemoryForTemp(availableBytes: number): boolean {
+  return availableBytes >= 2 * MEMORY_TEMP_BYTES;
+}
+
+/** a private tmpfs over dir, which only the command and its children see */
+export function tmpfsArgs(dir: string, command: readonly string[]): string[] {
+  return [
+    "--dev-bind",
+    "/",
+    "/",
+    "--size",
+    String(MEMORY_TEMP_BYTES),
+    "--tmpfs",
+    dir,
+    ...command,
+  ];
+}
+
+const MOUNT_DIR_NAMES = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+export interface MountDir {
+  dir: string;
+  release(): Promise<void>;
+}
+
+/**
+ * a folder to mount over, reusing one a killed run left. A live run's mount looks
+ * empty from outside and removing its folder would unmount it, so only the lock,
+ * which ends with its process, tells the two apart
+ */
+export async function claimMountDir(base: string): Promise<MountDir | undefined> {
+  for (const name of MOUNT_DIR_NAMES) {
+    const dir = join(base, name);
+    let held: Deno.FsFile | undefined;
+    try {
+      await Deno.mkdir(dir).catch((error) => {
+        if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+      });
+      held = await Deno.open(dir, { read: true });
+      // a run that just ended may have removed the folder between the two calls
+      if (
+        await held.tryLock(true) && await isEmptyDir(dir) &&
+        (await held.stat()).ino === (await Deno.stat(dir)).ino
+      ) {
+        const lock = held;
+        return {
+          dir,
+          release: async () => {
+            await Deno.remove(dir);
+            lock.close();
+          },
+        };
+      }
+    } catch {
+      // not a folder this run can use; the next name may be
+    }
+    held?.close();
+  }
+  return undefined;
+}
+
+const MEMORY_DIR_FLAG = "--memory-dir=";
+
+/** The command that runs this script again, with its task's permissions. */
+export function innerRunCommand(
+  denoJson: unknown,
+  args: readonly string[],
+  memoryDir: string,
+): string[] {
+  const task = (denoJson as { tasks?: Record<string, unknown> })?.tasks
+    ?.["test-shards"];
+  if (typeof task !== "string") throw new Error("deno.json has no test-shards task");
+  const words = task.trim().split(/\s+/);
+  if (words[0] !== "deno" || words[1] !== "run") {
+    throw new Error(`The test-shards task does not run deno run: ${task}`);
+  }
+  return [...words, ...args, `${MEMORY_DIR_FLAG}${memoryDir}`];
+}
+
+const RAM_DISK_PREFIX = "swamp-ts-";
+const RAM_DISK_MARKER = ".swamp-test-shards";
+const RAM_DISK_DEVICE = /^\/dev\/disk\d+$/;
+const SECTOR_BYTES = 512;
+const UNMARKED_GRACE_MS = 10 * 60_000;
+
+export interface RamDisk {
+  dir: string;
+  detach(): Promise<void>;
+}
+
+/** undefined when the disk cannot be made, with nothing left attached */
+export async function attachRamDisk(
+  run: TempCommand,
+  volumes = "/Volumes",
+): Promise<RamDisk | undefined> {
+  const attached = await run("hdiutil", [
+    "attach",
+    "-nomount",
+    `ram://${MEMORY_TEMP_BYTES / SECTOR_BYTES}`,
+  ]);
+  const device = attached.stdout.trim();
+  if (!attached.success || !RAM_DISK_DEVICE.test(device)) return undefined;
+  const detach = async () => {
+    const { success } = await run("hdiutil", ["detach", device, "-force"]);
+    if (!success) console.error(`test-shards: could not detach the RAM disk ${device}`);
+  };
+  const name = `${RAM_DISK_PREFIX}${crypto.randomUUID().slice(0, 4)}`;
+  const dir = join(volumes, name);
+  let marker: Deno.FsFile | undefined;
+  try {
+    const formatted = await run("diskutil", ["eraseVolume", "APFS", name, device]);
+    if (!formatted.success) throw new Error("the RAM disk could not be formatted");
+    // the lock says the run is alive, and the kernel drops it however the run ends
+    marker = await Deno.open(join(dir, RAM_DISK_MARKER), {
+      createNew: true,
+      write: true,
+    });
+    await marker.lock(true);
+    await marker.write(new TextEncoder().encode(device));
+    await Deno.writeTextFile(join(dir, ".metadata_never_index"), "");
+  } catch {
+    marker?.close();
+    await detach();
+    return undefined;
+  }
+  const held = marker;
+  return {
+    dir,
+    detach: async () => {
+      held.close();
+      await detach();
+    },
+  };
+}
+
+/** Detaches the RAM disks of runs that ended without doing it themselves. */
+export async function detachStaleRamDisks(
+  run: TempCommand,
+  volumes = "/Volumes",
+  now = Date.now(),
+): Promise<string[]> {
+  const detached: string[] = [];
+  for await (const entry of Deno.readDir(volumes)) {
+    if (!entry.isDirectory || !entry.name.startsWith(RAM_DISK_PREFIX)) continue;
+    const dir = join(volumes, entry.name);
+    const target = await staleRamDiskTarget(dir, now);
+    if (target === undefined) continue;
+    const { success } = await run("hdiutil", ["detach", target, "-force"]);
+    if (success) detached.push(dir);
+  }
+  return detached;
+}
+
+async function staleRamDiskTarget(
+  dir: string,
+  now: number,
+): Promise<string | undefined> {
+  try {
+    using marker = await Deno.open(join(dir, RAM_DISK_MARKER), { read: true });
+    if (!await marker.tryLock(true)) return undefined;
+    const device = (await new Response(marker.readable).text()).trim();
+    return RAM_DISK_DEVICE.test(device) ? device : dir;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) return undefined;
+    // a run that is just starting has a volume but no marker yet
+    const made = (await Deno.stat(dir).catch(() => undefined))?.mtime?.getTime();
+    return made !== undefined && now - made > UNMARKED_GRACE_MS ? dir : undefined;
+  }
+}
+
 export interface CliOptions {
   shards?: number;
   recordWeights: boolean;
+  /** set only on the copy of this script that runs inside the private tmpfs */
+  memoryDir?: string;
   passThrough: string[];
 }
 
@@ -356,6 +561,8 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
     const arg = args[i];
     if (arg === "--record-weights") {
       options.recordWeights = true;
+    } else if (arg.startsWith(MEMORY_DIR_FLAG)) {
+      options.memoryDir = arg.slice(MEMORY_DIR_FLAG.length);
     } else if (arg === "--shards" || arg.startsWith("--shards=")) {
       const value = arg === "--shards" ? args[++i] : arg.slice(9);
       const shards = Number(value);
@@ -514,15 +721,94 @@ function printSummary(runs: readonly ShardRun[], wallMs: number): void {
   console.log(out.join("\n"));
 }
 
+const STOP_SIGNALS: Deno.Signal[] = Deno.build.os === "windows"
+  ? ["SIGINT"]
+  : ["SIGINT", "SIGTERM"];
+
+/** undefined when this machine cannot make a private tmpfs */
+async function runInTmpfs(
+  denoJson: unknown,
+  args: readonly string[],
+  base: string,
+): Promise<number | undefined> {
+  const mount = await claimMountDir(base);
+  if (mount === undefined) return undefined;
+  const { dir } = mount;
+  try {
+    if (!(await runTempCommand("bwrap", tmpfsArgs(dir, ["true"]))).success) {
+      return undefined;
+    }
+    // the copy stops its tests when its stdin closes, which happens however this
+    // process ends; bwrap's --die-with-parent would kill it before it could
+    const child = new Deno.Command("bwrap", {
+      args: tmpfsArgs(dir, innerRunCommand(denoJson, args, dir)),
+      stdin: "piped",
+    }).spawn();
+    const closeStdin = () => child.stdin.close().catch(() => {/* already closed */});
+    for (const signal of STOP_SIGNALS) Deno.addSignalListener(signal, closeStdin);
+    try {
+      return (await child.status).code;
+    } finally {
+      for (const signal of STOP_SIGNALS) Deno.removeSignalListener(signal, closeStdin);
+      await closeStdin();
+    }
+  } finally {
+    await mount.release();
+  }
+}
+
+function systemTempDir(): string {
+  return Deno.env.get("TMPDIR") ?? Deno.env.get("TMP") ??
+    Deno.env.get("TEMP") ?? "/tmp";
+}
+
 async function main(args: string[]): Promise<number> {
   const options = parseCliArgs(args);
+  const denoJson = JSON.parse(
+    await Deno.readTextFile(join(Deno.cwd(), "deno.json")),
+  );
+  if (options.memoryDir !== undefined) {
+    return await runSuite(options, denoJson, options.memoryDir, true);
+  }
+  const { os } = Deno.build;
+  if (os === "darwin") {
+    for (const dir of await detachStaleRamDisks(runTempCommand)) {
+      console.log(`test-shards: detached ${dir}, left by an earlier run`);
+    }
+  }
+  if (os === "linux" || os === "darwin") {
+    if (!hasMemoryForTemp(Deno.systemMemoryInfo().available)) {
+      console.log("test-shards: temp files go to disk: too little free memory");
+    } else if (os === "linux") {
+      const code = await runInTmpfs(denoJson, args, systemTempDir());
+      if (code !== undefined) return code;
+      console.log("test-shards: temp files go to disk: bwrap cannot make a tmpfs here");
+    } else {
+      const disk = await attachRamDisk(runTempCommand);
+      if (disk !== undefined) {
+        try {
+          return await runSuite(options, denoJson, disk.dir, false);
+        } finally {
+          await disk.detach();
+        }
+      }
+      console.log("test-shards: temp files go to disk: no RAM disk could be made");
+    }
+  }
+  return await runSuite(options, denoJson, systemTempDir(), false);
+}
+
+async function runSuite(
+  options: CliOptions,
+  denoJson: unknown,
+  tmpBase: string,
+  stopWithStdin: boolean,
+): Promise<number> {
   const root = Deno.cwd();
-  const denoJson = JSON.parse(await Deno.readTextFile(join(root, "deno.json")));
   const task = parseTestTask(denoJson);
-  const isWindows = Deno.build.os === "windows";
   const plan = shardPlan(
     navigator.hardwareConcurrency ?? 1,
-    isWindows ? 1 : options.shards,
+    Deno.build.os === "windows" ? 1 : options.shards,
     Deno.env.get("DENO_JOBS"),
   );
   const config = testConfigFrom(denoJson);
@@ -536,15 +822,6 @@ async function main(args: string[]): Promise<number> {
   );
   if (groups.length === 0) throw new Error("test-shards found no test files");
 
-  const installCode = await installTestDeps(root, parseTestDepsTask(denoJson));
-  if (installCode !== 0) {
-    console.error(`test-shards: deno task test-deps failed (exit ${installCode}); no shard was started`);
-    return installCode;
-  }
-
-  const tmpBase = Deno.env.get("TMPDIR") ?? Deno.env.get("TMP") ??
-    Deno.env.get("TEMP") ?? "/tmp";
-  const shardDirs = await allocateShardDirs(tmpBase, groups.length);
   const children = new Set<Deno.ChildProcess>();
   let interrupted = false;
   const stop = () => {
@@ -557,11 +834,29 @@ async function main(args: string[]): Promise<number> {
       }
     }
   };
-  const signals: Deno.Signal[] = isWindows ? ["SIGINT"] : ["SIGINT", "SIGTERM"];
-  for (const signal of signals) Deno.addSignalListener(signal, stop);
+  for (const signal of STOP_SIGNALS) Deno.addSignalListener(signal, stop);
+  const stdin = stopWithStdin ? Deno.stdin.readable.getReader() : undefined;
+  let finished = false;
+  const stdinClosed = (async () => {
+    if (stdin === undefined) return;
+    while (!(await stdin.read()).done) { /* only its end matters */ }
+    if (!finished) stop();
+  })();
 
+  let shardDirs: string[] = [];
   const started = Date.now();
   try {
+    const installCode = await installTestDeps(
+      root,
+      parseTestDepsTask(denoJson),
+      children,
+    );
+    if (interrupted) return 130;
+    if (installCode !== 0) {
+      console.error(`test-shards: deno task test-deps failed (exit ${installCode}); no shard was started`);
+      return installCode;
+    }
+    shardDirs = await allocateShardDirs(tmpBase, groups.length);
     console.log(
       `test-shards: ${groups.length} shard(s) x ${plan.jobs} jobs`,
     );
@@ -591,7 +886,10 @@ async function main(args: string[]): Promise<number> {
     if (interrupted) return 130;
     return combinedExitCode(runs.map((r) => r.outcome));
   } finally {
-    for (const signal of signals) Deno.removeSignalListener(signal, stop);
+    finished = true;
+    for (const signal of STOP_SIGNALS) Deno.removeSignalListener(signal, stop);
+    await stdin?.cancel();
+    await stdinClosed;
     await Promise.all(
       shardDirs.map((dir) => Deno.remove(dir, { recursive: true }).catch(() => {})),
     );
