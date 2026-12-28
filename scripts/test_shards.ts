@@ -17,20 +17,28 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { emptyDir } from "@std/fs";
 import { join, relative, SEPARATOR } from "@std/path";
 import { TextLineStream } from "@std/streams";
 import { HELPER_TEMP_DIR_PREFIX } from "../src/infrastructure/runtime/helper_process_env.ts";
 
 export const WEIGHTS_FILE = "scripts/test_shard_weights.json";
 export const DEFAULT_WEIGHT_SECONDS = 0.05;
-export const RECORD_THRESHOLD_SECONDS = 3;
-const MAX_SHARDS = 4;
+export const RECORD_THRESHOLD_SECONDS = 1;
+export const HEAVY_SECONDS = 10;
 // each listed file starts dozens of Workers; its own process keeps a stalled
 // load from failing other files' tests
 export const OWN_PROCESS_FILES: readonly string[] = [
   "integration/command_routes_rules_test.ts",
 ];
-const CORES_PER_SHARD = 8;
+const HEAVY_CORES = 2;
+// one job makes deno test leave the file's name off each line, which the weights are read from
+const HEAVY_JOBS = 2;
+const SHARED_JOBS = 8;
+// what loading one test file's modules costs beside its tests
+const LOAD_SECONDS = 1;
+const MIN_QUEUE_CORES = 4;
+const MAX_AT_ONCE = 32;
 
 const TEST_FILE = /(^|[_.])test\.(js|mjs|ts|mts|jsx|tsx)$/;
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -121,54 +129,155 @@ export function partition(
   return out;
 }
 
-export interface ShardGroup {
+export interface WorkItem {
+  label: string;
   /** undefined runs what the config includes */
   files: string[] | undefined;
   flags: string[];
+  jobs: number;
+  /** its share of the machine while it runs */
+  cores: number;
+  /** a guess at its wall time, for the order only */
+  seconds: number;
+}
+
+export interface WorkPlan {
+  items: WorkItem[];
+  cores: number;
+  atOnce: number;
+}
+
+export interface PlanOptions {
+  cores: number;
+  /** the most processes at once; 1 is a plain deno test of the config */
+  shards?: number;
+  denoJobs?: string;
+  ownProcess: readonly string[];
+  exclude: readonly string[];
 }
 
 /**
- * one shard runs from the config, since a file list overruns Windows' command
- * line; an own-process file always gets a group of its own, never an empty one
+ * a plain run passes no file list, since one overruns Windows' command line; an
+ * own-process file still gets a process of its own, and no item is ever empty
  */
-export function shardGroups(
+function plainItems(
   files: readonly string[],
-  weights: Readonly<Record<string, number>>,
-  shards: number,
-  ownProcess: readonly string[],
-  exclude: readonly string[],
-): ShardGroup[] {
+  jobs: number,
+  { ownProcess, exclude }: PlanOptions,
+): WorkItem[] {
   const alone = files.filter((file) => ownProcess.includes(file));
-  const shared = files.filter((file) => !ownProcess.includes(file));
   // --ignore replaces the config's test.exclude, so it repeats every exclude
-  const ignore = alone.length === 0
+  const flags = alone.length === 0
     ? []
     : [`--ignore=${[...exclude.filter((e) => e !== ""), ...alone].join(",")}`];
-  const groups: ShardGroup[] = shards === 1
-    ? (shared.length === 0 ? [] : [{ files: undefined, flags: ignore }])
-    : partition(shared, weights, shards)
-      .filter((group) => group.length > 0)
-      .map((group) => ({ files: group, flags: [] }));
-  return [...groups, ...alone.map((file) => ({ files: [file], flags: [] }))];
+  const item = { jobs, cores: 1, seconds: 0 };
+  return [
+    ...(alone.length === files.length
+      ? []
+      : [{ ...item, label: "all files", files: undefined, flags }]),
+    ...alone.map((file) => ({ ...item, label: file, files: [file], flags: [] })),
+  ];
 }
 
-export interface ShardPlan {
-  shards: number;
-  jobs: number;
+/** Which files run in which process, the longest first. */
+export function planWork(
+  files: readonly string[],
+  weights: Readonly<Record<string, number>>,
+  options: PlanOptions,
+): WorkPlan {
+  const { cores, ownProcess } = options;
+  const fixed = Number.parseInt(options.denoJobs ?? "", 10);
+  const fixedJobs = fixed > 0 ? fixed : undefined;
+  const shards = options.shards ?? (cores < MIN_QUEUE_CORES ? 1 : undefined);
+  if (shards === 1) {
+    const items = plainItems(files, fixedJobs ?? cores, options);
+    return { items, cores: items.length, atOnce: Math.max(1, items.length) };
+  }
+  const weight = (file: string) => weights[file] ?? DEFAULT_WEIGHT_SECONDS;
+  const isHeavy = (file: string) =>
+    ownProcess.includes(file) || weight(file) >= HEAVY_SECONDS;
+  const jobs = fixedJobs ??
+    Math.min(SHARED_JOBS, Math.max(2, Math.floor(cores / 2)));
+  const items: WorkItem[] = files.filter(isHeavy).map((file) => ({
+    label: file,
+    files: [file],
+    flags: [],
+    jobs: HEAVY_JOBS,
+    cores: HEAVY_CORES,
+    seconds: weight(file) + LOAD_SECONDS,
+  }));
+  const shared = partition(
+    files.filter((file) => !isHeavy(file)),
+    weights,
+    Math.max(1, Math.floor(cores / SHARED_JOBS)),
+  ).filter((group) => group.length > 0);
+  items.push(...shared.map((group, i) => ({
+    label: `shared ${i} (${group.length} files)`,
+    files: group,
+    flags: [],
+    jobs,
+    cores: Math.min(jobs, cores),
+    seconds: group.reduce((sum, f) => sum + weight(f) + LOAD_SECONDS, 0) / jobs,
+  })));
+  assertRunsEachOnce(files, items.flatMap((item) => item.files ?? []));
+  return {
+    items: items.sort((a, b) => b.seconds - a.seconds),
+    cores,
+    atOnce: Math.min(MAX_AT_ONCE, items.length, shards ?? MAX_AT_ONCE),
+  };
 }
 
-export function shardPlan(
+export function assertRunsEachOnce(
+  files: readonly string[],
+  planned: readonly string[],
+): void {
+  const expected = [...files].sort();
+  const actual = [...planned].sort();
+  const at = expected.findIndex((file, i) => file !== actual[i]);
+  if (at >= 0 || expected.length !== actual.length) {
+    throw new Error(
+      `test-shards planned ${actual.length} runs for ${expected.length} test files; first difference: ${
+        expected[at] ?? actual[expected.length]
+      }`,
+    );
+  }
+}
+
+/**
+ * runs each item as soon as a slot and its cores are free, in order; an item
+ * asking for more cores than there are runs by itself
+ */
+export async function runQueue<T extends { cores: number }, R, S>(
+  items: readonly T[],
   cores: number,
-  requestedShards?: number,
-  denoJobs?: string,
-): ShardPlan {
-  const shards = requestedShards ??
-    Math.min(MAX_SHARDS, Math.max(1, Math.floor(cores / CORES_PER_SHARD)));
-  const fixedJobs = denoJobs !== undefined ? Number.parseInt(denoJobs, 10) : NaN;
-  const jobs = fixedJobs > 0
-    ? fixedJobs
-    : Math.max(1, Math.floor(cores / shards));
-  return { shards, jobs };
+  slots: readonly S[],
+  run: (item: T, slot: S) => Promise<R>,
+  stopped: () => boolean = () => false,
+): Promise<R[]> {
+  const pending = [...items];
+  const free = [...slots];
+  const running = new Set<Promise<void>>();
+  const results: R[] = [];
+  let used = 0;
+  const start = (item: T, slot: S) => {
+    used += item.cores;
+    const run1 = run(item, slot).then((result) => {
+      results.push(result);
+      used -= item.cores;
+      free.unshift(slot);
+      running.delete(run1);
+    });
+    running.add(run1);
+  };
+  while (true) {
+    for (let i = 0; i < pending.length && free.length > 0 && !stopped();) {
+      if (running.size === 0 || used + pending[i].cores <= cores) {
+        start(pending.splice(i, 1)[0], free.shift()!);
+      } else i++;
+    }
+    if (running.size === 0) return results;
+    await Promise.race(running);
+  }
 }
 
 export interface TestTask {
@@ -583,7 +692,7 @@ export function parseCliArgs(args: readonly string[]): CliOptions {
 
 interface ShardRun {
   index: number;
-  files: number;
+  label: string;
   lines: string[];
   outcome: ShardOutcome;
   wallMs: number;
@@ -611,11 +720,10 @@ async function pipeLines(
 
 async function runShard(
   index: number,
-  files: readonly string[] | undefined,
+  item: WorkItem,
   root: string,
   task: TestTask,
   passThrough: readonly string[],
-  jobs: number,
   tmp: string,
   children: Set<Deno.ChildProcess>,
 ): Promise<ShardRun> {
@@ -625,12 +733,12 @@ async function runShard(
   const lines: string[] = [];
   // deno by name, which is what the task's --allow-run=deno resolves
   const child = new Deno.Command("deno", {
-    args: ["test", ...task.flags, ...passThrough, ...(files ?? [])],
+    args: ["test", ...task.flags, ...passThrough, ...item.flags, ...(item.files ?? [])],
     cwd: root,
     env: {
       ...task.env,
       NO_COLOR: "1",
-      DENO_JOBS: String(jobs),
+      DENO_JOBS: String(item.jobs),
       TMPDIR: tmp,
       TMP: tmp,
       TEMP: tmp,
@@ -655,9 +763,11 @@ async function runShard(
   ]);
   children.delete(child);
   const leftovers = await shardLeftovers(tmp);
+  // the next process in this dir answers only for what it leaves itself
+  await emptyDir(tmp).catch(() => {/* a late writer then counts against the next */});
   return {
     index,
-    files: files?.length ?? 0,
+    label: item.label,
     lines,
     outcome: { code: status.code, signal: status.signal, leftovers },
     wallMs: Date.now() - started,
@@ -669,20 +779,23 @@ export const SLOW_SHARD_SECONDS = 450;
 
 /** a shard past the bound means the weights have drifted from the suite */
 export function slowShardWarnings(
-  runs: readonly { index: number; wallMs: number }[],
+  runs: readonly { index: number; label: string; wallMs: number }[],
 ): string[] {
   return runs.filter((run) => run.wallMs > SLOW_SHARD_SECONDS * 1000).map((
     run,
   ) =>
-    `shard ${run.index} took ${
+    `shard ${run.index}, ${run.label}, took ${
       Math.round(run.wallMs / 1000)
     }s, over ${SLOW_SHARD_SECONDS}s: re-record ${WEIGHTS_FILE} on a quiet machine with deno task test-shards --record-weights`
   );
 }
 
+const SLOWEST_SHOWN = 10;
+
 function printSummary(runs: readonly ShardRun[], wallMs: number): void {
   const out: string[] = ["", "test-shards summary"];
   let passed = 0, failed = 0, ignored = 0;
+  const line = new Map<ShardRun, string>();
   for (const run of runs) {
     const counts = run.lines.map(parseResultLine).findLast((c) =>
       c !== undefined
@@ -690,30 +803,38 @@ function printSummary(runs: readonly ShardRun[], wallMs: number): void {
     passed += counts?.passed ?? 0;
     failed += counts?.failed ?? 0;
     ignored += counts?.ignored ?? 0;
-    const files = run.files > 0 ? `${run.files} files` : "all files";
     const exit = run.outcome.signal ?? `exit ${run.outcome.code}`;
-    out.push(
-      `  shard ${run.index}: ${files}, ${Math.round(run.wallMs / 1000)}s, ${exit}: ${
+    line.set(
+      run,
+      `  shard ${run.index}: ${run.label}, ${Math.round(run.wallMs / 1000)}s, ${exit}: ${
         counts?.line ?? "no result line"
       }`,
     );
   }
+  const bad = runs.filter((run) => combinedExitCode([run.outcome]) !== 0);
+  const slowest = runs.toSorted((a, b) => b.wallMs - a.wallMs)
+    .slice(0, SLOWEST_SHOWN);
+  out.push("  slowest:", ...slowest.map((run) => line.get(run)!));
+  if (bad.length > 0) out.push("  failed:", ...bad.map((run) => line.get(run)!));
   out.push(
     `  total: ${passed} passed | ${failed} failed | ${ignored} ignored (${
       Math.round(wallMs / 1000)
-    }s)`,
+    }s, ${runs.length} processes)`,
   );
   const slow = slowShardWarnings(runs);
   if (slow.length > 0) out.push("", ...slow);
-  for (const run of runs) {
-    const ok = run.outcome.code === 0 && run.outcome.signal === null;
-    if (!ok) {
-      out.push("", `shard ${run.index} failures:`, ...failureBlocks(run.lines));
+  for (const run of bad) {
+    if (run.outcome.code !== 0 || run.outcome.signal !== null) {
+      out.push(
+        "",
+        `shard ${run.index} failures (${run.label}):`,
+        ...failureBlocks(run.lines),
+      );
     }
     if (run.outcome.leftovers.length > 0) {
       out.push(
         "",
-        `shard ${run.index} left temp entries behind; remove each when its test ends:`,
+        `shard ${run.index} (${run.label}) left temp entries behind; remove each when its test ends:`,
         ...run.outcome.leftovers.map((p) => `  ${p}`),
       );
     }
@@ -806,21 +927,16 @@ async function runSuite(
 ): Promise<number> {
   const root = Deno.cwd();
   const task = parseTestTask(denoJson);
-  const plan = shardPlan(
-    navigator.hardwareConcurrency ?? 1,
-    Deno.build.os === "windows" ? 1 : options.shards,
-    Deno.env.get("DENO_JOBS"),
-  );
   const config = testConfigFrom(denoJson);
   const files = await discoverTestFiles(root, config);
-  const groups = shardGroups(
-    files,
-    readWeights(root),
-    plan.shards,
-    OWN_PROCESS_FILES,
-    config.exclude,
-  );
-  if (groups.length === 0) throw new Error("test-shards found no test files");
+  const plan = planWork(files, readWeights(root), {
+    cores: navigator.hardwareConcurrency ?? 1,
+    shards: Deno.build.os === "windows" ? 1 : options.shards,
+    denoJobs: Deno.env.get("DENO_JOBS"),
+    ownProcess: OWN_PROCESS_FILES,
+    exclude: config.exclude,
+  });
+  if (plan.items.length === 0) throw new Error("test-shards found no test files");
 
   const children = new Set<Deno.ChildProcess>();
   let interrupted = false;
@@ -856,23 +972,18 @@ async function runSuite(
       console.error(`test-shards: deno task test-deps failed (exit ${installCode}); no shard was started`);
       return installCode;
     }
-    shardDirs = await allocateShardDirs(tmpBase, groups.length);
+    shardDirs = await allocateShardDirs(tmpBase, plan.atOnce);
     console.log(
-      `test-shards: ${groups.length} shard(s) x ${plan.jobs} jobs`,
+      `test-shards: ${files.length} files in ${plan.items.length} process(es), up to ${plan.atOnce} at once`,
     );
-    const runs = await Promise.all(
-      groups.map((group, index) =>
-        runShard(
-          index,
-          group.files,
-          root,
-          task,
-          [...options.passThrough, ...group.flags],
-          plan.jobs,
-          shardDirs[index],
-          children,
-        )
-      ),
+    let index = 0;
+    const runs = await runQueue(
+      plan.items,
+      plan.cores,
+      shardDirs,
+      (item, dir) =>
+        runShard(index++, item, root, task, options.passThrough, dir, children),
+      () => interrupted,
     );
     printSummary(runs, Date.now() - started);
     if (options.recordWeights) {

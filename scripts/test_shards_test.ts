@@ -19,9 +19,12 @@
 
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { dirname, fromFileUrl, join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
+import fc from "fast-check";
 import {
   allocateShardDirs,
   attachRamDisk,
+  assertRunsEachOnce,
   claimMountDir,
   combinedExitCode,
   DEFAULT_WEIGHT_SECONDS,
@@ -29,6 +32,7 @@ import {
   discoverTestFiles,
   failureBlocks,
   hasMemoryForTemp,
+  HEAVY_SECONDS,
   innerRunCommand,
   isTestFile,
   MEMORY_TEMP_BYTES,
@@ -39,8 +43,8 @@ import {
   OWN_PROCESS_FILES,
   shardLeftovers,
   partition,
-  shardGroups,
-  shardPlan,
+  planWork,
+  runQueue,
   SLOW_SHARD_SECONDS,
   slowShardWarnings,
   type TempCommand,
@@ -124,54 +128,117 @@ Deno.test("partition: unlisted files share the default weight", () => {
   assertEquals(DEFAULT_WEIGHT_SECONDS > 0, true);
 });
 
-Deno.test("shardGroups: with several shards, an own-process file runs in a group of its own and every other file in exactly one shard", () => {
+const PLAN = { cores: 64, ownProcess: ["alone_test.ts"], exclude: ["design"] };
+
+Deno.test("planWork: a heavy or own-process file runs alone, every other file in one shared process", () => {
   const files = Array.from({ length: 40 }, (_, i) => `f${i}_test.ts`);
-  files.push("alone_test.ts");
-  const groups = shardGroups(files, {}, 4, ["alone_test.ts"], ["skip"]);
-  assertEquals(groups.length, 5);
-  assertEquals(groups[4], { files: ["alone_test.ts"], flags: [] });
-  for (const group of groups.slice(0, -1)) {
-    assertEquals(group.flags, []);
-    assertEquals(group.files!.includes("alone_test.ts"), false);
-  }
-  assertEquals(groups.flatMap((g) => g.files!).sort(), [...files].sort());
+  files.push("alone_test.ts", "heavy_test.ts", "medium_test.ts");
+  const weights = { "heavy_test.ts": HEAVY_SECONDS, "medium_test.ts": 9.9 };
+  const { items } = planWork(files, weights, PLAN);
+  const alone = items.filter((item) => item.label === item.files![0])
+    .flatMap((item) => item.files!);
+  assertEquals(alone.sort(), ["alone_test.ts", "heavy_test.ts"]);
+  assertEquals(items.flatMap((item) => item.files!).sort(), [...files].sort());
+  const seconds = items.map((item) => item.seconds);
+  assertEquals(seconds, seconds.toSorted((a, b) => b - a));
 });
 
-Deno.test("shardGroups: one shard runs from the config with no file list, ignoring the own-process file and every configured exclude", () => {
+Deno.test("planWork: one shard, or too few cores for a queue, runs from the config with no file list, ignoring the own-process file and every configured exclude", () => {
   const files = Array.from({ length: 3000 }, (_, i) => `dir/f${i}_test.ts`);
   files.push("alone_test.ts");
-  assertEquals(
-    shardGroups(files, {}, 1, ["alone_test.ts"], ["design", "", "x/y_test.ts"]),
-    [
+  const exclude = ["design", "", "x/y_test.ts"];
+  for (const options of [{ cores: 64, shards: 1 }, { cores: 3 }]) {
+    const { items } = planWork(files, {}, { ...PLAN, ...options, exclude });
+    assertEquals(items.map(({ files, flags }) => ({ files, flags })), [
       { files: undefined, flags: ["--ignore=design,x/y_test.ts,alone_test.ts"] },
       { files: ["alone_test.ts"], flags: [] },
-    ],
-  );
+    ]);
+  }
   // nothing to set apart: the plain run, exactly as without own-process files
-  assertEquals(shardGroups(files, {}, 1, ["gone_test.ts"], ["design"]), [
-    { files: undefined, flags: [] },
-  ]);
+  const plain = planWork(files, {}, { ...PLAN, shards: 1, ownProcess: [] });
+  assertEquals(plain.items.map((i) => [i.files, i.flags]), [[undefined, []]]);
 });
 
-Deno.test("shardGroups: never hands a shard an empty file list, which would run every test", () => {
-  assertEquals(
-    shardGroups(["a_test.ts", "alone_test.ts"], {}, 4, ["alone_test.ts"], []),
-    [{ files: ["a_test.ts"], flags: [] }, {
-      files: ["alone_test.ts"],
-      flags: [],
-    }],
-  );
-  assertEquals(shardGroups(["alone_test.ts"], {}, 1, ["alone_test.ts"], []), [
-    { files: ["alone_test.ts"], flags: [] },
-  ]);
-  assertEquals(shardGroups([], {}, 4, ["alone_test.ts"], []), []);
-  assertEquals(shardGroups([], {}, 1, ["alone_test.ts"], []), []);
+Deno.test("planWork: never makes an item with an empty file list, which would run every test", () => {
+  for (const shards of [undefined, 1]) {
+    const only = planWork(["alone_test.ts"], {}, { ...PLAN, shards });
+    assertEquals(only.items.map((i) => i.files), [["alone_test.ts"]]);
+    assertEquals(planWork([], {}, { ...PLAN, shards }).items, []);
+  }
 });
 
-Deno.test("shardGroups: an own-process file that was not discovered adds no group", () => {
-  assertEquals(
-    shardGroups(["a_test.ts", "b_test.ts"], {}, 2, ["gone_test.ts"], []),
-    [{ files: ["a_test.ts"], flags: [] }, { files: ["b_test.ts"], flags: [] }],
+Deno.test("planWork: --shards bounds the processes at once and DENO_JOBS the files at once in a shared one", () => {
+  const files = Array.from({ length: 200 }, (_, i) => `f${i}_test.ts`);
+  const weights = Object.fromEntries(files.slice(0, 60).map((f) => [f, 20]));
+  assertEquals(planWork(files, weights, { ...PLAN, shards: 3 }).atOnce, 3);
+  assertEquals(planWork(files, weights, PLAN).atOnce, 32);
+  const jobs = planWork(files, {}, { ...PLAN, denoJobs: "6" }).items.map((i) => i.jobs);
+  assertEquals(new Set(jobs), new Set([6]));
+  assertEquals(planWork(files, {}, { ...PLAN, denoJobs: "nope" }).items[0].jobs, 8);
+  // a laptop still runs heavy files beside a shared process
+  const laptop = planWork(files, weights, { ...PLAN, cores: 10 });
+  assertEquals(laptop.items.some((i) => i.files!.length > 1 && i.cores < 10), true);
+});
+
+Deno.test("planWork: random file lists and weights run each file exactly once", () => {
+  fc.assert(fc.property(
+    fc.uniqueArray(fc.stringMatching(/^[a-z]{1,8}(\/[a-z]{1,8})?$/), { maxLength: 200 }),
+    fc.array(fc.double({ min: 0, max: 300, noNaN: true }), { maxLength: 200 }),
+    fc.integer({ min: 4, max: 128 }),
+    (names, seconds, cores) => {
+      const files = names.map((name) => `${name}_test.ts`);
+      const weights = Object.fromEntries(
+        seconds.slice(0, files.length).map((s, i) => [files[i], s]),
+      );
+      const { items } = planWork(files, weights, { ...PLAN, cores });
+      assertEquals(items.flatMap((i) => i.files!).sort(), files.toSorted());
+      assertEquals(items.every((i) => i.files!.length > 0), true);
+    },
+  ));
+});
+
+Deno.test("assertRunsEachOnce: refuses a plan that drops, repeats or adds a file", () => {
+  const files = ["a_test.ts", "b_test.ts"];
+  assertRunsEachOnce(files, ["b_test.ts", "a_test.ts"]);
+  for (
+    const planned of [["a_test.ts"], [...files, "b_test.ts"], [...files, "c_test.ts"]]
+  ) {
+    assertThrows(() => assertRunsEachOnce(files, planned), Error, "first difference");
+  }
+});
+
+Deno.test("runQueue: starts items in order within the cores and slots, and reuses a freed slot", async () => {
+  const items = [4, 4, 3, 1, 9].map((cores, id) => ({ id, cores }));
+  const started: [number, string][] = [];
+  const gates = items.map(() => Promise.withResolvers<void>());
+  let used = 0;
+  const done = runQueue(items, 8, ["a", "b", "c"], async (item, slot) => {
+    started.push([item.id, slot]);
+    used += item.cores;
+    assertEquals(used <= 8 || used === item.cores, true);
+    await gates[item.id].promise;
+    used -= item.cores;
+    return item.id;
+  });
+  assertEquals(started, [[0, "a"], [1, "b"]]);
+  gates[1].resolve();
+  await waitFor(() => started.length === 4, "two more items to start");
+  assertEquals(started.slice(2), [[2, "b"], [3, "c"]]);
+  for (const gate of gates) gate.resolve();
+  assertEquals((await done).sort(), [0, 1, 2, 3, 4]);
+});
+
+Deno.test("runQueue: starts nothing more once stopped, and fails when an item throws", async () => {
+  let stopped = false;
+  const ran = await runQueue([1, 2, 3].map((id) => ({ id, cores: 1 })), 8, ["a"], (item) => {
+    stopped = true;
+    return Promise.resolve(item.id);
+  }, () => stopped);
+  assertEquals(ran, [1]);
+  await assertRejects(
+    () => runQueue([{ cores: 1 }], 8, ["a"], () => Promise.reject(new Error("boom"))),
+    Error,
+    "boom",
   );
 });
 
@@ -183,18 +250,6 @@ Deno.test("OWN_PROCESS_FILES: names only test files that exist", async () => {
   for (const file of OWN_PROCESS_FILES) {
     assertEquals(files.includes(file), true, file);
   }
-});
-
-Deno.test("shardPlan: one shard per 8 cores up to 4, with the cores split between them", () => {
-  assertEquals(shardPlan(32), { shards: 4, jobs: 8 });
-  assertEquals(shardPlan(24), { shards: 3, jobs: 8 });
-  assertEquals(shardPlan(64), { shards: 4, jobs: 16 });
-  assertEquals(shardPlan(8), { shards: 1, jobs: 8 });
-  assertEquals(shardPlan(4), { shards: 1, jobs: 4 });
-  assertEquals(shardPlan(1), { shards: 1, jobs: 1 });
-  assertEquals(shardPlan(32, 2), { shards: 2, jobs: 16 });
-  assertEquals(shardPlan(32, undefined, "6"), { shards: 4, jobs: 6 });
-  assertEquals(shardPlan(32, undefined, "nope"), { shards: 4, jobs: 8 });
 });
 
 Deno.test("parseTestTask: shards run with exactly the test task's flags and environment", async () => {
@@ -385,15 +440,15 @@ Deno.test("slowShardWarnings: names each shard past the bound, and none at or un
   const bound = SLOW_SHARD_SECONDS * 1000;
   assertEquals(
     slowShardWarnings([
-      { index: 0, wallMs: bound },
-      { index: 1, wallMs: 508_000 },
-      { index: 2, wallMs: 60_000 },
+      { index: 0, label: "a", wallMs: bound },
+      { index: 1, label: "b", wallMs: 508_000 },
+      { index: 2, label: "c", wallMs: 60_000 },
     ]),
     [
-      `shard 1 took 508s, over ${SLOW_SHARD_SECONDS}s: re-record ${WEIGHTS_FILE} on a quiet machine with deno task test-shards --record-weights`,
+      `shard 1, b, took 508s, over ${SLOW_SHARD_SECONDS}s: re-record ${WEIGHTS_FILE} on a quiet machine with deno task test-shards --record-weights`,
     ],
   );
-  assertEquals(slowShardWarnings([{ index: 0, wallMs: bound }]), []);
+  assertEquals(slowShardWarnings([{ index: 0, label: "a", wallMs: bound }]), []);
 });
 
 Deno.test("hasMemoryForTemp: asks for room for two runs' temp files", () => {
