@@ -668,6 +668,46 @@ Deno.test("createRepoInitDeps: a v3 init that fails takes its marker back, so a 
   });
 });
 
+Deno.test("createRepoInitDeps: init --force keeps a v3 datastore, the repository's own or a shared one", async () => {
+  for (const shared of [false, true]) {
+    await withRepoTempDir(async (repoDir) => {
+      const init = async (force: boolean) => {
+        const events = await collect<RepoInitEvent>(
+          repoInit(createLibSwampContext(), createRepoInitDeps("1.0.0"), {
+            path: repoDir,
+            force,
+            tools: [],
+            version: "1.0.0",
+            datastoreFormat: 3,
+          }),
+        );
+        return (events.at(-1) as Extract<RepoInitEvent, { kind: "completed" }>)
+          .data;
+      };
+      await init(false);
+      const markers = new RepoMarkerRepository();
+      const repoPath = RepoPath.create(repoDir);
+      const before = (await markers.read(repoPath))!;
+      if (shared) {
+        before.datastore = {
+          type: "filesystem",
+          path: join(repoDir, "..", "shared"),
+          format: 3,
+        };
+        await markers.write(repoPath, before);
+      }
+
+      const data = await init(true);
+
+      const after = await markers.read(repoPath);
+      assertEquals(after?.datastore, before.datastore);
+      assertEquals(after?.repoId, before.repoId);
+      assertEquals(data.datastoreFormat, 3);
+      assertEquals(data.datastorePath, undefined);
+    });
+  }
+});
+
 Deno.test("createRepoInitDeps: an existing format 2 repository is never moved to v3, even by init --force", async () => {
   await withRepoTempDir(async (repoDir) => {
     const init = (force: boolean, datastoreFormat?: 2 | 3) =>

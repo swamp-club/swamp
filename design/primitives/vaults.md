@@ -917,7 +917,9 @@ config `auto_generate: true` and sets `defaultVault: default`
 sensitive outputs work in a new repo without setup. No key exists until the
 first secret is written. `--no-vault` skips it. A `--force` reinit keeps an
 existing vault named `default`, whatever its type, and the `defaultVault`
-already recorded. `repo upgrade` never adds it to existing repos.
+already recorded. With `managedConfig: true` a `--force` reinit sets up no
+vault, since the vault configs live in the datastore's config tier.
+`repo upgrade` never adds it to existing repos.
 `swamp vault remove` refuses whichever vault `defaultVault` names.
 
 The config is committed, but the key and secrets live under
