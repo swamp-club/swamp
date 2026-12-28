@@ -63,6 +63,7 @@ import {
   MODEL_LOCK_HEAD_MAX_BACKOFF_MS,
   MODEL_LOCK_MAX_BACKOFF_MS,
   MODEL_LOCK_RETRY_INTERVAL_MS,
+  peekRepoDatastoreEngine,
   type PerModelLockScan,
   pushOverrunHoldMs,
   reclaimModelLocks,
@@ -4957,6 +4958,71 @@ async function fullOpenConfigBase(dir: string): Promise<string> {
     "config",
   );
 }
+
+async function peekAs(
+  dir: string,
+  commandPath: readonly string[],
+  env: Record<string, string | undefined> = {},
+): Promise<{ engine: string; fetches: number }> {
+  setServeUpstreamCommandPath(commandPath);
+  try {
+    const { result, calls } = await withMockedFetch(
+      () => new Response("serve was asked", { status: 500 }),
+      () =>
+        withMockedEnv(
+          { ...memberEnv(dir), ...env },
+          () => peekRepoDatastoreEngine(dir),
+        ),
+    );
+    return { engine: result, fetches: calls.length };
+  } finally {
+    resetServeUpstreamCommandPath();
+  }
+}
+
+Deno.test("peekRepoDatastoreEngine: a team member checkout is v3 though its storage is not on this machine (swamp-club#6439)", async () => {
+  for (
+    const datastore of [
+      { type: "filesystem", path: "missing-store", format: 3 },
+      { type: `@test/absent-${crypto.randomUUID()}`, config: {}, format: 3 },
+    ] as RepoMarkerData["datastore"][]
+  ) {
+    await withTempDir(async (dir) => {
+      await writeMemberMarker(dir, datastore);
+      assertEquals(
+        await peekAs(dir, ["behavior", "reconnect"]),
+        { engine: "v3", fetches: 0 },
+        datastore?.type,
+      );
+    });
+  }
+});
+
+Deno.test("peekRepoDatastoreEngine: serve decides only for a format-3 checkout whose command goes through it (swamp-club#6439)", async () => {
+  await withTempDir(async (dir) => {
+    const store = { type: "filesystem", path: join(dir, "missing-store") };
+    const reconnect = ["behavior", "reconnect"];
+    await writeMemberMarker(dir, { ...store, format: 3 });
+    const v2 = { engine: "v2", fetches: 0 };
+    assertEquals(await peekAs(dir, ["datastore", "migrate-index"]), v2);
+    assertEquals(
+      await peekAs(dir, reconnect, {
+        SWAMP_DATASTORE: `filesystem:${join(dir, "override-store")}`,
+      }),
+      v2,
+    );
+  });
+  await withTempDir(async (dir) => {
+    await writeMemberMarker(dir, {
+      type: "filesystem",
+      path: join(dir, "missing-store"),
+    });
+    assertEquals(
+      await peekAs(dir, ["behavior", "reconnect"]),
+      { engine: "v2", fetches: 0 },
+    );
+  });
+});
 
 for (
   const [label, outsidePath] of [

@@ -17,8 +17,17 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { Command, StringType } from "@cliffy/command";
+import { join } from "@std/path";
+import { withMockedFetch } from "@swamp-club/swamp-testing";
+import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  resetServeUpstreamCommandPath,
+  setServeUpstreamCommandPath,
+} from "../serve_upstream.ts";
 
 import "../../domain/models/models.ts";
 
@@ -42,5 +51,59 @@ Deno.test("createModelReconnectCommand: registered under the behavior group", as
   for (const routes of [BEHAVIOR_ROUTES, MODEL_ROUTES]) {
     const route = routes.find((r) => r.name === "reconnect");
     assertEquals(route?.module, "src/cli/commands/model_reconnect.ts");
+  }
+});
+
+Deno.test("reconnect: refused as format 3 on a checkout that reaches its datastore through serve (swamp-club#6439)", async () => {
+  const m = await import("./model_reconnect.ts");
+  const dir = await Deno.makeTempDir({ prefix: "swamp-reconnect-test-" });
+  setServeUpstreamCommandPath(["behavior", "reconnect"]);
+  try {
+    await Deno.writeTextFile(
+      join(dir, ".swamp.yaml"),
+      [
+        "swampVersion: 20260101.000000.0",
+        'initializedAt: "2026-01-01T00:00:00.000Z"',
+        "datastore:",
+        "  type: filesystem",
+        "  path: missing-store",
+        "  format: 3",
+        "serverAddress: http://serve.test:9090",
+        "",
+      ].join("\n"),
+    );
+    const { result: error, calls } = await withMockedFetch(
+      () => new Response("serve was asked", { status: 500 }),
+      () =>
+        withMockedEnv(
+          {
+            SWAMP_SERVE_URL: undefined,
+            SWAMP_SERVER_URL: undefined,
+            SWAMP_SERVER_TOKEN: undefined,
+            SWAMP_SERVER_TOKEN_FILE: undefined,
+            SWAMP_DATASTORE: undefined,
+            SWAMP_CONFIG_DIR: join(dir, "config"),
+          },
+          () =>
+            assertRejects(
+              () =>
+                new Command()
+                  .globalType("behavior_name", new StringType())
+                  .globalOption("--json", "JSON output")
+                  .command(
+                    "reconnect",
+                    m.createModelReconnectCommand(m.BEHAVIOR_RECONNECT_SYNTAX),
+                  )
+                  .parse(["reconnect", "bd-7", "--repo-dir", dir, "--json"]),
+              UserError,
+              "not available on a format 3 (v3) datastore",
+            ),
+        ),
+    );
+    assertEquals(error.code, "reconnect_refused");
+    assertEquals(calls.length, 0);
+  } finally {
+    resetServeUpstreamCommandPath();
+    await Deno.remove(dir, { recursive: true });
   }
 });

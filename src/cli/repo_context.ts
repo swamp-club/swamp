@@ -1109,6 +1109,8 @@ export async function peekRepoDatastoreEngine(
   try {
     const repoPath = RepoPath.create(repoDir);
     const marker = await new RepoMarkerRepository().read(repoPath);
+    // its storage may not be on this machine, so no marker file can answer
+    if (serveUpstreamAddressOf(marker) !== undefined) return "v3";
     return datastoreEngineOf(
       await resolveDatastoreConfig(marker, undefined, repoPath.value),
     );
