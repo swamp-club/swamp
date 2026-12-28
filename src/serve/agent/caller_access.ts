@@ -101,27 +101,38 @@ export function serveCallerAccessPort(
   callerSocket: WebSocket,
   principal: Principal | null,
 ): CallerAccessPort {
-  const caller = principal === null
-    ? undefined
-    : callerOf(callerSocket, principal);
+  return callerAccessPort(
+    ctx,
+    principal === null ? undefined : callerOf(callerSocket, principal),
+    principal,
+  );
+}
+
+export function callerAccessPort(
+  ctx: ConnectionContext,
+  caller: HttpCaller | undefined,
+  principal: Principal | null,
+): CallerAccessPort {
   return {
-    open({ behavior, ceiling, signal }): CallerAccess {
-      const running = ctx.runningAgents;
-      if (
-        ctx.authConfig.mode === "none" || caller === undefined ||
-        principal === null || running === undefined
-      ) {
-        throw new UserError(
-          "context.asCaller needs a serve with authentication: with none, nothing says what the caller may read",
-          "caller_access_unavailable",
-        );
-      }
-      return openAccess(ctx, running, caller, principal, {
-        behavior,
-        ceiling: Ceiling.parse({ version: CEILING_FORMAT_VERSION, ceiling }),
-        signal,
-      });
-    },
+    // a throw in the executor rejects, so a refusal is always a rejection
+    open: ({ behavior, ceiling, signal }) =>
+      new Promise((opened) => {
+        const running = ctx.runningAgents;
+        if (
+          ctx.authConfig.mode === "none" || caller === undefined ||
+          principal === null || running === undefined
+        ) {
+          throw new UserError(
+            "context.asCaller needs a serve with authentication: with none, nothing says what the caller may read",
+            "caller_access_unavailable",
+          );
+        }
+        opened(openAccess(ctx, running, caller, principal, {
+          behavior,
+          ceiling: Ceiling.parse({ version: CEILING_FORMAT_VERSION, ceiling }),
+          signal,
+        }));
+      }),
   };
 }
 

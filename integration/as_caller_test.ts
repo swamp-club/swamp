@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { runAsLocalCaller } from "../src/cli/local_caller_access.ts";
+import { createLibSwampContext, modelMethodRun } from "../src/libswamp/mod.ts";
+import { createModelMethodRunDeps } from "../src/serve/deps.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
 import type { CeilingEntry } from "../src/domain/access/ceiling.ts";
@@ -72,6 +75,8 @@ interface Fixture {
   readonly repo: ServeRepo;
   readonly running: RunningAgents;
   ask(grants: Grant[] | undefined): Promise<Frame[]>;
+  /** as swamp model method run does, with no serve */
+  askLocally(): Promise<void>;
 }
 
 /** a behavior named asker that acts as its caller, and one named tool to run */
@@ -91,7 +96,7 @@ async function withAsker(
         kind: "read",
         arguments: z.object({}),
         execute: async (_args: unknown, context: MethodContext) => {
-          await act(context.asCaller!({ ceiling }), context);
+          await act(await context.asCaller!({ ceiling }), context);
           return {};
         },
       },
@@ -122,6 +127,24 @@ async function withAsker(
       await fn({
         repo,
         running,
+        askLocally: async () => {
+          const deps = await createModelMethodRunDeps(
+            repo.repoDir,
+            repo.repoContext,
+          );
+          await runAsLocalCaller(repo, async () => {
+            for await (
+              const event of modelMethodRun(createLibSwampContext(), deps, {
+                modelIdOrName: "asker",
+                methodName: "ask",
+                inputs: {},
+                lastEvaluated: false,
+              })
+            ) {
+              if (event.kind === "error") throw new Error(event.error.message);
+            }
+          });
+        },
         ask: (grants) => {
           const ctx = createServeCtx(repo, grants, { agents: running });
           ctx.runningAgents = running;
@@ -379,5 +402,85 @@ Deno.test("asCaller: a serve with no authentication refuses it", async () => {
       "asCaller needs a serve with authentication",
     );
     assertEquals(acted, false);
+  });
+});
+
+Deno.test("asCaller: a local run answers each request as serve answers an admin", async () => {
+  const requests: [string, Record<string, unknown>][] = [
+    // each run leaves a report, so these name the test's own records
+    ["data.query", { predicate: 'name.endsWith("-item")' }],
+    ["data.get", { modelIdOrName: "open-one", dataName: "open-item" }],
+    ["data.list", { modelIdOrName: "open-one" }],
+    ["data.search", { query: "-item" }],
+    ["data.versions", { modelIdOrName: "open-one", dataName: "open-item" }],
+    ["model.search", {}],
+    ["model.get", { modelIdOrName: "open-one" }],
+    ["model.output.search", {}],
+    ["model.type.search", {}],
+    ["workflow.search", {}],
+    ["workflow.run.search", {}],
+    ["vault.get", { vaultName: "erp" }],
+    ["access.token.list", {}],
+    ["model.delete", { modelIdOrName: "open-one" }],
+  ];
+  const answers: Map<string, { ok: boolean; reply: string }>[] = [];
+  await withAsker({
+    ceiling: [...EVERYTHING, { actions: ["read"], resource: "workflow:*" }],
+    act: async (asCaller) => {
+      const found = new Map<string, { ok: boolean; reply: string }>();
+      for (const [type, payload] of requests) {
+        const reply = await asCaller.request(type, payload);
+        found.set(type, { ok: reply.ok, reply: text(reply) });
+      }
+      answers.push(found);
+    },
+  }, async ({ repo, ask, askLocally }) => {
+    await saveTwo(repo);
+    await askLocally();
+    await ask([ADMIN]);
+    assertEquals(answers.length, 2);
+    const [local, served] = answers;
+    for (const [type] of requests) {
+      const withheld = /^(vault\.|access\.token|model\.delete)/.test(type);
+      assertEquals(local.get(type)?.ok, !withheld, local.get(type)?.reply);
+      // each run leaves an output record, so only this one differs
+      if (type === "model.output.search") continue;
+      assertEquals(local.get(type), served.get(type), type);
+    }
+  });
+});
+
+Deno.test("asCaller: a local run is held to its ceiling and nothing else", async () => {
+  let found = "";
+  const ran: boolean[] = [];
+  await withAsker({
+    ceiling: [{ actions: ["read"], resource: "data:open-*" }],
+    act: async (asCaller) => {
+      found = text(await asCaller.request("data.query", { predicate: ALL }));
+      ran.push((await asCaller.runModel(RUN_TOOL)).ok);
+    },
+  }, async ({ repo, askLocally }) => {
+    await saveTwo(repo);
+    await askLocally();
+    assertStringIncludes(found, "open-item");
+    assert(!found.includes("closed-item"), found);
+    assertEquals(ran, [false]);
+  });
+});
+
+Deno.test("asCaller: a local run's tool works within the ceiling", async () => {
+  let seen = "";
+  await withAsker({
+    act: async (asCaller) => {
+      const ran = await asCaller.runModel(RUN_TOOL);
+      assert(ran.ok, text(ran));
+    },
+    tool: async (context) => {
+      seen = text(await context.queryData!(ALL));
+    },
+  }, async ({ repo, askLocally }) => {
+    await saveTwo(repo);
+    await askLocally();
+    assertStringIncludes(seen, "closed-item");
   });
 });

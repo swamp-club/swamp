@@ -364,7 +364,7 @@ export interface MethodContext {
    * acts as whoever started this run, within a ceiling. Absent on a remote
    * worker and in a method that was itself run this way
    */
-  asCaller?: (options: AsCallerOptions) => AsCaller;
+  asCaller?: (options: AsCallerOptions) => Promise<AsCaller>;
 
   /**
    * approves a suspended manual_approval gate; the workflow stays suspended

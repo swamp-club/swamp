@@ -70,7 +70,7 @@ export interface CallerAccessPort {
     readonly behavior: ActingBehavior;
     readonly ceiling: readonly CeilingEntry[];
     readonly signal: AbortSignal;
-  }): CallerAccess;
+  }): Promise<CallerAccess>;
 }
 
 const ambientPort = new AsyncLocalStorage<CallerAccessPort>();

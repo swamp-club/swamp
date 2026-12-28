@@ -217,6 +217,12 @@ function trackedDataWriter(
   });
 }
 
+/** the callers' rights one method holds, all given back when it ends */
+interface HeldAccess {
+  readonly open: Set<CallerAccess>;
+  ended: boolean;
+}
+
 /**
  * runs every step without remote placement from live in-process objects given
  * at construction, ignoring the serialized parts of ExecutionRequest
@@ -241,7 +247,10 @@ export class InProcessExecutor {
     private readonly resourceAttributeCapBytes = RESOURCE_ATTRIBUTE_CAP_BYTES,
   ) {}
 
-  #asCaller(options: AsCallerOptions, opened: Set<CallerAccess>): AsCaller {
+  async #asCaller(
+    options: AsCallerOptions,
+    held: HeldAccess,
+  ): Promise<AsCaller> {
     const port = currentCallerAccessPort();
     if (port === undefined) {
       throw new UserError(
@@ -249,7 +258,7 @@ export class InProcessExecutor {
         "caller_access_unavailable",
       );
     }
-    const access = port.open({
+    const access = await port.open({
       behavior: {
         name: this.definition.name,
         version: this.definition.version,
@@ -257,7 +266,15 @@ export class InProcessExecutor {
       ceiling: options.ceiling,
       signal: this.context.signal,
     });
-    opened.add(access);
+    // the method may have ended while this opened
+    if (held.ended) {
+      access.close();
+      throw new UserError(
+        `context.asCaller was still opening when ${this.methodName} ended`,
+        "caller_access_unavailable",
+      );
+    }
+    held.open.add(access);
     const runModel = this.contextWithWriters?.runModel;
     return {
       request: (type, payload = {}) => access.request(type, payload),
@@ -274,7 +291,7 @@ export class InProcessExecutor {
         );
       },
       close: () => {
-        opened.delete(access);
+        held.open.delete(access);
         access.close();
       },
     };
@@ -465,7 +482,7 @@ export class InProcessExecutor {
     }
 
     const confinedBy = currentConfinement();
-    const opened = new Set<CallerAccess>();
+    const held: HeldAccess = { open: new Set(), ended: false };
     if (confinedBy !== undefined) {
       this.contextWithWriters = confineContext(
         this.contextWithWriters,
@@ -473,7 +490,7 @@ export class InProcessExecutor {
       );
     } else {
       this.contextWithWriters.asCaller = (options) =>
-        this.#asCaller(options, opened);
+        this.#asCaller(options, held);
     }
 
     try {
@@ -494,7 +511,8 @@ export class InProcessExecutor {
                   await Promise.allSettled(nestedRuns);
                 }
                 callerEnded = true;
-                for (const access of opened) access.close();
+                held.ended = true;
+                for (const access of held.open) access.close();
               }
             },
             logs,
