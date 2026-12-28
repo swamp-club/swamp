@@ -375,11 +375,14 @@ export const localWriterHost: ProcessHost<
           lock.lentLocks ?? [],
           async () => {
             if (action === "delete") {
-              version = (await repoContext.unifiedDataRepo.findByName(
+              const latest = await repoContext.unifiedDataRepo.findByName(
                 type,
                 model.id,
                 request.data,
-              ))!.version;
+              );
+              // earlier deletes may have left nothing
+              if (latest === null) return;
+              version = latest.version;
               await repoContext.unifiedDataRepo.delete(
                 type,
                 model.id,

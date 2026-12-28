@@ -126,10 +126,11 @@ async function startHub(
     hub,
     repoContext,
     url,
-    stop() {
-      stopped = true;
+    async stop() {
       refusal.refuse();
-      return Promise.resolve();
+      // a check-in sent before the refusal still reaches the server
+      await refusal.answered();
+      stopped = true;
     },
     restart() {
       stopped = false;

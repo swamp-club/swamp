@@ -691,15 +691,23 @@ Deno.test({
 
 /**
  * replays the log: each save must build on the latest committed before it, and
- * only a delete may lower latest
+ * only a delete may lower latest; null once every version is deleted
  */
-async function assertSavesInOrder(datastorePath: string): Promise<number> {
+async function assertSavesInOrder(
+  datastorePath: string,
+): Promise<number | null> {
   const store = SqliteCommitStore.open(join(datastorePath, "commits.db"));
   try {
     const counts = new Map<number, number>();
     let latest = 0;
     for (const { commit } of await store.changesSince(0, 100_000)) {
       for (const op of commit.ops) {
+        if (
+          op.kind === "tombstone" && op.key.toString().endsWith("/d/latest")
+        ) {
+          assertEquals(op.intent.kind, "data.delete", "latest was removed");
+          latest = 0;
+        }
         if (op.kind !== "put" || !("inline" in op.content)) continue;
         const key = op.key.toString();
         const raw = key.match(/\/d\/(\d+)\/raw$/);
@@ -722,7 +730,7 @@ async function assertSavesInOrder(datastorePath: string): Promise<number> {
         }
       }
     }
-    return counts.get(latest) ?? 0;
+    return counts.get(latest) ?? null;
   } finally {
     await store.close();
   }
@@ -771,7 +779,6 @@ test(
                 model: "m",
                 modelId,
                 data: "d",
-                // a delete always follows a save, so a version stays below it
                 actions: ["save", ...actions],
               });
             }
@@ -788,7 +795,21 @@ test(
             }
           },
         ),
-        { numRuns: 12 },
+        {
+          numRuns: 14,
+          examples: [
+            // leaves no version, so the next save starts the count again
+            [[{ process: 0, actions: ["delete", "delete", "delete"] }], []],
+            [
+              [
+                { process: 2, actions: ["delete", "delete", "delete"] },
+                { process: 0, actions: ["delete", "both"] },
+                { process: 2, actions: ["delete", "both"] },
+              ],
+              [false, true, false, true, true, true, true, false],
+            ],
+          ],
+        },
       );
       for (const process of processes) await process.close();
       await assertCheckoutsAgree(repos, datastorePath, "random schedules");
@@ -984,6 +1005,7 @@ async function assertTakenOver(
   });
   assertEquals(await after.ended("after"), undefined);
   const latest = await assertSavesInOrder(datastorePath);
+  assert(latest !== null);
   assertEquals(after.counts("after"), [latest]);
   assertEquals(c.counts("c"), [latest - 2, latest - 1]);
   assertEquals(await latestCount(c, modelId, "end"), latest);
