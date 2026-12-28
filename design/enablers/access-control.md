@@ -2675,6 +2675,9 @@ differently from others in three ways.
   installed. Only the last recorded content counts, so **an admin who restores
   an earlier definition must save it again through serve**. An installed type's
   own upgrade of an approved definition stays approved.
+  Creating and editing record it before the write is replicated, so a write that
+  is then lost leaves the earlier definition refused until an admin saves it,
+  never an unapproved one running.
 - **Secrets.** The secrets named in its global arguments resolve by that
   approval, not by the vault grants of whoever runs it. A workflow's `vaults:`
   list still applies, and a run whose starter can no longer be identified, such

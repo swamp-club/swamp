@@ -24,6 +24,9 @@ import { modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { ControlPlaneDefinitionApprovals } from "./definition_approval_store.ts";
 import type { ConnectionContext } from "./handlers/shared.ts";
+import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+
+const logger = getSwampLogger(["serve", "definition-approvals"]);
 
 /**
  * whether the type declares that only an admin may define its behaviors. False
@@ -37,7 +40,11 @@ async function isAdminDefinedType(
     const modelType = ModelType.create(type);
     await modelRegistry.ensureTypeLoaded(modelType);
     return modelRegistry.get(modelType)?.definedBy === "admin";
-  } catch {
+  } catch (error) {
+    logger.warn(
+      "Type {type} could not be loaded, so an admin's save of its behaviors is not recorded: {error}",
+      { type, error: error instanceof Error ? error.message : String(error) },
+    );
     return false;
   }
 }

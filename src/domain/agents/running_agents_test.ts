@@ -35,6 +35,20 @@ Deno.test("actingAgentOf: names the agent and run behind a running agent's key",
   assertEquals(actingAgentOf(key), { agent: "triage", agentRunId });
 });
 
+Deno.test("actingAgentOf: an agent's own name may look like a key", () => {
+  const ceiling = Ceiling.parse({
+    version: 1,
+    ceiling: [{ actions: ["read"], resource: "model:*" }],
+  });
+  for (const name of ["a@1/b", "a@1/b/c", "@1/b/c", "a@2", "@acme/agent"]) {
+    const { key } = new RunningAgents().start(
+      { name, version: 3, ceiling },
+      "run-1",
+    );
+    assertEquals(actingAgentOf(key), { agent: name, agentRunId: "run-1" });
+  }
+});
+
 Deno.test("actingAgentOf: gives a key of another shape whole", () => {
   assertEquals(actingAgentOf("helper"), { agent: "helper" });
 });
