@@ -256,6 +256,82 @@ for (const [source, send] of Object.entries(SENDS)) {
   );
 }
 
+for (const worked of [true, false]) {
+  replicated(
+    worked
+      ? "a signal's run that fails for good after its steps worked, with no record, frees its item and is never started again"
+      : "a signal's run that fails for good before a step worked frees its item and is started again by the sweep",
+    async (replicatedFixture) => {
+      const fixture = { ...replicatedFixture, unreplicated: true as const };
+      const { stdout, stderr } = await run(
+        fixture,
+        `${preamble(fixture, fixture.repoA)}${workload(fixture, "sequence", "")}
+${serve("only")}
+const log = repoContext.commitLog;
+const { checkpointOpenUnit, appendToOpenUnit, runRoot } = log;
+// a fault of the run's own, not an outage: its record is never taken
+log.checkpointOpenUnit = () => Promise.resolve("refused");
+log.appendToOpenUnit = () => Promise.resolve("unsupported");
+const runs = repoContext.workflowRunRepo;
+const save = runs.save;
+runs.save = () => Promise.resolve();
+log.runRoot = async (options, fn) => {
+  if (${worked}) await runRoot.call(log, options, fn);
+  throw new Error("the record is refused");
+};
+const state = async () => ({
+  ...await left(),
+  item: (await claims.currentSignalStart(waits, at)).kind,
+  lost: (await Promise.all(
+    (await waits.listSignalStartPayloads()).map((kept) => waits.findSignalStartPayload(kept)),
+  )).some((kept) => kept.record.lost === true),
+});
+const settled = async () => {
+  for (let wait = 0; wait < 400; wait++) {
+    if (ctx.activeRunRegistry.list().length === 0) break;
+    await pause(50);
+  }
+  // the item is released just after the run leaves the registry
+  for (let wait = 0; wait < 100 && (await state()).item !== "free"; wait++) await pause(50);
+};
+await sendSignal();
+await settled();
+console.log("ENDED " + JSON.stringify(await state()));
+Object.assign(log, { checkpointOpenUnit, appendToOpenUnit, runRoot });
+runs.save = save;
+for (let pass = 0; pass < 2; pass++) {
+  await starts.sweepSignalStarts(ctx, new Date(), { ownerAlive: () => Promise.resolve(true) });
+  await settled();
+}
+console.log("SWEPT " + JSON.stringify(await state()));
+await closeV3Datastores();
+Deno.exit(0);
+`,
+      );
+      const said = (what: string) => {
+        const line = stdout.split("\n").find((l) => l.startsWith(`${what} `));
+        assert(line !== undefined, `${stdout}\n${stderr}`);
+        return JSON.parse(line.slice(what.length + 1));
+      };
+      const id = stdout.match(/^ID (.*)$/m)?.[1];
+      const none = { entries: 0, payloads: 0, runs: [] };
+      assertEquals(
+        said("ENDED"),
+        worked
+          ? { ...none, item: "free", lost: false }
+          : { ...none, payloads: 1, item: "free", lost: true },
+      );
+      assertEquals(said("SWEPT"), {
+        ...none,
+        runs: worked ? [] : [[id, "succeeded"]],
+        item: "free",
+        lost: false,
+      });
+      assert(await startedOnce(fixture));
+    },
+  );
+}
+
 const startedOnce = async (fixture: Fixture): Promise<boolean> => {
   const steps = (await effectsOf(fixture)).map(({ name }) => name);
   return steps.join() === "s1,s2,s3";
