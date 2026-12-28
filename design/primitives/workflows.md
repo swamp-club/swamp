@@ -4399,6 +4399,10 @@ has full access to vault secrets, expression context, and data storage. For
 command/shell behaviors the returned content is `{exitCode, stdout, stderr,
 ...}`, so guards usually read one field such as `.stdout`.
 
+The arguments and the called behavior's `self` apply to that call only. The step,
+other `model.method()` calls and the rest of the run keep the run's own `inputs`
+and the `forEach` item, and a gate stores the run's own inputs when it suspends.
+
 ### forEach compatibility
 
 Guards can reference `self.*` (the forEach variable), so each expanded
