@@ -1051,12 +1051,13 @@ function servingAs(
   repo: ServeRepo,
   workflow: Workflow,
   instanceId: string,
+  audit?: AuditEvent[],
 ): ReturnType<typeof serveCtx> {
   return Object.assign(
     serveCtx(repo, [
       workflowGrant(["signal", "read"], workflow.name),
       SERVICE_RUN,
-    ]),
+    ], audit),
     { signalStartOwner: { instanceId, pid: Deno.pid } },
   );
 }
@@ -1164,5 +1165,289 @@ Deno.test({
         assertEquals(await recorded(), [started.runId]);
       });
     }
+  },
+});
+
+function failingSaves(
+  repo: ServeRepo,
+  failing: () => boolean = () => true,
+): { broken: boolean; failed: number } {
+  const runRepo = repo.repoContext.workflowRunRepo;
+  const save = runRepo.save.bind(runRepo);
+  const saves = { broken: true, failed: 0 };
+  runRepo.save = (workflowId, run, options) => {
+    if (!saves.broken || !failing()) return save(workflowId, run, options);
+    saves.failed++;
+    return Promise.reject(new Error("no space left on device"));
+  };
+  return saves;
+}
+
+async function released(
+  repo: ServeRepo,
+  workflow: Workflow,
+  scope: string,
+): Promise<void> {
+  await waitFor(
+    async () => await holderOf(repo, workflow, scope) === undefined,
+    `the item of ${scope} is released`,
+  );
+}
+
+function detailsOf(audit: AuditEvent[], action: string): string[] {
+  return audit.filter((event) => event.action === action)
+    .map((event) => event.detail ?? "");
+}
+
+Deno.test({
+  name:
+    "serve signal trigger: a launch that fails before its run is recorded is no start, so a retry under its key starts the one run",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const ctx = servingAs(repo, workflow, "one");
+      const saves = failingSaves(repo);
+      const send = async () =>
+        replyOf(
+          await signalByKey(ctx, workflow.name, "PR-7", { title: "Once" }, {
+            idempotencyKey: "delivery-1",
+          }),
+        ).started as Record<string, unknown>;
+      const lost = await send();
+      await released(repo, workflow, "PR-7");
+      assertEquals((await runsOf(repo, workflow)).length, 0);
+
+      saves.broken = false;
+      const again = await send();
+      assertEquals(again.duplicate, undefined);
+      assert(again.runId !== lost.runId);
+      const run = await suspendedRun(repo, workflow, again.runId as string);
+      assertEquals(run.inputs, { pr: "PR-7", title: "Once" });
+      await settled(ctx);
+
+      assertEquals(await waitStore(repo).listSignalStartPayloads(), []);
+      await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+      await settled(ctx);
+      assertEquals((await runsOf(repo, workflow)).length, 1);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a launch that fails before its run is recorded is started again by the sweep, under its run id",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const audit: AuditEvent[] = [];
+      const ctx = servingAs(repo, workflow, "one", audit);
+      const saves = failingSaves(repo);
+      const started = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-7", { title: "Hidden" }),
+      ).started as Record<string, unknown>;
+      await released(repo, workflow, "PR-7");
+      const [release] = detailsOf(audit, "workflow.signal.start_released");
+      assertStringIncludes(release ?? "", "reason=launch_failed");
+
+      saves.broken = false;
+      await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+      const run = await suspendedRun(repo, workflow, started.runId as string);
+      assertEquals(run.inputs, { pr: "PR-7", title: "Hidden" });
+      assertEquals(run.initiatedBy, "user:caller");
+      await settled(ctx);
+      assertEquals(
+        detailsOf(audit, "workflow.signal.start_restarted").length,
+        1,
+      );
+      assertEquals(JSON.stringify(audit).includes("Hidden"), false);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a held signal whose run fails before it is recorded is started again by the sweep, once",
+  ...opts,
+  fn: async () => {
+    await withServeRepo((repo) =>
+      withSlowTriggeredWorkflow(repo, async (workflow, step) => {
+        const ctx = servingAs(repo, workflow, "one");
+        const first = replyOf(
+          await signalByKey(ctx, workflow.name, "PR-1", { title: "One" }, {
+            awaitRuns: false,
+          }),
+        ).started as Record<string, unknown>;
+        await waitFor(() => step.calls === 1, "the run's step to start");
+        await signalByKey(ctx, workflow.name, "PR-1", { title: "Two" }, {
+          awaitRuns: false,
+        });
+
+        const runRepo = repo.repoContext.workflowRunRepo;
+        const save = runRepo.save.bind(runRepo);
+        let failed = 0;
+        runRepo.save = (workflowId, run, options) => {
+          if (run.id === first.runId) return save(workflowId, run, options);
+          failed++;
+          return Promise.reject(new Error("no space left on device"));
+        };
+        step.finish();
+        await waitFor(() => failed > 0, "the held signal's run to fail");
+        await settled(ctx);
+        await released(repo, workflow, "PR-1");
+        assertEquals((await runsOf(repo, workflow)).length, 1);
+
+        runRepo.save = save;
+        for (let sweeps = 0; sweeps < 2; sweeps++) {
+          await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+          await settled(ctx);
+        }
+        const runs = await runsOf(repo, workflow);
+        assertEquals(runs.map((run) => run.inputs?.title).sort(), [
+          "One",
+          "Two",
+        ]);
+      })
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a launch that keeps failing is given up on after its restarts, and the drop is audited once",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const audit: AuditEvent[] = [];
+      const ctx = servingAs(repo, workflow, "one", audit);
+      failingSaves(repo);
+      await signalByKey(ctx, workflow.name, "PR-7", { title: "Never" });
+      await released(repo, workflow, "PR-7");
+      for (let sweeps = 0; sweeps < 6; sweeps++) {
+        await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+        await settled(ctx);
+        await released(repo, workflow, "PR-7");
+      }
+      assertEquals(
+        detailsOf(audit, "workflow.signal.start_restarted").length,
+        3,
+      );
+      const dropped = detailsOf(audit, "workflow.signal.start_dropped");
+      assertEquals(dropped.length, 1);
+      assertStringIncludes(dropped[0], "reason=restart_limit");
+      assertEquals(await waitStore(repo).listSignalStartPayloads(), []);
+      assertEquals((await runsOf(repo, workflow)).length, 0);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a run recorded as failed because only its first save failed is a start, and is not started again",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const ctx = servingAs(repo, workflow, "one");
+      let first = true;
+      failingSaves(repo, () => {
+        const failing = first;
+        first = false;
+        return failing;
+      });
+      const started = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-7", { title: "x" }),
+      ).started as Record<string, unknown>;
+      await released(repo, workflow, "PR-7");
+      await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+      await settled(ctx);
+      assertEquals(
+        (await runsOf(repo, workflow)).map((run) => [run.id, run.status]),
+        [[started.runId, "failed"]],
+      );
+      assertEquals(await waitStore(repo).listSignalStartPayloads(), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a failed launch whose item cannot be released either is released and started again by the next sweep",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const audit: AuditEvent[] = [];
+      const ctx = servingAs(repo, workflow, "one", audit);
+      const saves = failingSaves(repo);
+      const store = waitStore(repo);
+      const create = store.createSignalStartRecord.bind(store);
+      let refused = 0;
+      store.createSignalStartRecord = (record) => {
+        if (record.kind === "start") return create(record);
+        refused++;
+        return Promise.reject(new Error("no space left on device"));
+      };
+      const started = replyOf(
+        await signalByKey(ctx, workflow.name, "PR-7", { title: "x" }),
+      ).started as Record<string, unknown>;
+      await waitFor(() => refused === 1, "the release to fail");
+      assertEquals(await holderOf(repo, workflow, "PR-7"), started.runId);
+
+      saves.broken = false;
+      store.createSignalStartRecord = create;
+      await waitFor(async () => {
+        await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+        return (await runsOf(repo, workflow)).length > 0;
+      }, "a sweep to start the run again");
+      await suspendedRun(repo, workflow, started.runId as string);
+      await settled(ctx);
+      const releases = detailsOf(audit, "workflow.signal.start_released");
+      assertEquals(releases.length, 1);
+      assertStringIncludes(releases[0], "reason=launch_failed");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a run that was reported started and whose record is then missing is a start, and is not started again",
+  ...opts,
+  fn: async () => {
+    await withServeRepo((repo) =>
+      withSlowTriggeredWorkflow(repo, async (workflow, step) => {
+        const audit: AuditEvent[] = [];
+        const ctx = servingAs(repo, workflow, "one", audit);
+        const send = async () =>
+          replyOf(
+            await signalByKey(ctx, workflow.name, "PR-1", { title: "x" }, {
+              awaitRuns: false,
+              idempotencyKey: "delivery-1",
+            }),
+          ).started as Record<string, unknown>;
+        const { runId } = await send();
+        await waitFor(() => step.calls === 1, "the run's step to start");
+        const runRepo = repo.repoContext.workflowRunRepo;
+        const findById = runRepo.findById.bind(runRepo);
+        let missed = 0;
+        runRepo.findById = (workflowId, id) => {
+          if (id !== runId) return findById(workflowId, id);
+          missed++;
+          return Promise.resolve(null);
+        };
+        step.finish();
+        await settled(ctx);
+        await waitFor(() => missed > 0, "the launch to look for the record");
+        await released(repo, workflow, "PR-1");
+        await sweepSignalStarts(ctx, new Date(), { ownerAlive });
+
+        assertEquals(detailsOf(audit, "workflow.signal.start_released"), []);
+        const again = await send();
+        assertEquals([again.runId, again.duplicate], [runId, true]);
+        assertEquals(step.calls, 1);
+      })
+    );
   },
 });

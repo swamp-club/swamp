@@ -847,7 +847,9 @@ interface SignalSender {
     sender: Principal;         // service:lifecycle-trigger
     chain: { id: string; depth: number }; // the firing's chain
   }, signal: AbortSignal): Promise<
-    | { outcome: "accepted" | "held" | "started" | "duplicate" }
+    | { outcome: "accepted" | "held" }
+    | { outcome: "started"; recorded: boolean }
+    | { outcome: "duplicate"; recorded?: boolean }
     | { outcome: "refused"; code: string; message: string }
   >;
 }
@@ -864,6 +866,14 @@ interface SignalSender {
   opened (`acceptEarly`). The outcome is derived from the delivery result as
   [S1](./signals.md#s1-swamp-sends-a-signal-itself) says, because a service
   principal usually cannot read the workflow and gets a receipt-only answer.
+- `recorded` tells a run whose record exists from one that was only launched and
+  may yet be lost. `started` is answered at once, so it is usually `false` then.
+  A `duplicate` carries it when the earlier signal started a run. A sender that
+  drops its own copy of an event on this answer drops it only when `recorded` is
+  `true`; until then it sends again under the same key, after a delay and up to a
+  limit of its own, since a run whose record was deleted reads `false` for good.
+  The lifecycle trigger service does not read it: serve starts a lost run again
+  itself.
 - It must carry the chain id and depth onto the run it starts or wakes, and
   that run must carry them onto every method step it executes. A run a signal
   starts gets them as its `swamp.lifecycle.trigger.chain` and

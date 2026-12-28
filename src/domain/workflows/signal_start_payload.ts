@@ -27,7 +27,7 @@ export const SIGNAL_START_PAYLOAD_PREFIX = "signal-start-payloads/";
 export const SIGNAL_START_PAYLOAD_MAX_BYTES = 64 * 1024;
 
 /**
- * what a signal's run needs to start again if its serve dies before the run is
+ * what a signal's run needs to start again if it is lost before it is
  * recorded; kept in plaintext, as a held signal is, and only until then
  */
 export const SignalStartPayloadSchema = z.object({

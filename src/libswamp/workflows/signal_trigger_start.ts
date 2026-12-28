@@ -22,16 +22,23 @@ import type { SignalChain } from "../../domain/workflows/signal_wait.ts";
 import type { OrchestratorOwner } from "../../domain/models/worker/orchestrator_owner.ts";
 import { MAX_CONSECUTIVE_AUTO_CONTINUATIONS } from "../../domain/workflows/auto_continuation.ts";
 import type { SignalWaitStore } from "../../domain/workflows/signal_wait_store.ts";
-import type { SignalStartPayload } from "../../domain/workflows/signal_start_payload.ts";
+import {
+  markSignalStartLost,
+  type SignalStartPayload,
+} from "../../domain/workflows/signal_start_payload.ts";
 import {
   claimSignalStart,
   currentSignalStart,
   endSignalStart,
   findSignalStart,
+  findUnrecordedStarts,
   sentBy,
   type SignalStart,
 } from "../../domain/workflows/signal_start_claim.ts";
-import { findTakerOf } from "../../domain/workflows/early_signal.ts";
+import {
+  findSignalByIdempotencyKey,
+  findTakerOf,
+} from "../../domain/workflows/early_signal.ts";
 import type {
   PendingLapse,
   PendingSignal,
@@ -109,6 +116,73 @@ export async function releaseSignalStart(
     return;
   }
   await startHeldSignals(deps, start);
+}
+
+/**
+ * a start whose run was never recorded counts as none, so a retry of its signal
+ * starts a run; kept when its payload is left for the sweep to restart it from
+ */
+export async function releaseUnrecordedStart(
+  store: SignalWaitStore,
+  start: SignalStart,
+  now: Date,
+  options: { restart: boolean },
+): Promise<"kept" | "freed" | "unreadable"> {
+  // before the item is freed, so stopping between the two loses no signal
+  const kept = options.restart && await markSignalStartLost(store, start);
+  const ended = await endSignalStart(store, start, now, { notStarted: true });
+  if (ended === "unreadable") return "unreadable";
+  if (kept) return "kept";
+  await dropStartPayload(store, start);
+  return "freed";
+}
+
+/** the sender's starts under this key whose lost runs wait to start again */
+export async function findLostStarts(
+  store: SignalWaitStore,
+  item: { workflowId: string; key: string; scope?: string },
+  sent: { idempotencyKey: string; submittedBy: string },
+): Promise<SignalStart[]> {
+  const lost: SignalStart[] = [];
+  try {
+    for (const start of await findUnrecordedStarts(store, item, sentBy(sent))) {
+      if (await isWaitingToRestart(store, start)) lost.push(start);
+    }
+  } catch (error) {
+    // restartLostStart looks for the signal sent again, so this is not needed
+    logger.debug(
+      "Could not look for the lost runs of a signal sent again: {error}",
+      { error: error instanceof Error ? error.message : String(error) },
+    );
+  }
+  return lost;
+}
+
+/**
+ * a signal accepted again replaces its lost runs, which the sweep would
+ * otherwise start beside it; one the sweep has claimed since keeps its payload
+ */
+export async function dropLostStarts(
+  store: SignalWaitStore,
+  lost: readonly SignalStart[],
+): Promise<void> {
+  for (const start of lost) {
+    try {
+      if (!await isWaitingToRestart(store, start)) continue;
+    } catch {
+      continue;
+    }
+    await dropStartPayload(store, start);
+  }
+}
+
+async function isWaitingToRestart(
+  store: SignalWaitStore,
+  start: SignalStart,
+): Promise<boolean> {
+  const kept = await store.findSignalStartPayload(start);
+  return kept.kind === "found" && kept.record.lost === true &&
+    kept.record.start.generation === start.generation;
 }
 
 /**
@@ -245,8 +319,8 @@ export async function dropStartPayload(
 }
 
 /**
- * starts a run its serve lost before recording it, under the run id its sender
- * was given; busy while another run holds the item, left when this server
+ * starts a run lost before it was recorded, under the run id its sender was
+ * given; busy while another run holds the item, left when this server
  * cannot start it yet
  */
 export async function restartLostStart(
@@ -264,9 +338,10 @@ export async function restartLostStart(
   if (current.kind === "held") return "busy";
   if (current.kind === "unreadable") return "left";
   const { idempotencyKey, submittedBy } = start;
-  const again = idempotencyKey !== undefined
-    ? sentBy({ idempotencyKey, submittedBy })
+  const sent = idempotencyKey !== undefined
+    ? { idempotencyKey, submittedBy }
     : undefined;
+  const again = sent && sentBy(sent);
   const settled = async (claimed?: SignalStart): Promise<boolean> =>
     await findSignalStart(
         store,
@@ -275,7 +350,15 @@ export async function restartLostStart(
           other.generation !== claimed?.generation &&
           (other.runId === start.runId ||
             other.receiptId === start.receiptId || again?.(other) === true),
-      ) !== undefined || await deps.isSettled?.(start) === true;
+      ) !== undefined ||
+    (sent !== undefined &&
+      await findSignalByIdempotencyKey(
+          store,
+          scopedWaitKey(start),
+          sent,
+          now,
+        ) !== undefined) ||
+    await deps.isSettled?.(start) === true;
   if (await settled()) {
     await store.removeSignalStartPayload(start);
     return "dropped";
@@ -349,7 +432,7 @@ export async function restartLostStart(
     return result.denied ? await drop("start_denied") : "left";
   }
   logger.info(
-    "Started run {runId} of workflow {workflow} again: the server a signal started it on stopped before recording it",
+    "Started run {runId} of workflow {workflow} again: a signal started it, and it was lost before it was recorded",
     { runId: start.runId, workflow: start.workflowName },
   );
   deps.onRestarted?.(claim.start);

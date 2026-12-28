@@ -1510,12 +1510,16 @@ not `run`. What serve does, in order:
   that can tell, under the same run ID. "A run its serve lost" in
   [signals](../enablers/signals.md) has the rules and the cases that wait the
   hour.
+- A launch that fails before its run is recorded, while serve stays up, releases
+  its item as not started. A retry under the idempotency key starts a run, and
+  otherwise the next sweep starts the lost one again.
 
 Audit: `workflow.signal.started` carries the receipt, the key and the run. A
 start the deny refuses is an access denial of `run` for
 `service:signal-trigger`. `workflow.signal.start_released` records an
-interrupted run that gave up its item, or, with `reason=owner_gone`, a run its
-serve never recorded. `workflow.signal.start_restarted` records that run started
+interrupted run that gave up its item, or a run that was never recorded:
+`reason=owner_gone` when its serve is gone, `reason=launch_failed` when its
+launch failed. `workflow.signal.start_restarted` records that run started
 again, and `workflow.signal.start_dropped` one given up on, with the reason.
 `workflow.signal.hold_dropped` records a held signal dropped without starting a
 run (the trigger changed, or a deny refused its run), with its sender and

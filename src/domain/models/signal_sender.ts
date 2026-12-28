@@ -32,7 +32,15 @@ export interface SignalSendRequest {
 }
 
 export type SignalSendOutcome =
-  | { readonly outcome: "accepted" | "held" | "started" | "duplicate" }
+  | { readonly outcome: "accepted" | "held" }
+  /**
+   * recorded false: the run was only launched and may yet be lost, so a sender
+   * that must not lose the signal sends it again under the same key, a
+   * bounded number of times
+   */
+  | { readonly outcome: "started"; readonly recorded: boolean }
+  /** recorded only when the earlier signal started a run */
+  | { readonly outcome: "duplicate"; readonly recorded?: boolean }
   | {
     readonly outcome: "refused";
     readonly code: string;
