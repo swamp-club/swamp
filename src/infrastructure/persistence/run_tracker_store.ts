@@ -519,6 +519,20 @@ export class RunTrackerStore implements RunTrackerRepository {
   }
 
   register(run: ActiveRun): void {
+    // one transaction, or another process could judge the same earlier row and
+    // replace the launch this one just registered
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.replaceOrInsert(run);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    this.reopened.delete(run.id);
+  }
+
+  private replaceOrInsert(run: ActiveRun): void {
     const data = run.toData();
     // serve starts a lost run again under its id, so the row of a launch known
     // to be over is replaced; one that may be live, here or in another process
@@ -532,7 +546,6 @@ export class RunTrackerStore implements RunTrackerRepository {
       if (!over) throw new RunTrackedElsewhereError(data.id, earlier.pid);
       this.db.prepare("DELETE FROM active_runs WHERE id = ?").run(data.id);
     }
-    this.reopened.delete(data.id);
     this.db.prepare(`
       INSERT INTO active_runs
         (id, run_kind, model_type, method_name, workflow_name,

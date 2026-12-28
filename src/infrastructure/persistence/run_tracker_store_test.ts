@@ -2246,3 +2246,56 @@ Deno.test("RunTrackerStore.register: a run started again under its id replaces t
     store.close();
   }
 });
+
+Deno.test("RunTrackerStore.register: no other process can register a run between judging its earlier row and replacing it", () => {
+  using tempDb = makeTempDb();
+  const row = (pid: number, initiatedBy: string) =>
+    ActiveRun.createWorkflowRun({
+      id: "same-run",
+      workflowName: "flow",
+      pid,
+      hostname: hostname(),
+      initiatedBy,
+    });
+  const outcomes: string[] = [];
+  let contending = false;
+  const contend = () => {
+    if (!contending) return;
+    const other = new DatabaseSync(tempDb.path);
+    try {
+      other.exec("PRAGMA busy_timeout=0");
+      other.exec("BEGIN IMMEDIATE");
+      other.exec("ROLLBACK");
+      outcomes.push("got in");
+    } catch (error) {
+      outcomes.push((error as Error).message);
+    } finally {
+      other.close();
+    }
+  };
+  const store = new RunTrackerStore(tempDb.path, {
+    process: {
+      pid: Deno.pid,
+      probe: () => {
+        contend();
+        return { present: false, zombie: false };
+      },
+    },
+  });
+  try {
+    store.register(row(Deno.ppid, "gone"));
+    contending = true;
+    store.register(row(Deno.pid, "second"));
+    assertEquals(outcomes, ["database is locked"]);
+    assertEquals(store.findById("same-run")?.initiatedBy, "second");
+    // refused with the typed error, and the store still works after it
+    assertThrows(
+      () => store.register(row(Deno.ppid, "third")),
+      RunTrackedElsewhereError,
+    );
+    store.complete("same-run", "completed");
+    assertEquals(store.findById("same-run")?.status, "completed");
+  } finally {
+    store.close();
+  }
+});
