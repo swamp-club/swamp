@@ -2953,3 +2953,161 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name:
+    "forwarded content: an approval left by a deleted auto-definition is no use to someone who pushes it again while its type cannot be loaded",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const all = (
+      name: string,
+      actions: Grant["actions"],
+      kind: Grant["resource"]["kind"],
+    ) =>
+      grant({
+        subject: { kind: "user", name },
+        actions,
+        resource: { kind, pattern: "*" },
+      });
+    // a clean-up on the server removes one without a push
+    for (const removedBy of ["push", "clean-up"]) {
+      await withServer(
+        [
+          all("caller", ["admin"], "access"),
+          all("bob", ["read", "write", "run"], "model"),
+        ],
+        async (server) => {
+          const store = new FileSystemControlPlaneStore(
+            join(server.ctx.repoDir, ".swamp"),
+          );
+          server.ctx.controlPlaneStore = store;
+          const approvals = async () =>
+            (await store.list("definition-approvals/")).length;
+          const model = modelRegistry.get(server.modelType)!;
+          model.definedBy = "admin";
+          const type = server.modelType.normalized;
+          const definition = Definition.create({
+            name: "adhoc",
+            type,
+            globalArguments: {},
+          });
+          const partition = partitionOf({
+            kind: "definition",
+            id: definition.id,
+          });
+          const key = `auto-definitions/${type}/adhoc.yaml`;
+          const autoDefinition = { id: definition.id };
+          const save = put(
+            { kind: "auto-definition.save", autoDefinition },
+            key,
+            yaml(definition.toData()),
+          );
+          const bobRuns = async () =>
+            JSON.stringify(
+              await sendRequest(server.ctx, {
+                type: "model.method.run",
+                id: crypto.randomUUID(),
+                payload: { modelIdOrName: "adhoc", methodName: "noop" },
+              }, { kind: "user", id: "bob" }),
+            );
+          const saved = await forward(server, partition, [save]);
+          assertEquals(saved.status, 200, JSON.stringify(saved.json));
+          assertEquals(await approvals(), 1);
+          assertEquals((await bobRuns()).includes('"error"'), false);
+
+          const gone = await forward(server, partition, [{
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition },
+            key,
+          }]);
+          assertEquals(gone.status, 200, JSON.stringify(gone.json));
+          if (removedBy === "push") {
+            assertEquals(await approvals(), 0);
+          } else {
+            await new ControlPlaneDefinitionApprovals(store).approve(
+              definitionContent(server.modelType, definition),
+            );
+          }
+
+          modelRegistry.invalidateType(server.modelType);
+          const again = await forward(server, partition, [save], "bob-token");
+          assertEquals(again.status, 200, JSON.stringify(again.json));
+          modelRegistry.register(model);
+          assertStringIncludes(await bobRuns(), "definition_not_approved");
+        },
+        undefined,
+        MANAGED,
+      );
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: an auto-definition deleted after its promotion leaves the named behavior approved",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(
+      [grant({
+        actions: ["admin"],
+        resource: { kind: "access", pattern: "*" },
+      })],
+      async (server) => {
+        const store = new FileSystemControlPlaneStore(
+          join(server.ctx.repoDir, ".swamp"),
+        );
+        server.ctx.controlPlaneStore = store;
+        modelRegistry.get(server.modelType)!.definedBy = "admin";
+        const type = server.modelType.normalized;
+        const definition = Definition.create({
+          name: "adhoc",
+          type,
+          globalArguments: {},
+        });
+        const content = yaml(definition.toData());
+        const partition = partitionOf({
+          kind: "definition",
+          id: definition.id,
+        });
+        const key = `auto-definitions/${type}/adhoc.yaml`;
+        const autoDefinition = { id: definition.id };
+        const answers = [
+          await forward(server, partition, [
+            put({ kind: "auto-definition.save", autoDefinition }, key, content),
+          ]),
+          await forward(server, behaviorPartition("adhoc"), [
+            put(
+              {
+                kind: "definition.create",
+                definition: { kind: "model", name: "adhoc" },
+              },
+              `config/models/${type}/adhoc.yaml`,
+              content,
+            ),
+          ]),
+          await forward(server, partition, [{
+            kind: "tombstone",
+            intent: { kind: "auto-definition.delete", autoDefinition },
+            key,
+          }]),
+        ];
+        assertEquals(
+          answers.map((a) => a.status),
+          [200, 200, 200],
+          JSON.stringify(answers),
+        );
+        assertEquals((await store.list("definition-approvals/")).length, 1);
+        const frames = await sendRequest(server.ctx, {
+          type: "model.method.run",
+          id: crypto.randomUUID(),
+          payload: { modelIdOrName: "adhoc", methodName: "noop" },
+        });
+        assertEquals(errorFrame(frames), undefined);
+      },
+      undefined,
+      MANAGED,
+    );
+  },
+});

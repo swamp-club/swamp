@@ -202,8 +202,10 @@ export class ForwardedContentAuthority implements ContentAuthority {
   }
 
   async removing(op: TombstoneOp): Promise<void> {
-    if (op.intent.kind !== "definition.delete") return;
-    const prior = await this.#context().prior(
+    const auto = op.intent.kind === "auto-definition.delete";
+    if (op.intent.kind !== "definition.delete" && !auto) return;
+    const context = this.#context();
+    const prior = await context.prior(
       this.#deps.partition,
       op.key.toString(),
     );
@@ -212,6 +214,9 @@ export class ForwardedContentAuthority implements ContentAuthority {
     if (typeof id !== "string" || typeof type !== "string") return;
     const declared = normalizedType(type);
     if (declared === undefined) return;
+    // a named definition with its id keeps the approval they share
+    const named = auto ? await namedHolderOf(context, id) : null;
+    if (named?.type.normalized === declared) return;
     // first, so a commit that also saves the definition keeps its approval
     this.#whenLanded.unshift(async () =>
       await definitionApprovals(this.#deps.ctx)?.revoke({ type: declared, id })
@@ -676,20 +681,55 @@ async function checkBehaviorDefinition(
     if (name !== undefined) return refused(op, name);
   }
   return await behaviorEditRefusal(context, op, after, before) ??
-    approved(context, after);
+    await approved(context, after, before);
 }
 
-function approved(context: ContentCheckContext, after: Definition): undefined {
+/** the definition with this id whose name's config partition holds a record */
+async function namedHolderOf(context: ContentCheckContext, id: string) {
+  const holder = await findDefinitionByIdGlobal(
+    context.deps.ctx.repoContext.definitionRepo,
+    id,
+  );
+  return holder !== null &&
+      await context.holdsRecordsUnder(
+        partitionOf({
+          kind: "config",
+          definitionKind: "model",
+          name: holder.definition.name,
+        }).toString(),
+      )
+    ? holder
+    : null;
+}
+
+async function approved(
+  context: ContentCheckContext,
+  after: Definition,
+  before: Definition | undefined,
+): Promise<undefined> {
   const { type } = declaredDefinition(after);
   if (type === undefined) return;
+  const { ctx } = context.deps;
+  const byAdmin = () => context.authority.allows("admin", ADMIN_RESOURCE);
+  if (before === undefined && !byAdmin()) {
+    const holder = await findDefinitionByIdGlobal(
+      ctx.repoContext.definitionRepo,
+      after.id,
+    );
+    if (holder?.type.normalized !== type) {
+      // an approval can outlive its definition, and is not for whoever puts it
+      // back. Whatever the type: one that cannot be loaded says nothing here
+      context.whenLanded(async () =>
+        await definitionApprovals(ctx)?.revoke({
+          type,
+          id: after.id,
+        })
+      );
+      return;
+    }
+  }
   context.whenLanded(() =>
-    approveAdminDefinition(
-      context.deps.ctx,
-      type,
-      after,
-      context.adminDefined,
-      () => context.authority.allows("admin", ADMIN_RESOURCE),
-    )
+    approveAdminDefinition(ctx, type, after, context.adminDefined, byAdmin)
   );
 }
 
@@ -1014,22 +1054,8 @@ async function checkAutoDefinition(
   }
   const { ctx } = context.deps;
   // an adoption copy of a named definition carries its id, since direct
-  // execution with changed globals saves it here; the holder is named when its
-  // name's config partition holds a record
-  const holder = await findDefinitionByIdGlobal(
-    ctx.repoContext.definitionRepo,
-    after.id,
-  );
-  const namedHolder = holder !== null &&
-      await context.holdsRecordsUnder(
-        partitionOf({
-          kind: "config",
-          definitionKind: "model",
-          name: holder.definition.name,
-        }).toString(),
-      )
-    ? holder
-    : null;
+  // execution with changed globals saves it here
+  const namedHolder = await namedHolderOf(context, after.id);
   if (namedHolder !== null) {
     if (
       namedHolder.type.normalized !== type ||
@@ -1056,7 +1082,7 @@ async function checkAutoDefinition(
     (before !== undefined && withoutGlobals(before) === withoutGlobals(after));
   if (!directShape) {
     return await behaviorEditRefusal(context, op, after, before) ??
-      approved(context, after);
+      await approved(context, after, before);
   }
   if (
     !isAdminOnlyModelType(
@@ -1099,7 +1125,7 @@ async function checkAutoDefinition(
       `sensitive global arguments ${leaked.join(", ")} hold literal values`,
     );
   }
-  return approved(context, after);
+  return await approved(context, after, before);
 }
 
 /**
