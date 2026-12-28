@@ -666,3 +666,97 @@ Deno.test("endSignalStart: an end its claimant writes late for a run nobody reco
     );
   }
 });
+
+/** a claim over the floor from before the item was removed, as a crash left it */
+function crashedClaim(workflowId: string): SignalStart {
+  return {
+    ...request({ workflowId }),
+    kind: "start",
+    chain: undefined,
+    generation: 1,
+    floor: 0,
+    recordedAt: NOW.toISOString(),
+  };
+}
+
+Deno.test("releaseUnrecordedSignalStart: a crashed claim under another run's end, which does not count, is released and the item claimed again", async () => {
+  const store = new InMemorySignalWaitStore();
+  const start = crashedClaim(crypto.randomUUID());
+  await raiseSignalStartFloor(store, start.workflowId, 6);
+  await store.createSignalStartRecord(start);
+  await store.createSignalStartRecord({
+    kind: "end",
+    workflowId: start.workflowId,
+    key: start.key,
+    scope: start.scope,
+    generation: 2,
+    recordedAt: NOW.toISOString(),
+    runId: crypto.randomUUID(),
+    workflowName: start.workflowName,
+    unrecorded: true,
+  });
+  assertEquals((await currentSignalStart(store, start)).kind, "held");
+  assertEquals(
+    await releaseUnrecordedSignalStart(store, start, NOW, {
+      notStarted: true,
+      mayRemove: () => Promise.resolve(true),
+    }),
+    "released",
+  );
+  assertEquals(store.signalStartRecords.size, 0);
+  const next = await acquire(store, request({ workflowId: start.workflowId }));
+  assertEquals(next.generation, 7);
+});
+
+Deno.test("endSignalStart: a claim that takes the generation while another run's start there is released is not left stuck", async () => {
+  const store = new InMemorySignalWaitStore();
+  const workflowId = crypto.randomUUID();
+  const [first, second] = [crashedClaim(workflowId), crashedClaim(workflowId)];
+  await raiseSignalStartFloor(store, workflowId, 6);
+  await store.createSignalStartRecord(first);
+  const create = store.createSignalStartRecord.bind(store);
+  store.createSignalStartRecord = async (record) => {
+    store.createSignalStartRecord = create;
+    await store.removeSignalStartRecord({
+      ...scopedWaitKey(first),
+      generation: first.generation,
+    });
+    await create(second);
+    return await create(record);
+  };
+  await endSignalStart(store, first, NOW, { notStarted: true });
+  assertEquals(store.signalStartRecords.size, 2);
+  await releaseUnrecordedSignalStart(store, second, NOW, {
+    notStarted: true,
+    mayRemove: () => Promise.resolve(true),
+  });
+  await acquire(store, request({ workflowId }));
+});
+
+Deno.test("endSignalStart: another run's start at the same generation is left as it is", async () => {
+  const store = new InMemorySignalWaitStore();
+  const workflowId = crypto.randomUUID();
+  await store.createSignalStartRecord(crashedClaim(workflowId));
+  assertEquals(
+    await endSignalStart(store, crashedClaim(workflowId), NOW),
+    "ended",
+  );
+  assertEquals(store.signalStartRecords.size, 1);
+});
+
+Deno.test("removeSignalStartItem: an ended item under a start that does not count is removed, and can be claimed again", async () => {
+  const store = new InMemorySignalWaitStore();
+  const { end } = await endedItem(store);
+  await store.createSignalStartRecord({
+    ...crashedClaim(end.workflowId),
+    scope: end.scope,
+    generation: end.generation + 1,
+    floor: undefined,
+    after: crypto.randomUUID(),
+  });
+  const again = request({ workflowId: end.workflowId, scope: end.scope });
+  assertEquals((await claimSignalStart(store, again, NOW)).kind, "contended");
+  assertEquals(await removeSignalStartItem(store, end, NOW), "removed");
+  assertEquals(store.signalStartRecords.size, 0);
+  await acquire(store, again);
+});

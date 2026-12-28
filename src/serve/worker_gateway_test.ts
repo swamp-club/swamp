@@ -5328,6 +5328,7 @@ Deno.test("WorkerGateway: a worker that reconnects while its rotation is acknowl
   };
   const { workerChannel } = connectWorkerSocket(h.gateway);
   let reconnecting: Promise<EnrollResult> | undefined;
+  let acknowledging = false;
   workerChannel.register(WorkerMethod.rotateToken, async () => {
     h.hold(heldStatus("ci-runner-3", "idle"));
     reconnecting = enroll(
@@ -5335,13 +5336,15 @@ Deno.test("WorkerGateway: a worker that reconnects while its rotation is acknowl
       params,
     );
     await waitFor(() => h.reached() === 1, "the reconnect's record held");
+    acknowledging = true;
     return { persisted: true };
   });
   await enroll(workerChannel, params);
   assertEquals(h.gateway.boundTokens()[0].tokenCreatedAt, BASE_MINT);
 
   const delivering = h.gateway.deliverCurrentMint("ci-runner-3", record);
-  await waitFor(() => h.reached() === 1, "the reconnect's record held");
+  // the reconnect closes the old socket, which would lose a later answer
+  await waitFor(() => acknowledging, "the worker's acknowledgement");
   await macrotaskBoundary();
   h.releaseAll();
   await delivering;

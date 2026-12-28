@@ -506,7 +506,10 @@ generation twice, and a removal follows this order:
 2. **Retire.** Create a `retired` record at the generation after the end. A
    claimant wants the same generation, so exactly one of them gets it. If the
    claimant does, the removal stops. A retired record reads as an empty item, so
-   a removal cut off here blocks nobody and the next sweep finishes it.
+   a removal cut off here blocks nobody and the next sweep finishes it. A record
+   that does not count can hold that generation, such as an end written late for
+   another run. No end or claim fits there then, so the removal retires the item
+   above every record that does not count.
 3. **Delete.** Remove the records lowest first and the retired one last, so the
    generation after an end is never free while that end is still there.
 
