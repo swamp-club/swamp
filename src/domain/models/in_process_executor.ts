@@ -292,7 +292,11 @@ export class InProcessExecutor {
       tools: () => access.tools(),
       callTool: (name, args) => access.callTool(name, args),
       runModel: async (target) => {
-        if (runNested === undefined || !("definition" in target)) {
+        if (
+          runNested === undefined || !("definition" in target) ||
+          // a target with both runs by type, which can create a behavior
+          "modelType" in target
+        ) {
           return {
             ok: false,
             error: {
