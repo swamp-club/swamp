@@ -98,6 +98,11 @@ export interface CommitLogEngine {
   storedVersion?(partition: PartitionKey, key: string): Promise<PutExpect>;
   /** false for a key the configured directories leave out of the datastore */
   admitsKey?(key: string): boolean;
+  /** the versions of a data name the log counts as live, held or not */
+  liveVersions?(
+    partition: PartitionKey,
+    dataName: string,
+  ): Promise<readonly number[]>;
   /** true when commits go to serve, which decides each on its sender's grants */
   readonly forwardsToServe?: boolean;
   configLoaded?(partition: PartitionKey): void;
@@ -504,6 +509,16 @@ export async function committedOrFileOnly(
   const engine = markDirty === undefined ? undefined : engines.get(markDirty);
   if (engine?.admitsKey?.(key) === false) return true;
   return await storedVersionOf(markDirty, partition, key) !== "absent";
+}
+
+export async function liveVersionsOf(
+  markDirty: MarkDirtyHook | undefined,
+  partition: PartitionKey,
+  dataName: string,
+): Promise<readonly number[]> {
+  if (markDirty === undefined) return [];
+  return await engines.get(markDirty)?.liveVersions?.(partition, dataName) ??
+    [];
 }
 
 export function lastOpenUnitCheckpointAt(

@@ -54,7 +54,11 @@ import {
 } from "./atomic_write.ts";
 import { makeDirectories } from "./make_directories.ts";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
-import type { DirectAppend } from "./repo_unit_of_work.ts";
+import {
+  type DirectAppend,
+  liveVersionsOf,
+  storedVersionOf,
+} from "./repo_unit_of_work.ts";
 import {
   assertContainedPath,
   assertSafePath,
@@ -4927,6 +4931,25 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         this.namespace,
       ).map((row) => ({ dataName: row.data_name, version: row.version })),
     );
+  }
+
+  async isStrayVersion(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean> {
+    const changes = new ModelChanges(type, modelId);
+    const { partition } = changes;
+    const live = await liveVersionsOf(this.markDirty, partition, dataName);
+    if (!live.includes(version)) return false;
+    for (const file of ["metadata.yaml", "raw"] as const) {
+      const key = changes.dataKey(dataName, version, file).toString();
+      if (await storedVersionOf(this.markDirty, partition, key) !== "absent") {
+        return false;
+      }
+    }
+    return true;
   }
 
   hasPendingVersions(

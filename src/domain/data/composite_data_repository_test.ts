@@ -24,7 +24,11 @@ import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts"
 import { Data, RECORD_KIND_TAG } from "./data.ts";
 import { DataKindConflictError } from "./data_kind.ts";
 import { ModelType } from "../models/model_type.ts";
-import type { RenameForward, UnreadableModelRecord } from "./repositories.ts";
+import type {
+  RenameForward,
+  UnifiedDataRepository,
+  UnreadableModelRecord,
+} from "./repositories.ts";
 import { ResourceLoadGuard } from "./resource_load_guard.ts";
 import { ResourceSizePolicy } from "./resource_size_policy.ts";
 
@@ -995,4 +999,28 @@ Deno.test("CompositeUnifiedDataRepository.olderSpecLatestVersions: the persisten
   assertEquals(await composite.olderSpecLatestVersions(type, "m1"), [
     { dataName: "kept", version: 1 },
   ]);
+});
+
+Deno.test("isStrayVersion: asks the persistent store, but never for a name the ephemeral one holds", async () => {
+  const { composite, ephemeral, persistent } = createCompositeRepo();
+  assertEquals(
+    await composite.isStrayVersion(TEST_TYPE, "model-1", "held", 4),
+    false,
+  );
+  const store: UnifiedDataRepository = persistent;
+  store.isStrayVersion = (_type, _modelId, _name, version) =>
+    Promise.resolve(version === 4);
+  const modelId = "model-1";
+  const isStray = (name: string, version: number) =>
+    composite.isStrayVersion(TEST_TYPE, modelId, name, version);
+
+  assertEquals(await isStray("held", 4), true);
+  assertEquals(await isStray("held", 3), false);
+  await ephemeral.save(
+    TEST_TYPE,
+    modelId,
+    createTestData({ name: "held" }),
+    new Uint8Array([1]),
+  );
+  assertEquals(await isStray("held", 4), false);
 });

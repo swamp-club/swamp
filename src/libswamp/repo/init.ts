@@ -234,8 +234,9 @@ export function createRepoInitDeps(version: string): RepoInitDeps {
       }),
     findPrunableSettings,
     hasMarker: async (repoDir) =>
-      (await new RepoMarkerRepository().read(RepoPath.create(repoDir))) !==
-        null,
+      (await new RepoMarkerRepository().readUnlessEmpty(
+        RepoPath.create(repoDir),
+      )) !== null,
     startV3Datastore: (repoDir) => startV3Datastore(repoDir, version),
     datastoreFormatOf: async (repoDir) =>
       (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))

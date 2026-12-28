@@ -786,6 +786,7 @@ export const DoctorDatastoresReplySchema = dataOf(
         dataNames: num,
         catalogRecords: num,
       })),
+      repairAdvice: text.optional(),
     }).nullish(),
     unreadableVersionsFinding: z.object({
       unreadableVersions: num,
@@ -802,6 +803,18 @@ export const DoctorDatastoresReplySchema = dataOf(
       names: z.array(z.object({
         dataName: text,
         versions: z.array(z.object({ specName: text })),
+      })),
+    }).nullish(),
+    renameDamageFinding: z.object({
+      damaged: num,
+      findings: z.array(z.object({
+        modelName: text,
+        modelId: text,
+        oldName: text.optional(),
+        currentName: text,
+        copyName: text,
+        hidden: z.boolean(),
+        commands: texts,
       })),
     }).nullish(),
     retentionFinding: z.object({

@@ -297,6 +297,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // swamp-club#3617: `doctor datastores` reports a v3 checkout's
   // unreadable records, at-risk copies and torn chunks, CLI and serve:
   // checkout-local state read-only and chunk stats, never commits.db.
+  "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/stray_rename_markers.ts",
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
   "src/serve/handlers/admin_handlers.ts -> src/infrastructure/datastore_v3/v3_content_inspection.ts",
   // swamp-club#3473: `doctor datastores --retention` reads how far back a

@@ -55,6 +55,10 @@ import {
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
 import {
+  type RenameDamage,
+  renameRepairCommands,
+} from "../../domain/data/rename_damage.ts";
+import {
   type OrphanedLog,
   orphanedLogsFindingMessage,
 } from "../../domain/data/orphaned_logs.ts";
@@ -94,6 +98,7 @@ export interface CatalogCompletenessSummary {
   shortfalls: ReadonlyArray<CatalogShortfall>;
   /** empty where the disk is not authoritative (lazy or remote datastores) */
   surplus: ReadonlyArray<CatalogSurplus>;
+  repairAdvice?: string;
 }
 
 export function surplusRecordCount(
@@ -173,6 +178,54 @@ export function mixedKindNamesFindingMessage(
     `(${firstOf(listed, names.length)}). Read a hidden version with ` +
     `'swamp data get <model> <name> --version <n>', then delete the name ` +
     `with 'swamp data delete' before writing it again.`;
+}
+
+export const RENAME_DAMAGE_LISTED = 20;
+
+export interface RenameDamageFinding extends RenameDamage {
+  /** run in this order; each deletes a marker, never data */
+  commands: readonly string[];
+}
+
+export interface RenameDamageSummary {
+  damaged: number;
+  findings: ReadonlyArray<RenameDamageFinding>;
+}
+
+export function renameDamageFindingMessage(
+  damage: ReadonlyArray<RenameDamage>,
+): string {
+  if (damage.length === 0) {
+    return "No data name carries the leftovers of a second rename";
+  }
+  const hidden = damage.filter((d) => d.hidden).length;
+  return `${damage.length} data name(s) carry the leftovers of a second ` +
+    `rename (${
+      firstOf(
+        damage.map((d) =>
+          `${d.modelName || d.modelId}/${d.oldName ?? d.currentName}`
+        ),
+        damage.length,
+      )
+    }).` +
+    (hidden > 0 ? ` Queries leave out ${hidden} item(s) because of it.` : "") +
+    ` Repair with: ${
+      damage.slice(0, 1).flatMap(renameRepairCommands).join(" && ")
+    }` +
+    (damage.length > 1 ? ", and the commands listed for the others" : "");
+}
+
+/** `--repair` is refused on format 3, so its finding never advises it */
+export function catalogRepairAdvice(
+  format3: boolean,
+  damage: ReadonlyArray<RenameDamage>,
+): string {
+  if (!format3) {
+    return "Run 'swamp doctor datastores --repair' to preview the repair.";
+  }
+  return damage.some((d) => d.hidden)
+    ? "The commands listed for the data names renamed a second time bring back the item(s) missing because of that."
+    : "A format 3 checkout rebuilds this index from the commit log, and 'swamp doctor datastores --repair' is not available for it.";
 }
 
 function recordKeyOf(
@@ -305,6 +358,7 @@ export interface DoctorDatastoresData {
   catalogCompletenessFinding?: CatalogCompletenessSummary;
   unreadableVersionsFinding?: UnreadableVersionsSummary;
   mixedKindNamesFinding?: MixedKindNamesSummary;
+  renameDamageFinding?: RenameDamageSummary;
   retentionFinding?: RetentionCheckSummary;
   v3ContentFinding?: V3ContentSummary;
   v3KeptLineagesFinding?: V3KeptLineageFinding[];
@@ -349,6 +403,7 @@ export interface DoctorDatastoresDeps {
   checkUnreadableVersions?: () => Promise<UnreadableDataVersion[]>;
   /** read-only over the catalog; like checkCatalogCompleteness it never issues a data query */
   checkMixedKindNames?: () => Promise<MixedKindDataName[]>;
+  checkRenameMarkers?: () => Promise<RenameDamage[]>;
   /** read-only: logs whose stdout reference no longer finds the result */
   checkOrphanedLogs?: () => Promise<OrphanedLog[]>;
   checkRetention?: () => Promise<RetentionCheckSummary>;
@@ -583,6 +638,23 @@ export async function* doctorDatastores(
         });
       }
 
+      let renameDamage: RenameDamage[] = [];
+      if (deps.checkRenameMarkers) {
+        let failure: string | undefined;
+        try {
+          renameDamage = await deps.checkRenameMarkers();
+        } catch (error) {
+          failure = error instanceof Error ? error.message : String(error);
+        }
+        healthFindings.push({
+          check: "rename_markers",
+          passed: failure === undefined && renameDamage.length === 0,
+          message: failure === undefined
+            ? renameDamageFindingMessage(renameDamage)
+            : `Could not check data names for the leftovers of a second rename: ${failure}`,
+        });
+      }
+
       if (deps.checkOrphanedLogs) {
         let orphans: OrphanedLog[] | undefined;
         let failure: string | undefined;
@@ -629,7 +701,11 @@ export async function* doctorDatastores(
           summary &&
           (summary.shortfalls.length > 0 || summary.surplus.length > 0)
         ) {
-          catalogCompletenessFinding = summary;
+          const repairAdvice = catalogRepairAdvice(
+            config.format === 3,
+            renameDamage,
+          );
+          catalogCompletenessFinding = { ...summary, repairAdvice };
           const problems: string[] = [];
           if (summary.shortfalls.length > 0) {
             const missing = summary.diskRecords - summary.catalogRecords;
@@ -653,8 +729,7 @@ export async function* doctorDatastores(
           healthFindings.push({
             check: "catalog_completeness",
             passed: false,
-            message: `${problems.join(" ")} ` +
-              `Run 'swamp doctor datastores --repair' to preview the repair.`,
+            message: `${problems.join(" ")} ${repairAdvice}`,
           });
         } else if (summary) {
           const qualifier = isLazy
@@ -827,6 +902,17 @@ export async function* doctorDatastores(
           catalogCompletenessFinding,
           ...(unreadableVersionsFinding ? { unreadableVersionsFinding } : {}),
           ...(mixedKindNamesFinding ? { mixedKindNamesFinding } : {}),
+          ...(renameDamage.length > 0
+            ? {
+              renameDamageFinding: {
+                damaged: renameDamage.length,
+                findings: renameDamage.map((d) => ({
+                  ...d,
+                  commands: renameRepairCommands(d),
+                })),
+              },
+            }
+            : {}),
           ...(retentionFinding ? { retentionFinding } : {}),
           ...(v3ContentFinding ? { v3ContentFinding } : {}),
           ...(v3KeptLineagesFinding ? { v3KeptLineagesFinding } : {}),

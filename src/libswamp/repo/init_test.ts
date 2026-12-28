@@ -708,6 +708,37 @@ Deno.test("createRepoInitDeps: init --force keeps a v3 datastore, the repository
   }
 });
 
+Deno.test("createRepoInitDeps: an empty marker is refused as one error event, and init --force starts the repository afresh", async () => {
+  await withRepoTempDir(async (repoDir) => {
+    const markerPath = join(repoDir, ".swamp.yaml");
+    await Deno.mkdir(repoDir, { recursive: true });
+    await Deno.writeTextFile(markerPath, "");
+    const init = (force: boolean) =>
+      collect<RepoInitEvent>(
+        repoInit(createLibSwampContext(), createRepoInitDeps("1.0.0"), {
+          path: repoDir,
+          force,
+          tools: [],
+          version: "1.0.0",
+          vault: false,
+          datastoreFormat: 3,
+        }),
+      );
+
+    const refused = await init(false);
+    assertEquals(refused.map((e) => e.kind), ["initializing", "error"]);
+    const { error } = refused[1] as Extract<RepoInitEvent, { kind: "error" }>;
+    assertStringIncludes(error.message, "holds no settings");
+    assertEquals(await Deno.readTextFile(markerPath), "");
+
+    const forced = (await init(true)).at(-1) as Extract<
+      RepoInitEvent,
+      { kind: "completed" }
+    >;
+    assertEquals(forced.data.datastoreFormat, 3);
+  });
+});
+
 Deno.test("createRepoInitDeps: an existing format 2 repository is never moved to v3, even by init --force", async () => {
   await withRepoTempDir(async (repoDir) => {
     const init = (force: boolean, datastoreFormat?: 2 | 3) =>

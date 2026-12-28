@@ -354,6 +354,7 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
                 modelIdOrName: modelIdOrName!,
                 modelType: options.behaviorType as string | undefined,
                 dataName: dataName!,
+                version: options.version,
               });
             } catch (error) {
               throw dataDeletePreviewError(error);

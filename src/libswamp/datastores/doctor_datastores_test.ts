@@ -55,6 +55,7 @@ import {
 } from "../../domain/datastore/datastore_sync_service.ts";
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
+import type { RenameDamage } from "../../domain/data/rename_damage.ts";
 import {
   repairDatastoreFormatMarker,
   type RepairDatastoreFormatMarkerDeps,
@@ -3177,6 +3178,102 @@ Deno.test("doctorDatastores: a mixed_kind_names scan that throws fails the check
   );
   assertEquals(finding.passed, false);
   assertStringIncludes(finding.message, "catalog locked");
+});
+
+const RENAMED_TWICE: RenameDamage = {
+  modelType: "@test/spec",
+  modelId: "m-1",
+  modelName: "spec",
+  version: 4,
+  oldName: "old",
+  currentName: "now",
+  copyName: "copy",
+  stray: true,
+  hidden: true,
+};
+
+async function renameMarkersCheck(
+  scan: () => Promise<RenameDamage[]>,
+  format?: 3,
+) {
+  const events = await collect<DoctorDatastoresEvent>(
+    doctorDatastores(createLibSwampContext(), {
+      ...makeDeps(
+        { ...filesystemConfig, ...(format ? { format } : {}) },
+        { healthy: true, message: "ok", latencyMs: 1 },
+        [],
+      ),
+      checkRenameMarkers: scan,
+      checkCatalogCompleteness: () =>
+        Promise.resolve({
+          diskRecords: 2,
+          catalogRecords: 1,
+          shortfalls: [{
+            typeNormalized: "@test/spec",
+            diskRecords: 2,
+            catalogRecords: 1,
+          }],
+          surplus: [],
+        }),
+    }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assert(completed?.kind === "completed");
+  const finding = (check: string) =>
+    completed.data.healthFindings.find((f) => f.check === check)!;
+  return {
+    data: completed.data,
+    finding: finding("rename_markers"),
+    catalog: finding("catalog_completeness").message,
+  };
+}
+
+Deno.test("doctorDatastores: the rename_markers check passes when no name was renamed twice (swamp-club#6514)", async () => {
+  const { data, finding } = await renameMarkersCheck(() => Promise.resolve([]));
+  assertEquals(finding.passed, true);
+  assertEquals(data.renameDamageFinding, undefined);
+});
+
+Deno.test("doctorDatastores: the rename_markers check fails with the commands that repair each name (swamp-club#6514)", async () => {
+  const { data, finding } = await renameMarkersCheck(() =>
+    Promise.resolve([RENAMED_TWICE])
+  );
+  const commands = [
+    "swamp data delete m-1 old --version 4",
+    "swamp data delete m-1 now --version 4",
+  ];
+  assertEquals(finding.passed, false);
+  assertStringIncludes(finding.message, "spec/old");
+  assertStringIncludes(finding.message, "Queries leave out 1 item(s)");
+  assertStringIncludes(finding.message, commands.join(" && "));
+  assertEquals(data.renameDamageFinding, {
+    damaged: 1,
+    findings: [{ ...RENAMED_TWICE, commands }],
+  });
+});
+
+Deno.test("doctorDatastores: a rename_markers scan that throws fails the check alone (swamp-club#6514)", async () => {
+  const { data, finding } = await renameMarkersCheck(() =>
+    Promise.reject(new Error("state locked"))
+  );
+  assertEquals(finding.passed, false);
+  assertStringIncludes(finding.message, "state locked");
+  assertEquals(data.renameDamageFinding, undefined);
+});
+
+Deno.test("doctorDatastores: a short catalog advises --repair on format 2 only, and on format 3 points at the renames that explain it (swamp-club#6514)", async () => {
+  const none = () => Promise.resolve([]);
+  const advice = "Run 'swamp doctor datastores --repair'";
+  assertStringIncludes((await renameMarkersCheck(none)).catalog, advice);
+  const unexplained = (await renameMarkersCheck(none, 3)).catalog;
+  assertEquals(unexplained.includes(advice), false);
+  assertStringIncludes(unexplained, "is not available for it");
+  const explained = (await renameMarkersCheck(
+    () => Promise.resolve([RENAMED_TWICE]),
+    3,
+  )).catalog;
+  assertEquals(explained.includes("--repair"), false);
+  assertStringIncludes(explained, "renamed a second time");
 });
 
 async function orphanedLogsCheck(scan: () => Promise<OrphanedLog[]>) {

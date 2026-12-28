@@ -38,6 +38,15 @@ class FakeDataRepository {
     version?: number;
   }> = [];
   deleteError: string | null = null;
+  strays: string[] = [];
+
+  isStrayVersion = (
+    _type: ModelType,
+    _modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean> =>
+    Promise.resolve(this.strays.includes(`${dataName}@${version}`));
 
   listVersions = (
     _type: ModelType,
@@ -123,6 +132,47 @@ Deno.test("DataDeleteService.delete: deletes specific version when provided", as
   assertEquals(result.version, 2);
   assertEquals(result.versionsDeleted, 1);
   assertEquals(dataRepo.deleteCalls[0].version, 2);
+});
+
+Deno.test("DataDeleteService.delete: takes a stray version, with or without versions of its own, and no other missing one (swamp-club#6514)", async () => {
+  const { service, dataRepo } = makeService();
+  dataRepo.versionsByName.set("my-data", [1]);
+  dataRepo.strays = ["my-data@4", "empty@4"];
+
+  for (const name of ["my-data", "empty"]) {
+    const result = await service.delete("my-model", name, 4);
+    assertEquals(result.versionsDeleted, 1);
+  }
+  assertEquals(
+    dataRepo.deleteCalls.map((call) => [call.dataName, call.version]),
+    [["my-data", 4], ["empty", 4]],
+  );
+
+  const missing = 'Version 3 does not exist for "my-data"';
+  await assertRejects(
+    () => service.delete("my-model", "my-data", 3),
+    Error,
+    `${missing} (available versions: 1)`,
+  );
+  await assertRejects(
+    () => service.delete("my-model", "empty"),
+    Error,
+    'No data named "empty" exists',
+  );
+
+  // what the confirmation prompt is built from takes and refuses the same
+  for (const name of ["my-data", "empty"]) {
+    const preview = await service.previewDelete("my-model", name, {
+      version: 4,
+    });
+    assertEquals(preview.dataName, name);
+  }
+  await assertRejects(
+    () => service.previewDelete("my-model", "my-data", { version: 3 }),
+    Error,
+    missing,
+  );
+  assertEquals(dataRepo.deleteCalls.length, 2);
 });
 
 Deno.test("DataDeleteService.delete: throws when model not found", async () => {

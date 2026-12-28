@@ -7578,6 +7578,39 @@ from the built log and compares the trees. A file v2's repository hides behind
 another of the same id (a renamed definition) moves byte for byte and is a
 note.
 
+### What a second rename left behind
+
+Until swamp-club#6508, renaming an already renamed name (`old` to `now`, then
+`old` to `copy`) stored a rename marker under `old` whose metadata names `now`,
+and copied a version of `old` that may not be the newest to `copy`.
+
+- **On format 2** the marker blocks `migrate-v3` as `metadata_name_mismatch`.
+- **On format 3** the log also counts that marker as a live version of `now`,
+  because live versions are filed by the name in their metadata. It is a _stray
+  version_: live, with no record under its own key. While it is `now`'s newest
+  version, every checkout's catalog leaves `now` out.
+
+`swamp doctor datastores` finds both in its `rename_markers` check and prints
+the commands that repair them; it changes nothing itself. Only versions that
+could be such a marker are opened (`misnamed_rename_markers.ts`): on format 2
+those the catalog has no row for, on format 3 those recorded without a live
+version of their name. Those and the stray versions come from the read model's
+state (`stray_rename_markers.ts`), never from missing files, which a lazy
+checkout has too. The check opens the checkout first, which catches that state
+up, so a repair shows at once; a checkout that cannot open fails this check
+alone. A format 2 bucket is not checked, since its files may not be
+local; there `migrate-v3` names the marker.
+
+The repair is `swamp data delete <behavior id> <name> --version <n>`, by id
+because the marker holds the name the behavior had when it was written, which
+another behavior may have now. It runs once for the
+marker, so `old` reads as it did before the second rename, and on format 3 once
+for the stray version. `DataDeleteService` accepts a version that is not on disk
+only when `isStrayVersion` finds it live in the log with neither its metadata
+nor its content recorded, so there is nothing it could lose. The tombstones are
+the ones every delete writes, so checkouts on an older swamp follow the repair.
+The copy is reported and never named in a command.
+
 ### Freezing a v2 bucket datastore for its move to v3
 
 A bucket's writers run on many machines, so the filesystem freeze's process
