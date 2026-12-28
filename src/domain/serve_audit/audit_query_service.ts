@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ChainedAuditEvent } from "./audit_event.ts";
+import { auditDayPrefix, sequenceOfAuditKey } from "./audit_event_key.ts";
 import type { AuditStore } from "./audit_store.ts";
 import { CHAIN_SEED_DIGEST, verifyChain } from "./audit_chain.ts";
 import type { HmacKeyRegistry } from "./audit_hmac.ts";
@@ -32,6 +33,9 @@ const MAX_DATE_RANGE_DAYS = 90;
 const MAX_LOADED_EVENTS = 50_000;
 // a query stops at the first date boundary past this, so a narrow filter over a wide window stays bounded
 const MAX_SCANNED_EVENTS = 10 * MAX_LOADED_EVENTS;
+const PARENT_LOOKBACK_DAYS = 90;
+const LOOKBACK_LIST_DAYS = 7;
+const LOOKBACK_READ_CONCURRENCY = 16;
 const HMAC_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
 export interface AuditQueryFilters {
@@ -99,12 +103,22 @@ interface LoadedEvents {
   readonly truncated: boolean;
 }
 
-/** a run of consecutive sequences, verified within; only its ends are kept to link it to its neighbours */
+/** events of one file that follow each other by digest; only the ends are kept */
 interface ChainRun {
   readonly first: ChainedAuditEvent;
-  readonly lastSequence: number;
-  readonly lastDigest: string;
+  /** the first event's parent is in the same file */
+  readonly linked: boolean;
+  lastSequence: number;
+  lastDigest: string;
 }
+
+interface ChainFile {
+  readonly key: string;
+  readonly date: string;
+  readonly runs: readonly ChainRun[];
+}
+
+type DigestsBySequence = Map<number, Set<string>>;
 
 function isChained(event: ChainedAuditEvent): boolean {
   return event.version === 1 && typeof event.sequence === "number" &&
@@ -188,17 +202,164 @@ async function loadEvents(
   return { events, truncated };
 }
 
-function consecutiveRuns(
-  sorted: readonly ChainedAuditEvent[],
-): ChainedAuditEvent[][] {
-  const runs: ChainedAuditEvent[][] = [];
-  for (const event of sorted) {
-    const run = runs.at(-1);
-    const last = run?.at(-1);
-    if (run && last && event.sequence === last.sequence + 1) run.push(event);
-    else runs.push([event]);
+function addDigest(
+  digests: DigestsBySequence,
+  sequence: number,
+  digest: string,
+): void {
+  const known = digests.get(sequence);
+  if (known) known.add(digest);
+  else digests.set(sequence, new Set([digest]));
+}
+
+function digestsOf(events: readonly ChainedAuditEvent[]): DigestsBySequence {
+  const digests: DigestsBySequence = new Map();
+  for (const { sequence, digest } of events) {
+    addDigest(digests, sequence, digest);
+  }
+  return digests;
+}
+
+/** serves sharing a store fork the chain, so several events can precede one; the digest says which did */
+async function findParent(
+  event: ChainedAuditEvent,
+  digests: DigestsBySequence,
+): Promise<string | undefined> {
+  for (const digest of digests.get(event.sequence - 1) ?? []) {
+    if ((await verifyChain([event], digest)).valid) return digest;
+  }
+  return undefined;
+}
+
+async function linkedRuns(
+  events: readonly ChainedAuditEvent[],
+): Promise<ChainRun[]> {
+  const digests = digestsOf(events);
+  const runs: ChainRun[] = [];
+  const byLastDigest = new Map<string, ChainRun>();
+  for (const event of events) {
+    const parent = await findParent(event, digests);
+    let run = parent === undefined ? undefined : byLastDigest.get(parent);
+    if (run && parent !== undefined) {
+      byLastDigest.delete(parent);
+      run.lastSequence = event.sequence;
+      run.lastDigest = event.digest;
+    } else {
+      run = {
+        first: event,
+        linked: parent !== undefined,
+        lastSequence: event.sequence,
+        lastDigest: event.digest,
+      };
+      runs.push(run);
+    }
+    byLastDigest.set(event.digest, run);
   }
   return runs;
+}
+
+async function withoutParentIn(
+  events: readonly ChainedAuditEvent[],
+  digests: DigestsBySequence,
+): Promise<ChainedAuditEvent[]> {
+  const left: ChainedAuditEvent[] = [];
+  for (const event of events) {
+    if (await findParent(event, digests) === undefined) left.push(event);
+  }
+  return left;
+}
+
+/** links run starts to events of the range and counts the chains, one per event nothing follows */
+async function linkRange(
+  store: AuditStore,
+  files: readonly ChainFile[],
+): Promise<{ orphans: ChainedAuditEvent[]; chains: number }> {
+  const runs = files.flatMap((file) => file.runs);
+  const ends: DigestsBySequence = new Map();
+  for (const run of runs) addDigest(ends, run.lastSequence, run.lastDigest);
+
+  const tips = new Map(runs.map((run) => [run.lastDigest, run.lastSequence]));
+  let orphans: ChainedAuditEvent[] = [];
+  for (const { first, linked } of runs) {
+    if (linked) continue;
+    const parent = await findParent(first, ends);
+    if (parent === undefined) orphans.push(first);
+    else tips.delete(parent);
+  }
+
+  // a fork, or a second copy of an event, can start in the middle of another file's run
+  for (const { key, runs } of files) {
+    const inside = (sequence: number) =>
+      runs.some((run) =>
+        run.first.sequence <= sequence && sequence < run.lastSequence
+      );
+    if (
+      !orphans.some((event) => inside(event.sequence - 1)) &&
+      ![...tips.values()].some(inside)
+    ) continue;
+    const events = (await readEventFile(store, key)).filter(isChained);
+    const digests = digestsOf(events);
+    orphans = await withoutParentIn(orphans, digests);
+    for (const event of events) {
+      const parent = await findParent(event, digests);
+      if (parent !== undefined) tips.delete(parent);
+    }
+  }
+  return { orphans, chains: tips.size };
+}
+
+/** looks for parents in the days before the range, newest first; an object's name bounds the sequences it holds */
+async function linkEarlier(
+  store: AuditStore,
+  firstDate: string,
+  orphans: readonly ChainedAuditEvent[],
+): Promise<{ orphans: readonly ChainedAuditEvent[]; earlierEvents: boolean }> {
+  let left = orphans;
+  let earlierEvents = false;
+  const start = Date.parse(`${firstDate}T00:00:00.000Z`);
+  for (
+    let back = 1;
+    left.length > 0 && back <= PARENT_LOOKBACK_DAYS;
+    back += LOOKBACK_LIST_DAYS
+  ) {
+    const count = Math.min(
+      LOOKBACK_LIST_DAYS,
+      PARENT_LOOKBACK_DAYS - back + 1,
+    );
+    const days = await Promise.all(
+      Array.from({ length: count }, (_, i) =>
+        store.list(auditDayPrefix(
+          new Date(start - (back + i) * 86_400_000).toISOString().slice(0, 10),
+        ))),
+    );
+    for (const keys of days) {
+      if (keys.length > 0) earlierEvents = true;
+      const named = keys.map((key) => ({
+        key,
+        highest: sequenceOfAuditKey(key) ?? Infinity,
+      })).sort((a, b) => a.highest - b.highest);
+      for (let i = 0; i < named.length && left.length > 0;) {
+        const lowestParent = left.reduce(
+          (min, event) => Math.min(min, event.sequence - 1),
+          Infinity,
+        );
+        if (named[i].highest < lowestParent) {
+          i++;
+          continue;
+        }
+        const batch = named.slice(i, i + LOOKBACK_READ_CONCURRENCY);
+        i += batch.length;
+        const read = await Promise.all(
+          batch.map(({ key }) => readEventFile(store, key)),
+        );
+        left = await withoutParentIn(
+          left,
+          digestsOf(read.flat().filter(isChained)),
+        );
+      }
+    }
+  }
+  return { orphans: left, earlierEvents };
 }
 
 /**
@@ -330,14 +491,8 @@ export class AuditQueryService {
       );
     }
     // each file is checked as it is read and only run ends are kept, so a range of any size is checked whole
-    const runs: ChainRun[] = [];
-    let brokenAt: number | undefined;
-    const noteBreak = (result: { valid: boolean; brokenAt?: number }) => {
-      if (result.valid || result.brokenAt === undefined) return;
-      if (brokenAt === undefined || result.brokenAt < brokenAt) {
-        brokenAt = result.brokenAt;
-      }
-    };
+    const files: ChainFile[] = [];
+    const firstOfInstance = new Map<string, number>();
     let chainedCount = 0;
     const hmacAll = { checked: 0, failed: 0 };
     const hmacChained = { checked: 0, failed: 0 };
@@ -349,14 +504,14 @@ export class AuditQueryService {
         this.#countHmac(events, hmacAll);
         this.#countHmac(chained, hmacChained);
         chainedCount += chained.length;
-        for (const run of consecutiveRuns(chained)) {
-          noteBreak(await verifyChain(run.slice(1), run[0].digest));
-          const last = run[run.length - 1];
-          runs.push({
-            first: run[0],
-            lastSequence: last.sequence,
-            lastDigest: last.digest,
-          });
+        for (const { instanceId, sequence } of chained) {
+          const first = firstOfInstance.get(instanceId);
+          if (first === undefined || sequence < first) {
+            firstOfInstance.set(instanceId, sequence);
+          }
+        }
+        if (chained.length > 0) {
+          files.push({ key, date, runs: await linkedRuns(chained) });
         }
       }
     }
@@ -370,8 +525,12 @@ export class AuditQueryService {
       };
     }
 
-    runs.sort((a, b) => a.first.sequence - b.first.sequence);
-    const lowest = runs[0].first.sequence;
+    const runs = files.flatMap((file) => file.runs);
+    const lowestEvent = runs.reduce(
+      (min, { first }) => first.sequence < min.sequence ? first : min,
+      runs[0].first,
+    );
+    const lowest = lowestEvent.sequence;
     const highest = runs.reduce(
       (max, run) => Math.max(max, run.lastSequence),
       lowest,
@@ -387,32 +546,66 @@ export class AuditQueryService {
       };
     }
 
-    if (!isPartialRange) {
-      noteBreak(await verifyChain([runs[0].first], CHAIN_SEED_DIGEST));
-    }
-    for (let i = 1; i < runs.length; i++) {
-      noteBreak(await verifyChain([runs[i].first], runs[i - 1].lastDigest));
+    const { orphans, chains } = await linkRange(this.#store, files);
+    const broken: ChainedAuditEvent[] = [];
+    const unchecked: ChainedAuditEvent[] = [];
+    const startedEarlier: ChainedAuditEvent[] = [];
+    for (const event of orphans) {
+      if (event.sequence <= 1) {
+        if (!(await verifyChain([event], CHAIN_SEED_DIGEST)).valid) {
+          broken.push(event);
+        }
+      } else if (isPartialRange && event.digest === lowestEvent.digest) {
+        unchecked.push(event);
+      } else if (event.sequence === firstOfInstance.get(event.instanceId)) {
+        startedEarlier.push(event);
+      } else {
+        broken.push(event);
+      }
     }
 
-    const eventsChecked = isPartialRange ? chainedCount - 1 : chainedCount;
+    const earlier = await linkEarlier(this.#store, dates[0], startedEarlier);
+    // retention can remove the parents of the oldest day's chains, so there a missing parent is no evidence
+    const oldestDay = isPartialRange && !earlier.earlierEvents
+      ? new Set(
+        files.filter((file) => file.date === files[0].date)
+          .flatMap((file) => file.runs.map((run) => run.first)),
+      )
+      : new Set<ChainedAuditEvent>();
+    for (const event of earlier.orphans) {
+      (oldestDay.has(event) ? unchecked : broken).push(event);
+    }
+
+    const eventsChecked = chainedCount - unchecked.length;
     const hmac = this.#hmacFields(hmacChained);
 
-    if (brokenAt === undefined) {
+    if (broken.length === 0) {
+      const several = chains > 1 ? ` in ${chains} chains` : "";
+      const skipped = unchecked.length > 1
+        ? `; ${unchecked.length} events follow events that are not in the range or are no longer stored, and could not be checked`
+        : "";
       return {
         valid: true,
         eventsChecked,
         ...hmac,
         message:
-          `Chain integrity verified: ${eventsChecked} events, sequences ${lowest}-${highest}`,
+          `Chain integrity verified: ${eventsChecked} events${several}, sequences ${lowest}-${highest}${skipped}`,
       };
     }
 
+    const firstBroken = broken.reduce((min, event) =>
+      event.sequence < min.sequence ? event : min
+    );
+    const writer = chains > 1
+      ? `, in an event of serve instance ${firstBroken.instanceId}`
+      : "";
     return {
       valid: false,
       eventsChecked,
-      brokenAt,
+      brokenAt: firstBroken.sequence,
       ...hmac,
-      message: `Chain integrity broken at sequence ${brokenAt}`,
+      message:
+        `Chain integrity broken at sequence ${firstBroken.sequence}${writer}`,
     };
   }
 

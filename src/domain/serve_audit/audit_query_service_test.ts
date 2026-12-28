@@ -21,6 +21,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { AuditQueryService } from "./audit_query_service.ts";
 import { AuditChainState } from "./audit_chain.ts";
 import { createAuditEvent } from "./audit_event.ts";
+import { auditEventKey } from "./audit_event_key.ts";
 import type { AuditCategory, ChainedAuditEvent } from "./audit_event.ts";
 import type { AuditStore } from "./audit_store.ts";
 import {
@@ -41,10 +42,11 @@ function makeChainedEvent(
     resourceKind: string;
     resourceName: string;
     timestamp: string;
+    instanceId: string;
   }> = {},
 ): Promise<ChainedAuditEvent> {
   const event = createAuditEvent({
-    instanceId: "inst-1",
+    instanceId: overrides.instanceId ?? "inst-1",
     category: (overrides.category ?? "execution") as AuditCategory,
     stage: "response",
     outcome: (overrides.outcome ?? "success") as
@@ -1320,4 +1322,231 @@ Deno.test("AuditQueryService.query: past 500,000 events read it stops at the dat
   });
   assertEquals(result.events, []);
   assertEquals(result.truncated, true);
+});
+
+async function serveWrites(
+  chain: AuditChainState,
+  instanceId: string,
+  count: number,
+  date = "2026-03-01",
+): Promise<ChainedAuditEvent[]> {
+  const events: ChainedAuditEvent[] = [];
+  for (let i = 0; i < count; i++) {
+    events.push(
+      await makeChainedEvent("workspace.list", chain, {
+        instanceId,
+        timestamp: `${date}T12:00:00.000Z`,
+      }),
+    );
+  }
+  return events;
+}
+
+/** the chain a serve continues when it starts from this stored event */
+function continuing(event: ChainedAuditEvent): AuditChainState {
+  return new AuditChainState(event.sequence, event.digest);
+}
+
+/** each batch is one stored file, named as StoreSink names it */
+function storeOfBatches(
+  ...batches: ReadonlyArray<readonly ChainedAuditEvent[]>
+): AuditStore {
+  return storeOfFiles(
+    batches.map((
+      events,
+    ) => [
+      auditEventKey(
+        events[0].timestamp.slice(0, 10),
+        events.map((e) => e.sequence),
+      ),
+      events,
+    ]),
+  );
+}
+
+function verifyDays(store: AuditStore, first: string, last = first) {
+  return new AuditQueryService(store).verify(
+    `${first}T00:00:00.000Z`,
+    `${last}T23:59:59.000Z`,
+  );
+}
+
+const edited = (event: ChainedAuditEvent): ChainedAuditEvent => ({
+  ...event,
+  resourceName: "forged",
+});
+
+Deno.test("AuditQueryService.verify: serves that each start a chain of their own verify together", async () => {
+  const a = await serveWrites(new AuditChainState(), "a", 3);
+  const b = await serveWrites(new AuditChainState(), "b", 3);
+  const result = await verifyDays(storeOfBatches(a, b), "2026-03-01");
+  assertEquals(result, {
+    valid: true,
+    eventsChecked: 6,
+    message: "Chain integrity verified: 6 events in 2 chains, sequences 1-3",
+  });
+});
+
+Deno.test("AuditQueryService.verify: a serve that forks another's chain verifies, and an edit or a gap in either chain is found", async () => {
+  const chain = new AuditChainState();
+  const trunk = await serveWrites(chain, "a", 5);
+  const a = await serveWrites(chain, "a", 4);
+  const b = await serveWrites(continuing(trunk[4]), "b", 4);
+  const whole = await verifyDays(storeOfBatches(trunk, a, b), "2026-03-01");
+  assertEquals([whole.valid, whole.eventsChecked], [true, 13]);
+
+  const damaged: [number, ChainedAuditEvent[][]][] = [
+    [7, [trunk, a.with(1, edited(a[1])), b]],
+    [7, [trunk, a, b.with(1, edited(b[1]))]],
+    [8, [trunk, a.toSpliced(1, 1), b]],
+    [8, [trunk, a, b.toSpliced(1, 1)]],
+    [6, [trunk.slice(0, 4), a, b]],
+  ];
+  for (const [sequence, batches] of damaged) {
+    const result = await verifyDays(storeOfBatches(...batches), "2026-03-01");
+    assertEquals([result.valid, result.brokenAt], [false, sequence]);
+  }
+});
+
+Deno.test("AuditQueryService.verify: with several chains a break names the instance that wrote the event", async () => {
+  const a = await serveWrites(new AuditChainState(), "a", 3);
+  const b = await serveWrites(new AuditChainState(), "b", 3);
+  const result = await verifyDays(
+    storeOfBatches(a, b.with(2, edited(b[2]))),
+    "2026-03-01",
+  );
+  assertEquals(
+    result.message,
+    "Chain integrity broken at sequence 3, in an event of serve instance b",
+  );
+});
+
+Deno.test("AuditQueryService.verify: a fork from the middle of another serve's file verifies", async () => {
+  const a = await serveWrites(new AuditChainState(), "a", 8);
+  const b = await serveWrites(continuing(a[3]), "b", 2);
+  const whole = await verifyDays(storeOfBatches(a, b), "2026-03-01");
+  assertEquals([whole.valid, whole.eventsChecked], [true, 10]);
+
+  const forged = await verifyDays(
+    storeOfBatches(a, b.with(0, edited(b[0]))),
+    "2026-03-01",
+  );
+  assertEquals([forged.valid, forged.brokenAt], [false, 5]);
+});
+
+Deno.test("AuditQueryService.verify: one chain continued by a new instance is one chain, and an event lost before the handover is found", async () => {
+  const a = await serveWrites(new AuditChainState(), "a", 4);
+  const b = await serveWrites(continuing(a[3]), "b", 3);
+  const whole = await verifyDays(storeOfBatches(a, b), "2026-03-01");
+  assertEquals(
+    whole.message,
+    "Chain integrity verified: 7 events, sequences 1-7",
+  );
+
+  const lost = await verifyDays(
+    storeOfBatches(a.slice(0, 3), b),
+    "2026-03-01",
+  );
+  assertEquals([lost.valid, lost.brokenAt], [false, 5]);
+});
+
+Deno.test("AuditQueryService.verify: events delivered twice are not a break and not another chain", async () => {
+  const events = await serveWrites(new AuditChainState(), "a", 6);
+  const result = await verifyDays(
+    storeOfBatches(events, events.slice(0, 2), events.slice(3, 5)),
+    "2026-03-01",
+  );
+  assertEquals(
+    result.message,
+    "Chain integrity verified: 10 events, sequences 1-6",
+  );
+
+  const forgedCopy = await verifyDays(
+    storeOfBatches(events, [edited(events[3])]),
+    "2026-03-01",
+  );
+  assertEquals([forgedCopy.valid, forgedCopy.brokenAt], [false, 4]);
+});
+
+Deno.test("AuditQueryService.verify: chains that began before the range link to events of earlier days", async () => {
+  const busy = new AuditChainState();
+  const quiet = new AuditChainState();
+  const quietStart = await serveWrites(quiet, "quiet", 2, "2026-03-01");
+  const busyStart = await serveWrites(busy, "busy", 9, "2026-03-04");
+  const quietLater = await serveWrites(quiet, "quiet", 3, "2026-03-05");
+  const busyLater = await serveWrites(busy, "busy", 3, "2026-03-05");
+
+  const whole = await verifyDays(
+    storeOfBatches(quietStart, busyStart, quietLater, busyLater),
+    "2026-03-05",
+  );
+  assertEquals([whole.valid, whole.eventsChecked], [true, 5]);
+
+  const lost = await verifyDays(
+    storeOfBatches(quietStart, busyStart.slice(0, 8), quietLater, busyLater),
+    "2026-03-05",
+  );
+  assertEquals([lost.valid, lost.brokenAt], [false, 10]);
+});
+
+Deno.test("AuditQueryService.verify: earlier days in files without a sequence in the name are searched", async () => {
+  const a = new AuditChainState();
+  const b = new AuditChainState();
+  const start = [
+    ...await serveWrites(a, "a", 3),
+    ...await serveWrites(b, "b", 5),
+  ];
+  const store = storeOfFiles([
+    [`events/2026-03-01/${crypto.randomUUID()}.jsonl`, start],
+    ["events/2026-03-02/a.jsonl", await serveWrites(a, "a", 2, "2026-03-02")],
+    ["events/2026-03-02/b.jsonl", await serveWrites(b, "b", 2, "2026-03-02")],
+  ]);
+  const result = await verifyDays(store, "2026-03-02");
+  assertEquals([result.valid, result.eventsChecked], [true, 3]);
+});
+
+Deno.test("AuditQueryService.verify: chains whose start retention removed verify from the oldest day, and say what was not checked", async () => {
+  const a = new AuditChainState();
+  const b = new AuditChainState();
+  await serveWrites(a, "a", 3);
+  await serveWrites(b, "b", 6);
+  const aLater = await serveWrites(a, "a", 3, "2026-03-02");
+  const bLater = await serveWrites(b, "b", 3, "2026-03-02");
+
+  const whole = await verifyDays(
+    storeOfBatches(aLater, bLater),
+    "2026-03-01",
+    "2026-03-02",
+  );
+  assertEquals(whole, {
+    valid: true,
+    eventsChecked: 4,
+    message:
+      "Chain integrity verified: 4 events in 2 chains, sequences 4-9; 2 events follow events that are not in the range or are no longer stored, and could not be checked",
+  });
+
+  const lost = await verifyDays(
+    storeOfBatches(aLater, bLater.toSpliced(1, 1)),
+    "2026-03-02",
+  );
+  assertEquals([lost.valid, lost.brokenAt], [false, 9]);
+});
+
+Deno.test("AuditQueryService.verify: a range of one chain that starts mid-chain reads no earlier day", async () => {
+  const chain = new AuditChainState();
+  const before = await serveWrites(chain, "a", 3);
+  const after = await serveWrites(chain, "a", 3, "2026-03-02");
+  const store = storeOfBatches(before, after);
+  const listed: string[] = [];
+  const result = await verifyDays({
+    put: (key, data) => store.put(key, data),
+    get: (key) => store.get(key),
+    list: (prefix) => {
+      listed.push(prefix);
+      return store.list(prefix);
+    },
+    delete: (key) => store.delete(key),
+  }, "2026-03-02");
+  assertEquals([result.valid, result.eventsChecked], [true, 2]);
+  assertEquals(listed, ["events/2026-03-02/"]);
 });

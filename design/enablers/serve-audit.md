@@ -80,8 +80,8 @@ Handler → authorizeOrReject / audited() → AuditEmitter → RingBuffer → [c
    delivery, and like live segments they are deleted only once a checkpoint
    confirms them. Delivery is at least once: a crash after the store put but
    before the checkpoint deletes the segment, live or replayed, sends it
-   again on the next start, so the store holds those sequences twice and
-   `swamp audit verify` reports the chain broken there. Max size is
+   again on the next start, so the store holds those events twice;
+   `swamp audit verify` accepts exact copies. Max size is
    configurable (default 100MB).
 6. **StoreSink** batches events and, on a timer or a full batch, writes
    date-partitioned JSONL (`events/YYYY-MM-DD/<sequence>-<uuid>.jsonl`) to
@@ -113,6 +113,40 @@ Earlier versions read every object of the day whatever its name, so both can
 share a store and nothing is migrated.
 
 If a read fails, the chain starts again from sequence 1.
+
+## Verifying forked chains
+
+A store holds a tree of chains, not one chain. A serve continues from the head
+it finds, so two serves alive at the same time, in a team or for a moment during
+a rolling restart, both write the sequence after that head and fork the chain.
+An `instanceId` does not name a chain either: a chain runs through every
+instance that continued it.
+
+`audit.verify` therefore links by digest. Every event must follow some event one
+sequence lower, whichever serve wrote it, or the seed for sequence 1. The event
+format records nothing about chains, so stores written by earlier versions
+verify too. With several chains the message counts them, and a break names the
+instance that wrote the event.
+
+A chain can begin before the range. When the first event of an instance has no
+parent in the range, verify looks for it in earlier days, newest first, up to 90
+days back, and reports a break if it is not there. Two cases are left unchecked
+instead, and are not counted as checked: the lowest event of a range that does
+not start at sequence 1, and, on the oldest day that has events, the first event
+of each instance, whose parent retention may have removed.
+
+What verify cannot see:
+
+- The last events of a chain can be deleted unnoticed, and each fork has such an
+  end.
+- On the oldest day left by retention, an event deleted just before another
+  instance continued the chain goes unnoticed, as does an edit to one of the
+  unchecked events.
+- The digest has no key, so someone who can write to the store can add a chain
+  that verifies. The chain count shows it.
+
+A serve that wrote nothing for so long that retention removed its last event,
+while others kept writing, is reported as broken when it writes again.
 
 ## Delivery to sinks
 
@@ -401,8 +435,8 @@ Every `audit.*` request needs `admin` on `access:audit`, except
   the read, the reply carries `truncated: true` and `total` is a lower bound.
 - `audit.verify`: checks chain integrity for a time range and reports broken
   chains or missing events. It checks each batch file as it reads it and keeps
-  only the ends of each run of consecutive sequences, so a range of any size is
-  checked whole.
+  only the ends of each run of linked events, so a range of any size is checked
+  whole. See [Verifying forked chains](#verifying-forked-chains).
 - `audit.timeline`: the agent command audit behind `swamp audit --server` (see
   `design/surfaces/audit.md`).
 
