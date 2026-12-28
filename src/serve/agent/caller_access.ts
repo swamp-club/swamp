@@ -42,13 +42,12 @@ import {
   servedModelResolver,
 } from "../handlers/data_handlers.ts";
 import {
-  accessCallerOf,
   type ConnectionContext,
-  getConnectionToken,
   resourceDecider,
   setConnectionAgent,
 } from "../handlers/shared.ts";
 import { canonicalResources } from "../handlers/resource_resolution.ts";
+import { delegationOfSessionName } from "../delegated_token_auth.ts";
 import type { HttpCaller } from "../http_caller_auth.ts";
 import { createCallerReplySocket } from "../http_request_route.ts";
 import type { ServerRequestType } from "../request_dispatch.ts";
@@ -57,17 +56,8 @@ import {
   ServeRunStepPolicy,
   type StepDecisionService,
 } from "../run_step_access_policy.ts";
+import type { RunCallerAccess } from "../run_vault_access_policy.ts";
 import { createAgentRequester } from "./agent_request.ts";
-
-/** the caller as its connection is now, read before the run outlives it */
-function callerOf(socket: WebSocket, principal: Principal): HttpCaller {
-  const token = getConnectionToken(socket);
-  return {
-    access: accessCallerOf(socket, principal),
-    principal: principalToString(principal),
-    ...(token === undefined ? {} : { token }),
-  };
-}
 
 /**
  * An admin holds no run grant, so their right to run a tool is the admin
@@ -96,43 +86,71 @@ function toolRunDecisions(
 }
 
 /** context.asCaller under serve: every decision is serve's own, made at the call */
-export function serveCallerAccessPort(
-  ctx: ConnectionContext,
-  callerSocket: WebSocket,
-  principal: Principal | null,
-): CallerAccessPort {
-  return callerAccessPort(
-    ctx,
-    principal === null ? undefined : callerOf(callerSocket, principal),
-    principal,
+export function runCallerAccess(ctx: ConnectionContext): RunCallerAccess {
+  return (inputs, standing) =>
+    callerAccessPort(ctx, async () => {
+      const now = await standing();
+      if (inputs.source === "missing" || now === null) {
+        throw unavailable(
+          "whoever started this run is not known, or their token is no longer valid",
+        );
+      }
+      const { principal, tokenBinding, client, origin } = inputs;
+      return {
+        principal,
+        caller: {
+          access: {
+            principal,
+            collectives: now.collectives,
+            groups: now.groups,
+            sourceIp: "",
+            ...origin,
+            client,
+            // an app's own limits hold, and an app with no delegation is refused
+            delegation: tokenBinding &&
+              delegationOfSessionName(tokenBinding.name),
+            agent: undefined,
+          },
+          principal: principalToString(principal),
+          ...(tokenBinding === undefined ? {} : { token: tokenBinding }),
+        },
+      };
+    });
+}
+
+function unavailable(reason: string): UserError {
+  return new UserError(
+    `context.asCaller is not available: ${reason}`,
+    "caller_access_unavailable",
   );
+}
+
+interface Starter {
+  readonly caller: HttpCaller;
+  readonly principal: Principal;
 }
 
 export function callerAccessPort(
   ctx: ConnectionContext,
-  caller: HttpCaller | undefined,
-  principal: Principal | null,
+  starter: () => Promise<Starter>,
 ): CallerAccessPort {
   return {
-    // a throw in the executor rejects, so a refusal is always a rejection
-    open: ({ behavior, ceiling, signal }) =>
-      new Promise((opened) => {
-        const running = ctx.runningAgents;
-        if (
-          ctx.authConfig.mode === "none" || caller === undefined ||
-          principal === null || running === undefined
-        ) {
-          throw new UserError(
-            "context.asCaller needs a serve with authentication: with none, nothing says what the caller may read",
-            "caller_access_unavailable",
-          );
-        }
-        opened(openAccess(ctx, running, caller, principal, {
-          behavior,
-          ceiling: Ceiling.parse({ version: CEILING_FORMAT_VERSION, ceiling }),
-          signal,
-        }));
-      }),
+    open: async ({ behavior, ceiling, signal }) => {
+      const running = ctx.runningAgents;
+      if (ctx.authConfig.mode === "none" || running === undefined) {
+        throw unavailable("this serve has no authentication");
+      }
+      const parsed = Ceiling.parse({
+        version: CEILING_FORMAT_VERSION,
+        ceiling,
+      });
+      const { caller, principal } = await starter();
+      return openAccess(ctx, running, caller, principal, {
+        behavior,
+        ceiling: parsed,
+        signal,
+      });
+    },
   };
 }
 

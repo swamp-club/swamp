@@ -21,7 +21,10 @@ import type { Grant } from "../../domain/models/access/grant_model.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { createConditionEvaluator } from "../../domain/access/policy_snapshot_loader.ts";
 import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
-import type { Principal } from "../../domain/access/principal.ts";
+import {
+  type Principal,
+  principalToString,
+} from "../../domain/access/principal.ts";
 import { RunningAgents } from "../../domain/agents/running_agents.ts";
 import type { CallerAccessPort } from "../../domain/models/caller_access.ts";
 import type { ConnectionContext } from "../handlers/shared.ts";
@@ -84,7 +87,7 @@ export function localCallerAccessPort(repo: LocalRepo): CallerAccessPort {
       }),
     } as ConnectionContext["policySnapshotLoader"],
   };
-  return callerAccessPort(ctx, {
+  const caller = {
     access: {
       principal: OWNER,
       collectives: [],
@@ -92,6 +95,10 @@ export function localCallerAccessPort(repo: LocalRepo): CallerAccessPort {
       sourceIp: "local",
       agent: undefined,
     },
-    principal: `user:${OWNER.id}`,
-  }, OWNER);
+    principal: principalToString(OWNER),
+  };
+  return callerAccessPort(
+    ctx,
+    () => Promise.resolve({ caller, principal: OWNER }),
+  );
 }

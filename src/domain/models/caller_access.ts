@@ -20,7 +20,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { CeilingEntry } from "../access/ceiling.ts";
 import type { DataRecord } from "../data/data_record.ts";
-import type { RunVaultAccess } from "../vaults/run_vault_access.ts";
+import {
+  currentVaultAccess,
+  type RunVaultAccess,
+} from "../vaults/run_vault_access.ts";
 import type { RunModelByDefinition, RunModelResult } from "./model.ts";
 
 export type CallerReply =
@@ -76,15 +79,16 @@ export interface CallerAccessPort {
 const ambientPort = new AsyncLocalStorage<CallerAccessPort>();
 const confinement = new AsyncLocalStorage<CallerAccess>();
 
+/** for a host with no run scope to carry the port, such as the CLI */
 export function runWithCallerAccessPort<T>(
-  port: CallerAccessPort | undefined,
+  port: CallerAccessPort,
   fn: () => T,
 ): T {
-  return port === undefined ? fn() : ambientPort.run(port, fn);
+  return ambientPort.run(port, fn);
 }
 
 export function currentCallerAccessPort(): CallerAccessPort | undefined {
-  return ambientPort.getStore();
+  return currentVaultAccess()?.callerAccess ?? ambientPort.getStore();
 }
 
 export function runConfined<T>(access: CallerAccess, fn: () => T): T {

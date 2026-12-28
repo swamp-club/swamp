@@ -405,6 +405,8 @@ export interface ConnectionContext {
   integrationDirectory?: IntegrationDirectory;
   /** the lookup the decision service was given, or an ended run would still decide */
   runningAgents?: RunningAgents;
+  /** absent: no method of a run may act as its caller */
+  runCallerAccess?: import("../run_vault_access_policy.ts").RunCallerAccess;
   delegationDirectory?: DelegationDirectory;
   /** the leader's locked writer of delegation records, for an operator's end */
   delegationStore?: DelegationStore;

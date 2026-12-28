@@ -23,6 +23,7 @@
  * allow scopes the principal; data grants play no part
  */
 
+import type { CallerAccessPort } from "../domain/models/caller_access.ts";
 import {
   memberMembershipIndexFor,
   tokenMemberships,
@@ -57,6 +58,8 @@ import {
 } from "../domain/vaults/run_vault_access.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
+  type AccessCaller,
+  accessCallerOf,
   captureDecisionSubject,
   type ConnectionContext,
   getConnectionAgent,
@@ -289,6 +292,9 @@ function decideKnownKey(
   };
 }
 
+/** where a live request came from; no resume records it */
+export type RunOrigin = Pick<AccessCaller, "sourceIp" | "loginIdentity">;
+
 export type RunPrincipalInputs =
   | {
     readonly source: "token";
@@ -297,6 +303,7 @@ export type RunPrincipalInputs =
     readonly idpGroups: readonly string[];
     readonly collectives: readonly string[];
     readonly client?: string;
+    readonly origin?: RunOrigin;
   }
   | {
     /**
@@ -309,6 +316,7 @@ export type RunPrincipalInputs =
     readonly idpGroups: readonly string[];
     readonly collectives: readonly string[];
     readonly client?: string;
+    readonly origin?: RunOrigin;
   }
   | {
     readonly source: "missing";
@@ -520,7 +528,15 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
   }
 }
 
+/** what lets a run's methods act as whoever `inputs` names, while they stand */
+export type RunCallerAccess = (
+  inputs: RunPrincipalInputs,
+  standing: () => Promise<AccessPrincipal | null>,
+) => CallerAccessPort;
+
 export interface RunVaultScopeContext extends RunVaultPolicyDeps {
+  /** absent: no method of a run may act as its caller */
+  readonly runCallerAccess?: RunCallerAccess;
   /** absent: a run's steps are never judged */
   readonly stepRules?: () => StepRules;
   readonly auditEmitter?: AuditEmitter;
@@ -539,6 +555,7 @@ export function runVaultScopeContext(
     | "resolvedUserNames"
     | "delegationDirectory"
     | "tokenAdmission"
+    | "runCallerAccess"
   >,
 ): RunVaultScopeContext {
   const authConfig = ctx.authConfig;
@@ -550,6 +567,7 @@ export function runVaultScopeContext(
       restrictedModelTypes: authConfig.restrictedModelTypes,
     }),
     policySnapshotLoader: ctx.policySnapshotLoader,
+    runCallerAccess: ctx.runCallerAccess,
     readTokenRecord: (name) => readServerTokenRecord(ctx.repoContext, name),
     tokenMemberships: (record) =>
       tokenMemberships(record, memberMembershipIndexFor(ctx.repoContext)),
@@ -587,6 +605,8 @@ export function captureRunPrincipal(
   const collectives = [...getConnectionCollectives(socket)];
   const token = captureDecisionSubject(socket, principal).token;
   const client = getConnectionClient(socket);
+  const { sourceIp, loginIdentity } = accessCallerOf(socket, principal);
+  const origin = { sourceIp, loginIdentity };
   // a delegated session names the person from swamp-club, yet its binding is
   // recorded so every later use of the run re-checks the delegation
   if (
@@ -600,11 +620,13 @@ export function captureRunPrincipal(
       tokenBinding: token,
       idpGroups,
       collectives,
+      origin,
       ...(client !== undefined ? { client } : {}),
     };
   }
   return {
     source: "session",
+    origin,
     principal,
     ...(token ? { tokenBinding: token } : {}),
     idpGroups,
@@ -641,6 +663,10 @@ export function createRunVaultScope(
     policy,
     onDenied: (denial) =>
       emitRunVaultDenial(ctx, inputs, policy.principal, denial, scope.runId),
+    callerAccess: ctx.runCallerAccess?.(
+      inputs,
+      () => policy.accessPrincipal(),
+    ),
     ...runStepPolicy(ctx, policy, inputs, () => scope.runId),
   });
   return scope as ServeRunVaultScope;
@@ -697,6 +723,12 @@ export function resumeRunVaultScope(
     principal: resumerPolicy.principal,
     decide: (...args) => resumerPolicy.decide(...args),
   };
+  // one person's rights are never lent to another who resumes their run
+  const actsAs: RunPrincipalInputs =
+    resumerPolicy.principal === runPolicy.principal ? resumer : {
+      source: "missing",
+      label: "a run resumed by someone else",
+    };
   const runId = () => scope.runId;
   const scope: { access?: RunVaultAccess; runId?: string } = { runId: run.id };
   scope.access = RunVaultAccess.create({
@@ -713,6 +745,10 @@ export function resumeRunVaultScope(
         scope.runId,
       );
     },
+    callerAccess: ctx.runCallerAccess?.(
+      actsAs,
+      () => resumerPolicy.accessPrincipal(),
+    ),
     ...runStepPolicy(ctx, runPolicy, runInputs, runId),
   }).narrowedBy(
     RunVaultAccess.create({

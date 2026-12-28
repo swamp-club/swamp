@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { runCallerAccess } from "../../serve/agent/caller_access.ts";
 import { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { FIRE_CLAIM_TTL_MS } from "../../serve/fire_claim_ttl.ts";
 import { HeadBaseDriver } from "../../infrastructure/datastore_v3/head_base/head_base_driver.ts";
@@ -5434,6 +5435,7 @@ export const serveCommand = new Command()
           }
           : {}),
       };
+    connectionCtx.runCallerAccess = runCallerAccess(connectionCtx);
     auditTakenSignals(connectionCtx);
     capabilityService.setAudit(() => {
       const emitter = connectionCtx.auditEmitter;

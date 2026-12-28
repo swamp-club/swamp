@@ -25,6 +25,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { UserError } from "../errors.ts";
+import type { CallerAccessPort } from "../models/caller_access.ts";
 import {
   StepAccessDeniedError,
   type StepAccessDeniedHook,
@@ -130,6 +131,8 @@ export interface RunVaultAccessOptions {
   /** absent unless serve holds a run's steps to its principal */
   stepPolicy?: StepPrincipalPolicy;
   onStepDenied?: StepAccessDeniedHook;
+  /** absent: no method of the run may act as whoever started it */
+  callerAccess?: CallerAccessPort;
 }
 
 export class VaultAccessDeniedError extends UserError {
@@ -170,6 +173,7 @@ export class RunVaultAccess {
     private readonly allowLists: readonly AllowList[],
     private readonly deniedHooks: readonly DeniedHookEntry[],
     private readonly stepPolicies: readonly StepPolicyEntry[] = [],
+    readonly callerAccess?: CallerAccessPort,
   ) {}
 
   static create(options: RunVaultAccessOptions): RunVaultAccess {
@@ -185,6 +189,7 @@ export class RunVaultAccess {
       options.stepPolicy
         ? [{ policy: options.stepPolicy, onDenied: options.onStepDenied }]
         : [],
+      options.callerAccess,
     );
   }
 
@@ -213,6 +218,8 @@ export class RunVaultAccess {
       [...this.allowLists, ...inner.allowLists],
       [...this.deniedHooks, ...inner.deniedHooks],
       [...this.stepPolicies, ...inner.stepPolicies],
+      // the inner run's own starter, so no outer scope lends it other rights
+      inner.callerAccess ?? this.callerAccess,
     );
   }
 

@@ -17,8 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { runWithCallerAccessPort } from "../../domain/models/caller_access.ts";
-import { serveCallerAccessPort } from "../agent/caller_access.ts";
 import { isPolicyModelType } from "../../domain/models/control_plane_types.ts";
 import {
   INTEGRATION_DATA_NAME,
@@ -1046,7 +1044,6 @@ export async function handleModelMethodRun(
         sendError(socket, requestId, "method_type_mismatch", typeRefusal);
         return;
       }
-      const callerPort = serveCallerAccessPort(ctx, socket, principal);
       const policyRun = isPolicyModelType(
         executedDefinition(target)?.type.normalized ?? payload.typeArg ??
           payload.modelIdOrName,
@@ -1278,8 +1275,6 @@ export async function handleModelMethodRun(
               if (policyRun) await rebuildPolicyAfterRun(ctx);
               send(socket, { type: "done", id: requestId });
             };
-            const runAsked = () =>
-              runWithCallerAccessPort(callerPort, runMethod);
 
             if (payload.traceparent) {
               const headers: Record<string, string> = {
@@ -1289,10 +1284,10 @@ export async function handleModelMethodRun(
               const traceCtx = extractTraceContext(headers);
               await runUnderModelLocks(
                 modelLocks,
-                () => runWithParentTrace(traceCtx, runAsked),
+                () => runWithParentTrace(traceCtx, runMethod),
               );
             } else {
-              await runUnderModelLocks(modelLocks, runAsked);
+              await runUnderModelLocks(modelLocks, runMethod);
             }
             if (answersBeforeFlush()) await telemetry?.finish(null);
           } catch (error) {
@@ -1343,7 +1338,6 @@ export async function handleModelMethodRun(
     sendError(socket, requestId, "method_type_mismatch", typeRefusal);
     return;
   }
-  const callerPort = serveCallerAccessPort(ctx, socket, principal);
   const policyRun = isPolicyModelType(
     (target.run?.definition ?? target.definition)?.type.normalized ??
       payload.typeArg ?? payload.modelIdOrName,
@@ -1675,7 +1669,6 @@ export async function handleModelMethodRun(
                 buffer.push(serialized);
               }
             };
-            const runAsked = () => runWithCallerAccessPort(callerPort, doRun);
 
             if (payload.traceparent) {
               const headers: Record<string, string> = {
@@ -1685,10 +1678,10 @@ export async function handleModelMethodRun(
               const traceCtx = extractTraceContext(headers);
               await runUnderModelLocks(
                 modelLocks,
-                () => runWithParentTrace(traceCtx, runAsked),
+                () => runWithParentTrace(traceCtx, doRun),
               );
             } else {
-              await runUnderModelLocks(modelLocks, runAsked);
+              await runUnderModelLocks(modelLocks, doRun);
             }
             // with replication on, the terminal waits for the root's commit and
             // its confirmation below; on v3 the root commits after this, so it

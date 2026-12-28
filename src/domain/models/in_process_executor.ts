@@ -254,7 +254,7 @@ export class InProcessExecutor {
     const port = currentCallerAccessPort();
     if (port === undefined) {
       throw new UserError(
-        "context.asCaller is not available in this run: nothing here knows who started it",
+        "context.asCaller is not available in this run: nothing here says who started it, as on a serve with no authentication or a worker",
         "caller_access_unavailable",
       );
     }

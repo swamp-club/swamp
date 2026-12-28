@@ -20,6 +20,23 @@
 import { runAsLocalCaller } from "../src/cli/local_caller_access.ts";
 import { createLibSwampContext, modelMethodRun } from "../src/libswamp/mod.ts";
 import { createModelMethodRunDeps } from "../src/serve/deps.ts";
+import { runCallerAccess } from "../src/serve/agent/caller_access.ts";
+import {
+  createRunVaultScope,
+  resumeRunVaultScope,
+  type RunPrincipalInputs,
+  type RunVaultScopeContext,
+  runVaultScopeContext,
+  type ServeRunVaultScope,
+} from "../src/serve/run_vault_access_policy.ts";
+import {
+  runGeneratorWithVaultAccess,
+  runWithVaultAccess,
+} from "../src/domain/vaults/run_vault_access.ts";
+import { Workflow } from "../src/domain/workflows/workflow.ts";
+import { Job } from "../src/domain/workflows/job.ts";
+import { Step } from "../src/domain/workflows/step.ts";
+import { StepTask } from "../src/domain/workflows/step_task.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
 import type { CeilingEntry } from "../src/domain/access/ceiling.ts";
@@ -33,6 +50,7 @@ import {
 } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { runOutsideAmbientContext } from "../src/infrastructure/runtime/ambient_context.ts";
 import "../src/domain/models/models.ts";
 import { createVault } from "./serve_run_vault_scope_harness.ts";
 import {
@@ -77,10 +95,17 @@ interface Fixture {
   ask(grants: Grant[] | undefined): Promise<Frame[]>;
   /** as swamp model method run does, with no serve */
   askLocally(): Promise<void>;
+  /** as a schedule, a webhook or a resume does: a run held to a scope */
+  askWithin(
+    grants: Grant[],
+    scopeOf: (ctx: RunVaultScopeContext) => ServeRunVaultScope | undefined,
+  ): Promise<void>;
+  /** as a step of a workflow that the caller runs */
+  askInWorkflow(grants: Grant[]): Promise<Frame[]>;
 }
 
 /** a behavior named asker that acts as its caller, and one named tool to run */
-async function withAsker(
+async function withAskerIn(
   { act, ceiling = EVERYTHING, tool = () => Promise.resolve() }: Setup,
   fn: (fixture: Fixture) => Promise<void>,
 ): Promise<void> {
@@ -124,47 +149,90 @@ async function withAsker(
       await definitionRepo.save(asker, Definition.create({ name: "asker" }));
       await definitionRepo.save(helper, Definition.create({ name: "tool" }));
       const running = new RunningAgents();
+      const serve = (grants: Grant[] | undefined) => {
+        const ctx = createServeCtx(repo, grants, { agents: running });
+        ctx.runningAgents = running;
+        ctx.runCallerAccess = runCallerAccess(ctx);
+        return ctx;
+      };
+      const send = (
+        grants: Grant[] | undefined,
+        type: string,
+        payload: Record<string, unknown>,
+      ) =>
+        sendRequest(
+          serve(grants),
+          { type, id: crypto.randomUUID(), payload } as Parameters<
+            typeof sendRequest
+          >[1],
+          undefined,
+          { timeoutMs: 60_000 },
+        );
+      const direct = async () => {
+        const deps = await createModelMethodRunDeps(
+          repo.repoDir,
+          repo.repoContext,
+        );
+        return () =>
+          modelMethodRun(createLibSwampContext(), deps, {
+            modelIdOrName: "asker",
+            methodName: "ask",
+            inputs: {},
+            lastEvaluated: false,
+          });
+      };
+      const finish = async (events: ReturnType<typeof modelMethodRun>) => {
+        for await (const event of events) {
+          if (event.kind === "error") throw new Error(event.error.message);
+        }
+      };
       await fn({
         repo,
         running,
         askLocally: async () => {
-          const deps = await createModelMethodRunDeps(
-            repo.repoDir,
-            repo.repoContext,
-          );
-          await runAsLocalCaller(repo, async () => {
-            for await (
-              const event of modelMethodRun(createLibSwampContext(), deps, {
-                modelIdOrName: "asker",
-                methodName: "ask",
-                inputs: {},
-                lastEvaluated: false,
-              })
-            ) {
-              if (event.kind === "error") throw new Error(event.error.message);
-            }
+          const run = await direct();
+          await runAsLocalCaller(repo, () => finish(run()));
+        },
+        askWithin: async (grants, scopeOf) => {
+          const scope = scopeOf(runVaultScopeContext(serve(grants)));
+          const run = await direct();
+          await finish(runGeneratorWithVaultAccess(scope?.access, run));
+        },
+        askInWorkflow: async (grants) => {
+          await repo.repoContext.workflowRepo.save(Workflow.create({
+            name: "nightly",
+            jobs: [
+              Job.create({
+                name: "main",
+                steps: [
+                  Step.create({
+                    name: "ask",
+                    task: StepTask.modelMethod("asker", "ask"),
+                  }),
+                ],
+              }),
+            ],
+          }));
+          return await send(grants, "workflow.run", {
+            workflowIdOrName: "nightly",
           });
         },
-        ask: (grants) => {
-          const ctx = createServeCtx(repo, grants, { agents: running });
-          ctx.runningAgents = running;
-          return sendRequest(
-            ctx,
-            {
-              type: "model.method.run",
-              id: crypto.randomUUID(),
-              payload: { modelIdOrName: "asker", methodName: "ask" },
-            },
-            undefined,
-            { timeoutMs: 60_000 },
-          );
-        },
+        ask: (grants) =>
+          send(grants, "model.method.run", {
+            modelIdOrName: "asker",
+            methodName: "ask",
+          }),
       });
     });
   } finally {
     modelRegistry.invalidateType(asker);
     modelRegistry.invalidateType(helper);
   }
+}
+
+/** from a clean context, as serve starts a request: an import can leave one behind */
+function withAsker(...args: Parameters<typeof withAskerIn>): Promise<void> {
+  return runOutsideAmbientContext(() => withAskerIn(...args));
 }
 
 /** names every plain object answers to */
@@ -399,7 +467,7 @@ Deno.test("asCaller: a serve with no authentication refuses it", async () => {
     const frames = await ask(undefined);
     assertStringIncludes(
       text(frames),
-      "asCaller needs a serve with authentication",
+      "asCaller is not available in this run",
     );
     assertEquals(acted, false);
   });
@@ -482,5 +550,176 @@ Deno.test("asCaller: a local run's tool works within the ceiling", async () => {
     await saveTwo(repo);
     await askLocally();
     assertStringIncludes(seen, "closed-item");
+  });
+});
+
+const READS_OPEN = [ASK, may("read", "data", "open-*")];
+
+const startedBy = (
+  id: string,
+  client?: string,
+): RunPrincipalInputs => ({
+  source: "session",
+  principal: { kind: "user", id },
+  idpGroups: [],
+  collectives: [],
+  ...(client === undefined ? {} : { client }),
+});
+
+const recordedRun = (idpGroups: string[] = []) => ({
+  id: "run-1",
+  triggeringPrincipal: {
+    kind: "user" as const,
+    id: "caller",
+    membership: { localGroups: [], idpGroups, collectives: [] },
+  },
+});
+
+/** what a run held to the scope could see, or why it could see nothing */
+async function seenWithin(
+  grants: Grant[],
+  scopeOf: (ctx: RunVaultScopeContext) => ServeRunVaultScope | undefined,
+): Promise<string> {
+  let seen = "";
+  await withAsker({
+    act: async (asCaller) => {
+      seen = text(await asCaller.request("data.query", { predicate: ALL }));
+    },
+  }, async ({ repo, askWithin }) => {
+    await saveTwo(repo);
+    try {
+      await askWithin(grants, scopeOf);
+    } catch (error) {
+      seen = `refused: ${error instanceof Error ? error.message : error}`;
+    }
+  });
+  return seen;
+}
+
+function assertSeesOnlyOpen(seen: string): void {
+  assertStringIncludes(seen, "open-item");
+  assert(!seen.includes("closed-item"), seen);
+}
+
+Deno.test("asCaller: a workflow's step acts as whoever started the workflow", async () => {
+  let seen = "";
+  await withAsker({
+    act: async (asCaller) => {
+      seen = text(await asCaller.request("data.query", { predicate: ALL }));
+    },
+  }, async ({ repo, askInWorkflow }) => {
+    await saveTwo(repo);
+    const frames = await askInWorkflow([
+      ...READS_OPEN,
+      grant({
+        actions: ["run"],
+        resource: { kind: "workflow", pattern: "nightly" },
+      }),
+    ]);
+    assert(seen !== "", text(frames));
+    assertSeesOnlyOpen(seen);
+  });
+});
+
+Deno.test("asCaller: a scheduled run acts as the scheduler, by its own grants", async () => {
+  const scheduler = { kind: "service" as const, id: "scheduler" };
+  const scope = (ctx: RunVaultScopeContext) =>
+    createRunVaultScope(ctx, {
+      source: "service",
+      principal: scheduler,
+      idpGroups: [],
+      collectives: [],
+    });
+  const seen = await seenWithin([
+    grant({
+      subject: { kind: "service", name: scheduler.id },
+      actions: ["read"],
+      resource: { kind: "data", pattern: "open-*" },
+    }),
+  ], scope);
+  assertSeesOnlyOpen(seen);
+  // a grant to a person is none to the scheduler
+  const none = await seenWithin(READS_OPEN, scope);
+  assert(!none.includes("-item"), none);
+});
+
+Deno.test("asCaller: a resumed run acts for its starter, and never lends their rights to someone else", async () => {
+  const resumedBy = (resumer?: RunPrincipalInputs) =>
+    seenWithin(
+      READS_OPEN,
+      (ctx) => resumeRunVaultScope(ctx, recordedRun(), resumer),
+    );
+  assertSeesOnlyOpen(await resumedBy());
+  assertSeesOnlyOpen(await resumedBy(startedBy("caller")));
+  assertStringIncludes(
+    await resumedBy(startedBy("someone-else")),
+    "is not available",
+  );
+});
+
+Deno.test("asCaller: a run with no recorded starter is refused", async () => {
+  assertStringIncludes(
+    await seenWithin(
+      READS_OPEN,
+      (ctx) => resumeRunVaultScope(ctx, { id: "run-1" }),
+    ),
+    "is not available",
+  );
+});
+
+Deno.test("asCaller: a deny on a group recorded with the run still holds, with no token", async () => {
+  const seen = await seenWithin(
+    [
+      may("read", "data", "*"),
+      grant({
+        subject: { kind: "idp-group", name: "contractors" },
+        effect: "deny",
+        actions: ["read"],
+        resource: { kind: "data", pattern: "closed-*" },
+      }),
+    ],
+    (ctx) => resumeRunVaultScope(ctx, recordedRun(["contractors"])),
+  );
+  assertSeesOnlyOpen(seen);
+});
+
+Deno.test("asCaller: a run an app started without a recorded delegation reads nothing", async () => {
+  const seen = await seenWithin(
+    READS_OPEN,
+    (ctx) =>
+      createRunVaultScope(
+        ctx,
+        startedBy("caller", "integration:dashboard"),
+      ),
+  );
+  assert(!seen.includes("-item"), seen);
+});
+
+Deno.test("asCaller: a run started inside another's scope acts for its own starter", async () => {
+  let seen = "";
+  await withAsker({
+    act: async (asCaller) => {
+      seen = text(await asCaller.request("data.query", { predicate: ALL }));
+    },
+  }, async ({ repo, askWithin }) => {
+    await saveTwo(repo);
+    const run = (ctx: RunVaultScopeContext, id: string) =>
+      createRunVaultScope(ctx, startedBy(id))!;
+    const everything = grant({
+      subject: { kind: "user", name: "other" },
+      actions: ["read"],
+      resource: { kind: "data", pattern: "*" },
+    });
+    let outer: ServeRunVaultScope | undefined;
+    await askWithin([...READS_OPEN, everything], (ctx) => {
+      outer = run(ctx, "other");
+      return outer;
+    });
+    assertStringIncludes(seen, "closed-item");
+    await runWithVaultAccess(
+      outer!.access,
+      () => askWithin([...READS_OPEN, everything], (ctx) => run(ctx, "caller")),
+    );
+    assertSeesOnlyOpen(seen);
   });
 });

@@ -202,15 +202,14 @@ export function createCallerReplySocket(
   const socket = reply as unknown as WebSocket;
   markUncappedSocket(socket);
   setConnectionSourceIp(socket, sourceIp);
-  if (caller.token !== undefined) {
-    setConnectionCollectives(
-      socket,
-      caller.access.collectives,
-      caller.access.groups,
-      caller.token.principalId,
-    );
-    setConnectionToken(socket, caller.token);
-  }
+  // a caller resumed from a run's record has groups and may have no token
+  setConnectionCollectives(
+    socket,
+    caller.access.collectives,
+    caller.access.groups,
+    caller.token?.principalId,
+  );
+  if (caller.token !== undefined) setConnectionToken(socket, caller.token);
   setConnectionLoginIdentity(socket, caller.access.loginIdentity);
   setConnectionClient(socket, caller.access.client);
   setConnectionDelegation(socket, caller.access.delegation);
