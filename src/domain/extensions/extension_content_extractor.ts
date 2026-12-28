@@ -2701,7 +2701,7 @@ function extractEventSourceFromSource(
   const eventSourceBody = extractBalancedBraces(content, eventSourceStart);
   if (!eventSourceBody) return null;
   // read inside the export: create is too common a word to look for in the file
-  if (!/(?<![.\w])create\s*[:(,]/.test(eventSourceBody)) return null;
+  if (!/(?<![.\w])create\s*(?:[:(,}]|$)/.test(eventSourceBody)) return null;
 
   const typeMatch = eventSourceBody.match(/type:\s*["']([^"']+)["']/);
   if (!typeMatch) return null;

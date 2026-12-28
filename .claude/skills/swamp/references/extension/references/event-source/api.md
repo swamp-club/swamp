@@ -121,9 +121,9 @@ export const eventSource = {
 ## Testing
 
 `assertEventSourceExportConformance` runs the source against an upstream you
-supply and checks every rule above except the event loop one.
-`createFakeEventUpstream()` is an in-memory queue that can deliver a message
-again; put it behind the protocol your source speaks:
+supply and checks acknowledgement, ids, one `emit` at a time, stopping and the
+event shape. `createFakeEventUpstream()` is an in-memory queue that can deliver
+a message again; put it behind the protocol your source speaks:
 
 ```typescript
 import {

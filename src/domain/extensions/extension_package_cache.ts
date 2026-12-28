@@ -199,7 +199,7 @@ export async function computePackageCacheHash(
     parts,
     unread,
   );
-  // these two only when present, so an extension without them keeps its hash
+  // audit sinks and event sources only when present, so existing hashes hold
   if (input.auditSinkFilePaths.length > 0) {
     await appendFileGroup(
       "auditSinks",

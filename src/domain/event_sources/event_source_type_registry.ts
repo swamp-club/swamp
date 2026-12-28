@@ -20,7 +20,7 @@
 import type { z } from "zod";
 import type { EventSource } from "./event_source.ts";
 
-/** the only form serve.yaml can name and an extension can register */
+/** the only form an extension can register */
 export const EVENT_SOURCE_TYPE_PATTERN = /^@[a-z0-9_-]+\/[a-z0-9_-]+$/;
 
 /** where the type's source lives; the extensions context decides it */

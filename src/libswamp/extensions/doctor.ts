@@ -48,10 +48,7 @@ import {
   type SignalTriggerContext,
 } from "./doctor_signal_triggers.ts";
 
-/**
- * extension is a sub-kind of the model loader and folds into the model row, so
- * it is no registry of its own here
- */
+/** extension is a sub-kind of the model loader and folds into the model row */
 export type DoctorRegistryName =
   | "model"
   | "vault"

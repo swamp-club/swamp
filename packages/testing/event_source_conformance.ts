@@ -61,6 +61,8 @@ export interface EventSourceExportConformanceOptions {
 interface HostRun {
   readonly emitted: SourceEvent[];
   readonly problems: string[];
+  /** Waits the settle time, then fails if an event was acknowledged too early. */
+  settle(): Promise<void>;
   /** Aborts the signal and waits for `run` to settle. */
   stop(): Promise<void>;
   /** Waits for `condition`, and fails on the first broken rule. */
@@ -128,7 +130,9 @@ function startHost(
       emitted.push(event);
       if (mode === "hold") {
         await new Promise<never>((_, reject) => {
-          signal.addEventListener("abort", () => reject(signal.reason));
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
         });
       }
       await pause(settleMs);
@@ -173,6 +177,11 @@ function startHost(
     emitted,
     problems,
     until,
+    async settle() {
+      await pause(settleMs);
+      await checkAcknowledged("before its emit resolves");
+      assertEquals(problems, []);
+    },
     async stop() {
       controller.abort();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -293,7 +302,7 @@ export async function assertEventSourceExportConformance(
     await upstream.publish();
     await holding.until(() => holding.emitted.length > 0, "a third event");
     await upstream.publish();
-    await pause(settleMs);
+    await holding.settle();
   } finally {
     await holding.stop();
   }

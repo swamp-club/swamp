@@ -1266,15 +1266,16 @@ export async function extensionPushPrepare(
       auditSinks: "audit sink",
       eventSources: "event source",
     } as const;
-    for (const field of Object.keys(nouns) as (keyof typeof nouns)[]) {
-      if (input.manifest[field].length === 0) continue;
+    const fields = (Object.keys(nouns) as (keyof typeof nouns)[])
+      .filter((field) => input.manifest[field].length > 0);
+    if (fields.length > 0) {
       failGate(
         "min-swamp-version",
         validationFailed(
-          `An extension with ${field} must set minSwampVersion in its manifest, ` +
-            `so a swamp without ${
-              nouns[field]
-            } extensions refuses to install it. ` +
+          `An extension with ${fields.join(" and ")} must set ` +
+            "minSwampVersion in its manifest, so a swamp without " +
+            `${fields.map((field) => nouns[field]).join(" and ")} ` +
+            "extensions refuses to install it. " +
             "Use the version printed by 'swamp version', without its -sha suffix.",
         ),
       );

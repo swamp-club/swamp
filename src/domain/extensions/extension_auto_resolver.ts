@@ -715,6 +715,8 @@ export function contentMetadataProvidesType(
     ...metadata.vaults,
     ...metadata.datastores,
     ...metadata.webhooks,
+    ...metadata.auditSinks,
+    ...(metadata.eventSources ?? []),
   ].some((entry) =>
     typeof entry?.type === "string" &&
     normalizedTypeOrNull(entry.type) === wanted

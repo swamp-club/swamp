@@ -1253,6 +1253,38 @@ Deno.test("extractContentMetadata extracts event source type, name, and descript
   }
 });
 
+Deno.test("extractContentMetadata extracts an event source whose create is a trailing shorthand", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const file = join(dir, "queue.ts");
+    await Deno.writeTextFile(
+      file,
+      "const create = () => ({ run: () => Promise.resolve() });\n" +
+        'export const eventSource = { type: "@myorg/queue", name: "Queue", description: "", create };\n',
+    );
+    const result = await extractContentMetadata(
+      [],
+      dir,
+      [],
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [],
+      "",
+      [file],
+      dir,
+    );
+    assertEquals(result.eventSources?.map((s) => s.type), ["@myorg/queue"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("extractContentMetadata lists no event sources when there are none", async () => {
   const tmpDir = await Deno.makeTempDir();
   try {

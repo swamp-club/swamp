@@ -160,7 +160,7 @@ export interface ExtensionContentMetadata {
   reports: ExtractedReport[];
   webhooks: ExtractedWebhook[];
   auditSinks: ExtractedAuditSink[];
-  /** absent when the extension ships none, so its push request is unchanged */
+  /** absent when the extension ships none */
   eventSources?: ExtractedEventSource[];
   skills: ExtractedSkill[];
   /** filled by push from each app's descriptor; absent when it ships no apps */

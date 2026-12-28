@@ -4697,6 +4697,10 @@ Deno.test("extensionPushPrepare: audit sinks and event sources need minSwampVers
   assertEquals(await gates({ auditSinks: ["s.ts"] }), ["min-swamp-version"]);
   assertEquals(await gates({ eventSources: ["s.ts"] }), ["min-swamp-version"]);
   assertEquals(
+    await gates({ auditSinks: ["s.ts"], eventSources: ["s.ts"] }),
+    ["min-swamp-version"],
+  );
+  assertEquals(
     await gates({
       auditSinks: ["s.ts"],
       eventSources: ["s.ts"],
