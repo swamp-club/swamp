@@ -20,7 +20,9 @@
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
 import { Environment } from "cel-js";
+import { QUERY_FIELD_TYPES } from "./query_field_types.ts";
 import {
+  assertTypeChecks,
   type ASTNode,
   collectModelReferences,
   collectRootIdentifiers,
@@ -140,5 +142,86 @@ Deno.test("collectRootIdentifiers: a macro or cel.bind binder is a root only whe
         );
       },
     ),
+  );
+});
+
+const FIELD_VALUES: Record<string, fc.Arbitrary<unknown>> = {
+  string: fc.string({ maxLength: 4 }),
+  double: fc.nat(),
+  bool: fc.boolean(),
+  "map<string, string>": fc.constant({ env: "prod" }),
+};
+
+const TYPED_FIELDS = Object.entries(QUERY_FIELD_TYPES).filter(([, type]) =>
+  type !== "dyn"
+);
+
+const arbTypedRecord = fc.record(
+  Object.fromEntries(
+    TYPED_FIELDS.map(([field, type]) => [field, FIELD_VALUES[type]]),
+  ),
+);
+
+const arbOperand = fc.constantFrom(
+  ...TYPED_FIELDS.map(([field]) => field),
+  "tags.env",
+  '"x"',
+  "5",
+  "5.0",
+  "5u",
+  "true",
+  "null",
+  "[1]",
+  "[5u]",
+  '["x"]',
+  '{"env": "prod"}',
+);
+
+const arbOperator = fc.constantFrom(
+  "==",
+  "!=",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "in",
+  "+",
+  "-",
+  "*",
+  "/",
+  "%",
+  "&&",
+  "||",
+);
+
+function passesTypeCheck(expression: string): boolean {
+  try {
+    assertTypeChecks(env, expression, "--select");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+Deno.test("assertTypeChecks: an accepted expression over typed fields never fails for its types on a record", () => {
+  fc.assert(
+    fc.property(
+      arbTypedRecord,
+      arbOperand,
+      arbOperator,
+      arbOperand,
+      (record, left, operator, right) => {
+        const expression = `${left} ${operator} ${right}`;
+        fc.pre(passesTypeCheck(expression));
+        let failure = "";
+        try {
+          env.parse(expression)(record);
+        } catch (error) {
+          failure = String(error);
+        }
+        assertEquals(failure.includes("overload"), false, failure);
+      },
+    ),
+    { numRuns: 1000 },
   );
 });

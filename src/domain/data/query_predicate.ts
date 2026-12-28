@@ -21,42 +21,19 @@ import type { Environment } from "cel-js";
 import { UserError } from "../errors.ts";
 import { celString } from "./data_query_command.ts";
 import {
+  QUERY_FIELD_TYPES,
+  typedQueryEnvironment,
+} from "./query_field_types.ts";
+import {
   BEHAVIOR_QUERY_FUNCTION,
   BEHAVIOR_QUERY_NAME_FIELD,
   MODEL_QUERY_FUNCTION,
   MODEL_QUERY_NAME_FIELD,
 } from "../terminology/behavior_aliases.ts";
 
-export const QUERY_FIELDS = new Set([
-  "id",
-  "name",
-  "version",
-  "isLatest",
-  "createdAt",
-  "attributes",
-  "tags",
-  "modelName",
-  "behaviorName",
-  "modelId",
-  "modelType",
-  "specName",
-  "dataType",
-  "contentType",
-  "lifetime",
-  "garbageCollection",
-  "lifecycle",
-  "ownerType",
-  "streaming",
-  "size",
-  "content",
-  "ownerRef",
-  "workflowRunId",
-  "workflowName",
-  "jobName",
-  "stepName",
-  "source",
-  "ns",
-]);
+export const QUERY_FIELDS: ReadonlySet<string> = new Set(
+  Object.keys(QUERY_FIELD_TYPES),
+);
 
 /**
  * a caller that mentions either field opts into explicit version handling, so
@@ -655,22 +632,64 @@ const QUERY_FUNCTIONS_HINT =
   `${MODEL_FUNCTION}("<model name or definition id>"), ` +
   `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`;
 
-// an undefined call fails only where reached, skipping a predicate's row or nulling a select's value
+function isIntegerZero(node: ASTNode): boolean {
+  if (node.op !== "value") return false;
+  const value = node.args;
+  // cel-js holds a uint literal as an object around its bigint
+  return value === 0n ||
+    (typeof value === "object" && value !== null && "value" in value &&
+      value.value === 0n);
+}
+
+function literalZeroDivision(node: ASTNode): string | null {
+  if (node.op === "/" || node.op === "%") {
+    const [, divisor] = node.args as [ASTNode, ASTNode];
+    if (isIntegerZero(divisor)) {
+      return node.op === "/" ? "division by zero" : "modulo by zero";
+    }
+  }
+  for (const child of childNodes(node)) {
+    const reason = literalZeroDivision(child);
+    if (reason !== null) return reason;
+  }
+  return null;
+}
+
+function typeCheckFailure(
+  env: Environment,
+  expression: string,
+  part: "query predicate" | "--select",
+): string | null {
+  const result = env.check(expression);
+  if (!result.valid) return result.error?.message ?? "type check failed";
+  const typed = typedQueryEnvironment(env).check(expression);
+  // a ternary over two field types evaluates, so only its own refusal is let through
+  if (!typed.valid && typed.error?.code !== "incompatible_ternary_branches") {
+    return typed.error?.message ?? "type check failed";
+  }
+  const division = literalZeroDivision(env.parse(expression).ast as ASTNode);
+  if (division !== null) return division;
+  const type = typed.valid ? typed.type : result.type;
+  if (part === "query predicate" && type !== "bool" && type !== "dyn") {
+    return `a predicate must evaluate to bool, not ${type}`;
+  }
+  return null;
+}
+
+// these fail only where reached, skipping a predicate's row or nulling a select's value
 export function assertTypeChecks(
   env: Environment,
   expression: string,
   part: "query predicate" | "--select",
 ): void {
-  const result = env.check(expression);
-  if (!result.valid) {
-    const reason = result.error?.message ?? "type check failed";
-    const clock = reason.includes("'now(")
-      ? '\nA query cannot read the clock; compare against a timestamp("...") literal.'
-      : "";
-    throw new UserError(
-      `Invalid ${part}: ${reason}${clock}\n${QUERY_FUNCTIONS_HINT}`,
-    );
-  }
+  const reason = typeCheckFailure(env, expression, part);
+  if (reason === null) return;
+  const clock = reason.includes("'now(")
+    ? '\nA query cannot read the clock; compare against a timestamp("...") literal.'
+    : "";
+  throw new UserError(
+    `Invalid ${part}: ${reason}${clock}\n${QUERY_FUNCTIONS_HINT}`,
+  );
 }
 
 export function validateFieldReferences(identifiers: string[]): void {

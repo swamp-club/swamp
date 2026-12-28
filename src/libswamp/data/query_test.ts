@@ -308,26 +308,31 @@ Deno.test("dataQuery: yields QUERY_FAILED error when the repository query throws
   });
 });
 
-Deno.test("dataQuery: a predicate that fails its type check is a QUERY_FAILED error naming the overload", async () => {
+Deno.test("dataQuery: a predicate that fails its type check is a QUERY_FAILED error naming the reason", async () => {
   const deps: DataQueryDeps = {
     query: (predicate) => {
       assertTypeChecks(createQueryEnvironment(), predicate, "query predicate");
       return Promise.resolve([]);
     },
   };
+  for (
+    const [predicate, reason] of [
+      ['name != "" && nosuchfn() == 1', "'nosuchfn()'"],
+      ["name == 5", "string == int"],
+      ["1/0", "division by zero"],
+    ]
+  ) {
+    const events = await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), deps, { predicate }),
+    );
 
-  const events = await collect<DataQueryEvent>(
-    dataQuery(createLibSwampContext(), deps, {
-      predicate: 'name != "" && nosuchfn() == 1',
-    }),
-  );
-
-  const last = events[events.length - 1];
-  assertEquals(last.kind, "error");
-  const { error } = last as Extract<DataQueryEvent, { kind: "error" }>;
-  assertEquals(error.code, "QUERY_FAILED");
-  assertStringIncludes(error.message, "Invalid query predicate");
-  assertStringIncludes(error.message, "'nosuchfn()'");
+    const last = events[events.length - 1];
+    assertEquals(last.kind, "error", predicate);
+    const { error } = last as Extract<DataQueryEvent, { kind: "error" }>;
+    assertEquals(error.code, "QUERY_FAILED", predicate);
+    assertStringIncludes(error.message, "Invalid query predicate");
+    assertStringIncludes(error.message, reason);
+  }
 });
 
 Deno.test("dataQuery: an unreadable record's error keeps its code (swamp-club#3617)", async () => {

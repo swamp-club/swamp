@@ -236,6 +236,18 @@ Deno.test("assertTypeChecks: a predicate the view refuses at evaluation type-che
     UserError,
   );
   assertStringIncludes(error.message, "dyn.nosuch()");
+  assertStringIncludes(
+    assertThrows(
+      () =>
+        assertTypeChecks(
+          perQuery,
+          "attributes.password == 'x' && name == 5",
+          "query predicate",
+        ),
+      UserError,
+    ).message,
+    "string == int",
+  );
 });
 
 function assertStringStartsWith(actual: string, prefix: string): void {

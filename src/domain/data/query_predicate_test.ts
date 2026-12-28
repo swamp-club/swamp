@@ -497,6 +497,84 @@ Deno.test("assertTypeChecks: passes a dyn expression and names the part and the 
   assertStringIncludes(select.message, "'dyn.nosuch()'");
 });
 
+function refusalOf(
+  expression: string,
+  part: "query predicate" | "--select" = "query predicate",
+): string {
+  return assertThrows(
+    () => assertTypeChecks(env, expression, part),
+    UserError,
+    undefined,
+    expression,
+  ).message;
+}
+
+Deno.test("assertTypeChecks: names both types of a mismatch, also where a short-circuit would hide it", () => {
+  const cases: [string, string][] = [
+    ["name == 5", "no such overload: string == int"],
+    ["name != 5", "no such overload: string != int"],
+    ['size > "a"', "no such overload: double > string"],
+    ['size > "a" || true', "no such overload: double > string"],
+    ['name == 1 || name == "x"', "no such overload: string == int"],
+    [
+      "name.startsWith(1)",
+      "found no matching overload for 'string.startsWith(int)'",
+    ],
+  ];
+  for (const [expression, reason] of cases) {
+    for (const part of ["query predicate", "--select"] as const) {
+      assertStringIncludes(
+        refusalOf(expression, part),
+        `Invalid ${part}: ${reason}`,
+      );
+    }
+  }
+});
+
+Deno.test("assertTypeChecks: reports an integer division or modulo by a literal zero anywhere in the expression", () => {
+  const cases: [string, string][] = [
+    ["1/0", "division by zero"],
+    ["1/0 == 1", "division by zero"],
+    ["1u/0u == 1u", "division by zero"],
+    ["1 % 0 == 1", "modulo by zero"],
+    ['name == "x" && size > 1/0', "division by zero"],
+    ["attributes.items.exists(i, i == 1/0)", "division by zero"],
+  ];
+  for (const [expression, reason] of cases) {
+    assertStringIncludes(
+      refusalOf(expression),
+      `Invalid query predicate: ${reason}\n`,
+    );
+  }
+  assertStringIncludes(refusalOf("1/0", "--select"), "Invalid --select");
+  assertTypeChecks(env, "1.0/0.0 > 1.0 || 0/1 == 0", "query predicate");
+});
+
+Deno.test("assertTypeChecks: refuses a predicate that is not a bool, and leaves --select free to be any type", () => {
+  const cases: [string, string][] = [
+    ["name", "string"],
+    ["size", "double"],
+    ["5", "int"],
+    ["null", "null"],
+    ["[true]", "list<bool>"],
+  ];
+  for (const [expression, type] of cases) {
+    assertStringIncludes(
+      refusalOf(expression),
+      `a predicate must evaluate to bool, not ${type}`,
+    );
+    assertTypeChecks(env, expression, "--select");
+  }
+  for (const expression of ["isLatest", "true", "attributes.enabled"]) {
+    assertTypeChecks(env, expression, "query predicate");
+  }
+});
+
+Deno.test("assertTypeChecks: passes a ternary over two field types, which evaluates", () => {
+  assertTypeChecks(env, "(isLatest ? size : 1) == 5", "query predicate");
+  assertTypeChecks(env, "isLatest ? name : null", "--select");
+});
+
 Deno.test("validateFieldReferences: unknown-field error names the query functions", () => {
   const error = assertThrows(
     () => validateFieldReferences(["nope"]),

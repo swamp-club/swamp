@@ -49,6 +49,7 @@ import {
   QueryViewRefusal,
   type ResolvedModelReference,
 } from "./data_query_service.ts";
+import { QUERY_FIELD_TYPES } from "./query_field_types.ts";
 import { SECRET_OPERATION_UNSUPPORTED } from "../expressions/errors.ts";
 import type { DataRecord } from "./data_record.ts";
 import { createNamespace } from "./namespace.ts";
@@ -9048,7 +9049,7 @@ Deno.test("DataQueryService: dyn predicates and selects that evaluate today stil
   for (
     const predicate of [
       'name == "x" && size(name) == 1',
-      'name == 1 || name == "x"',
+      'dyn(name) == 1 || name == "x"',
       'null != name && name in [1, "x"]',
       'tags["k"] == "v" || attributes.a.b == 1 || name == "x"',
       'string(version) == "1" && name == "x"',
@@ -9064,6 +9065,57 @@ Deno.test("DataQueryService: dyn predicates and selects that evaluate today stil
   assertEquals(service.querySync('name == "x"', { select: "size(name)" }), [
     1,
   ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a mismatched, zero-dividing or non-bool predicate fails the query on an empty and a populated catalog", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  const cases: [string, string | undefined, string][] = [
+    ["name == 5", undefined, "string == int"],
+    ['size > "a"', undefined, "double > string"],
+    ["name.startsWith(1)", undefined, "string.startsWith(int)"],
+    ["1/0", undefined, "division by zero"],
+    ["name", undefined, "must evaluate to bool, not string"],
+    ['name == "x"', "size + 1", "double + int"],
+  ];
+  for (const populated of [false, true]) {
+    if (populated) catalog.upsert(makeRow({ data_name: "x" }));
+    for (const [predicate, select, reason] of cases) {
+      for (
+        const run of [
+          () => Promise.resolve(service.querySync(predicate, { select })),
+          () => service.query(predicate, { select }),
+          () => service.queryPage(predicate, { select }),
+        ]
+      ) {
+        await assertRejects(async () => await run(), UserError, reason);
+      }
+    }
+  }
+  catalog.close();
+});
+
+Deno.test("QUERY_FIELD_TYPES: a record's values have the declared types", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ data_name: "x" }));
+  const [record] = service.querySync('name == "x"') as DataRecord[];
+  const values: Record<string, unknown> = {
+    ...record,
+    ns: record.namespace,
+    behaviorName: record.modelName,
+  };
+  const runtimeTypes: Record<string, string> = {
+    string: "string",
+    double: "number",
+    bool: "boolean",
+    "map<string, string>": "object",
+  };
+  for (const [field, type] of Object.entries(QUERY_FIELD_TYPES)) {
+    if (type === "dyn") continue;
+    assertEquals(typeof values[field], runtimeTypes[type], field);
+  }
   catalog.close();
 });
 

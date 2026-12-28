@@ -45,6 +45,7 @@ import {
   createInternalCelEnvironment,
 } from "../src/infrastructure/cel/cel_evaluator.ts";
 import { createQueryEnvironment } from "../src/domain/data/data_query_service.ts";
+import { typedQueryEnvironment } from "../src/domain/data/query_field_types.ts";
 import { queryViewEnvironment } from "../src/infrastructure/cel/query_view.ts";
 import {
   classifyPositions,
@@ -108,6 +109,11 @@ const REGISTERING_FILES: ReadonlyMap<string, Bindings> = new Map([
  */
 const INVENTORY_REGISTRARS: readonly string[] = [
   "src/infrastructure/cel/secret_registrations.ts",
+];
+
+/** its overloads serve check() alone, so no value, secret or not, reaches them */
+const CHECK_ONLY_REGISTRARS: readonly string[] = [
+  "src/domain/data/query_field_types.ts",
 ];
 
 const METHODS = ["registerFunction", "registerOperator", "registerType"];
@@ -193,7 +199,11 @@ Deno.test("REGISTERING_FILES equals the production files under src/ that registe
   }
   assertEquals(
     found.sort(),
-    [...REGISTERING_FILES.keys(), ...INVENTORY_REGISTRARS].sort(),
+    [
+      ...REGISTERING_FILES.keys(),
+      ...INVENTORY_REGISTRARS,
+      ...CHECK_ONLY_REGISTRARS,
+    ].sort(),
     "A production file calls registerFunction, registerOperator or " +
       "registerType but is not scanned. If the call is on a cel-js " +
       "Environment, add the file to REGISTERING_FILES and give each of its " +
@@ -337,6 +347,23 @@ Deno.test("production half: the query service's base environment defines no Secr
     JSON.stringify(base.getDefinitions()).includes(SECRET_TYPE_NAME),
     false,
   );
+});
+
+Deno.test("CHECK_ONLY_REGISTRARS: the typed query environment leaves the environments queries evaluate in as they were, and refuses to evaluate its own overloads", () => {
+  const base = createQueryEnvironment();
+  for (const env of [base, queryViewEnvironment(base)]) {
+    const before = JSON.stringify(env.getDefinitions());
+    const typed = typedQueryEnvironment(env);
+    assertEquals(JSON.stringify(env.getDefinitions()), before);
+    assertEquals(env.check("name == 5").valid, true);
+    assertEquals(typed.check("name == 5").valid, false);
+    assertEquals(env.parse("size == 5")({ size: 5 }), true);
+    assertThrows(
+      () => typed.parse("size == 5")({ size: 5 }),
+      Error,
+      "only checks expressions",
+    );
+  }
 });
 
 Deno.test("production half: extension CEL defines no Secret", () => {

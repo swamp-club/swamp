@@ -36,6 +36,11 @@ when a `name == "..."` query finds nothing but data with that spec name exists,
 `swamp data query` prints the spec-name query to run instead (`specNameHint` in
 `--json`; with `--single` it is part of the no-match error).
 
+Comparing a field with a value of another type (`name == 5`, `size > "a"`) fails
+the query with `no such overload`. `size` and `version` compare with int
+literals, but integer arithmetic needs a cast: `int(size) % 2 == 0`. `== null`
+always passes the check.
+
 `garbageCollection` is a number for a count policy and a string for a duration.
 Equality across the two types is simply false, but an ordering comparison
 against a duration row errors and that row is skipped, so guard it:
