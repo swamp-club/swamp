@@ -6343,8 +6343,8 @@ Two neighbours complete the picture:
   that chunks land before commits.
 
 Serve's tamper-evident audit log is not in `audit/` either. `StoreSink`
-writes `events/<date>/<uuid>.jsonl` objects to a control-plane store: a
-dedicated audit datastore's store at `audit/<target>/`, or the main
+writes `events/<date>/<sequence>-<uuid>.jsonl` objects to a control-plane
+store: a dedicated audit datastore's store at `audit/<target>/`, or the main
 datastore's at `_audit/<target>/`. Control-plane keys are already outside the
 commit log, and `audit-wal` is always-local.
 
