@@ -19,8 +19,8 @@ via the [extension-publish guide](../extension-publish/guide.md).
 For webhook extensions, read
 [references/webhook/api.md](references/webhook/api.md). For audit sinks, read
 [references/audit-sink/api.md](references/audit-sink/api.md). For event sources,
-read [references/event-source/api.md](references/event-source/api.md): they can
-be written, tested and published, but `swamp serve` does not run them yet.
+read [references/event-source/api.md](references/event-source/api.md); serve
+runs the ones listed under `event-sources` in `serve.yaml`.
 
 ## Add a Method to a Behavior Type You Already Have
 

@@ -59,7 +59,7 @@ export function summarizeServeReload(
   if (result.auditSinks !== undefined) {
     info.push(`Audit sinks in force: ${result.auditSinks}`);
   }
-  if (result.eventSources !== undefined) {
+  if (result.eventSources) {
     info.push(`Event sources in force: ${result.eventSources}`);
   }
   if (result.settings) {

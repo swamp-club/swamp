@@ -130,6 +130,18 @@ Deno.test("serveReloadRenderer log: reports webhook route changes and warnings",
   );
 });
 
+Deno.test("serveReloadRenderer log: says how many event sources are in force, and nothing when there are none", async () => {
+  const shown = async (eventSources: number) =>
+    (await captureLog({
+      success: true,
+      reloadedCount: 0,
+      eventSources,
+      errors: [],
+    })).filter((m) => m.includes("Event sources"));
+  assertEquals(await shown(2), ["Event sources in force: 2"]);
+  assertEquals(await shown(0), []);
+});
+
 Deno.test("serveReloadRenderer json: includes warnings", () => {
   const output = captureRender("json", {
     success: true,

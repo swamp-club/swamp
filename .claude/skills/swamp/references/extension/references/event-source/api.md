@@ -59,7 +59,8 @@ interface SourceEvent {
 - **One event at a time.** Await each `emit`; a second one while the first is
   pending rejects.
 - **Return soon after `signal` aborts.** Pass it to `fetch` and to every wait. A
-  pending `emit` rejects then. Close connections in a `finally`.
+  pending `emit` rejects then. Open connections in `run`, never in `create`, and
+  close them in a `finally`.
 - If `run` returns or throws earlier, the host starts it again, so let a lost
   connection throw instead of retrying forever.
 - **Never block the event loop.** A source shares serve's process, so a long

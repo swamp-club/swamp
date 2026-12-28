@@ -61,6 +61,12 @@ class LogServeReloadRenderer implements ServeReloadRenderer {
       });
     }
 
+    if (result.eventSources) {
+      logger.info("Event sources in force: {count}", {
+        count: result.eventSources,
+      });
+    }
+
     if (result.settings) {
       const lines = settingsReportLines(result.settings);
       for (const line of lines.info) logger.info`${line}`;

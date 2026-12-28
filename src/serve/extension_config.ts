@@ -134,7 +134,7 @@ export async function resolveReferences(
   return value;
 }
 
-/** the call itself goes on: its caller cleans up after one that answers late */
+/** the call itself goes on: a caller whose late answer holds something open closes it */
 export async function within<T>(
   promise: Promise<T>,
   ms: number,

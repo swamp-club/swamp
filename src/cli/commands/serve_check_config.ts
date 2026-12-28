@@ -329,7 +329,7 @@ export const checkConfigCommand = new Command()
       "declares the signal key; it reads the vault, environment or file values the " +
       "config refers to without printing them, and leaves the config unchecked, with " +
       "a warning, when one cannot be read here. Serve would start with such a source " +
-      "stopped. Apart from a " +
+      "stopped. event-sources-enabled: false in the file skips these checks. Apart from a " +
       "--grants-file or --grants-dir outside the repository, it reads only this " +
       "repository's files and never contacts the " +
       "datastore, so it cannot tell whether a control plane was already moved to a " +

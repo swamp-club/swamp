@@ -209,6 +209,7 @@ export class EventSignalEmitter {
           if (decision.startedRun) await this.#published(publisher);
           return;
         case "stop":
+          if (signal.aborted) throw endedError();
           throw this.#stop(
             decision.code,
             refusalText(decision.code, workflow, key),
