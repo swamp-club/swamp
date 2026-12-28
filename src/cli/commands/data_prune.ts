@@ -123,6 +123,7 @@ export const dataPruneCommand = withRemoteOptions(
         repoDir,
         datastoreResolver,
         repoContext.unifiedDataRepo,
+        repoContext.definitionRepo,
       );
 
       if (

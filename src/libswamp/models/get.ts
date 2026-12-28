@@ -62,6 +62,7 @@ import {
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { behaviorNotFound, behaviorOrphaned } from "../errors.ts";
+import type { UnreadableDefinitionsLookup } from "../unreadable_definitions.ts";
 import { type LookupOptions, selectLookup } from "../lookup_by_id.ts";
 import type { MethodDescribeData } from "../types/schema_helpers.ts";
 import { modelTypeDetail } from "./type_detail.ts";
@@ -131,6 +132,7 @@ export interface ModelGetDeps {
   ) => Promise<readonly RecordedDataOwner[]>;
   orphansReconnectable?: boolean;
   datastoreUnchecked?: () => boolean;
+  unreadableDefinitions?: UnreadableDefinitionsLookup;
   /** absent where no data repository is at hand; then no block is shown */
   readLifecycle?: (
     type: ModelType,
@@ -157,6 +159,7 @@ export async function createModelGetDeps(
     recover?: AutoDefinitionRecovery;
     findOrphanedOwners?: ModelGetDeps["findOrphanedOwners"];
     orphansReconnectable?: boolean;
+    unreadableDefinitions?: UnreadableDefinitionsLookup;
     dataRepo?: UnifiedDataRepository;
   } = {},
 ): Promise<ModelGetDeps> {
@@ -207,6 +210,9 @@ export async function createModelGetDeps(
     ...(options.orphansReconnectable === undefined
       ? {}
       : { orphansReconnectable: options.orphansReconnectable }),
+    ...(options.unreadableDefinitions
+      ? { unreadableDefinitions: options.unreadableDefinitions }
+      : {}),
     getModelDef: async (type) => {
       await modelRegistry.ensureTypeLoaded(type);
       return modelRegistry.get(type);
@@ -305,6 +311,7 @@ export async function* modelGet(
               orphaned,
               deps.orphansReconnectable,
               deps.datastoreUnchecked?.(),
+              await deps.unreadableDefinitions?.(),
             )
             : behaviorNotFound(modelIdOrName),
         };

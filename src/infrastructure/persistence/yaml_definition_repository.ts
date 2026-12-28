@@ -85,6 +85,7 @@ import {
   warnUnreadableLeftOut,
 } from "./unreadable_records.ts";
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
+import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
 import type {
   MarkDirtyHook,
   UnreadableContentLookup,
@@ -122,10 +123,13 @@ export interface DefinitionByIdSnapshot {
   /** what findById returns on a fresh repository, its errors included */
   find(type: ModelType, id: DefinitionId): Promise<Definition | null>;
   declaresType(id: DefinitionId, type: ModelType): boolean;
+  /** each may hold a definition that find and declaresType answer as absent */
+  readonly unreadable: readonly UnreadableConfigFile[];
 }
 
 interface SnapshotFile {
   readonly dir: string;
+  readonly root: string;
   readonly isSymlink: boolean;
   readonly read:
     | { definition: Definition | null }
@@ -393,7 +397,10 @@ export class YamlDefinitionRepository implements DefinitionRepository {
               await assertSafePath(path, this.repoDir);
             }
             const data = await readDefinitionData(path);
-            if (!data) continue;
+            if (!data) {
+              warnEmptyDefinitionFile(path);
+              continue;
+            }
             const definition = Definition.fromData(data);
             if (primary) {
               this.idToActualPath.set(
@@ -1004,6 +1011,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
               await assertSafePath(fullPath, this.repoDir);
             }
             const data = await readDefinitionData(fullPath, mustContain);
+            if (data === null) warnEmptyDefinitionFile(fullPath);
             if (!data) continue;
             if (visit(Definition.fromData(data), fullPath, pathSegments)) {
               return true;
@@ -1125,14 +1133,8 @@ export class YamlDefinitionRepository implements DefinitionRepository {
    * findById would read it
    */
   async snapshotById(): Promise<DefinitionByIdSnapshot> {
-    const roots = [this.baseDir, this.secondaryBaseDir].filter((dir) =>
-      dir !== undefined
-    );
-    const byPath = new Map<string, SnapshotFile>();
-    const byId = new Map<string, SnapshotFile[]>();
-    for (const root of roots) {
-      await this.collectSnapshotFiles(root, byPath, byId);
-    }
+    const { byPath, byId } = await this.readSnapshotFiles(true);
+    const unreadable = await this.unreadableAmong(byPath);
     const definitionAt = (path: string, id: DefinitionId) => {
       const file = byPath.get(path);
       if (!file) return null;
@@ -1175,13 +1177,65 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           "definition" in file.read && file.read.definition !== null &&
           declaresType(file.read.definition, type)
         ),
+      unreadable,
     };
   }
 
+  async findUnreadableDefinitions(): Promise<UnreadableConfigFile[]> {
+    // the lookup that led here has already warned about each file
+    const { byPath } = await this.readSnapshotFiles(false);
+    return await this.unreadableAmong(byPath);
+  }
+
+  private async readSnapshotFiles(warn: boolean): Promise<{
+    byPath: Map<string, SnapshotFile>;
+    byId: Map<string, SnapshotFile[]>;
+  }> {
+    const byPath = new Map<string, SnapshotFile>();
+    const byId = new Map<string, SnapshotFile[]>();
+    for (const root of this.definitionRoots()) {
+      await this.collectSnapshotFiles(root, root, byPath, byId, warn);
+    }
+    return { byPath, byId };
+  }
+
+  private async unreadableAmong(
+    files: ReadonlyMap<string, SnapshotFile>,
+  ): Promise<UnreadableConfigFile[]> {
+    const unreadable: UnreadableConfigFile[] = [];
+    for (const [path, { root, isSymlink, read }] of files) {
+      if ("definition" in read) {
+        if (read.definition === null) {
+          unreadable.push({ path, root, reason: "empty" });
+        }
+        continue;
+      }
+      // a plain file gone since the listing was deleted; a symlink still there
+      // has lost its target
+      if (read.error instanceof Deno.errors.NotFound && !isSymlink) continue;
+      unreadable.push({ path, root, reason: "broken" });
+    }
+    if (this.secondaryBaseDir) {
+      const root = this.secondaryBaseDir;
+      for (
+        const { path } of await unreadableRecordsUnder(
+          this.unreadableContent,
+          root,
+        )
+      ) {
+        if (!path.endsWith(".yaml")) continue;
+        unreadable.push({ path, root, reason: "not_materialised" });
+      }
+    }
+    return unreadable;
+  }
+
   private async collectSnapshotFiles(
+    root: string,
     dir: string,
     byPath: Map<string, SnapshotFile>,
     byId: Map<string, SnapshotFile[]>,
+    warn: boolean,
   ): Promise<void> {
     let entries: Deno.DirEntry[];
     try {
@@ -1193,7 +1247,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     for (const entry of entries) {
       const path = join(dir, entry.name);
       if (entry.isDirectory) {
-        await this.collectSnapshotFiles(path, byPath, byId);
+        await this.collectSnapshotFiles(root, path, byPath, byId, warn);
         continue;
       }
       if (!(entry.isFile || entry.isSymlink) || !entry.name.endsWith(".yaml")) {
@@ -1203,6 +1257,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       try {
         if (entry.isSymlink) await assertSafePath(path, this.repoDir);
         const data = await readDefinitionData(path);
+        if (!data && warn) warnEmptyDefinitionFile(path);
         read = { definition: data ? Definition.fromData(data) : null };
       } catch (error) {
         if (isIoError(error)) {
@@ -1216,13 +1271,14 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           );
         }
         read = { error };
-        if (!(error instanceof Deno.errors.NotFound)) {
+        if (warn && !(error instanceof Deno.errors.NotFound)) {
           const msg = error instanceof Error ? error.message : String(error);
           logger.warn`Skipping broken definition file ${path}: ${msg}`;
         }
       }
       const file: SnapshotFile = {
         dir,
+        root,
         isSymlink: entry.isSymlink,
         read,
       };
@@ -1321,7 +1377,10 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         "parse",
         () => parseDefinitionText(text, pathSegments),
       );
-      if (parsed.kind === "empty") return null;
+      if (parsed.kind === "empty") {
+        warnEmptyDefinitionFile(fullPath);
+        return null;
+      }
       if (parsed.kind === "broken") throw parsed.error;
       const { definition, type } = parsed;
 
@@ -2001,18 +2060,24 @@ async function readDefinitionText(path: string): Promise<string> {
   return content;
 }
 
+function warnEmptyDefinitionFile(path: string): void {
+  currentDiagnosticTally().add("broken_files");
+  logger.warn`Skipping empty definition file ${path}`;
+}
+
+// null for an empty file, undefined for one that lacks mustContain
 async function readDefinitionData(
   path: string,
   mustContain?: string,
-): Promise<DefinitionData | null> {
+): Promise<DefinitionData | null | undefined> {
   const tally = currentDiagnosticTally();
   const content = await readDefinitionText(path);
   // can turn a YAML-escaped needle into a miss, never into a wrong match
-  if (mustContain !== undefined && !content.includes(mustContain)) return null;
-  return tally.measureSync(
-    "parse",
-    () => parseYaml(content),
-  ) as DefinitionData | null;
+  if (mustContain !== undefined && !content.includes(mustContain)) {
+    return undefined;
+  }
+  const data = tally.measureSync("parse", () => parseYaml(content));
+  return (data || null) as DefinitionData | null;
 }
 
 type LookupMethod =

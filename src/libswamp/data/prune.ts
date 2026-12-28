@@ -47,6 +47,9 @@ import type { DatastorePathResolver } from "../../domain/datastore/datastore_pat
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import type { UnreadableConfigFile } from "../../domain/unreadable_config_file.ts";
+import { describeUnreadableFiles } from "../unreadable_definitions.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 
 export interface DataPrunePreviewItem {
@@ -149,6 +152,23 @@ export function createDataPruneDeps(
   // models/ or auto-definitions/, so we need a separate lookup.
   const workflowRepo = new YamlWorkflowRepository(repoDir);
 
+  const refuseIfUnreadable = (
+    files: readonly UnreadableConfigFile[],
+    kind: "definition" | "workflow",
+  ): void => {
+    if (files.length === 0) return;
+    const unreadable = describeUnreadableFiles(files, repoDir);
+    const error = new UserError(
+      `Nothing was deleted: data can only be told orphaned once every ` +
+        `${kind} file can be read, and these cannot: ` +
+        `${unreadable.text}. Fix or restore each ` +
+        `file, or remove it if its data may be deleted, then run the ` +
+        `command again.`,
+      "definitions_unreadable",
+    );
+    throw markErrorPaths(error, unreadable.paths);
+  };
+
   const declaredTypeMatches = (
     definition: Definition,
     type: ModelType,
@@ -171,9 +191,18 @@ export function createDataPruneDeps(
       snapshot ??= definitionRepo.snapshotById();
       const view = await snapshot;
       const id = createDefinitionId(modelId);
-      const definition = await view.find(type, id);
-      if (definition === null) return view.declaresType(id, type);
-      return declaredTypeMatches(definition, type);
+      const definition = await view.find(type, id).catch((error) => {
+        // the parser's own error names no file and quotes the one it read
+        if (!(error instanceof UserError)) {
+          refuseIfUnreadable(view.unreadable, "definition");
+        }
+        throw error;
+      });
+      const live = definition === null
+        ? view.declaresType(id, type)
+        : declaredTypeMatches(definition, type);
+      if (!live) refuseIfUnreadable(view.unreadable, "definition");
+      return live;
     };
   };
 
@@ -186,8 +215,12 @@ export function createDataPruneDeps(
       if (isControlPlaneModelType(type.toDirectoryPath())) return true;
 
       if (type.toDirectoryPath() === "workflow") {
-        return (await workflowRepo.findById(createWorkflowId(modelId))) !==
-          null;
+        if (await workflowRepo.findById(createWorkflowId(modelId))) return true;
+        refuseIfUnreadable(
+          await workflowRepo.findUnreadableWorkflows(),
+          "workflow",
+        );
+        return false;
       }
 
       return await definitionIsLive(type, modelId);

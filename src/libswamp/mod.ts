@@ -291,6 +291,7 @@ export {
   routeInputsBySchema,
 } from "./models/direct_execution.ts";
 export { orphanedOwnersFinder } from "./models/orphaned_owners.ts";
+export { unreadableDefinitionsLookup } from "./unreadable_definitions.ts";
 export {
   createModelReconnectDeps,
   modelReconnect,

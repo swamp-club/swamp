@@ -30,7 +30,7 @@ import type { Renderer } from "../renderer.ts";
 import { formatLifecycleGraph } from "./type_describe.ts";
 import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
-import { UserError } from "../../domain/errors.ts";
+import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
 import {
   escapeControlCharacters as esc,
@@ -388,7 +388,10 @@ function getError(error: SwampError): UserError {
   return carryModelWording(
     error,
     error.code === "behavior_orphaned"
-      ? new UserError(error.message, error.code)
+      ? markErrorPaths(
+        new UserError(error.message, error.code),
+        errorPaths(error.cause),
+      )
       : new UserError(error.message),
   );
 }

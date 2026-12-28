@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { errorPaths, markErrorPaths, UserError } from "../domain/errors.ts";
+import type { UnreadableFilesText } from "./unreadable_definitions.ts";
 import {
   carryModelWording,
   markModelWording,
@@ -96,10 +97,14 @@ export function wordedSwampError(
   code: string,
   worded: WordedText,
   details?: unknown,
+  cause?: Error,
 ): SwampError {
-  const error: SwampError = details === undefined
-    ? { code, message: worded.text }
-    : { code, message: worded.text, details };
+  const error: SwampError = {
+    code,
+    message: worded.text,
+    ...(details === undefined ? {} : { details }),
+    ...(cause === undefined ? {} : { cause }),
+  };
   return markModelWording(error, worded.modelText);
 }
 
@@ -161,6 +166,8 @@ export function behaviorOrphaned(
   // the definition may be on a datastore this checkout could not reach, so
   // nothing that deletes data is suggested
   datastoreUnchecked = false,
+  // files that may hold the definition, so again nothing that deletes data
+  unreadable?: UnreadableFilesText,
 ): SwampError {
   const byId = owners.some((o) => o.modelId === idOrName);
   const name = owners[0]?.modelName ?? idOrName;
@@ -173,7 +180,10 @@ export function behaviorOrphaned(
           `${name} (${owners[0].modelType}) is recorded under it. `
         : `No ${w.noun} definition is named ${idOrName}, but its data is ` +
           `recorded under ${listed}, which no definition holds. `) +
-      (datastoreUnchecked
+      (unreadable !== undefined
+        ? `The definition may be in a file that could not be read: ` +
+          `${unreadable.text}. Fix or restore the file, then run the command again.`
+        : datastoreUnchecked
         ? `This checkout could not reach the datastore, so the definition ` +
           `may be there: run the command again once the datastore is reachable.`
         : reconnectable
@@ -188,6 +198,8 @@ export function behaviorOrphaned(
       owners: owners.map((o) => ({ ...o })),
       ...(datastoreUnchecked ? { datastoreUnchecked } : {}),
     },
+    unreadable &&
+      markErrorPaths(new UserError(unreadable.text), unreadable.paths),
   );
 }
 

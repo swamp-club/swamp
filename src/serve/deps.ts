@@ -63,6 +63,7 @@ import { CelEvaluator } from "../infrastructure/cel/cel_evaluator.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { resolveOrCreateDefinition } from "../libswamp/models/direct_execution.ts";
 import { orphanedOwnersFinder } from "../libswamp/models/orphaned_owners.ts";
+import { unreadableDefinitionsLookup } from "../libswamp/unreadable_definitions.ts";
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
 import type { DefinitionId } from "../domain/definitions/definition.ts";
 import {
@@ -240,6 +241,10 @@ export async function createWorkflowRunDeps(
             getDefinitionPath: (type, id) =>
               autoDefRepo.getPath(type, id as DefinitionId),
             orphansReconnectable: repoContext.commitLog === undefined,
+            unreadableDefinitions: unreadableDefinitionsLookup(
+              repoContext.definitionRepo,
+              dir,
+            ),
             findOrphanedOwners: orphanedOwnersFinder(
               repoContext.definitionRepo,
               repoContext.dataQueryService,
@@ -258,7 +263,12 @@ export async function createWorkflowRunDeps(
           provenance,
           creation,
         );
-        if (!result.ok) throw new Error(result.error.message);
+        if (!result.ok) {
+          throw markErrorPaths(
+            new Error(result.error.message),
+            errorPaths(result.error.cause),
+          );
+        }
         return {
           definition: result.definition,
           modelType: result.modelType,

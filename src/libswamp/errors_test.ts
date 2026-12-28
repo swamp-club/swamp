@@ -332,3 +332,29 @@ Deno.test("isDataServiceFallback: the mark survives carrying model wording", () 
   const carried = carryModelWording(thrown, dataServiceError(thrown));
   assertEquals(isDataServiceFallback(carried), true);
 });
+
+Deno.test("behaviorOrphaned: while a definition file cannot be read, it is named and nothing that deletes data is suggested", () => {
+  for (const reconnectable of [true, false]) {
+    for (const unchecked of [true, false]) {
+      const error = behaviorOrphaned(
+        "sh1",
+        [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }],
+        reconnectable,
+        unchecked,
+        { text: "models/sh1.yaml (empty)", paths: ["models/sh1.yaml"] },
+      );
+      assertEquals(errorPaths(userErrorFromSwampError(error)), [
+        "models/sh1.yaml",
+      ]);
+      assertEquals(error.code, "behavior_orphaned");
+      assertEquals(error.message.includes("prune"), false);
+      assertEquals(error.message.includes("reconnect"), false);
+      assertEquals(
+        error.message.endsWith(
+          "The definition may be in a file that could not be read: models/sh1.yaml (empty). Fix or restore the file, then run the command again.",
+        ),
+        true,
+      );
+    }
+  }
+});

@@ -67,6 +67,7 @@ import {
 } from "../../domain/models/model_lookup.ts";
 import { resolveDirectExecutionType } from "../direct_type_resolver.ts";
 import { orphanedOwnersFinder } from "../../libswamp/models/orphaned_owners.ts";
+import { unreadableDefinitionsLookup } from "../../libswamp/unreadable_definitions.ts";
 import { resolveModelType } from "../../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../auto_resolver_context.ts";
 import { DefaultMethodExecutionService } from "../../domain/models/method_execution_service.ts";
@@ -642,6 +643,10 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               : undefined,
             orphansReconnectable: repoContext.commitLog === undefined,
             datastoreUnchecked: () => datastoreUnchecked,
+            unreadableDefinitions: unreadableDefinitionsLookup(
+              repoContext.definitionRepo,
+              repoDir,
+            ),
             findOrphanedOwners: isDirectExecution
               ? orphanedOwnersFinder(
                 repoContext.definitionRepo,

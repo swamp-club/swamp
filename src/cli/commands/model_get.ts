@@ -29,6 +29,7 @@ import {
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { orphanedOwnersFinder } from "../../libswamp/models/orphaned_owners.ts";
+import { unreadableDefinitionsLookup } from "../../libswamp/unreadable_definitions.ts";
 import {
   createModelGetDeps,
   modelGet,
@@ -129,7 +130,7 @@ export function createModelGetCommand(syntax: CommandSyntax) {
 
       cliCtx.logger.debug`Getting model: ${modelIdOrName}`;
 
-      const { repoContext } = await requireInitializedRepoReadOnly({
+      const { repoContext, repoDir } = await requireInitializedRepoReadOnly({
         repoDir: resolveRepoDir(options.repoDir),
         outputMode: cliCtx.outputMode,
       });
@@ -138,6 +139,10 @@ export function createModelGetCommand(syntax: CommandSyntax) {
       const deps = await createModelGetDeps(repoContext.definitionRepo, {
         recover: repoContext.recoverAutoDefinition,
         orphansReconnectable: repoContext.commitLog === undefined,
+        unreadableDefinitions: unreadableDefinitionsLookup(
+          repoContext.definitionRepo,
+          repoDir,
+        ),
         dataRepo: repoContext.unifiedDataRepo,
         findOrphanedOwners: orphanedOwnersFinder(
           repoContext.definitionRepo,

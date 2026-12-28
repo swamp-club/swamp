@@ -38,6 +38,7 @@ import {
   recordingUnitOfWork,
 } from "./test_helpers/staged_change_helpers.ts";
 import { runInUnitOfWork } from "./unit_of_work_scope.ts";
+import { captureUnreadableWarnings } from "./unreadable_records_test_helpers.ts";
 import { Workflow } from "../../domain/workflows/workflow.ts";
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
@@ -1259,5 +1260,34 @@ Deno.test("YamlWorkflowRepository.scanOwned: names each unreadable file that may
       scan.unreadable.map(({ id }) => id ?? null).sort(),
       [brokenId.toLowerCase(), null].sort(),
     );
+  });
+});
+
+Deno.test("YamlWorkflowRepository: an empty workflow file is warned about and listed as unreadable, but declares no retention", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRepository(dir);
+    const good = createTestWorkflow("good");
+    await repo.save(good);
+    const workflowsDir = dirname(repo.getPath(good.id));
+    const empty = join(workflowsDir, "workflow-empty.yaml");
+    const broken = join(workflowsDir, "workflow-broken.yaml");
+    await Deno.writeTextFile(empty, "# garbageCollection: 365d\n");
+    await Deno.writeTextFile(broken, "name: [open\n");
+
+    assertEquals(await repo.findUnreadableWorkflows(), [
+      { path: broken, root: workflowsDir, reason: "broken" },
+      { path: empty, root: workflowsDir, reason: "empty" },
+    ]);
+    assertEquals((await repo.scanOwned()).unreadable, []);
+    for (const list of [() => repo.findAll(), () => repo.findAllListings()]) {
+      const warnings = await captureUnreadableWarnings(async () => {
+        assertEquals((await list()).map((w) => w.name), ["good"]);
+      }, ["workflow-repo"]);
+      assertEquals(
+        warnings.filter((w) => w.includes("Skipping empty workflow file"))
+          .length,
+        1,
+      );
+    }
   });
 });

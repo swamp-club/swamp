@@ -756,7 +756,8 @@ workflow-runs/{workflow-id}/workflow-run-{run-id}.yaml
   (`data_access_service.ts`).
 - `swamp data delete` and `swamp data gc` cannot reach data whose definition is
   gone. Only `swamp data prune` can, and it infers orphans: a definition missing
-  during a branch switch looks orphaned
+  during a branch switch looks orphaned. It refuses while a definition file that
+  is there cannot be read
   ([datastores.md](../enablers/datastores.md#orphaned-data-reclamation-swamp-data-prune)).
 - The data plane's `Content-Length` check measures the body a worker sends,
   which carries sensitive values in full, while the writer measures the stored

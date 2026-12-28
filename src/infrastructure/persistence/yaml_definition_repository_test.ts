@@ -5182,3 +5182,103 @@ Deno.test("YamlDefinitionRepository.withCreateLock: holds the lock a direct run 
     assertEquals(await take("@acme/one"), true);
   });
 });
+
+Deno.test("YamlDefinitionRepository: an empty definition file is warned about by every listing, not by a search for an id it lacks", async () => {
+  await withTempDir(async (dir) => {
+    const { primaryDir, repo } = snapshotFixture(dir);
+    const typeDir = join(primaryDir, testType.toDirectoryPath());
+    await writeAt(join(typeDir, "zero.yaml"), "");
+    await writeAt(join(typeDir, "comments.yaml"), "# only this\n");
+    const listings: [string, () => Promise<unknown>][] = [
+      ["findAll", () => repo().findAll(testType)],
+      ["findAllGlobal", () => repo().findAllGlobal()],
+      ["findByNameGlobal", () => repo().findByNameGlobal("absent")],
+      ["snapshotById", () => repo().snapshotById()],
+    ];
+    for (const [name, list] of listings) {
+      const warnings = await captureUnreadableWarnings(async () => {
+        await list();
+      }, ["definition-repo"]);
+      assertEquals(warnings.length, 2, name);
+      for (const file of ["comments.yaml", "zero.yaml"]) {
+        assert(
+          warnings.some((w) => w.includes("empty") && w.includes(file)),
+          `${name} ${file}`,
+        );
+      }
+    }
+  });
+});
+
+Deno.test("YamlDefinitionRepository: an empty auto-definition is not warned about by a search for an id it lacks", async () => {
+  await withTempDir(async (dir) => {
+    const { secondaryDir, repo } = snapshotFixture(dir);
+    await writeAt(
+      join(secondaryDir, testType.toDirectoryPath(), "zero.yaml"),
+      "",
+    );
+    const warnings = await captureUnreadableWarnings(async () => {
+      await repo().findById(testType, crypto.randomUUID() as DefinitionId);
+    }, ["definition-repo"]);
+    assertEquals(warnings, []);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.findUnreadableDefinitions: lists what snapshotById could not read, without warning again", async () => {
+  await withTempDir(async (dir) => {
+    const fixture = snapshotFixture(dir);
+    const { primaryDir, secondaryDir } = fixture;
+    const t = testType.toDirectoryPath();
+    const lost = join(secondaryDir, t, "lost.yaml");
+    await writeAt(
+      join(primaryDir, t, "good.yaml"),
+      plainDefinitionYaml(crypto.randomUUID(), "good"),
+    );
+    await writeAt(join(primaryDir, t, "zero.yaml"), "");
+    await writeAt(join(secondaryDir, t, "broken.yaml"), "name: [open\n");
+    const repo = new YamlDefinitionRepository(
+      fixture.repoDir,
+      undefined,
+      primaryDir,
+      secondaryDir,
+      undefined,
+      fakeUnreadableLookup([lost]).lookup,
+    );
+    const expected = [
+      {
+        path: join(primaryDir, t, "zero.yaml"),
+        root: primaryDir,
+        reason: "empty" as const,
+      },
+      {
+        path: join(secondaryDir, t, "broken.yaml"),
+        root: secondaryDir,
+        reason: "broken" as const,
+      },
+      { path: lost, root: secondaryDir, reason: "not_materialised" as const },
+    ];
+    assertEquals((await repo.snapshotById()).unreadable, expected);
+    const warnings = await captureUnreadableWarnings(async () => {
+      assertEquals(await repo.findUnreadableDefinitions(), expected);
+    }, ["definition-repo"]);
+    assertEquals(warnings, []);
+  });
+});
+
+Deno.test({
+  name:
+    "YamlDefinitionRepository.findUnreadableDefinitions: a symlink without a target is listed",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const { primaryDir, repo } = snapshotFixture(dir);
+      const typeDir = join(primaryDir, testType.toDirectoryPath());
+      await ensureDir(typeDir);
+      const link = join(typeDir, "linked.yaml");
+      await Deno.symlink(join(typeDir, "gone.yml"), link, { type: "file" });
+      assertEquals(await repo().findUnreadableDefinitions(), [
+        { path: link, root: primaryDir, reason: "broken" },
+      ]);
+    });
+  },
+});

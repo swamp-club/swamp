@@ -2455,3 +2455,38 @@ Deno.test("resolveOrCreateDefinition: a tag it cannot store is refused before an
   assertStringIncludes(result.error.message, "reserved");
   assertEquals(saved, []);
 });
+
+Deno.test("resolveOrCreateDefinition: the orphan refusal names the definition files that could not be read, not a prune", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/model",
+          modelId: "id-1",
+          modelName: "item-1",
+        }]),
+      unreadableDefinitions: () =>
+        Promise.resolve({
+          text: "models/item-1.yaml (empty)",
+          paths: ["models/item-1.yaml"],
+        }),
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertStringIncludes(result.error.message, "models/item-1.yaml (empty)");
+    assertEquals(result.error.message.includes("prune"), false);
+  }
+});
