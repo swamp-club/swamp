@@ -60,9 +60,9 @@ export interface EventSourceCheckDeps {
   readonly trustedCollectives: () => Promise<readonly string[]>;
   readonly openVault: () => Promise<VaultSecretResolver>;
   readonly workflowRepo: Pick<WorkflowRepository, "findByName" | "findById">;
-  /** workflows may arrive through a datastore this check does not read */
   /** whether the grant files let a source signal it; absent where no grant is needed */
   readonly grantFilesAllow?: (workflow: Workflow) => boolean;
+  /** workflows may arrive through a datastore this check does not read */
   readonly workflowsMayBeElsewhere: boolean;
 }
 
@@ -169,7 +169,7 @@ async function checkWorkflow(
   }
   if (deps.grantFilesAllow?.(workflow) === false) {
     warn(
-      `no grant file lets service:event-source signal workflow "${workflow.name}", and without a grant the first event stops the source; a grant made with 'swamp access grant create' is not read here`,
+      `no grant file lets service:event-source signal workflow "${workflow.name}", and without a grant the first event stops the source: allow service:event-source the action signal on workflow:${workflow.name}; a grant made with 'swamp access grant create' is not read here`,
     );
   }
 }

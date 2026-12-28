@@ -164,7 +164,8 @@ runs every source.
   source with the same entry and the same loaded code keeps running. For any
   other, the old code must have returned before the new code starts, so two never
   read one upstream; a source that ignores `signal` holds up its own replacement
-  and nothing else.
+  and nothing else. So does a send already under way, such as one that waits for a
+  run's lock: it is not cut short, and its event is not acknowledged.
 - Shutdown ends the sources first, before runs drain, and from then on no `emit`
   resolves.
 

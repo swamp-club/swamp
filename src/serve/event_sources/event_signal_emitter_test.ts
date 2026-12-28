@@ -340,6 +340,18 @@ Deno.test("EventSignalEmitter: a refusal that arrives after the abort does not c
   assertEquals(f.stops, []);
 });
 
+Deno.test("EventSignalEmitter: a mapping that fails after the abort does not count as a stop", async () => {
+  const f = fixture(new ScriptedSender(), {
+    evaluate: () => {
+      f.run.abort();
+      return Promise.reject(new Error("no such key"));
+    },
+  });
+  await assertRejects(() => f.emitter.emit(orderEvent()));
+  await f.emitter.settled();
+  assertEquals(f.stops, []);
+});
+
 Deno.test("EventSignalEmitter: an event out of form or that the mapping cannot read stops the source without repeating it", async () => {
   const cases: [SourceEvent, Partial<EventSignalMappingData>, string][] = [
     [{ id: "", body: "zq" }, {}, "invalid_event"],

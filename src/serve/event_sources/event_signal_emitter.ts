@@ -144,6 +144,7 @@ export class EventSignalEmitter {
     const shown = shownEventId(copy.id);
     this.#checkMayAct(shown);
     const mapped = await mapping.map(source, copy, this.#deps.evaluate);
+    if (signal.aborted) throw endedError();
     if (mapped.kind === "failed") {
       throw this.#stop("mapping_failed", mapped.message, shown);
     }
