@@ -174,6 +174,15 @@ import {
 import { scanMixedKindNames } from "../../infrastructure/persistence/mixed_kind_data_names.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
 import {
+  type RenameDamage,
+  renameDamageOf,
+} from "../../domain/data/rename_damage.ts";
+import {
+  misnamedRenameMarkersIn,
+  unindexedVersions,
+} from "../../infrastructure/persistence/misnamed_rename_markers.ts";
+import { v3RenameTraces } from "../../infrastructure/datastore_v3/stray_rename_markers.ts";
+import {
   SWAMP_SUBDIRS,
   swampPath,
 } from "../../infrastructure/persistence/paths.ts";
@@ -447,6 +456,13 @@ async function createDoctorDatastoresDeps(
     checkCatalogCompleteness: () =>
       checkCatalogCompleteness(repoDir, v2Filesystem),
     checkMixedKindNames: () => scanRepoMixedKindNames(repoDir),
+    // a format 2 bucket's files may not be local, so it is not read
+    ...(v2Filesystem || engine === "v3"
+      ? {
+        checkRenameMarkers: () =>
+          scanRepoRenameDamage(repoDir, engine, outputMode),
+      }
+      : {}),
     // only where every file is local: lazy hydration leaves files missing on
     // purpose, and a v3 checkout has its own content check.
     ...(v2Filesystem
@@ -681,6 +697,42 @@ async function scanRepoMixedKindNames(
     // Windows refuses while a connection is open.
     catalogStore.close();
   }
+}
+
+export async function scanRepoRenameDamage(
+  repoDir: string,
+  engine: DatastoreEngine,
+  outputMode: OutputMode,
+): Promise<RenameDamage[]> {
+  if (engine === "v3") {
+    // opening catches the state read below up with the log
+    const opened = await requireInitializedRepoReadOnly({
+      repoDir,
+      outputMode,
+    });
+    const { strays, unfiled } = await v3RenameTraces(
+      opened.repoDir,
+      namespaceFromResolver(opened.datastoreResolver),
+    );
+    return renameDamageOf(
+      await misnamedRenameMarkersIn(
+        opened.repoContext.unifiedDataRepo,
+        unfiled,
+      ),
+      strays,
+    );
+  }
+  return await withCompletenessRepos(
+    repoDir,
+    async ({ catalogStore, dataRepo, namespace }) =>
+      renameDamageOf(
+        await misnamedRenameMarkersIn(
+          dataRepo,
+          await unindexedVersions(dataRepo, catalogStore, namespace),
+        ),
+        [],
+      ),
+  );
 }
 
 async function scanRepoUnreadableVersions(

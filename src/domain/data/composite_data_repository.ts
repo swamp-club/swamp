@@ -371,6 +371,23 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return this.persistent.hasPendingVersions(type, modelId, dataName);
   }
 
+  async isStrayVersion(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      return false;
+    }
+    return await this.persistent.isStrayVersion?.(
+      type,
+      modelId,
+      dataName,
+      version,
+    ) ?? false;
+  }
+
   rename(
     type: ModelType,
     modelId: string,

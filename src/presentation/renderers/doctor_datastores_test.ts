@@ -28,12 +28,14 @@ import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
   createDoctorDatastoresRenderer,
   mixedKindNamesDetailLines,
+  renameDamageDetailLines,
   retentionDetailLines,
   v3ContentDetailLines,
 } from "./doctor_datastores.ts";
 import type {
   DoctorDatastoresData,
   MixedKindNamesSummary,
+  RenameDamageSummary,
   V3ContentSummary,
 } from "../../libswamp/datastores/doctor_datastores.ts";
 import {
@@ -1148,6 +1150,62 @@ const MIXED: MixedKindNamesSummary = {
     ],
   }],
 };
+
+const RENAMED: RenameDamageSummary = {
+  damaged: 1,
+  findings: [{
+    modelType: "@test/spec",
+    modelId: "m-1",
+    modelName: "spec",
+    version: 4,
+    oldName: "old",
+    currentName: "now",
+    copyName: "copy",
+    stray: true,
+    hidden: true,
+    commands: [
+      "swamp data delete m-1 old --version 4",
+      "swamp data delete m-1 now --version 4",
+    ],
+  }],
+};
+
+Deno.test("renameDamageDetailLines: names where the data is, the copy to check, what the old name reads as, and the commands (swamp-club#6514)", () => {
+  const out = stripAnsiCode(renameDamageDetailLines(RENAMED).join("\n"));
+  assertStringIncludes(
+    out,
+    "spec/old: the data is in 'now', which queries leave out",
+  );
+  assertStringIncludes(out, "'copy' may hold an old version");
+  assertStringIncludes(out, "'old' no longer leads to 'copy'");
+  assertStringIncludes(out, RENAMED.findings[0].commands.join("\n      "));
+});
+
+Deno.test("renameDamageDetailLines: without the marker there is no old name to speak of (swamp-club#6514)", () => {
+  const { oldName: _, ...finding } = RENAMED.findings[0];
+  const out = stripAnsiCode(
+    renameDamageDetailLines({ damaged: 1, findings: [finding] }).join("\n"),
+  );
+  assertStringIncludes(out, "spec/now: the data is in 'now'");
+  assertEquals(out.includes("Once repaired"), false);
+});
+
+Deno.test("createDoctorDatastoresRenderer: json mode carries the rename damage finding, null without one (swamp-club#6514)", () => {
+  const render = (extra: Partial<DoctorDatastoresData>) => {
+    const renderer = createDoctorDatastoresRenderer("json");
+    return JSON.parse(captureStdout(() =>
+      renderer.handlers().completed({
+        kind: "completed",
+        data: { ...data(), ...extra },
+      })
+    ));
+  };
+  assertEquals(
+    render({ renameDamageFinding: RENAMED }).renameDamageFinding,
+    RENAMED,
+  );
+  assertEquals(render({}).renameDamageFinding, null);
+});
 
 Deno.test("mixedKindNamesDetailLines: lists each name's versions with kind and spec, and the fix (swamp-club#4302)", () => {
   const out = stripAnsiCode(mixedKindNamesDetailLines(MIXED).join("\n"));

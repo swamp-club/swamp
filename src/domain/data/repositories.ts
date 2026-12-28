@@ -596,6 +596,17 @@ export interface UnifiedDataRepository {
   ): Promise<boolean>;
 
   /**
+   * the commit log counts the version as live but holds no record of it, so a
+   * delete of it loses nothing; only a format 3 datastore can answer true
+   */
+  isStrayVersion?(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<boolean>;
+
+  /**
    * each tagged spec's newest live version that is not its name's latest; a
    * nomination only, read the version itself before acting on it
    */

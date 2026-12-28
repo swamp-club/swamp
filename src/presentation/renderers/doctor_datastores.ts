@@ -20,10 +20,13 @@
 import { bold, dim, green, red, yellow } from "@std/fmt/colors";
 import { join } from "@std/path";
 import {
+  catalogRepairAdvice,
   type CatalogSurplus,
   type DoctorDatastoresEvent,
   MIXED_KIND_NAMES_LISTED,
   type MixedKindNamesSummary,
+  RENAME_DAMAGE_LISTED,
+  type RenameDamageSummary,
   type RepairCatalogDuplicateLatestEvent,
   type RepairCatalogIndexEvent,
   type RepairDatastoreFormatMarkerEvent,
@@ -232,6 +235,41 @@ export function mixedKindNamesDetailLines(
       "\n  Read a hidden version with 'swamp data get <model> <name> --version <n>', then delete the name with 'swamp data delete' before writing it again.",
     ),
   );
+  return lines;
+}
+
+export function renameDamageDetailLines(
+  summary: RenameDamageSummary,
+): string[] {
+  const shown = escapeControlCharacters;
+  const lines: string[] = [`\n${red("Data names renamed a second time:")}`];
+  for (const d of summary.findings.slice(0, RENAME_DAMAGE_LISTED)) {
+    const owner = d.modelName || d.modelId;
+    const copy = shown(d.copyName);
+    lines.push(
+      `  ${bold(shown(`${owner}/${d.oldName ?? d.currentName}`))}: ` +
+        `the data is in '${shown(d.currentName)}'` +
+        (d.hidden ? ", which queries leave out" : ""),
+      `    '${copy}' may hold an old version. Compare the two before you use or delete it.`,
+    );
+    if (d.oldName !== undefined) {
+      lines.push(
+        `    Once repaired, '${shown(d.oldName)}' no longer leads to ` +
+          `'${copy}'; it reads as it did before that rename.`,
+      );
+    }
+    lines.push("    Repair with:");
+    for (const command of d.commands) lines.push(`      ${shown(command)}`);
+  }
+  if (summary.damaged > RENAME_DAMAGE_LISTED) {
+    lines.push(
+      dim(
+        `    … and ${
+          summary.damaged - RENAME_DAMAGE_LISTED
+        } more, listed by --json`,
+      ),
+    );
+  }
   return lines;
 }
 
@@ -455,7 +493,7 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
           writeOutput(
             dim(
               "\n  Data on disk is intact — only the query index is out of step.\n" +
-                "  Run 'swamp doctor datastores --repair' to preview the repair.",
+                `  ${cc.repairAdvice ?? catalogRepairAdvice(false, [])}`,
             ),
           );
         }
@@ -464,6 +502,12 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
           writeOutput(
             unreadableVersionsDetailLines(data.unreadableVersionsFinding)
               .join("\n"),
+          );
+        }
+
+        if (data.renameDamageFinding) {
+          writeOutput(
+            renameDamageDetailLines(data.renameDamageFinding).join("\n"),
           );
         }
 
@@ -545,6 +589,7 @@ class JsonDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
               unreadableVersionsFinding: data.unreadableVersionsFinding ??
                 null,
               mixedKindNamesFinding: data.mixedKindNamesFinding ?? null,
+              renameDamageFinding: data.renameDamageFinding ?? null,
               retentionFinding: data.retentionFinding ?? null,
               v3ContentFinding: data.v3ContentFinding ?? null,
               v3KeptLineagesFinding: data.v3KeptLineagesFinding ?? null,

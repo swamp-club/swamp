@@ -177,27 +177,12 @@ export class DataDeleteService {
       throw lifecycleNameRefusal(dataName, modelType);
     }
 
-    const versions = await this.dataRepo.listVersions(
+    const versions = await this.deletableVersions(
       modelType,
-      definition.id,
+      definition,
       dataName,
+      version,
     );
-    if (versions.length === 0) {
-      throw wordedError(
-        wordedText((w) =>
-          `No data named "${dataName}" exists for ${w.noun} ${definition.name}`
-        ),
-      );
-    }
-
-    if (version !== undefined && !versions.includes(version)) {
-      const sorted = [...versions].sort((a, b) => a - b);
-      throw new Error(
-        `Version ${version} does not exist for "${dataName}" (available versions: ${
-          sorted.join(", ")
-        })`,
-      );
-    }
 
     if (!options.force) {
       await this.refusePinned(
@@ -224,7 +209,7 @@ export class DataDeleteService {
   async previewDelete(
     modelRef: string,
     dataName: string,
-    options: ModelRefOptions = {},
+    options: ModelRefOptions & { version?: number } = {},
   ): Promise<DeletePreview> {
     const lookup = await lookupModel(
       this.definitionRepo,
@@ -242,18 +227,12 @@ export class DataDeleteService {
       throw lifecycleNameRefusal(dataName, modelType);
     }
 
-    const versions = await this.dataRepo.listVersions(
+    const versions = await this.deletableVersions(
       modelType,
-      definition.id,
+      definition,
       dataName,
+      options.version,
     );
-    if (versions.length === 0) {
-      throw wordedError(
-        wordedText((w) =>
-          `No data named "${dataName}" exists for ${w.noun} ${definition.name}`
-        ),
-      );
-    }
 
     return {
       modelType: modelType.normalized,
@@ -262,6 +241,45 @@ export class DataDeleteService {
       dataName,
       versionsCount: versions.length,
     };
+  }
+
+  /** the name's versions on disk; refuses a version neither there nor stray */
+  private async deletableVersions(
+    modelType: ModelType,
+    definition: { id: string; name: string },
+    dataName: string,
+    version: number | undefined,
+  ): Promise<number[]> {
+    const versions = await this.dataRepo.listVersions(
+      modelType,
+      definition.id,
+      dataName,
+    );
+    if (version !== undefined && !versions.includes(version)) {
+      const stray = await this.dataRepo.isStrayVersion?.(
+        modelType,
+        definition.id,
+        dataName,
+        version,
+      );
+      if (stray === true) return versions;
+    }
+    if (versions.length === 0) {
+      throw wordedError(
+        wordedText((w) =>
+          `No data named "${dataName}" exists for ${w.noun} ${definition.name}`
+        ),
+      );
+    }
+    if (version !== undefined && !versions.includes(version)) {
+      const sorted = [...versions].sort((a, b) => a - b);
+      throw new Error(
+        `Version ${version} does not exist for "${dataName}" (available versions: ${
+          sorted.join(", ")
+        })`,
+      );
+    }
+    return versions;
   }
 
   private async refusePinned(
