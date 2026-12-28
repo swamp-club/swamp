@@ -680,6 +680,16 @@ run is refused when the definition is not what an admin last saved through
 serve, so after changing or restoring its file any other way, have an admin save
 it again with `swamp behavior edit --server`. Locally nothing is checked.
 
+A run that needs such a secret is refused with `vault_access_not_set_up` until
+the runner holds an allow on some vault, because without one they may read every
+vault. Say so in your extension's setup steps:
+
+```bash
+swamp access grant create --subject user:bob --allow read --on vault:<a vault bob needs>
+```
+
+Never grant them the vault that holds the definition's own secret.
+
 ### calledBy — see which behavior called this method
 
 Swamp sets `context.calledBy` when another behavior's `runModel` started this

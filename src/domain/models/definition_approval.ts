@@ -113,7 +113,7 @@ function settingsSecrets(definition: Definition): SecretScope {
   }
   for (const path of mixed) named.delete(path);
   return {
-    within: runForDefinition,
+    within: (fn) => runForDefinition(definition.name, fn),
     holdsExpression: ({ path, raw }) => named.get(path)?.has(raw) === true,
     holdsKeys: (keys) =>
       named.has(keys.reduce<string>(

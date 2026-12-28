@@ -2709,6 +2709,15 @@ argument it is written in. Everything else in the run is read as whoever runs it
   to it and so choose where the secret is sent
 - every secret of a step placed on a remote worker
 
+Someone who holds no vault allow may name any vault in their own run, so the
+approval would protect nothing from them. Reading an approved secret for such a
+person is refused with `vault_access_not_set_up`, naming the person and the
+grant that fixes it. Any vault allow does, on any vault, held directly or
+through a group; a deny alone does not, and an admin is never refused. A
+scheduled or webhook run is held to it as its service principal is, and a run
+resumed by someone else as both people are. A run that reads no approved secret
+is unaffected.
+
 A run never creates one or changes its global arguments, through `runModel` or a
 workflow step, whoever started it: nobody would have approved the result.
 

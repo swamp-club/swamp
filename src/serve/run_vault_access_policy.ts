@@ -238,6 +238,7 @@ function decideKnownKey(
       allowed: true,
       rule: "no-vault-grants",
       restricted: false,
+      byDefault: !admin,
       reason: "the policy holds no vault grant",
     };
   }
@@ -297,6 +298,7 @@ function decideKnownKey(
     allowed: true,
     rule: "unscoped",
     restricted: false,
+    byDefault: true,
     reason: "no vault grant applies to the principal",
   };
 }

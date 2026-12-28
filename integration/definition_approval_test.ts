@@ -95,6 +95,7 @@ interface Fixture {
 function withAgent(
   fn: (fixture: Fixture) => Promise<void>,
   adminDefined = true,
+  grants = GRANTS,
 ): Promise<void> {
   return runOutsideAmbientContext(async () => {
     const type = ModelType.create(`test/agent-${crypto.randomUUID()}`);
@@ -166,7 +167,7 @@ function withAgent(
         );
         const store = new FileSystemControlPlaneStore(`${repo.repoDir}/.swamp`);
         const send: Fixture["send"] = async (who, kind, payload) => {
-          const ctx = createServeCtx(repo, GRANTS);
+          const ctx = createServeCtx(repo, grants);
           ctx.controlPlaneStore = store;
           const frames: Frame[] = await sendRequest(
             ctx,
@@ -251,6 +252,52 @@ Deno.test("definition approval: a run reads the secrets an admin's definition na
     const reply = await bobRuns();
     assertEquals(given, [ours], reply);
   });
+});
+
+const NOT_SET_UP = "vault_access_not_set_up";
+const isVault = (one: Grant) => one.resource.kind === "vault";
+const BOB_DENIED_ANOTHER: Grant = {
+  ...grant("user:bob", "vault", "others"),
+  effect: "deny",
+};
+
+Deno.test("definition approval: someone nothing keeps from the vaults yet is refused, and an admin is not", async () => {
+  const cases: Record<string, Grant[]> = {
+    "no vault grant at all": GRANTS.filter((one) => !isVault(one)),
+    "only someone else's": GRANTS.filter((one) =>
+      !(isVault(one) && one.subject.name === "bob")
+    ),
+    "only a deny on another vault": [
+      ...GRANTS.filter((one) => !isVault(one)),
+      BOB_DENIED_ANOTHER,
+    ],
+  };
+  for (const [name, grants] of Object.entries(cases)) {
+    await withAgent(
+      async ({ bobRuns, send, given }) => {
+        const reply = await bobRuns();
+        assertStringIncludes(reply, NOT_SET_UP, name);
+        assertStringIncludes(reply, "--subject user:bob --allow read", name);
+        assertEquals(given, [], name);
+        const run = { modelIdOrName: "agent", methodName: "ask" };
+        const admin = await send(ADMIN, "model.method.run", run);
+        assertEquals(given, [ours], `${name}: ${admin}`);
+      },
+      true,
+      grants,
+    );
+  }
+});
+
+Deno.test("definition approval: an ordinary type is left to the vault rules, whatever is set up", async () => {
+  await withAgent(
+    async ({ bobRuns, given }) => {
+      const reply = await bobRuns();
+      assertEquals(given, [ours], reply);
+    },
+    false,
+    GRANTS.filter((one) => !isVault(one)),
+  );
 });
 
 Deno.test("definition approval: an ordinary type still reads secrets as whoever runs it", async () => {

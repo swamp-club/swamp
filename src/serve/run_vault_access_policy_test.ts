@@ -666,7 +666,7 @@ Deno.test("ServeRunVaultPolicy: an approval reads a secret whatever the runner's
         idpGroups: [],
         collectives: [],
       }),
-    }).byApproval().check(vault, "read", "get", "key");
+    }).forDefinition("helper").check(vault, "read", "get", "key");
   await read(limited, "active");
   const reserved = await assertRejects(
     () => read(limited, "active", "_token-secrets"),

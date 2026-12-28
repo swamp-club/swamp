@@ -64,6 +64,8 @@ export interface VaultAccessDecision {
   undetermined?: boolean;
   /** why no admin's approval of a definition may set this decision aside */
   notByApproval?: string;
+  /** allowed only because nothing limits this principal's vaults yet */
+  byDefault?: boolean;
 }
 
 export interface VaultDecideOptions {
@@ -121,6 +123,8 @@ export interface VaultAccessDenial {
   workflow?: string;
   grantId?: string;
   reason: string;
+  /** set when the read was refused only for want of limits on the principal */
+  approvedDefinition?: string;
 }
 
 /** Called once per scope for each distinct vault, key and action refused. */
@@ -142,14 +146,28 @@ export interface RunVaultAccessOptions {
   definitionApprovals?: DefinitionApprovals;
 }
 
+/** an approved secret withheld from someone who has no vault limits yet */
+export const VAULT_ACCESS_NOT_SET_UP = "vault_access_not_set_up";
+
 export class VaultAccessDeniedError extends UserError {
   constructor(readonly denial: VaultAccessDenial) {
-    super(describeDenial(denial), "vault_access_denied");
+    super(
+      describeDenial(denial),
+      denial.approvedDefinition === undefined
+        ? "vault_access_denied"
+        : VAULT_ACCESS_NOT_SET_UP,
+    );
     this.name = "VaultAccessDeniedError";
   }
 }
 
 function describeDenial(denial: VaultAccessDenial): string {
+  if (denial.approvedDefinition !== undefined) {
+    const who = denial.principal ?? "whoever runs it";
+    return `'${denial.approvedDefinition}' did not run: it uses a secret that nothing yet keeps ${who} from reading. ` +
+      `An admin can fix this by granting them a vault they need: swamp access grant create --subject ${who} --allow read --on vault:<name>. ` +
+      `That limits them to the vaults they are granted, so do not grant them '${denial.vaultName}'.`;
+  }
   const verb = denial.action === "read" ? "Reading" : "Writing";
   if (denial.workflow !== undefined) {
     return `${verb} vault '${denial.vaultName}' is refused: it is not in the vaults list of workflow '${denial.workflow}'.`;
@@ -169,6 +187,11 @@ interface StepPolicyEntry {
   readonly onDenied?: StepAccessDeniedHook;
 }
 
+interface ApprovedReads {
+  readonly definition: string;
+  readonly policies: readonly VaultPrincipalPolicy[];
+}
+
 interface DeniedHookEntry {
   readonly hook: VaultAccessDeniedHook;
   readonly seen: Set<string>;
@@ -182,7 +205,7 @@ export class RunVaultAccess {
     private readonly stepPolicies: readonly StepPolicyEntry[] = [],
     readonly callerAccess?: CallerAccessPort,
     readonly definitionApprovals?: DefinitionApprovals,
-    private readonly approvedReaders: readonly VaultPrincipalPolicy[] = [],
+    private readonly approvedReads: readonly ApprovedReads[] = [],
   ) {}
 
   static create(options: RunVaultAccessOptions): RunVaultAccess {
@@ -231,15 +254,15 @@ export class RunVaultAccess {
       // the inner run's own starter wins; the outer one serves a scope with none
       inner.callerAccess ?? this.callerAccess,
       inner.definitionApprovals ?? this.definitionApprovals,
-      [...this.approvedReaders, ...inner.approvedReaders],
+      [...this.approvedReads, ...inner.approvedReads],
     );
   }
 
   /**
-   * for secrets a definition may read whoever runs it, so long as it is known
-   * who that is; a workflow's list still holds
+   * for secrets a definition may read whoever runs it, so long as it is
+   * known who that is and they could not read any vault themselves; a workflow's list still holds
    */
-  byApproval(): RunVaultAccess {
+  forDefinition(definition: string): RunVaultAccess {
     return new RunVaultAccess(
       [],
       this.allowLists,
@@ -247,7 +270,7 @@ export class RunVaultAccess {
       this.stepPolicies,
       this.callerAccess,
       this.definitionApprovals,
-      [...this.approvedReaders, ...this.policies],
+      [...this.approvedReads, { definition, policies: this.policies }],
     );
   }
 
@@ -301,24 +324,25 @@ export class RunVaultAccess {
         };
       }
     }
-    for (const policy of this.approvedReaders) {
-      const { notByApproval } = await policy.decide(
-        vaultName,
-        action,
-        method,
-        secretKey,
-        options,
-      );
-      if (notByApproval === undefined) continue;
-      return {
-        allowed: false,
-        denial: {
-          vaultName,
-          action,
-          principal: policy.principal,
-          reason: notByApproval,
-        },
-      };
+    for (const { definition, policies } of this.approvedReads) {
+      for (const policy of policies) {
+        const { allowed, byDefault, notByApproval, reason } = await policy
+          .decide(vaultName, action, method, secretKey, options);
+        const open = allowed && byDefault === true;
+        if (notByApproval === undefined && !open) continue;
+        return {
+          allowed: false,
+          denial: {
+            vaultName,
+            action,
+            principal: policy.principal,
+            reason: notByApproval ?? reason,
+            ...(notByApproval === undefined
+              ? { approvedDefinition: definition }
+              : {}),
+          },
+        };
+      }
     }
     let undetermined = false;
     for (const policy of this.policies) {
@@ -409,9 +433,12 @@ export function currentVaultAccess(): RunVaultAccess | undefined {
   return ambientVaultAccess.getStore() ?? undefined;
 }
 
-export function runForDefinition<T>(fn: () => T): T {
+export function runForDefinition<T>(definition: string, fn: () => T): T {
   const access = currentVaultAccess();
-  return ambientVaultAccess.run(access?.byApproval() ?? null, fn);
+  return ambientVaultAccess.run(
+    access?.forDefinition(definition) ?? null,
+    fn,
+  );
 }
 
 export async function checkStepAccess(
