@@ -665,7 +665,7 @@ Deno.test({
       await Deno.mkdir(dirname(copyDb), { recursive: true });
       const b = await world.machine("b", { lockTimeoutMs: 500 });
       const lockPath = await b.send({ kind: "restoreLock" }) as string;
-      await Deno.mkdir(dirname(lockPath), { recursive: true });
+      await Deno.mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
       const lock = await Deno.open(lockPath, {
         read: true,
         write: true,
