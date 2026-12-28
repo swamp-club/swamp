@@ -34,6 +34,7 @@ const MAX_LOADED_EVENTS = 50_000;
 // a query stops at the first date boundary past this, so a narrow filter over a wide window stays bounded
 const MAX_SCANNED_EVENTS = 10 * MAX_LOADED_EVENTS;
 const PARENT_LOOKBACK_DAYS = 90;
+const MAX_NAMED_SEQUENCES = 10;
 const LOOKBACK_LIST_DAYS = 7;
 const LOOKBACK_READ_CONCURRENCY = 16;
 const HMAC_HEX_PATTERN = /^[0-9a-f]{64}$/;
@@ -108,8 +109,9 @@ interface ChainRun {
   readonly first: ChainedAuditEvent;
   /** the first event's parent is in the same file */
   readonly linked: boolean;
-  lastSequence: number;
-  lastDigest: string;
+  /** when the event after the first was written */
+  secondAt?: string;
+  last: ChainedAuditEvent;
 }
 
 interface ChainFile {
@@ -242,14 +244,13 @@ async function linkedRuns(
     let run = parent === undefined ? undefined : byLastDigest.get(parent);
     if (run && parent !== undefined) {
       byLastDigest.delete(parent);
-      run.lastSequence = event.sequence;
-      run.lastDigest = event.digest;
+      run.secondAt ??= event.timestamp;
+      run.last = event;
     } else {
       run = {
         first: event,
         linked: parent !== undefined,
-        lastSequence: event.sequence,
-        lastDigest: event.digest,
+        last: event,
       };
       runs.push(run);
     }
@@ -269,33 +270,44 @@ async function withoutParentIn(
   return left;
 }
 
-/** links run starts to events of the range and counts the chains, one per event nothing follows */
+interface LinkedRange {
+  /** run starts with no parent in the range */
+  readonly orphans: readonly ChainedAuditEvent[];
+  /** the events nothing follows, one per chain */
+  readonly tips: readonly ChainedAuditEvent[];
+  /** when the event after a run start was written, by the start's digest */
+  readonly followedAt: ReadonlyMap<string, string>;
+}
+
 async function linkRange(
   store: AuditStore,
   files: readonly ChainFile[],
-): Promise<{ orphans: ChainedAuditEvent[]; chains: number }> {
+): Promise<LinkedRange> {
   const runs = files.flatMap((file) => file.runs);
-  const ends: DigestsBySequence = new Map();
-  for (const run of runs) addDigest(ends, run.lastSequence, run.lastDigest);
-
-  const tips = new Map(runs.map((run) => [run.lastDigest, run.lastSequence]));
+  const ends = digestsOf(runs.map((run) => run.last));
+  const tips = new Map(runs.map((run) => [run.last.digest, run.last]));
+  const followedAt = new Map<string, string>();
   let orphans: ChainedAuditEvent[] = [];
-  for (const { first, linked } of runs) {
+  for (const { first, linked, secondAt } of runs) {
+    if (secondAt !== undefined) followedAt.set(first.digest, secondAt);
     if (linked) continue;
     const parent = await findParent(first, ends);
     if (parent === undefined) orphans.push(first);
-    else tips.delete(parent);
+    else {
+      tips.delete(parent);
+      followedAt.set(parent, first.timestamp);
+    }
   }
 
   // a fork, or a second copy of an event, can start in the middle of another file's run
   for (const { key, runs } of files) {
     const inside = (sequence: number) =>
       runs.some((run) =>
-        run.first.sequence <= sequence && sequence < run.lastSequence
+        run.first.sequence <= sequence && sequence < run.last.sequence
       );
     if (
       !orphans.some((event) => inside(event.sequence - 1)) &&
-      ![...tips.values()].some(inside)
+      ![...tips.values()].some((tip) => inside(tip.sequence))
     ) continue;
     const events = (await readEventFile(store, key)).filter(isChained);
     const digests = digestsOf(events);
@@ -305,7 +317,17 @@ async function linkRange(
       if (parent !== undefined) tips.delete(parent);
     }
   }
-  return { orphans, chains: tips.size };
+  return { orphans, tips: [...tips.values()], followedAt };
+}
+
+/** an edited or deleted event leaves the chain before it ending early; retention leaves no such end */
+function followsCutChain(
+  orphan: ChainedAuditEvent,
+  { tips, followedAt }: LinkedRange,
+): boolean {
+  const next = followedAt.get(orphan.digest);
+  return next === undefined ||
+    tips.some((tip) => tip.sequence < orphan.sequence && tip.timestamp <= next);
 }
 
 /** looks for parents in the days before the range, newest first; an object's name bounds the sequences it holds */
@@ -532,7 +554,7 @@ export class AuditQueryService {
     );
     const lowest = lowestEvent.sequence;
     const highest = runs.reduce(
-      (max, run) => Math.max(max, run.lastSequence),
+      (max, run) => Math.max(max, run.last.sequence),
       lowest,
     );
     const isPartialRange = lowest > 1;
@@ -546,11 +568,12 @@ export class AuditQueryService {
       };
     }
 
-    const { orphans, chains } = await linkRange(this.#store, files);
+    const linked = await linkRange(this.#store, files);
+    const chains = linked.tips.length;
     const broken: ChainedAuditEvent[] = [];
     const unchecked: ChainedAuditEvent[] = [];
     const startedEarlier: ChainedAuditEvent[] = [];
-    for (const event of orphans) {
+    for (const event of linked.orphans) {
       if (event.sequence <= 1) {
         if (!(await verifyChain([event], CHAIN_SEED_DIGEST)).valid) {
           broken.push(event);
@@ -566,14 +589,15 @@ export class AuditQueryService {
 
     const earlier = await linkEarlier(this.#store, dates[0], startedEarlier);
     // retention can remove the parents of the oldest day's chains, so there a missing parent is no evidence
-    const oldestDay = isPartialRange && !earlier.earlierEvents
-      ? new Set(
-        files.filter((file) => file.date === files[0].date)
-          .flatMap((file) => file.runs.map((run) => run.first)),
-      )
+    const oldestDay = files.filter((file) => file.date === files[0].date)
+      .flatMap((file) => file.runs.map((run) => run.first));
+    const trimmed = !earlier.earlierEvents &&
+        oldestDay.every((event) => event.sequence > 1)
+      ? new Set(oldestDay)
       : new Set<ChainedAuditEvent>();
     for (const event of earlier.orphans) {
-      (oldestDay.has(event) ? unchecked : broken).push(event);
+      const exempt = trimmed.has(event) && !followsCutChain(event, linked);
+      (exempt ? unchecked : broken).push(event);
     }
 
     const eventsChecked = chainedCount - unchecked.length;
@@ -582,7 +606,12 @@ export class AuditQueryService {
     if (broken.length === 0) {
       const several = chains > 1 ? ` in ${chains} chains` : "";
       const skipped = unchecked.length > 1
-        ? `; ${unchecked.length} events follow events that are not in the range or are no longer stored, and could not be checked`
+        ? `; ${unchecked.length} events (sequences ${
+          unchecked.slice(0, MAX_NAMED_SEQUENCES).map((e) => e.sequence)
+            .join(", ")
+        }${
+          unchecked.length > MAX_NAMED_SEQUENCES ? ", ..." : ""
+        }) follow events that are not in the range or are no longer stored, and could not be checked`
         : "";
       return {
         valid: true,
@@ -596,7 +625,7 @@ export class AuditQueryService {
     const firstBroken = broken.reduce((min, event) =>
       event.sequence < min.sequence ? event : min
     );
-    const writer = chains > 1
+    const writer = firstOfInstance.size > 1
       ? `, in an event of serve instance ${firstBroken.instanceId}`
       : "";
     return {

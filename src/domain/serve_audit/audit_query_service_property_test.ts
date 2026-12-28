@@ -44,7 +44,10 @@ const arbSessions: fc.Arbitrary<Session[]> = fc.array(
     day: fc.nat({ max: DAYS.length - 1 }),
   }),
   { minLength: 1, maxLength: 6 },
-);
+).map((sessions) => {
+  const days = sessions.map((session) => session.day).sort();
+  return sessions.map((session, i) => ({ ...session, day: days[i] }));
+});
 
 async function filesOf(
   sessions: readonly Session[],
@@ -152,5 +155,37 @@ Deno.test("AuditQueryService.verify property: a deleted event that another follo
         [false, target.sequence + 1],
       );
     }),
+  );
+});
+
+Deno.test("AuditQueryService.verify property: on the oldest day retention left, an edit that also renames the instance is reported", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 3, max: 12 }),
+      fc.nat(),
+      fc.boolean(),
+      async (length, pick, gap) => {
+        const files = await filesOf([
+          { from: undefined, batches: [4], day: 0 },
+          { from: 3, batches: [length], day: 1 },
+        ]);
+        const kept = files[1];
+        const at = 1 + pick % (length - 1);
+        const forged = kept.with(at, {
+          ...kept[at],
+          instanceId: "renamed",
+          action: "forged",
+          timestamp: kept[0].timestamp,
+        });
+        const hidesDeletion = gap && at > 1;
+        const result = await verifyFiles([
+          hidesDeletion ? forged.toSpliced(at - 1, 1) : forged,
+        ]);
+        assertEquals(
+          [result.valid, result.brokenAt],
+          [false, kept[at].sequence],
+        );
+      },
+    ),
   );
 });

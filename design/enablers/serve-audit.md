@@ -125,28 +125,40 @@ instance that continued it.
 `audit.verify` therefore links by digest. Every event must follow some event one
 sequence lower, whichever serve wrote it, or the seed for sequence 1. The event
 format records nothing about chains, so stores written by earlier versions
-verify too. With several chains the message counts them, and a break names the
-instance that wrote the event.
+verify too. The message counts the chains when there are several, and a break
+names the instance that wrote the event when several wrote the range.
 
 A chain can begin before the range. When the first event of an instance has no
 parent in the range, verify looks for it in earlier days, newest first, up to 90
 days back, and reports a break if it is not there. Two cases are left unchecked
-instead, and are not counted as checked: the lowest event of a range that does
-not start at sequence 1, and, on the oldest day that has events, the first event
-of each instance, whose parent retention may have removed.
+instead, are not counted as checked, and are named in the message when there is
+more than one: the lowest event of a range that does not start at sequence 1,
+and the start of a chain that retention cut.
+
+Retention is taken to have cut a chain only when all of these hold, because the
+`instanceId` of an edited event proves nothing:
+
+- No earlier day in reach has events, and the event is on the oldest day in the
+  range that has any.
+- That day has no sequence 1, which would mean the log is complete.
+- Another event follows it.
+- No chain ends at a lower sequence before that following event was written. An
+  edited or deleted event leaves such an end behind it.
 
 What verify cannot see:
 
 - The last events of a chain can be deleted unnoticed, and each fork has such an
   end.
-- On the oldest day left by retention, an event deleted just before another
-  instance continued the chain goes unnoticed, as does an edit to one of the
-  unchecked events.
+- On the oldest day left by retention, an edit to the first event of a fork goes
+  unnoticed when another chain continues from the same parent, as does an edit
+  to one of the unchecked events.
 - The digest has no key, so someone who can write to the store can add a chain
   that verifies. The chain count shows it.
 
-A serve that wrote nothing for so long that retention removed its last event,
-while others kept writing, is reported as broken when it writes again.
+Two untouched logs still read as broken: one where a serve wrote nothing for so
+long that retention removed its last event while others kept writing, and one
+where, on the oldest day left by retention, a chain ended before a cut chain
+with higher sequences wrote its second event.
 
 ## Delivery to sinks
 

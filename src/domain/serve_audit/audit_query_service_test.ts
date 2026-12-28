@@ -1510,8 +1510,13 @@ Deno.test("AuditQueryService.verify: chains whose start retention removed verify
   const b = new AuditChainState();
   await serveWrites(a, "a", 3);
   await serveWrites(b, "b", 6);
-  const aLater = await serveWrites(a, "a", 3, "2026-03-02");
-  const bLater = await serveWrites(b, "b", 3, "2026-03-02");
+  const bLater = await serveWrites(b, "b", 4, "2026-03-02");
+  const aLater = (await serveWrites(a, "a", 2, "2026-03-02")).concat(
+    await makeChainedEvent("workspace.list", a, {
+      instanceId: "a",
+      timestamp: "2026-03-02T18:00:00.000Z",
+    }),
+  );
 
   const whole = await verifyDays(
     storeOfBatches(aLater, bLater),
@@ -1520,16 +1525,44 @@ Deno.test("AuditQueryService.verify: chains whose start retention removed verify
   );
   assertEquals(whole, {
     valid: true,
-    eventsChecked: 4,
+    eventsChecked: 5,
     message:
-      "Chain integrity verified: 4 events in 2 chains, sequences 4-9; 2 events follow events that are not in the range or are no longer stored, and could not be checked",
+      "Chain integrity verified: 5 events in 2 chains, sequences 4-10; 2 events (sequences 4, 7) follow events that are not in the range or are no longer stored, and could not be checked",
   });
 
   const lost = await verifyDays(
-    storeOfBatches(aLater, bLater.toSpliced(1, 1)),
+    storeOfBatches(aLater, bLater.toSpliced(2, 1)),
     "2026-03-02",
   );
-  assertEquals([lost.valid, lost.brokenAt], [false, 9]);
+  assertEquals([lost.valid, lost.brokenAt], [false, 10]);
+});
+
+Deno.test("AuditQueryService.verify: on the oldest day an event lost before a new instance continued the chain is found", async () => {
+  const chain = new AuditChainState();
+  await serveWrites(chain, "a", 3);
+  const a = await serveWrites(chain, "a", 3, "2026-03-02");
+  const b = await serveWrites(chain, "b", 3, "2026-03-02");
+  const lost = await verifyDays(storeOfBatches(a.slice(0, 2), b), "2026-03-02");
+  assertEquals([lost.valid, lost.brokenAt], [false, 7]);
+});
+
+Deno.test("AuditQueryService.verify: a chain that starts over on a later day does not turn a chain cut by retention into a break", async () => {
+  const a = new AuditChainState();
+  const b = new AuditChainState();
+  await serveWrites(a, "a", 3);
+  await serveWrites(b, "b", 6);
+  const result = await verifyDays(
+    storeOfBatches(
+      await serveWrites(a, "a", 2, "2026-03-02"),
+      await serveWrites(b, "b", 2, "2026-03-02"),
+      await serveWrites(a, "a", 2, "2026-03-03"),
+      await serveWrites(b, "b", 2, "2026-03-03"),
+      await serveWrites(new AuditChainState(), "c", 2, "2026-03-03"),
+    ),
+    "2026-03-02",
+    "2026-03-03",
+  );
+  assertEquals([result.valid, result.eventsChecked], [true, 8]);
 });
 
 Deno.test("AuditQueryService.verify: a range of one chain that starts mid-chain reads no earlier day", async () => {
