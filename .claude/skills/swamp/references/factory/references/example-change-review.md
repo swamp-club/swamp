@@ -52,13 +52,9 @@ const states = [
   "rejected",
 ];
 export const workingStates = ["checking", "deciding"];
-const housekeeping = {
-  ...Object.fromEntries(
-    ["note", "link", "advance"].map((m) => [m, { from: states }]),
-  ),
-  // only where a resend is allowed, so a refused resend changes no field
-  set_field: { from: ["approving", "needs_attention"] },
-};
+const housekeeping = Object.fromEntries(
+  ["note", "link", "set_field", "advance"].map((m) => [m, { from: states }]),
+);
 const F = 'self.data["note-findings-request"]',
   E = 'self.data["note-evidence-request"]',
   D = 'self.data["note-decision-request"]';
@@ -606,12 +602,12 @@ The answer names the version the person read: `subject` is the item's
 `subjects.request` from `summary`, read when they read the request. Never fill
 it from the item's current version inside the workflow: if the file was changed
 and resent after they read it, their answer would approve a version they never
-saw. `same` refuses an answer for an older version, and the override is recorded
-on the version named, so a stale answer never moves the item. An answer approves
-the version in the record, not the file as it is now: whatever acts on an
-approved request uses the digest in the approved subject (the override's
-`subject`), not the item's `digest` field, and refuses a file whose hash
-differs.
+saw. `same` refuses an answer for an older version, or once the item has left
+`approving`, and the override is recorded on the version named, so a stale
+answer never moves the item. An answer approves the version in the record, not
+the file as it is now: whatever acts on an approved request uses the digest in
+the approved subject (the override's `subject`), not the item's `digest` field,
+and refuses a file whose hash differs.
 
 ```yaml
 name: change-answer
@@ -639,7 +635,7 @@ jobs:
         dependsOn: [{ step: now, condition: { type: succeeded } }]
         task: {
           "type": "assert",
-          "expr": "steps.now.outputs.subjects.request == inputs.subject",
+          "expr": "data.lifecycleState(inputs.item) == 'approving' && steps.now.outputs.subjects.request == inputs.subject",
           "message": "This answer is for a version that is no longer waiting: read the request again",
           "severity": "high",
         }
@@ -682,7 +678,8 @@ jobs:
 After `needs_attention`, or while it waits for Ann, the person fixes the request
 and gives its new digest (`sha256:<hash>`, as when opening); the item goes back
 to `checking` and is checked again, and an answer for the old version is
-refused. A finished item can't be resent.
+refused. `waiting` refuses a resend from any other state before any field
+changes, so a finished item can't be resent.
 
 ```yaml
 name: change-again
@@ -696,7 +693,15 @@ inputs:
 jobs:
   - name: again
     steps:
+      - name: waiting
+        task: {
+          "type": "assert",
+          "expr": "data.lifecycleState(inputs.item) in ['approving', 'needs_attention']",
+          "message": "Only a request that waits for an answer or a fix can be sent again",
+          "severity": "high",
+        }
       - name: digest
+        dependsOn: [{ step: waiting, condition: { type: succeeded } }]
         task: {
           "type": "behavior",
           "behavior": "${{ inputs.item }}",
