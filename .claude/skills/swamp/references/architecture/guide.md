@@ -65,10 +65,11 @@ scenario-based examples, see
 When explaining a design trade-off or justifying an architectural choice to a
 human, cite the source you relied on:
 
-### Developer-facing (in-repo)
+### Developer-facing (swamp source repo)
 
-These live in `design/` at the repository root and document internal
-architecture decisions:
+These document internal architecture decisions. They live in the swamp source
+repo, not in the user's repo; read one at
+`https://raw.githubusercontent.com/swamp-club/swamp/main/<path>`:
 
 - `design/architecture.md` — top-level architecture overview (purpose, storage,
   behaviors, workflows)
@@ -85,12 +86,15 @@ architecture decisions:
 
 ### User-facing (swamp manual)
 
-These live in the swamp manual at `swamp-club/swamp-club` under
-`content/manual/explanation/` and provide stable, versioned conceptual
-overviews:
+Conceptual overviews in the published manual:
 
-- `how-swamp-works.md` — how swamp works end-to-end
-- `models-types-and-methods.md` — behaviors, types, and methods explained
+- [How Swamp Works](https://swamp-club.com/manual/explanation/how-swamp-works.md)
+  — how swamp works end-to-end
+- [Behaviors, Types, and Methods](https://swamp-club.com/manual/explanation/behaviors-types-and-methods.md)
+  — behaviors, types, and methods explained
+
+For any other concept, search `https://swamp-club.com/llms.txt` for a
+`/manual/explanation/` page.
 
 When answering architectural questions, prefer the user-facing manual docs for
 human-facing explanations and the developer-facing design docs for

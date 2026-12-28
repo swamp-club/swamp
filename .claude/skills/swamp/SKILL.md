@@ -79,6 +79,7 @@ Route to the right guide based on what the user needs.
 | Dashboard theme — white-label colours, logo, name, fonts for serve, dashboard and apps                  | [references/serve/dashboard-theme.md](references/serve/dashboard-theme.md)                           |
 | swamp start from another machine — HTTPS (Tailscale, Caddy, certificates), browser sign-in              | [references/start/guide.md](references/start/guide.md)                                               |
 | Troubleshooting — errors, health checks, diagnostics                                                    | [references/troubleshooting/guide.md](references/troubleshooting/guide.md)                           |
+| Documentation, or no guide above fits — search the manual index for the topic, read its `.md` page      | `https://swamp-club.com/llms.txt` (79 KB, one link per line: filter it)                              |
 
 ## Common Commands
 
