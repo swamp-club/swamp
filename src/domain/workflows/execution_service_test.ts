@@ -8124,6 +8124,189 @@ Deno.test("assert: model.method() with int inputs runs the method and passes", a
   assertEquals(received, [{ n: 1, l: [1] }]);
 });
 
+interface ProbeGuardResult {
+  run: WorkflowRun;
+  storedInputs: Record<string, unknown>;
+  received: { name: string; seen: string }[];
+}
+
+// a false model.method() guard runs on the real executor, which assigns the
+// called behavior's self and inputs on the context it is given
+async function runWithProbeGuard(
+  steps: (modelType: string) => Step[],
+  options: { approveGate?: boolean } = {},
+): Promise<ProbeGuardResult> {
+  const { z } = await import("zod");
+  const { modelRegistry } = await import("../models/model.ts");
+  const { initializeLogging } = await import(
+    "../../infrastructure/logging/logger.ts"
+  );
+  await initializeLogging({});
+  const modelType = ModelType.create(
+    `@test-6501/recorder-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const received: { name: string; seen: string }[] = [];
+  modelRegistry.register({
+    type: modelType,
+    version: "2026.01.01.1",
+    globalArguments: z.object({}),
+    resources: {},
+    methods: {
+      run: {
+        description: "records its behavior name and argument",
+        arguments: z.object({ seen: z.string() }),
+        execute: (args: { seen: string }, context) => {
+          received.push({ name: context.definition.name, seen: args.seen });
+          return Promise.resolve({});
+        },
+      },
+    },
+  });
+
+  const resolver: DirectTypeResolver = (_type, name, _method, inputs) =>
+    Promise.resolve({
+      definition: Definition.create({ name, type: modelType.normalized }),
+      modelType,
+      created: true,
+      routedMethodInputs: inputs,
+    });
+
+  let result: ProbeGuardResult | undefined;
+  await withTempDir(async (tempDir) => {
+    const definitionRepo = new YamlDefinitionRepository(tempDir);
+    for (const name of ["probe", "second-probe", "deploy"]) {
+      await definitionRepo.save(
+        modelType,
+        Definition.create({
+          name,
+          type: modelType.normalized,
+          inputs: {
+            type: "object",
+            properties: { target: { type: "string" } },
+          },
+          methods: { run: { arguments: { seen: "${{ inputs.target }}" } } },
+        }),
+      );
+    }
+
+    const workflowRepo = new InMemoryWorkflowRepository();
+    const runRepo = new InMemoryWorkflowRunRepository();
+    const workflow = Workflow.create({
+      name: "probe-guard",
+      inputs: { type: "object", properties: { target: { type: "string" } } },
+      jobs: [Job.create({ name: "main", steps: steps(modelType.normalized) })],
+    });
+    await workflowRepo.save(workflow);
+
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    try {
+      const service = new WorkflowExecutionService(
+        workflowRepo,
+        runRepo,
+        tempDir,
+        new DefaultStepExecutor(undefined, resolver),
+        undefined,
+        catalogStore,
+      );
+      let run = await service.execute(workflow.name, {
+        inputs: { target: "staging" },
+      });
+      const storedInputs = { ...run.inputs };
+      if (options.approveGate) {
+        assertEquals(run.status, "suspended");
+        await approveWaitingGate(runRepo, workflow, run.id, true);
+        const resumed = await resumeToEnd(service, workflow, run.id);
+        assert(resumed, "expected the resumed run to end");
+        run = resumed;
+      }
+      result = { run, storedInputs, received };
+    } finally {
+      catalogStore.close();
+    }
+  });
+  assert(result, "expected a completed run");
+  return result;
+}
+
+const PROD_PROBE_GUARD =
+  "${{ model.method('probe', 'run', {'target': 'prod'}) == null }}";
+
+Deno.test("guard: model.method() arguments do not replace the run's inputs for the guarded step", async () => {
+  const { run, received } = await runWithProbeGuard(() => [
+    Step.create({
+      name: "deploy",
+      task: StepTask.model("deploy", "run"),
+      guard: PROD_PROBE_GUARD,
+    }),
+  ]);
+  assertEquals(run.status, "succeeded");
+  assertEquals(received, [
+    { name: "probe", seen: "prod" },
+    { name: "deploy", seen: "staging" },
+  ]);
+});
+
+Deno.test("guard: model.method() arguments are not stored with a run suspended at the guarded approval gate", async () => {
+  const { run, storedInputs, received } = await runWithProbeGuard(() => [
+    Step.create({
+      name: "ok",
+      task: StepTask.manualApproval("Deploy to ${{ inputs.target }}?"),
+      guard:
+        "${{ model.method('probe', 'run', {'target': 'prod', 'extra': 'x'}) == null }}",
+    }),
+    Step.create({
+      name: "deploy",
+      task: StepTask.model("deploy", "run"),
+      dependsOn: [{ step: "ok", condition: TriggerCondition.succeeded() }],
+    }),
+  ], { approveGate: true });
+  assertEquals(storedInputs, { target: "staging" });
+  assertEquals(run.status, "succeeded");
+  assertEquals(received, [
+    { name: "probe", seen: "prod" },
+    { name: "deploy", seen: "staging" },
+  ]);
+});
+
+Deno.test("guard: a false model.method() guard leaves the forEach item readable in the step's behaviorName", async () => {
+  const { run, received } = await runWithProbeGuard((modelType) => [
+    Step.create({
+      name: "deploy-${{ self.region }}",
+      forEach: { item: "region", in: '${{ ["a", "b"] }}' },
+      concurrency: 1,
+      task: StepTask.directExecution(
+        modelType,
+        "deploy-${{ self.region }}",
+        "run",
+        { seen: "${{ self.region }}" },
+      ),
+      guard: PROD_PROBE_GUARD,
+    }),
+  ]);
+  assertEquals(run.status, "succeeded");
+  assertEquals(received.filter(({ name }) => name !== "probe"), [
+    { name: "deploy-a", seen: "a" },
+    { name: "deploy-b", seen: "b" },
+  ]);
+});
+
+Deno.test("guard: a second model.method() call does not see the first call's arguments", async () => {
+  const { run, received } = await runWithProbeGuard(() => [
+    Step.create({
+      name: "deploy",
+      task: StepTask.model("deploy", "run"),
+      guard:
+        "${{ model.method('probe', 'run', {'target': 'prod'}) == null || model.method('second-probe', 'run') == null }}",
+    }),
+  ]);
+  assertEquals(run.status, "succeeded");
+  assertEquals(received, [
+    { name: "probe", seen: "prod" },
+    { name: "second-probe", seen: "staging" },
+    { name: "deploy", seen: "staging" },
+  ]);
+});
+
 Deno.test("suspend: parallel sibling steps complete before suspension is persisted", async () => {
   await withTempDir(async (tempDir) => {
     const workflowRepo = new InMemoryWorkflowRepository();

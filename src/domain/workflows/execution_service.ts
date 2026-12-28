@@ -9243,7 +9243,8 @@ export class WorkflowExecutionService {
           stepName: syntheticName,
           repoDir: this.repoDir,
           signal: options.signal ?? new AbortController().signal,
-          expressionContext: stepExprContext,
+          // the executor assigns self and inputs on the context it is given
+          expressionContext: stepExprContext && { ...stepExprContext },
           catalogStore: this.catalogStore,
           dataBaseDir: this.dataBaseDir,
           definitionRepo: this.definitionRepo,
