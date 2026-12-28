@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import type { Commit } from "../../domain/datastore_v3/commit.ts";
@@ -122,6 +122,7 @@ function installOf(
     entries: read.entries as ObservedBaseEntry[],
     removed: read.removed,
     mode,
+    horizon: read.horizon,
     readModelCursor,
   };
 }
@@ -758,5 +759,51 @@ Deno.test("SqliteCommitStore.installPartitionBases: the prepares, the wait for t
         );
       }
     });
+  });
+});
+
+Deno.test("SqliteCommitStore.installPartitionBase: a copy that follows by difference forgets a deleted file once serve's horizon passes it, and never before serve does (swamp-club#6427)", async () => {
+  await withStores(async (serve, copy, paths) => {
+    await serve.ensureBaseFilesRemovedIndex();
+    await copy.ensureBaseFilesRemovedIndex();
+    const files = (path: string, present: number) =>
+      rows(
+        path,
+        `SELECT record_key FROM base_files WHERE present = ${present} ORDER BY record_key`,
+      ).map((row) => String(row.record_key));
+    let seq = 0;
+    let since: number | undefined;
+    const held: number[] = [];
+    // each round saves a version, deletes the one before it, folds and follows
+    for (let round = 1; round <= 6; round++) {
+      await both(serve, copy, await save("a", round, ++seq));
+      if (round > 1) {
+        await both(
+          serve,
+          copy,
+          modelCommit(++seq, [deleteVersion("a", round - 1)], {
+            fence: 1,
+            txnId: `txn-${seq}`,
+          }),
+        );
+      }
+      await serve.compactHistory(serve.highWaterMark().cursor, {
+        clock: () => new Date(round * 1_000),
+        // what the round before the last removed
+        pruneRemovedBefore: new Date((round - 1) * 1_000),
+      });
+      const read = await readOf(serve, since);
+      const outcome = await copy.installPartitionBase(
+        installOf(read, since === undefined ? "whole" : "difference"),
+      );
+      assertEquals(outcome.kind, "installed");
+      since = read.seq;
+      assertEquals(files(paths.copy, 1), files(paths.serve, 1));
+      const copied = files(paths.copy, 0);
+      for (const key of files(paths.serve, 0)) assert(copied.includes(key));
+      held.push(copied.length);
+    }
+    // the last removal, and the one before it until the next horizon passes it
+    assertEquals(held, [0, 1, 2, 2, 2, 2]);
   });
 });

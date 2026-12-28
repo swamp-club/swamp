@@ -483,7 +483,7 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes two empty probe files to learn how the scratch filesystem folds names; no content at all.",
     "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: writeAtomic":
       "Writes an object's bytes exactly as the bucket already stores them, into a migration scratch tree; never a value derived from an expression.",
-    "src/infrastructure/datastore_v3/base_files_owner_index.ts: ensureV3BaseFilesOwnerIndex":
+    "src/infrastructure/datastore_v3/base_files_owner_index.ts: ensureIndexes":
       "Writes an empty marker file whose mtime records a failed index build; no content at all.",
     "src/infrastructure/datastore_v3/migration/empty_set_aside.ts: applyEmptySetAside":
       "Writes a latest marker's version number, never a value derived from an expression.",

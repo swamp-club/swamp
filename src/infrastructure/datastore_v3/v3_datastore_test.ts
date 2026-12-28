@@ -721,11 +721,14 @@ Deno.test("openV3Datastore: compactHistoryNow says how far a history short of th
         await handle.commitStore.append(await commit(seq));
       }
       const batches: number[] = [];
+      assertEquals(handle.commitStore.hasBaseFilesRemovedIndex(), false);
       const run = await handle.compactHistoryNow(
         signal(),
         (totals) => batches.push(totals.compacted),
       );
       assert(run.due);
+      // no serve opens this store, so its first fold builds what expiry needs
+      assertEquals(handle.commitStore.hasBaseFilesRemovedIndex(), true);
       assertEquals(run.report.compacted, 600);
       assertEquals(run.report.point, 600);
       // a batch is cut by time, so only its bounds are certain

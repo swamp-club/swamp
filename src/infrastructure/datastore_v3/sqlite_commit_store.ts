@@ -116,6 +116,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   PartitionKey,
   RUN_PARTITION_RANGE,
+  SHARED_KEY_PARTITION_RANGE,
 } from "../../domain/datastore_v3/partition_key.ts";
 import { forwardedCommitClass } from "../../domain/datastore_v3/forwarded_commit_class.ts";
 import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
@@ -594,12 +595,52 @@ export const BASE_FILES_OWNER_INDEX = `
     ON base_files (owner, namespace, record_key);
 `;
 
+/**
+ * the rows of deleted files, by when each was removed; outside the migrations
+ * and built as BASE_FILES_OWNER_INDEX is. No row expires without it
+ */
+export const BASE_FILES_REMOVED_INDEX = `
+  CREATE INDEX IF NOT EXISTS base_files_removed
+    ON base_files (owner, namespace, COALESCE(changed_seq, 0)) WHERE present = 0;
+`;
+
 /** a namespace whose last batch read serve refused; outside the migrations, so no schema bump */
 const FOLLOW_BATCH_REFUSED = `
   CREATE TABLE IF NOT EXISTS follow_batch_refused (
     namespace TEXT PRIMARY KEY
   ) STRICT, WITHOUT ROWID;
 `;
+
+/** at least one chunk, then on until `until`; false when it came with more to do */
+function inChunks(
+  until: number,
+  change: (limit: number) => number | bigint,
+): boolean {
+  while (Number(change(REMOVED_FILES_CHUNK)) === REMOVED_FILES_CHUNK) {
+    if (performance.now() >= until) return false;
+  }
+  return true;
+}
+
+function hasSharedKeys(partition: string): boolean {
+  const { from, to } = SHARED_KEY_PARTITION_RANGE;
+  return partition >= from && partition < to;
+}
+
+/**
+ * a definition's row stays while another partition holds a record at its key: a
+ * copy may yet replay that put, which only the row's mark refuses
+ */
+const NOT_HELD_ELSEWHERE =
+  "AND f.record_key NOT IN (SELECT r.record_key FROM base_records AS r " +
+  `WHERE r.namespace = ?2 AND r.partition >= '${SHARED_KEY_PARTITION_RANGE.from}' ` +
+  `AND r.partition < '${SHARED_KEY_PARTITION_RANGE.to}') `;
+
+function hasIndex(db: DatabaseSync, name: string): boolean {
+  return db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+  ).get(name) !== undefined;
+}
 
 /** The owner row of `db` (swamp-club#4063), undefined when it holds none. */
 function readOwner(db: DatabaseSync): DatastoreOwner | undefined {
@@ -755,6 +796,9 @@ const REBUILD_PAGE = 50;
 export const COMPACTION_BATCH = 250;
 
 const FOLD_SLICE_MS = 50;
+/** how long one transaction spends forgetting deleted files' rows; the rest wait for the next */
+const REMOVED_FILES_SLICE_MS = 10;
+const REMOVED_FILES_CHUNK = 500;
 
 /**
  * a batch stops taking work once it has held the store's queue this long, so
@@ -1346,9 +1390,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
 
   hasBaseFilesOwnerIndex(): boolean {
     this.#assertOpen();
-    return this.#db.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'base_files_by_owner'",
-    ).get() !== undefined;
+    return hasIndex(this.#db, "base_files_by_owner");
+  }
+
+  hasBaseFilesRemovedIndex(): boolean {
+    this.#assertOpen();
+    return hasIndex(this.#db, "base_files_removed");
   }
 
   /**
@@ -1357,15 +1404,37 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    * held, so this process's writes wait in it rather than on SQLite's busy timeout.
    */
   ensureBaseFilesOwnerIndex(
-    build?: (path: string) => Promise<void>,
+    build?: (path: string, sql: string) => Promise<void>,
+  ): Promise<boolean> {
+    return this.#ensureIndex(
+      () => this.hasBaseFilesOwnerIndex(),
+      BASE_FILES_OWNER_INDEX,
+      build,
+    );
+  }
+
+  /** as {@link ensureBaseFilesOwnerIndex}, for the index expiry reads */
+  ensureBaseFilesRemovedIndex(
+    build?: (path: string, sql: string) => Promise<void>,
+  ): Promise<boolean> {
+    return this.#ensureIndex(
+      () => this.hasBaseFilesRemovedIndex(),
+      BASE_FILES_REMOVED_INDEX,
+      build,
+    );
+  }
+
+  #ensureIndex(
+    built: () => boolean,
+    sql: string,
+    build: ((path: string, sql: string) => Promise<void>) | undefined,
   ): Promise<boolean> {
     if (this.#closed) return Promise.reject(closedError());
     return this.#enqueue(async () => {
-      if (this.hasBaseFilesOwnerIndex()) return false;
+      if (built()) return false;
       const path = this.#connectionKey;
-      if (build === undefined || path === undefined) {
-        this.#db.exec(BASE_FILES_OWNER_INDEX);
-      } else await build(path);
+      if (build === undefined || path === undefined) this.#db.exec(sql);
+      else await build(path, sql);
       return true;
     });
   }
@@ -2227,6 +2296,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         "DELETE FROM base_files WHERE +namespace = ? AND owner = ?",
       ).run(namespace, partition);
     } else {
+      base.stampRemovedFiles(
+        namespace,
+        partition,
+        compacted,
+        REMOVED_FILES_SLICE_MS,
+      );
       for (const removal of install.removed) {
         written++;
         if (removal.section === "record") {
@@ -2312,6 +2387,14 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         partition,
         snapshot.seq,
         snapshot.body,
+      );
+    }
+    if (install.mode === "difference" && install.horizon !== undefined) {
+      base.pruneRemovedFilesOf(
+        namespace,
+        partition,
+        install.horizon,
+        REMOVED_FILES_SLICE_MS,
       );
     }
     this.#finishInstall(base, namespace, partition, seq, removing);
@@ -3995,6 +4078,9 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           }
           if (pruneRemovedBefore !== undefined) {
             this.#base.pruneRemoved(pruneRemovedBefore, BASE_REMOVED_CAP);
+            this.#base.pruneRemovedFiles(
+              options.removedFilesSliceMs ?? REMOVED_FILES_SLICE_MS,
+            );
           }
         }
         options.beforeCommit?.();
@@ -5480,6 +5566,8 @@ interface CompactionTestHooks {
   readonly beforeCommit?: () => void;
   /** how long one of a batch's transactions folds before the loop turns */
   readonly sliceMs?: number;
+  /** how long a batch spends forgetting deleted files' rows; one chunk goes at any budget */
+  readonly removedFilesSliceMs?: number;
   /** stands in for the batch's measured time, per phase of the batch */
   readonly batchElapsedMs?: (phase: "read" | "rebuild" | "fold") => number;
 }
@@ -5601,6 +5689,8 @@ export interface PartitionBaseInstall {
   readonly entries: readonly ObservedBaseEntry[];
   readonly removed: readonly BaseRemoval[];
   readonly mode: "whole" | "difference";
+  /** serve's difference horizon: what it removed at or below it, it has forgotten */
+  readonly horizon?: number;
   /** the read model's applied cursor: nothing it has not applied is folded */
   readonly readModelCursor: number;
 }
@@ -5701,6 +5791,7 @@ class SqliteCompactedBase implements CompactedBaseWriter {
   readonly #serialized = new WeakMap<object, string>();
   /** Chunks released in the batch so far. */
   #released = 0;
+  #removedFilesAfter = { owner: "", namespace: "" };
 
   constructor(db: DatabaseSync) {
     this.#db = db;
@@ -5862,6 +5953,113 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     }
     this.#raiseHorizons.run(cutoff);
     this.#deleteRemovedBefore.run(cutoff);
+  }
+
+  /**
+   * forgets deleted files' rows no difference can name any more, as every later
+   * put is past the mark; a call its budget cuts short is resumed by the next
+   */
+  pruneRemovedFiles(budgetMs: number): void {
+    if (!hasIndex(this.#db, "base_files_removed")) return;
+    // only partitions holding such rows, never every one that has a horizon
+    const following = this.#db.prepare(
+      "SELECT owner, namespace FROM base_files INDEXED BY base_files_removed " +
+        "WHERE present = 0 AND (owner, namespace) > (?, ?) ORDER BY owner, namespace LIMIT 1",
+    );
+    const horizonOf = this.#db.prepare(
+      "SELECT seq FROM difference_horizons WHERE namespace = ? AND partition = ?",
+    );
+    const until = performance.now() + budgetMs;
+    do {
+      const { owner, namespace } = this.#removedFilesAfter;
+      const next = following.get(owner, namespace) as
+        | { owner: string; namespace: string }
+        | undefined;
+      if (next === undefined) {
+        this.#removedFilesAfter = { owner: "", namespace: "" };
+        return;
+      }
+      const horizon = horizonOf.get(next.namespace, next.owner) as
+        | { seq: number }
+        | undefined;
+      if (
+        horizon !== undefined &&
+        !this.#deleteRemovedFiles(
+          next.namespace,
+          next.owner,
+          horizon.seq,
+          until,
+          hasSharedKeys(next.owner) ? NOT_HELD_ELSEWHERE : "",
+        )
+      ) return;
+      this.#removedFilesAfter = next;
+    } while (performance.now() < until);
+  }
+
+  /**
+   * for a copy of a partition serve holds at `horizon`. A definition's rows wait
+   * for a whole install: the put they refuse may be in a commit not yet folded
+   */
+  pruneRemovedFilesOf(
+    namespace: string,
+    partition: string,
+    horizon: number,
+    budgetMs: number,
+  ): void {
+    if (
+      hasSharedKeys(partition) || !hasIndex(this.#db, "base_files_removed")
+    ) return;
+    this.#deleteRemovedFiles(
+      namespace,
+      partition,
+      horizon,
+      performance.now() + budgetMs,
+      // a row this install wrote is not stamped yet
+      "AND f.changed_seq IS NOT NULL ",
+    );
+  }
+
+  /**
+   * a copy learns no row's own seq, only that serve had removed it by `seq`;
+   * a row left for a later install gets a later seq, so it only stays longer
+   */
+  stampRemovedFiles(
+    namespace: string,
+    partition: string,
+    seq: number,
+    budgetMs: number,
+  ): void {
+    if (!hasIndex(this.#db, "base_files_removed")) return;
+    const stamp = this.#db.prepare(
+      "UPDATE base_files SET changed_seq = ? WHERE (namespace, record_key) IN (" +
+        "SELECT f.namespace, f.record_key FROM base_files AS f INDEXED BY base_files_removed " +
+        "WHERE f.owner = ? AND f.namespace = ? AND COALESCE(f.changed_seq, 0) = 0 " +
+        "AND f.changed_seq IS NULL AND f.present = 0 LIMIT ?)",
+    );
+    inChunks(
+      performance.now() + budgetMs,
+      (limit) => stamp.run(seq, partition, namespace, limit).changes,
+    );
+  }
+
+  /** false when `until` came with rows left */
+  #deleteRemovedFiles(
+    namespace: string,
+    partition: string,
+    horizon: number,
+    until: number,
+    only: string,
+  ): boolean {
+    const drop = this.#db.prepare(
+      "DELETE FROM base_files WHERE (namespace, record_key) IN (" +
+        "SELECT f.namespace, f.record_key FROM base_files AS f INDEXED BY base_files_removed " +
+        "WHERE f.owner = ?1 AND f.namespace = ?2 AND COALESCE(f.changed_seq, 0) <= ?3 " +
+        `AND f.present = 0 ${only}LIMIT ?4)`,
+    );
+    return inChunks(
+      until,
+      (limit) => drop.run(partition, namespace, horizon, limit).changes,
+    );
   }
 
   atCommit(_namespace: string, _partition: string, seq: number): void {
@@ -6650,8 +6848,9 @@ export class ObservedBaseStaging {
     const connection = openCommitsDatabase(path);
     try {
       connection.db.exec(STAGING_PROGRESS_SCHEMA);
-      // built while empty, so the copy a fresh load renames into place has it
+      // built while empty, so the copy a fresh load renames into place has them
       connection.db.exec(BASE_FILES_OWNER_INDEX);
+      connection.db.exec(BASE_FILES_REMOVED_INDEX);
     } catch (error) {
       connection.close();
       throw error;

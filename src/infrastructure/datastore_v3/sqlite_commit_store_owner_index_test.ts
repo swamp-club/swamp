@@ -26,6 +26,7 @@ import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.
 import { leaseOp } from "../../domain/datastore_v3/op.ts";
 import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
 import {
+  deleteVersion,
   modelCommit,
   modelPartition,
   savePut,
@@ -137,7 +138,8 @@ async function statementsDuring(fn: () => Promise<void>): Promise<string[]> {
 function planOf(path: string, sql: string): string {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    const slots = sql.match(/\?\d*/g)?.length ?? 0;
+    const slots = new Set(sql.match(/\?\d+/g) ?? []).size +
+      (sql.match(/\?(?!\d)/g)?.length ?? 0);
     return (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
       ...Array(slots).fill(null),
     ) as { detail: string }[]).map((row) => row.detail).join(" | ");
@@ -233,6 +235,80 @@ Deno.test("SqliteCommitStore: every query of a partition's file rows by owner, o
       await serve.close();
       await copy.close();
       await swapping.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore: forgetting deleted files' rows seeks their index by owner and seq, on serve and on a copy (swamp-club#6427)", async () => {
+  await withDir(async (dir) => {
+    const { serve, copies: [copy] } = await seeded(dir, 1);
+    try {
+      await serve.ensureBaseFilesRemovedIndex();
+      await copy.ensureBaseFilesRemovedIndex();
+      const partition = modelPartition().toString();
+      await copy.installPartitionBase(await wholeInstallOf(serve, partition));
+      const gone = modelCommit(
+        7,
+        [deleteVersion("a1", 1)],
+        { fence: 1, txnId: "delete-1" },
+      );
+      await serve.append(gone);
+      await copy.append(gone);
+      await serve.compactHistory(serve.highWaterMark().cursor);
+      const read = await serve.readBaseOfPartition("", partition, 6, 1e5);
+      if (typeof read === "string") throw new Error(`base read ${read}`);
+      const installed = await statementsDuring(async () => {
+        const outcome = await copy.installPartitionBase({
+          namespace: "",
+          partition,
+          seq: read.seq,
+          entries: read.entries as ObservedBaseEntry[],
+          removed: read.removed,
+          mode: "difference",
+          horizon: read.horizon,
+          readModelCursor: Number.MAX_SAFE_INTEGER,
+        });
+        assertEquals(outcome.kind, "installed");
+      });
+      await serve.append(
+        modelCommit(8, [await savePut("a8", 8), versionOp("a8", 8)], {
+          fence: 1,
+          txnId: "save-8",
+        }),
+      );
+      const folded = await statementsDuring(async () => {
+        await serve.compactHistory(serve.highWaterMark().cursor, {
+          pruneRemovedBefore: new Date(8_000_000_000_000),
+        });
+      });
+      const expiring = (sql: string) =>
+        sql.includes("AS f INDEXED BY base_files_removed");
+      assertEquals(folded.filter(expiring).length, 1);
+      assertEquals(
+        folded.filter((sql) => sql.includes("(owner, namespace) > (?, ?)")).map(
+          (sql) => planOf(join(dir, "serve.db"), sql),
+        ),
+        ["SEARCH base_files USING COVERING INDEX base_files_removed ((owner,namespace)>(?,?))"],
+      );
+      assertEquals(installed.filter(expiring).length, 2);
+      for (
+        const [path, statements] of [
+          [join(dir, "serve.db"), folded],
+          [join(dir, "copy-0.db"), installed],
+        ] as const
+      ) {
+        for (const sql of statements.filter(expiring)) {
+          const plan = planOf(path, sql);
+          assert(
+            /SEARCH f USING (COVERING )?INDEX base_files_removed \(owner=\? AND namespace=\? AND <expr>[<=]/
+              .test(plan),
+            `${sql}\n=> ${plan}`,
+          );
+        }
+      }
+    } finally {
+      await serve.close();
+      await copy.close();
     }
   });
 });
@@ -581,6 +657,8 @@ Deno.test("ensureV3BaseFilesOwnerIndex: a store closed under the build leaves no
     const commitsDb = join(dir, "commits.db");
     const built = await ensureV3BaseFilesOwnerIndex({
       ensureBaseFilesOwnerIndex: () =>
+        Promise.reject(new Error("Commit store is closed")),
+      ensureBaseFilesRemovedIndex: () =>
         Promise.reject(new Error("Commit store is closed")),
       closed: true,
     }, commitsDb);

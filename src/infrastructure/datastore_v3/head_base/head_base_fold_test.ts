@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import type { Commit } from "../../../domain/datastore_v3/commit.ts";
 import { observedBaseEntryToJSON } from "../../../domain/datastore_v3/observed_base.ts";
 import {
@@ -255,6 +256,47 @@ Deno.test("HeadBaseFolder: a seed whose copy's live marks are ahead of its base 
       await folder.close();
       await copy.close();
       await reference.close();
+    }
+  });
+});
+
+Deno.test("HeadBaseFolder: a fold forgets the files deleted longer ago than the retention, so a joining member is not sent them (swamp-club#6427)", async () => {
+  await withDir(async (dir) => {
+    const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+    const folder = new HeadBaseFolder(join(dir, "fold"), "");
+    const removedIn = (path: string) => {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        return (db.prepare(
+          "SELECT COUNT(*) AS n FROM base_files WHERE present = 0",
+        ).get() as { n: number }).n;
+      } finally {
+        db.close();
+      }
+    };
+    try {
+      await copy.append(await save(1, "a"));
+      await copy.append(await save(2, "a"));
+      await copy.compactHistory(1);
+      await seedFrom(copy, folder);
+      await copy.append(
+        modelCommit(3, [deleteVersion("a", 1)], { fence: 1, txnId: "gone" }),
+      );
+      await folder.append(await copy.changesSince(folder.head, 100));
+      assertEquals(removedIn((await folder.fold()).path), 1);
+      // as if that fold ran days ago
+      const db = new DatabaseSync(join(dir, "fold", "working.db"));
+      try {
+        db.exec("UPDATE base_removed SET removed_at = 0");
+      } finally {
+        db.close();
+      }
+      await copy.append(await save(4, "a"));
+      await folder.append(await copy.changesSince(folder.head, 100));
+      assertEquals(removedIn((await folder.fold()).path), 0);
+    } finally {
+      await folder.close();
+      await copy.close();
     }
   });
 });

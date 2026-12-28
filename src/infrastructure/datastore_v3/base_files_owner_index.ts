@@ -62,6 +62,7 @@ export function failedBuildMarkerPath(commitsDb: string): string {
 /** slow on a large store, so the caller's event loop keeps renewing its leases meanwhile */
 export async function buildBaseFilesOwnerIndexOffThread(
   path: string,
+  sql: string = BASE_FILES_OWNER_INDEX,
 ): Promise<void> {
   // the Worker's connection opens under it, as every commits.db connection does
   const gate = CommitsDbGate.holdShared(path, false);
@@ -79,14 +80,14 @@ export async function buildBaseFilesOwnerIndexOffThread(
         };
         worker.postMessage({
           path,
-          sql: BASE_FILES_OWNER_INDEX,
+          sql,
           busyTimeoutMs: BUILD_BUSY_TIMEOUT_MS,
         });
       },
     );
     if (!reply.ok) {
       throw new Error(
-        `Building the base files' owner index failed: ${reply.error}`,
+        `Building an index of the base files failed: ${reply.error}`,
       );
     }
   } finally {
@@ -98,15 +99,48 @@ export async function buildBaseFilesOwnerIndexOffThread(
 
 /**
  * a failure is logged and retried after FAILED_BUILD_BACKOFF_MS; every query
- * is correct without the index
+ * is correct without the indexes
  */
-export async function ensureV3BaseFilesOwnerIndex(
-  store: Pick<SqliteCommitStore, "ensureBaseFilesOwnerIndex" | "closed">,
+export function ensureV3BaseFilesOwnerIndex(
+  store: Pick<
+    SqliteCommitStore,
+    "ensureBaseFilesOwnerIndex" | "ensureBaseFilesRemovedIndex" | "closed"
+  >,
   commitsDb: string,
-  options: {
-    readonly build?: (path: string) => Promise<void>;
-    readonly now?: () => number;
-  } = {},
+  options: EnsureIndexOptions = {},
+): Promise<boolean> {
+  return ensureIndexes(store, commitsDb, options, async (build) => {
+    const owner = await store.ensureBaseFilesOwnerIndex(build);
+    return await store.ensureBaseFilesRemovedIndex(build) || owner;
+  });
+}
+
+/** what a compaction needs to forget deleted files, and no more than that */
+export function ensureV3BaseFilesRemovedIndex(
+  store: Pick<SqliteCommitStore, "ensureBaseFilesRemovedIndex" | "closed">,
+  commitsDb: string,
+  options: EnsureIndexOptions = {},
+): Promise<boolean> {
+  return ensureIndexes(
+    store,
+    commitsDb,
+    options,
+    (build) => store.ensureBaseFilesRemovedIndex(build),
+  );
+}
+
+interface EnsureIndexOptions {
+  readonly build?: IndexBuild;
+  readonly now?: () => number;
+}
+
+type IndexBuild = (path: string, sql: string) => Promise<void>;
+
+async function ensureIndexes(
+  store: Pick<SqliteCommitStore, "closed">,
+  commitsDb: string,
+  options: EnsureIndexOptions,
+  ensure: (build: IndexBuild) => Promise<boolean>,
 ): Promise<boolean> {
   const build = options.build ?? buildBaseFilesOwnerIndexOffThread;
   const now = options.now ?? Date.now;
@@ -123,12 +157,12 @@ export async function ensureV3BaseFilesOwnerIndex(
       "swamp.datastore.v3.base_files_owner_index",
       {},
       async (span) => {
-        const built = await store.ensureBaseFilesOwnerIndex(build);
+        const built = await ensure(build);
         span.setAttribute("swamp.datastore.v3.index.built", built);
         return built;
       },
     );
-    if (built) logger.info`Built the datastore's base files owner index`;
+    if (built) logger.info`Built the datastore's base files indexes`;
     if (failedAt !== undefined) await Deno.remove(marker).catch(() => {});
     return built;
   } catch (error) {
@@ -140,7 +174,7 @@ export async function ensureV3BaseFilesOwnerIndex(
       await Deno.utime(marker, at, at).catch(() => {});
     }
     logger
-      .warn`Building the datastore's base files owner index failed; base reads walk every file, and the build is tried again in an hour: ${error}`;
+      .warn`Building the datastore's base files indexes failed; until it is tried again in an hour, base reads may walk every file and deleted files' rows are kept: ${error}`;
     return false;
   }
 }

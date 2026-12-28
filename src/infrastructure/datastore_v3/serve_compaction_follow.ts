@@ -111,7 +111,7 @@ export interface ServeCompactionFollowerOptions {
   readonly baseIndexDeadlineMs?: number;
   /** a rebuild replaces the read model the installs are judged against */
   readonly readModelRebuilding: () => boolean;
-  /** builds base_files' owner index when the copy lacks it; true when it built */
+  /** builds base_files' indexes when the copy lacks them; true when it built */
   readonly ensureOwnerIndex?: () => Promise<boolean>;
 }
 
@@ -911,6 +911,7 @@ export class ServeCompactionFollower {
         entries: read.entries,
         removed: read.removed,
         mode: candidate.mode,
+        horizon: read.horizon,
         readModelCursor: readModelCursor(),
       }));
   }

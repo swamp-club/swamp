@@ -2947,6 +2947,199 @@ Deno.test("SqliteCommitStore.compactHistory: pruning removals raises each partit
   });
 });
 
+const FUTURE = new Date(8_000_000_000_000);
+
+const removedFiles = (path: string) =>
+  rawRows(
+    path,
+    "SELECT record_key FROM base_files WHERE present = 0 ORDER BY record_key",
+  ).map((r) => String(r.record_key));
+
+const presentFiles = (path: string) =>
+  rawRows(
+    path,
+    "SELECT record_key FROM base_files WHERE present = 1 ORDER BY record_key",
+  ).map((r) => String(r.record_key));
+
+Deno.test("SqliteCommitStore.compactHistory: a deleted file's row goes once its removal is past the retention, and not before (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    await store.ensureBaseFilesRemovedIndex();
+    const at = (ms: number) => () => new Date(ms);
+    for (let seq = 1; seq <= 3; seq++) await store.append(await save(seq));
+    await store.append(modelCommit(4, [deleteVersion("a", 1)], { fence: 1 }));
+    await store.compactHistory(4, { clock: at(1_000) });
+    await store.append(modelCommit(5, [deleteVersion("a", 2)], { fence: 1 }));
+    await store.compactHistory(5, {
+      clock: at(2_000),
+      pruneRemovedBefore: new Date(500),
+    });
+    assertEquals(removedFiles(path), [
+      dataKey("a", 1).toString(),
+      dataKey("a", 2).toString(),
+    ]);
+    await store.append(await save(6));
+    await store.compactHistory(6, {
+      clock: at(3_000),
+      pruneRemovedBefore: new Date(1_500),
+    });
+    assertEquals(removedFiles(path), [dataKey("a", 2).toString()]);
+    await store.append(await save(7));
+    await store.compactHistory(7, {
+      clock: at(4_000),
+      pruneRemovedBefore: new Date(2_500),
+    });
+    assertEquals(removedFiles(path), []);
+    assertEquals(
+      presentFiles(path),
+      [3, 6, 7].map((version) => dataKey("a", version).toString()),
+    );
+  });
+});
+
+/** one commit saving `count` versions, one deleting them all, folded */
+async function deletedVersions(
+  store: SqliteCommitStore,
+  count: number,
+): Promise<void> {
+  const versions = Array.from({ length: count }, (_, i) => i + 1);
+  await store.append(
+    modelCommit(
+      1,
+      await Promise.all(versions.map((version) => savePut("a", version))),
+      { fence: 1 },
+    ),
+  );
+  await store.append(
+    modelCommit(2, versions.map((version) => deleteVersion("a", version)), {
+      fence: 1,
+    }),
+  );
+  await store.compactHistory(2, { pruneRemovedBefore: FUTURE });
+}
+
+Deno.test("SqliteCommitStore.compactHistory: rows an older swamp left go a chunk a batch once the index is built, whether or not they carry a seq (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    // without the index nothing expires and nothing fails
+    await deletedVersions(store, 1_100);
+    assertEquals(removedFiles(path).length, 1_100);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "UPDATE base_files SET changed_seq = NULL WHERE record_key LIKE '%7/raw'",
+      );
+    } finally {
+      db.close();
+    }
+    assertEquals(await store.ensureBaseFilesRemovedIndex(), true);
+    const left: number[] = [];
+    for (let seq = 3; seq <= 6; seq++) {
+      await store.append(
+        modelCommit(seq, [await savePut("b", seq)], { fence: 1 }),
+      );
+      await store.compactHistory(seq, {
+        pruneRemovedBefore: FUTURE,
+        removedFilesSliceMs: 0,
+      });
+      left.push(removedFiles(path).length);
+    }
+    assertEquals(left, [600, 100, 0, 0]);
+    assertEquals(presentFiles(path).length, 4);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose budget ran out goes on at the next partition, and round to the first again (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    await store.ensureBaseFilesRemovedIndex();
+    const ids = [1, 2, 3].map((n) => `${n}e2d3c4b-5a69-4878-9a6b-5c4d3e2f1a0b`);
+    const cursor = { seq: 0 };
+    const removeOne = async () => {
+      cursor.seq += 2;
+      for (const id of ids) {
+        const partition = partitionOf({ kind: "model", type: MODEL_TYPE, id });
+        const key = RecordKey.create(
+          `data/${MODEL_TYPE.normalized}/${id}/a/${cursor.seq}/raw`,
+        );
+        const intent = (kind: "data.save" | "data.delete") =>
+          createIntent({
+            kind,
+            name: "a",
+            version: cursor.seq,
+            model: modelRef(MODEL_TYPE, id),
+          });
+        const fields = { partition, fence: 1 };
+        await store.append(modelCommit(cursor.seq - 1, [
+          await putOp({ intent: intent("data.save"), key, inline: btoa("a") }),
+        ], { ...fields, txnId: `save-${id}-${cursor.seq}` }));
+        await store.append(modelCommit(cursor.seq, [
+          tombstoneOp({ intent: intent("data.delete"), key }),
+        ], { ...fields, txnId: `delete-${id}-${cursor.seq}` }));
+      }
+    };
+    const left: number[] = [];
+    const fold = async () => {
+      await store.compactHistory(store.lastCursor(), {
+        pruneRemovedBefore: FUTURE,
+        removedFilesSliceMs: 0,
+      });
+      left.push(removedFiles(path).length);
+    };
+    await removeOne();
+    await fold();
+    for (let seq = 1; seq <= 2; seq++) {
+      await store.append(await save(seq));
+      await fold();
+    }
+    assertEquals(left, [2, 1, 0]);
+    // the walk stands past the last partition, so one batch only turns it round
+    await removeOne();
+    await fold();
+    await store.append(await save(3));
+    await fold();
+    assertEquals(left.slice(3), [3, 2]);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a deleted definition's row stays while another partition still holds a record at its key (swamp-club#6427)", async () => {
+  await withStore(async (store, path) => {
+    await store.ensureBaseFilesRemovedIndex();
+    const key = RecordKey.create(
+      "config/models/aws/3f0e7d1c-2b4a-4c6d-8e9f-0a1b2c3d4e5f.yaml",
+    );
+    const commit = async (name: string, seq: number, put: boolean) => {
+      const definition = { kind: "model" as const, name };
+      await store.append(modelCommit(seq, [
+        put
+          ? await putOp({
+            intent: { kind: "definition.edit", definition },
+            key,
+            inline: btoa(name),
+          })
+          : tombstoneOp({
+            intent: { kind: "definition.delete", definition },
+            key,
+          }),
+      ], {
+        partition: partitionOf({
+          kind: "config",
+          definitionKind: "model",
+          name,
+        }),
+        fence: 1,
+        txnId: `${name}-${seq}`,
+      }));
+      await store.compactHistory(store.lastCursor(), {
+        pruneRemovedBefore: FUTURE,
+      });
+    };
+    await commit("old", 1, true);
+    await commit("new", 1, true);
+    await commit("new", 2, false);
+    assertEquals(removedFiles(path), [key.toString()]);
+    await commit("old", 2, false);
+    assertEquals(removedFiles(path), []);
+  });
+});
+
 function grantLeaseCommit(seq: number): Commit {
   return modelCommit(seq, [leaseOp({ holder: "serve", fence: 1 })], {
     partition: partitionOf({

@@ -23,7 +23,10 @@ import {
   finishedNames,
 } from "./finished_write_recovery.ts";
 import { isUuid } from "../../domain/models/uuid.ts";
-import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
+import {
+  ensureV3BaseFilesOwnerIndex,
+  ensureV3BaseFilesRemovedIndex,
+} from "./base_files_owner_index.ts";
 import type { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import {
@@ -2263,6 +2266,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       heldSaid = undefined;
     }
     if (through === undefined) return notDueRun(candidate, policy, before);
+    // serve builds it at boot; a store no serve opens has it from its first due fold
+    await ensureV3BaseFilesRemovedIndex(commitStore, commitsDbPath);
     const fence = options.writerFence?.();
     return await withSpan("swamp.datastore.v3.compact", {}, async (span) => {
       let longestBatchMs = 0;
