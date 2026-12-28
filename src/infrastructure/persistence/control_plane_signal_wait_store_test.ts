@@ -41,6 +41,7 @@ import { FileSystemControlPlaneStore } from "./fs_control_plane_store.ts";
 import {
   claimSignalStart,
   endSignalStart,
+  signalStartHead,
   type SignalStartRequest,
 } from "../../domain/workflows/signal_start_claim.ts";
 import type { PendingSignal } from "../../domain/workflows/pending_signal.ts";
@@ -54,7 +55,6 @@ import {
 } from "../../domain/workflows/wait_key_claim.ts";
 import {
   scopedWaitKey,
-  scopedWaitKeyPath,
   waitScopeHash,
 } from "../../domain/workflows/wait_scope.ts";
 
@@ -853,24 +853,28 @@ Deno.test("ControlPlaneSignalWaitStore: an unscoped item's start records are rea
   assert(unscoped.kind === "acquired");
   assertEquals(unscoped.start.generation, 1);
 
-  const highest = await store.highestSignalStartRecord(
+  const highest = await signalStartHead(
+    store,
     scopedWaitKey({ workflowId, key: "pr-opened" }),
   );
   assert(highest.kind === "found");
   assertEquals(highest.record.runId, unscoped.start.runId);
 
   assertEquals(
-    (await store.listSignalStartHeads(workflowId)).map((head) => head.kind),
-    ["start"],
+    new Map(
+      (await store.listSignalStartItems(workflowId)).map((item) => [
+        item.at.scopeHash,
+        item.generations,
+      ]),
+    ),
+    new Map([
+      [undefined, [1]],
+      [scopedWaitKey(scoped.start).scopeHash, [1, 2]],
+    ]),
   );
-  const heads = await store.listSignalStartHeads(
-    workflowId,
-    new Set([scopedWaitKeyPath(scopedWaitKey(scoped.start))]),
-  );
-  assertEquals(heads.map((head) => head.kind).sort(), ["end", "start"]);
   assertEquals(await store.countOpenSignalStarts(workflowId), 1);
   assertEquals(
-    (await store.listSignalStartHeads(crypto.randomUUID())).length,
+    (await store.listSignalStartItems(crypto.randomUUID())).length,
     0,
   );
 });
@@ -882,10 +886,13 @@ Deno.test("ControlPlaneSignalWaitStore: removing a workflow's start records leav
   const kept = crypto.randomUUID();
   await claimSignalStart(store, startRequest(gone, "A"), now);
   await claimSignalStart(store, startRequest(kept, "A"), now);
+  await store.createSignalStartFloor(gone, 4);
   await store.removeSignalStartRecordsOfWorkflow(gone);
-  assertEquals((await store.listSignalStartHeads(gone)).length, 0);
-  assertEquals((await store.listSignalStartHeads(kept)).length, 1);
-  assertEquals((await store.listSignalStartHeads()).length, 1);
+  assertEquals((await store.listSignalStartItems(gone)).length, 0);
+  assertEquals(await store.countOpenSignalStarts(gone), 0);
+  assertEquals(await store.listSignalStartFloors(gone), []);
+  assertEquals((await store.listSignalStartItems(kept)).length, 1);
+  assertEquals((await store.listSignalStartItems()).length, 1);
 });
 
 Deno.test("ControlPlaneSignalWaitStore: pending addresses of an unscoped item leave out the scoped items listed under its prefix", async () => {

@@ -11170,7 +11170,13 @@ export const serveCommand = new Command()
           }
           if (!isStopping()) await runDetached(continueParkedAfterBoot);
           if (!isStopping()) await sweepHeldSignalsWhenDue(connectionCtx);
-          if (!isStopping()) await sweepSignalStartsWhenDue(connectionCtx);
+          if (!isStopping()) {
+            await sweepSignalStartsWhenDue(
+              connectionCtx,
+              undefined,
+              isStopping,
+            );
+          }
           return result;
         },
       });

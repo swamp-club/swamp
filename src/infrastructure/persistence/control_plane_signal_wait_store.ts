@@ -65,18 +65,20 @@ import {
 import {
   type ScopedWaitKey,
   scopedWaitKey,
-  scopedWaitKeyPath,
 } from "../../domain/workflows/wait_scope.ts";
 import {
-  countOpenItems,
   decodeSignalStartRecord,
   encodeSignalStartRecord,
-  type HighestSignalStartRecord,
-  isReadHead,
+  SIGNAL_OPEN_PREFIX,
   SIGNAL_START_PREFIX,
+  signalOpenAddressFromKey,
+  signalOpenKey,
+  signalOpenWorkflowPrefix,
   type SignalStartAddress,
   signalStartAddressFromKey,
   signalStartAddressOf,
+  type SignalStartItem,
+  signalStartItems,
   signalStartPrefix,
   type SignalStartRecord,
   signalStartRecordKey,
@@ -93,6 +95,11 @@ import {
   signalStartPayloadKey,
   signalStartPayloadWorkflowPrefix,
 } from "../../domain/workflows/signal_start_payload.ts";
+import {
+  signalStartFloorFromKey,
+  signalStartFloorKey,
+  signalStartFloorPrefix,
+} from "../../domain/workflows/signal_start_floor.ts";
 
 export type AtomicControlPlaneStore =
   & ControlPlaneStore
@@ -109,6 +116,9 @@ export function isAtomicControlPlaneStore(
  * listing names is gone by the time it is read.
  */
 const HIGHEST_KEY_RECORD_READS = 4;
+
+/** a record whose name says everything */
+const EMPTY_RECORD = new TextEncoder().encode("{}");
 
 export class ControlPlaneSignalWaitStore implements SignalWaitStore {
   readonly #store: AtomicControlPlaneStore;
@@ -269,30 +279,6 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
     }
   }
 
-  async highestSignalStartRecord(
-    at: ScopedWaitKey,
-  ): Promise<HighestSignalStartRecord> {
-    let generation = 0;
-    for (let attempt = 0; attempt < HIGHEST_KEY_RECORD_READS; attempt++) {
-      generation = 0;
-      for (const storeKey of await this.#store.list(signalStartPrefix(at))) {
-        const found = signalStartAddressFromKey(storeKey);
-        // the prefix of an unscoped key also lists the key's scoped records
-        if (
-          found !== undefined && found.scopeHash === at.scopeHash &&
-          found.generation > generation
-        ) generation = found.generation;
-      }
-      if (generation === 0) return { kind: "none" };
-      const stored = await this.findSignalStartRecord({ ...at, generation });
-      if (stored.kind === "found") return stored;
-      if (stored.kind === "unreadable") {
-        return { kind: "unreadable", generation };
-      }
-    }
-    return { kind: "unreadable", generation };
-  }
-
   async createSignalStartRecord(
     record: SignalStartRecord,
   ): Promise<StoredWaitRecord<SignalStartRecord>> {
@@ -314,28 +300,14 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
     );
   }
 
-  async listSignalStartHeads(
-    workflowId?: string,
-    endedOf?: ReadonlySet<string>,
-  ): Promise<SignalStartRecord[]> {
-    const heads = new Map<string, SignalStartAddress>();
-    const prefix = workflowId === undefined
-      ? SIGNAL_START_PREFIX
-      : signalStartWorkflowPrefix(workflowId);
-    for (const storeKey of await this.#store.list(prefix)) {
-      const at = signalStartAddressFromKey(storeKey);
-      if (at === undefined) continue;
-      const item = scopedWaitKeyPath(at);
-      const head = heads.get(item);
-      if (!head || head.generation < at.generation) heads.set(item, at);
-    }
-    const found: SignalStartRecord[] = [];
-    for (const at of heads.values()) {
-      if (!isReadHead(at, endedOf)) continue;
-      const stored = await this.findSignalStartRecord(at);
-      if (stored.kind === "found") found.push(stored.record);
-    }
-    return found;
+  async listSignalStartItems(workflowId?: string): Promise<SignalStartItem[]> {
+    return signalStartItems(
+      await this.#store.list(
+        workflowId === undefined
+          ? SIGNAL_START_PREFIX
+          : signalStartWorkflowPrefix(workflowId),
+      ),
+    );
   }
 
   async listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]> {
@@ -354,9 +326,45 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
   }
 
   async countOpenSignalStarts(workflowId: string): Promise<number> {
-    return countOpenItems(
-      await this.#store.list(signalStartWorkflowPrefix(workflowId)),
+    return (await this.#store.list(signalOpenWorkflowPrefix(workflowId)))
+      .length;
+  }
+
+  async listOpenSignalStarts(): Promise<SignalStartAddress[]> {
+    return (await this.#store.list(SIGNAL_OPEN_PREFIX))
+      .map(signalOpenAddressFromKey)
+      .filter((at) => at !== undefined);
+  }
+
+  async markSignalStartOpen(at: SignalStartAddress): Promise<void> {
+    await this.#store.put(signalOpenKey(at), EMPTY_RECORD);
+  }
+
+  async unmarkSignalStartOpen(at: SignalStartAddress): Promise<void> {
+    await this.#store.delete(signalOpenKey(at));
+  }
+
+  async listSignalStartFloors(workflowId: string): Promise<number[]> {
+    return (await this.#store.list(signalStartFloorPrefix(workflowId)))
+      .map(signalStartFloorFromKey)
+      .filter((floor) => floor !== undefined);
+  }
+
+  async createSignalStartFloor(
+    workflowId: string,
+    floor: number,
+  ): Promise<void> {
+    await this.#store.putIfAbsent(
+      signalStartFloorKey(workflowId, floor),
+      EMPTY_RECORD,
     );
+  }
+
+  async removeSignalStartFloor(
+    workflowId: string,
+    floor: number,
+  ): Promise<void> {
+    await this.#store.delete(signalStartFloorKey(workflowId, floor));
   }
 
   async removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void> {
@@ -364,6 +372,8 @@ export class ControlPlaneSignalWaitStore implements SignalWaitStore {
       const prefix of [
         signalStartPayloadWorkflowPrefix(workflowId),
         signalStartWorkflowPrefix(workflowId),
+        signalOpenWorkflowPrefix(workflowId),
+        signalStartFloorPrefix(workflowId),
       ]
     ) {
       for (const storeKey of await this.#store.list(prefix)) {

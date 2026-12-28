@@ -20,7 +20,8 @@
 import { assert, assertEquals } from "@std/assert";
 import {
   claimSignalStart,
-  countOpenItems,
+  clearRetiredSignalStart,
+  clearVoidSignalStarts,
   currentSignalStart,
   decodeSignalStartRecord,
   encodeSignalStartRecord,
@@ -29,11 +30,18 @@ import {
   endSignalStartsOfRuns,
   findSignalStart,
   findUnrecordedStarts,
+  releaseUnrecordedSignalStart,
+  removeSignalStartItem,
   sentBy,
   signalItemOf,
   type SignalStart,
+  signalStartHead,
   type SignalStartRequest,
 } from "./signal_start_claim.ts";
+import {
+  raiseSignalStartFloor,
+  signalStartFloor,
+} from "./signal_start_floor.ts";
 import { InMemorySignalWaitStore } from "./signal_wait_store_test_helpers.ts";
 import { scopedWaitKey } from "./wait_scope.ts";
 
@@ -153,8 +161,8 @@ Deno.test("endSignalStartOfRun: a run that recorded its item reads that item alo
     request({ workflowId: ending.workflowId, scope: "B" }),
   );
   let listed = 0;
-  const list = store.listSignalStartHeads.bind(store);
-  store.listSignalStartHeads = (...args) => {
+  const list = store.listSignalStartItems.bind(store);
+  store.listSignalStartItems = (...args) => {
     listed++;
     return list(...args);
   };
@@ -267,7 +275,7 @@ Deno.test("findSignalStart: a start whose run the server refused is not found, s
   );
 });
 
-Deno.test("countOpenItems: an item whose highest record is a start is open, one that has ended is not", async () => {
+Deno.test("countOpenSignalStarts: an item a run holds is counted for its workflow, one that has ended is not", async () => {
   const store = new InMemorySignalWaitStore();
   const open = await acquire(store, request({ scope: "A" }));
   const ended = await acquire(
@@ -277,10 +285,6 @@ Deno.test("countOpenItems: an item whose highest record is a start is open, one 
   await endSignalStart(store, ended, NOW);
   await acquire(store, request({ scope: "C" }));
   assertEquals(await store.countOpenSignalStarts(open.workflowId), 1);
-  assertEquals(
-    countOpenItems(store.signalStartRecords.keys()),
-    2,
-  );
 });
 
 Deno.test("endSignalStart: an item keeps only the records a repeated idempotency key is looked for in, and never loses its highest", async () => {
@@ -366,4 +370,229 @@ Deno.test("findUnrecordedStarts: names the sender's starts that name no run, and
   const ran = await acquire(store, { ...sent, runId: crypto.randomUUID() });
   await endSignalStart(store, ran, NOW);
   assertEquals(await findUnrecordedStarts(store, sent, mine), [lost]);
+});
+
+async function endedItem(
+  store: InMemorySignalWaitStore,
+  overrides: Partial<SignalStartRequest> = {},
+) {
+  const start = await acquire(store, request(overrides));
+  await endSignalStart(store, start, NOW);
+  const head = await signalStartHead(store, scopedWaitKey(start));
+  assert(head.kind === "found" && head.record.kind === "end");
+  return { start, end: head.record, at: scopedWaitKey(start) };
+}
+
+/** a claimant that read the item at one moment and creates its start later */
+async function stalledClaim(
+  store: InMemorySignalWaitStore,
+  sent: SignalStartRequest,
+  meanwhile: () => Promise<unknown>,
+) {
+  const create = store.createSignalStartRecord.bind(store);
+  store.createSignalStartRecord = async (record) => {
+    store.createSignalStartRecord = create;
+    await meanwhile();
+    return await create(record);
+  };
+  return await claimSignalStart(store, sent, NOW);
+}
+
+Deno.test("removeSignalStartItem: an ended item leaves no record, and its next run starts at generations never used before", async () => {
+  const store = new InMemorySignalWaitStore();
+  const { start, end, at } = await endedItem(store);
+  assertEquals(await removeSignalStartItem(store, end, NOW), "removed");
+  assertEquals(await store.listSignalStartGenerations(at), []);
+  assertEquals((await currentSignalStart(store, start)).kind, "free");
+  assertEquals(await signalStartFloor(store, start.workflowId), 4);
+
+  const next = await acquire(store, request({ workflowId: start.workflowId }));
+  assertEquals(next.generation, 5);
+  assertEquals(await endSignalStart(store, next, NOW), "ended");
+  const after = await acquire(store, request({ workflowId: start.workflowId }));
+  assertEquals(after.generation, 7);
+});
+
+Deno.test("removeSignalStartItem: an item claimed since it was read is left as it is", async () => {
+  const store = new InMemorySignalWaitStore();
+  const { start, end, at } = await endedItem(store);
+  const next = await acquire(store, request({ workflowId: start.workflowId }));
+  assertEquals(await removeSignalStartItem(store, end, NOW), "taken");
+  assertEquals(await store.listSignalStartGenerations(at), [1, 2, 3]);
+  const current = await currentSignalStart(store, start);
+  assert(current.kind === "held");
+  assertEquals(current.start.runId, next.runId);
+});
+
+Deno.test("claimSignalStart: a claimant that read an item before it was removed does not hold it beside the item's next run", async () => {
+  const store = new InMemorySignalWaitStore();
+  const { start, end } = await endedItem(store);
+  const next = request({ workflowId: start.workflowId });
+  const late = await stalledClaim(
+    store,
+    request({ workflowId: start.workflowId }),
+    async () => {
+      await removeSignalStartItem(store, end, NOW);
+      await acquire(store, next);
+    },
+  );
+  assert(late.kind === "held", `expected held, got ${late.kind}`);
+  assertEquals(late.start.runId, next.runId);
+});
+
+Deno.test("claimSignalStart: a claimant that read an empty item under an old floor does not hold it beside a run started since", async () => {
+  const store = new InMemorySignalWaitStore();
+  const workflowId = crypto.randomUUID();
+  const next = request({ workflowId });
+  const late = await stalledClaim(store, request({ workflowId }), async () => {
+    const other = await endedItem(store, { workflowId, scope: "other" });
+    await removeSignalStartItem(store, other.end, NOW);
+    await acquire(store, next);
+  });
+  assert(late.kind === "held", `expected held, got ${late.kind}`);
+  assertEquals(late.start.runId, next.runId);
+});
+
+Deno.test("signalStartHead: a start whose own end is gone holds nothing and is cleared, and one with no recorded end still counts", async () => {
+  const store = new InMemorySignalWaitStore();
+  const { start, at } = await endedItem(store);
+  const next = await acquire(store, request({ workflowId: start.workflowId }));
+  await store.removeSignalStartRecord({ ...at, generation: 1 });
+  await store.removeSignalStartRecord({ ...at, generation: 2 });
+  assertEquals((await signalStartHead(store, at)).kind, "none");
+  await clearVoidSignalStarts(store, { at, generations: [3] });
+  assertEquals(await store.listSignalStartGenerations(at), []);
+
+  // written before starts recorded the end they were claimed over
+  const { after: _after, ...older } = next;
+  await store.createSignalStartRecord(older);
+  await clearVoidSignalStarts(store, { at, generations: [3] });
+  assertEquals((await currentSignalStart(store, start)).kind, "held");
+});
+
+Deno.test("clearRetiredSignalStart: a removal cut off part way blocks no claim, and is finished without touching the new run", async () => {
+  const store = new InMemorySignalWaitStore();
+  const { start, end, at } = await endedItem(store);
+  const remove = store.removeSignalStartRecord.bind(store);
+  store.removeSignalStartRecord = () => Promise.reject(new Error("cut off"));
+  let failed = false;
+  try {
+    await removeSignalStartItem(store, end, NOW);
+  } catch {
+    failed = true;
+  }
+  assert(failed);
+  store.removeSignalStartRecord = remove;
+  assertEquals(await signalStartHead(store, at), { kind: "none", retired: 3 });
+
+  const next = await acquire(store, request({ workflowId: start.workflowId }));
+  await clearRetiredSignalStart(store, at, 3);
+  assertEquals(await store.listSignalStartGenerations(at), [5]);
+  const current = await currentSignalStart(store, start);
+  assert(current.kind === "held");
+  assertEquals(current.start.runId, next.runId);
+});
+
+Deno.test("claimSignalStart: a start costs the same store calls and listed names however many items have finished", async () => {
+  const costOfStart = async (finished: number) => {
+    const store = new InMemorySignalWaitStore();
+    const workflowId = crypto.randomUUID();
+    for (let each = 0; each < finished; each++) {
+      await endedItem(store, { workflowId, scope: `done-${each}` });
+    }
+    let calls = 0;
+    let listed = 0;
+    const counting = new Proxy(store, {
+      get(target, name) {
+        const member = Reflect.get(target, name, target);
+        if (typeof member !== "function") return member;
+        return async (...args: unknown[]) => {
+          calls++;
+          const result = await member.apply(target, args);
+          if (Array.isArray(result)) listed += result.length;
+          if (name === "countOpenSignalStarts") listed += result;
+          return result;
+        };
+      },
+    });
+    await counting.countOpenSignalStarts(workflowId);
+    const claim = await claimSignalStart(
+      counting,
+      request({ workflowId }),
+      NOW,
+    );
+    assertEquals(claim.kind, "acquired");
+    return { calls, listed };
+  };
+  assertEquals(await costOfStart(1000), await costOfStart(10));
+});
+
+Deno.test("removeSignalStartItem: records go lowest first and the retired one last, so a cut-off removal never frees a generation over an end still there", async () => {
+  const store = new InMemorySignalWaitStore();
+  const { end } = await endedItem(store);
+  const removed: number[] = [];
+  const remove = store.removeSignalStartRecord.bind(store);
+  store.removeSignalStartRecord = (at) => {
+    removed.push(at.generation);
+    return remove(at);
+  };
+  await removeSignalStartItem(store, end, NOW);
+  assertEquals(removed, [1, 2, 3]);
+});
+
+Deno.test("signalStartHead: an end written for an unrecorded run after its item was removed does not count, nor does a start claimed over it", async () => {
+  const store = new InMemorySignalWaitStore();
+  const start = await acquire(store, request());
+  const at = scopedWaitKey(start);
+  const late = {
+    kind: "end" as const,
+    workflowId: start.workflowId,
+    key: start.key,
+    scope: start.scope,
+    generation: start.generation + 1,
+    recordedAt: NOW.toISOString(),
+    runId: start.runId,
+    workflowName: start.workflowName,
+    unrecorded: true as const,
+  };
+  await store.createSignalStartRecord(late);
+  const over = {
+    ...start,
+    floor: undefined,
+    generation: late.generation + 1,
+    runId: crypto.randomUUID(),
+    after: late.runId,
+  };
+  await store.createSignalStartRecord(over);
+  const counted = await signalStartHead(store, at);
+  assert(counted.kind === "found");
+  assertEquals(counted.record.generation, over.generation);
+
+  await store.removeSignalStartRecord({ ...at, generation: start.generation });
+  assertEquals((await signalStartHead(store, at)).kind, "none");
+  await store.removeSignalStartRecord({ ...at, generation: over.generation });
+  assertEquals((await signalStartHead(store, at)).kind, "none");
+});
+
+Deno.test("releaseUnrecordedSignalStart: a start that held its item is ended, and one claimed over an old floor is removed unless that is not allowed", async () => {
+  for (
+    const { raised, allowed, left } of [
+      { raised: false, allowed: true, left: 2 },
+      { raised: true, allowed: true, left: 0 },
+      { raised: true, allowed: false, left: 2 },
+    ]
+  ) {
+    const store = new InMemorySignalWaitStore();
+    const start = await acquire(store, request());
+    if (raised) await raiseSignalStartFloor(store, start.workflowId, 8);
+    assertEquals(
+      await releaseUnrecordedSignalStart(store, start, NOW, {
+        notStarted: true,
+        mayRemove: () => Promise.resolve(allowed),
+      }),
+      "released",
+    );
+    assertEquals(store.signalStartRecords.size, left);
+    assertEquals((await currentSignalStart(store, start)).kind, "free");
+  }
 });

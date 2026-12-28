@@ -492,12 +492,12 @@ Deno.test("workflowSignal: a copy sent at once whose idempotency lookup missed t
   const first = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
   assert(first.kind === "started");
   // the copy's lookup ran before the first one's claim was written
-  const real = h.waits.highestSignalStartRecord.bind(h.waits);
+  const real = h.waits.listSignalStartGenerations.bind(h.waits);
   let stale = true;
-  h.waits.highestSignalStartRecord = (at) => {
+  h.waits.listSignalStartGenerations = (at) => {
     if (!stale) return real(at);
     stale = false;
-    return Promise.resolve({ kind: "none" });
+    return Promise.resolve([]);
   };
   const copy = await signal(h, { scope: "PR-7", idempotencyKey: "d-1" });
   assert(copy.kind === "started", `got ${copy.kind}`);
@@ -796,14 +796,13 @@ Deno.test("releaseUnrecordedStart: with no payload kept the item is freed, and a
   const h = harness(triggered());
   await signal(h, PR_1);
   const { start } = h.started[0];
-  const highest = h.waits.highestSignalStartRecord.bind(h.waits);
-  h.waits.highestSignalStartRecord = () =>
-    Promise.resolve({ kind: "unreadable", generation: 1 });
+  const find = h.waits.findSignalStartRecord.bind(h.waits);
+  h.waits.findSignalStartRecord = () => Promise.resolve({ kind: "unreadable" });
   assertEquals(
     await releaseUnrecordedStart(h.waits, start, NOW, { restart: true }),
     "unreadable",
   );
-  h.waits.highestSignalStartRecord = highest;
+  h.waits.findSignalStartRecord = find;
   assertEquals(
     await releaseUnrecordedStart(h.waits, start, NOW, { restart: true }),
     "freed",

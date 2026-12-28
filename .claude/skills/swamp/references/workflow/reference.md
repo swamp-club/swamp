@@ -1337,7 +1337,9 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   datastore treats a signal held for a run as an early signal held for an hour.
   A run that serve cannot continue after a crash (a cut-off step with no guard)
   gives up its item at the next sweep, so the item's next signal starts a new
-  run; recovering and resuming the old run then runs it beside that one.
+  run; recovering and resuming the old run then runs it beside that one. A retry
+  under an idempotency key is answered with the run it started for 7 days after
+  that item's last run ended; later it starts a new run.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is

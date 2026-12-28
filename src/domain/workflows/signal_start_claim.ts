@@ -32,6 +32,12 @@ import {
   WAIT_KEY_FORM,
 } from "./signal_wait.ts";
 import type { StoredWaitRecord } from "./signal_wait_records.ts";
+import {
+  isSinglePathSegment,
+  raiseSignalStartFloor,
+  signalStartFloor,
+  type SignalStartFloors,
+} from "./signal_start_floor.ts";
 import type { SignalItem } from "./workflow_run.ts";
 import {
   isWaitScope,
@@ -44,20 +50,28 @@ import {
 
 export const SIGNAL_START_PREFIX = "signal-starts/";
 
+/** one marker per item a run holds, for the cap alone: it decides no holder */
+export const SIGNAL_OPEN_PREFIX = "signal-open/";
+
+/**
+ * how long an ended item's records are kept, and so how late a retry under an
+ * idempotency key is still answered with the run it started
+ */
+export const SIGNAL_START_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 export const SIGNAL_START_RECORD_MAX_BYTES = 16 * 1024;
 
 /** a retry follows only a lost create, so more means heavy contention */
 export const SIGNAL_START_CLAIM_ATTEMPTS = 8;
+
+/** listings of an item whose records change while they are read */
+const HEAD_READS = 4;
 
 /**
  * how many generations below the highest a repeated idempotency key is looked
  * for: the item's last two starts and the ends above them
  */
 const IDEMPOTENCY_GENERATIONS = 4;
-
-function isSinglePathSegment(id: string): boolean {
-  return id.length > 0 && !/[\\/]/.test(id) && id !== "." && id !== "..";
-}
 
 const address = {
   workflowId: z.string().refine(
@@ -87,6 +101,10 @@ export const SignalStartSchema = z.object({
   owner: RecordOwnerField,
   /** times the run was started again after it was lost before being recorded */
   restarts: z.number().int().min(1).optional(),
+  /** the run of the end this start was claimed over */
+  after: z.string().uuid().optional(),
+  /** the floor an item with no records was claimed over */
+  floor: z.number().int().min(0).optional(),
 });
 
 export type SignalStart = z.infer<typeof SignalStartSchema>;
@@ -98,13 +116,24 @@ export const SignalStartEndSchema = z.object({
   workflowName: z.string().min(1),
   /** refused, or lost before it was recorded: its start names no run */
   notStarted: z.literal(true).optional(),
+  /** made for a run nobody recorded, so it counts only over its start */
+  unrecorded: z.literal(true).optional(),
 });
 
 export type SignalStartEnd = z.infer<typeof SignalStartEndSchema>;
 
+/** the item is being removed and reads as one with no records */
+export const SignalStartRetiredSchema = z.object({
+  kind: z.literal("retired"),
+  ...address,
+});
+
+export type SignalStartRetired = z.infer<typeof SignalStartRetiredSchema>;
+
 export const SignalStartRecordSchema = z.discriminatedUnion("kind", [
   SignalStartSchema,
   SignalStartEndSchema,
+  SignalStartRetiredSchema,
 ]);
 
 export type SignalStartRecord = z.infer<typeof SignalStartRecordSchema>;
@@ -164,6 +193,25 @@ export function signalStartAddressFromKey(
   return { ...parsed.at, generation };
 }
 
+export function signalOpenWorkflowPrefix(workflowId: string): string {
+  return SIGNAL_OPEN_PREFIX +
+    signalStartWorkflowPrefix(workflowId).slice(SIGNAL_START_PREFIX.length);
+}
+
+export function signalOpenKey(at: SignalStartAddress): string {
+  return SIGNAL_OPEN_PREFIX +
+    signalStartRecordKey(at).slice(SIGNAL_START_PREFIX.length);
+}
+
+export function signalOpenAddressFromKey(
+  storeKey: string,
+): SignalStartAddress | undefined {
+  if (!storeKey.startsWith(SIGNAL_OPEN_PREFIX)) return undefined;
+  return signalStartAddressFromKey(
+    SIGNAL_START_PREFIX + storeKey.slice(SIGNAL_OPEN_PREFIX.length),
+  );
+}
+
 export function encodeSignalStartRecord(record: SignalStartRecord): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(record));
 }
@@ -195,16 +243,18 @@ export function decodeSignalStartRecord(
     : { kind: "unreadable" };
 }
 
-export type HighestSignalStartRecord =
-  | { readonly kind: "none" }
-  | { readonly kind: "found"; readonly record: SignalStartRecord }
+export type SignalStartHead =
+  /** retired is the generation of the record a removal in progress left */
+  | { readonly kind: "none"; readonly retired?: number }
+  | { readonly kind: "found"; readonly record: SignalStart | SignalStartEnd }
   | { readonly kind: "unreadable"; readonly generation: number };
 
-export interface SignalStartRecords {
-  highestSignalStartRecord(
-    at: ScopedWaitKey,
-  ): Promise<HighestSignalStartRecord>;
+export interface SignalStartItem {
+  readonly at: ScopedWaitKey;
+  readonly generations: readonly number[];
+}
 
+export interface SignalStartRecords extends SignalStartFloors {
   /**
    * learn whether you won by comparing the returned record with your own,
    * never from the create itself
@@ -217,25 +267,102 @@ export interface SignalStartRecords {
     at: SignalStartAddress,
   ): Promise<StoredWaitRecord<SignalStartRecord>>;
 
-  /**
-   * the highest record of every held item, or of one workflow's; an ended
-   * item's only when its path is in endedOf, so ended items cost no reads
-   */
-  listSignalStartHeads(
-    workflowId?: string,
-    endedOf?: ReadonlySet<string>,
-  ): Promise<SignalStartRecord[]>;
+  /** every item, or one workflow's, read from names alone */
+  listSignalStartItems(workflowId?: string): Promise<SignalStartItem[]>;
 
   /** read from names alone */
   listSignalStartGenerations(at: ScopedWaitKey): Promise<number[]>;
 
   removeSignalStartRecord(at: SignalStartAddress): Promise<void>;
 
-  /** items of the workflow a run holds, counted from record names alone */
+  /** items of the workflow a run holds, counted from their markers alone */
   countOpenSignalStarts(workflowId: string): Promise<number>;
 
-  /** the payloads kept for its starts go with them */
+  listOpenSignalStarts(): Promise<SignalStartAddress[]>;
+
+  markSignalStartOpen(at: SignalStartAddress): Promise<void>;
+
+  unmarkSignalStartOpen(at: SignalStartAddress): Promise<void>;
+
+  /** its records, markers and floors, and the payloads kept for its starts */
   removeSignalStartRecordsOfWorkflow(workflowId: string): Promise<void>;
+}
+
+type HeadReads = Pick<
+  SignalStartRecords,
+  "listSignalStartGenerations" | "findSignalStartRecord"
+>;
+
+/**
+ * the item's highest record that counts; one written after its item was removed
+ * is passed over
+ */
+export async function signalStartHead(
+  store: HeadReads,
+  at: ScopedWaitKey,
+): Promise<SignalStartHead> {
+  let highest = 0;
+  for (let attempt = 0; attempt < HEAD_READS; attempt++) {
+    const generations = await store.listSignalStartGenerations(at);
+    generations.sort((a, b) => b - a);
+    highest = generations[0] ?? 0;
+    const head = await headAmong(store, at, generations);
+    if (head !== undefined) return head;
+  }
+  // a listing that keeps naming records that are gone says nothing true
+  return { kind: "unreadable", generation: highest };
+}
+
+/** undefined when a listed record is gone: the listing is out of date */
+async function headAmong(
+  store: HeadReads,
+  at: ScopedWaitKey,
+  generations: readonly number[],
+): Promise<SignalStartHead | undefined> {
+  for (const generation of generations) {
+    const stored = await store.findSignalStartRecord({ ...at, generation });
+    if (stored.kind === "absent") return undefined;
+    if (stored.kind === "unreadable") return { kind: "unreadable", generation };
+    const { record } = stored;
+    if (record.kind === "retired") return { kind: "none", retired: generation };
+    const counts = await countsAt(store, at, record, generations);
+    if (counts === "outdated") return undefined;
+    if (counts === "void") continue;
+    if (counts !== "counts") return { kind: "unreadable", generation: counts };
+    return { kind: "found", record };
+  }
+  return { kind: "none" };
+}
+
+/**
+ * a start counts over the end it was claimed over, and an end made for a run
+ * nobody recorded over its start: either may be written after its item was
+ * removed. A generation is answered when the record there cannot be read
+ */
+async function countsAt(
+  store: HeadReads,
+  at: ScopedWaitKey,
+  record: SignalStart | SignalStartEnd,
+  generations: readonly number[],
+): Promise<"counts" | "void" | "outdated" | number> {
+  const under = record.kind === "start"
+    ? record.after
+    : record.unrecorded && record.runId;
+  if (under === undefined) return "counts";
+  const generation = record.generation - 1;
+  const below = await store.findSignalStartRecord({ ...at, generation });
+  if (below.kind === "unreadable") return generation;
+  if (below.kind === "absent") {
+    return generations.includes(generation) ? "outdated" : "void";
+  }
+  if (
+    below.record.kind !== (record.kind === "start" ? "end" : "start") ||
+    below.record.runId !== under
+  ) return "void";
+  // an end's start held the item, whatever that start was claimed over
+  return below.record.kind === "end"
+    ? await countsAt(store, at, below.record, generations)
+    : "counts";
 }
 
 export interface SignalStartRequest {
@@ -266,16 +393,16 @@ export type SignalStartClaim =
  * it says nothing about this item and is unreadable to it
  */
 function forItem(
-  highest: HighestSignalStartRecord,
+  highest: SignalStartHead,
   scope: string | undefined,
-): HighestSignalStartRecord {
+): SignalStartHead {
   return highest.kind === "found" && highest.record.scope !== scope
     ? { kind: "unreadable", generation: highest.record.generation }
     : highest;
 }
 
 export async function currentSignalStart(
-  store: Pick<SignalStartRecords, "highestSignalStartRecord">,
+  store: HeadReads,
   item: { workflowId: string; key: string; scope?: string },
 ): Promise<
   | { readonly kind: "held"; readonly start: SignalStart }
@@ -283,7 +410,7 @@ export async function currentSignalStart(
   | { readonly kind: "unreadable" }
 > {
   const highest = forItem(
-    await store.highestSignalStartRecord(scopedWaitKey(item)),
+    await signalStartHead(store, scopedWaitKey(item)),
     item.scope,
   );
   if (highest.kind === "unreadable") return { kind: "unreadable" };
@@ -298,30 +425,36 @@ export async function currentSignalStart(
  * signals for one item, or one signal twice, start one run
  */
 export async function claimSignalStart(
-  store: Pick<
-    SignalStartRecords,
-    "highestSignalStartRecord" | "createSignalStartRecord"
-  >,
+  store:
+    & HeadReads
+    & Pick<
+      SignalStartRecords,
+      | "createSignalStartRecord"
+      | "removeSignalStartRecord"
+      | "listSignalStartFloors"
+      | "markSignalStartOpen"
+    >,
   request: SignalStartRequest,
   now: Date,
 ): Promise<SignalStartClaim> {
   const at = scopedWaitKey(request);
   for (let attempt = 0; attempt < SIGNAL_START_CLAIM_ATTEMPTS; attempt++) {
-    const highest = forItem(
-      await store.highestSignalStartRecord(at),
-      request.scope,
-    );
-    if (highest.kind === "unreadable") return { kind: "unreadable" };
-    if (highest.kind === "found" && highest.record.kind === "start") {
-      return { kind: "held", start: highest.record };
+    // before the item: a removal raises the floor first, so an item it emptied
+    // is never claimed over the floor from before
+    const floor = await signalStartFloor(store, request.workflowId);
+    const head = forItem(await signalStartHead(store, at), request.scope);
+    if (head.kind === "unreadable") return { kind: "unreadable" };
+    if (head.kind === "found" && head.record.kind === "start") {
+      return { kind: "held", start: head.record };
     }
+    if (head.kind === "none" && (head.retired ?? 0) > floor) continue;
     const start: SignalStart = {
       kind: "start",
       workflowId: request.workflowId,
       key: request.key,
       ...(request.scope !== undefined ? { scope: request.scope } : {}),
-      generation: (highest.kind === "found" ? highest.record.generation : 0) +
-        1,
+      generation: (head.kind === "found" ? head.record.generation : floor) + 1,
+      ...(head.kind === "found" ? { after: head.record.runId } : { floor }),
       recordedAt: now.toISOString(),
       runId: request.runId,
       workflowName: request.workflowName,
@@ -341,39 +474,76 @@ export async function claimSignalStart(
       // the run id, not the receipt: two releases of one held signal share
       // its receipt, and only one of them starts a run. Two serves starting a
       // lost run again share its run id, so the owner decides between them
-      stored.kind === "found" && stored.record.kind === "start" &&
-      stored.record.runId === start.runId &&
-      stored.record.owner?.instanceId === start.owner?.instanceId
-    ) return { kind: "acquired", start: stored.record };
-    // another claimant or an end took the generation: read again
+      stored.kind !== "found" || stored.record.kind !== "start" ||
+      stored.record.runId !== start.runId ||
+      stored.record.owner?.instanceId !== start.owner?.instanceId
+    ) continue; // another claimant, an end or a removal took the generation
+    if (await signalStartStands(store, stored.record)) {
+      await bestEffort(() =>
+        store.markSignalStartOpen({ ...at, generation: start.generation })
+      );
+      return { kind: "acquired", start: stored.record };
+    }
+    await store.removeSignalStartRecord({
+      ...at,
+      generation: start.generation,
+    });
   }
   return { kind: "contended" };
 }
 
 /**
- * answers ended also when a later generation already sits above the start,
- * since then the item was released before
+ * read after the create, since the item may have been removed between the read
+ * and the create. A floor raised meanwhile may have let another claimant start
+ * above this one, so an item claimed over an old floor is given up
+ */
+export async function signalStartStands(
+  store: HeadReads & Pick<SignalStartRecords, "listSignalStartFloors">,
+  start: SignalStart,
+): Promise<boolean> {
+  const head = await signalStartHead(store, scopedWaitKey(start));
+  if (
+    head.kind !== "found" || head.record.kind !== "start" ||
+    head.record.runId !== start.runId ||
+    head.record.generation !== start.generation
+  ) return false;
+  return start.floor === undefined ||
+    await signalStartFloor(store, start.workflowId) === start.floor;
+}
+
+/** a marker serves the cap alone and the sweep puts it right */
+async function bestEffort(write: () => Promise<void>): Promise<void> {
+  try {
+    await write();
+  } catch {
+    return;
+  }
+}
+
+/**
+ * answers ended also when the start is no longer the item's highest record,
+ * since then the item was released or removed before
  */
 export async function endSignalStart(
-  store: Pick<
-    SignalStartRecords,
-    | "highestSignalStartRecord"
-    | "createSignalStartRecord"
-    | "listSignalStartGenerations"
-    | "removeSignalStartRecord"
-  >,
+  store:
+    & HeadReads
+    & Pick<
+      SignalStartRecords,
+      | "createSignalStartRecord"
+      | "removeSignalStartRecord"
+      | "unmarkSignalStartOpen"
+    >,
   start: SignalStart,
   now: Date,
-  options: { notStarted?: boolean } = {},
+  options: { notStarted?: boolean; unrecorded?: boolean } = {},
 ): Promise<"ended" | "unreadable"> {
   const at = scopedWaitKey(start);
   for (let attempt = 0; attempt < SIGNAL_START_CLAIM_ATTEMPTS; attempt++) {
-    const highest = await store.highestSignalStartRecord(at);
-    if (highest.kind === "unreadable") return "unreadable";
-    const generation = highest.kind === "found" ? highest.record.generation : 0;
-    if (generation !== start.generation) {
-      return generation > start.generation ? "ended" : "unreadable";
-    }
+    const head = await signalStartHead(store, at);
+    if (head.kind === "unreadable") return "unreadable";
+    if (
+      head.kind === "none" || head.record.generation !== start.generation
+    ) return "ended";
     const end: SignalStartEnd = {
       kind: "end",
       workflowId: start.workflowId,
@@ -384,14 +554,118 @@ export async function endSignalStart(
       runId: start.runId,
       workflowName: start.workflowName,
       ...(options.notStarted ? { notStarted: true as const } : {}),
+      ...(options.unrecorded || options.notStarted
+        ? { unrecorded: true as const }
+        : {}),
     };
     const stored = await store.createSignalStartRecord(end);
     if (stored.kind === "found") {
+      await bestEffort(() =>
+        store.unmarkSignalStartOpen({ ...at, generation: start.generation })
+      );
       await pruneSignalStarts(store, at);
       return "ended";
     }
   }
   return "unreadable";
+}
+
+/**
+ * removes an item whose highest record is this one: an end, or a start that
+ * never held the item, over which nothing may be claimed. The order is what
+ * keeps two claimants apart: floor, then the retired record, then the rest,
+ * lowest first
+ */
+export async function removeSignalStartItem(
+  store: Pick<
+    SignalStartRecords,
+    | keyof SignalStartFloors
+    | "createSignalStartRecord"
+    | "listSignalStartGenerations"
+    | "removeSignalStartRecord"
+    | "unmarkSignalStartOpen"
+  >,
+  head: SignalStart | SignalStartEnd,
+  now: Date,
+): Promise<"removed" | "taken"> {
+  const at = scopedWaitKey(head);
+  const generation = head.generation + 1;
+  await raiseSignalStartFloor(store, head.workflowId, generation);
+  const stored = await store.createSignalStartRecord({
+    kind: "retired",
+    workflowId: head.workflowId,
+    key: head.key,
+    ...(head.scope !== undefined ? { scope: head.scope } : {}),
+    generation,
+    recordedAt: now.toISOString(),
+  });
+  if (
+    stored.kind === "unreadable" ||
+    (stored.kind === "found" && stored.record.kind !== "retired")
+  ) return "taken";
+  if (head.kind === "start") {
+    await bestEffort(() =>
+      store.unmarkSignalStartOpen({ ...at, generation: head.generation })
+    );
+  }
+  await clearRetiredSignalStart(store, at, generation);
+  return "removed";
+}
+
+/**
+ * releases the item of a run nobody recorded. Its claimant may have stopped
+ * before it looked again, so the look is made for it: ending a start that never
+ * held the item would let the next claim run beside the one that does
+ */
+export async function releaseUnrecordedSignalStart(
+  store:
+    & Parameters<typeof endSignalStart>[0]
+    & Parameters<typeof removeSignalStartItem>[0],
+  start: SignalStart,
+  now: Date,
+  options: { notStarted: boolean; mayRemove: () => Promise<boolean> },
+): Promise<"released" | "unreadable"> {
+  if (!await signalStartStands(store, start) && await options.mayRemove()) {
+    await removeSignalStartItem(store, start, now);
+    return "released";
+  }
+  const ended = await endSignalStart(store, start, now, {
+    notStarted: options.notStarted,
+    unrecorded: true,
+  });
+  return ended === "ended" ? "released" : "unreadable";
+}
+
+/** also finishes a removal that was cut off; the retired record goes last */
+export async function clearRetiredSignalStart(
+  store: Pick<
+    SignalStartRecords,
+    "listSignalStartGenerations" | "removeSignalStartRecord"
+  >,
+  at: ScopedWaitKey,
+  retired: number,
+): Promise<void> {
+  const generations = await store.listSignalStartGenerations(at);
+  for (const generation of generations.sort((a, b) => a - b)) {
+    if (generation > retired) return;
+    await store.removeSignalStartRecord({ ...at, generation });
+  }
+}
+
+/** for an item with records of which none counts: starts nothing holds */
+export async function clearVoidSignalStarts(
+  store: HeadReads & Pick<SignalStartRecords, "removeSignalStartRecord">,
+  item: SignalStartItem,
+): Promise<void> {
+  const head = await headAmong(
+    store,
+    item.at,
+    item.generations.toSorted((a, b) => b - a),
+  );
+  if (head?.kind !== "none" || head.retired !== undefined) return;
+  for (const generation of item.generations) {
+    await store.removeSignalStartRecord({ ...item.at, generation });
+  }
 }
 
 /**
@@ -418,33 +692,31 @@ async function pruneSignalStarts(
   }
 }
 
-type LatestStartRecords = Pick<
-  SignalStartRecords,
-  "highestSignalStartRecord" | "findSignalStartRecord"
->;
-
 /** newest first, from the item's latest few records only */
 async function* latestStarts(
-  store: LatestStartRecords,
+  store: HeadReads,
   item: { workflowId: string; key: string; scope?: string },
 ): AsyncGenerator<{ start: SignalStart; notStarted: boolean }> {
   const at = scopedWaitKey(item);
-  const highest = await store.highestSignalStartRecord(at);
-  if (highest.kind !== "found") return;
-  const top = highest.record.generation;
+  const head = await signalStartHead(store, at);
+  if (head.kind !== "found") return;
+  const top = head.record.generation;
   let above: SignalStartRecord | undefined;
   for (let each = top; each > top - IDEMPOTENCY_GENERATIONS; each--) {
     if (each < 1) break;
     const stored = each === top
-      ? highest
+      ? head
       : await store.findSignalStartRecord({ ...at, generation: each });
     const record = stored.kind === "found" ? stored.record : undefined;
-    if (record?.kind === "start" && record.scope === item.scope) {
-      yield {
-        start: record,
-        notStarted: above?.kind === "end" && above.notStarted === true,
-      };
-    }
+    // below the highest, only a start its own end sits on ever held the item
+    const end = above?.kind === "end" && record?.kind === "start" &&
+        above.runId === record.runId
+      ? above
+      : undefined;
+    if (
+      record?.kind === "start" && record.scope === item.scope &&
+      (each === top || end !== undefined)
+    ) yield { start: record, notStarted: end?.notStarted === true };
     above = record;
   }
 }
@@ -455,7 +727,7 @@ async function* latestStarts(
  * names no run
  */
 export async function findSignalStart(
-  store: LatestStartRecords,
+  store: HeadReads,
   item: { workflowId: string; key: string; scope?: string },
   matches: (start: SignalStart) => boolean,
 ): Promise<SignalStart | undefined> {
@@ -467,7 +739,7 @@ export async function findSignalStart(
 
 /** the starts findSignalStart passes over because they name no run */
 export async function findUnrecordedStarts(
-  store: LatestStartRecords,
+  store: HeadReads,
   item: { workflowId: string; key: string; scope?: string },
   matches: (start: SignalStart) => boolean,
 ): Promise<SignalStart[]> {
@@ -484,26 +756,25 @@ export async function findUnrecordedStarts(
  */
 export const MAX_OPEN_SIGNAL_STARTS = 1000;
 
-/** a start sits only over an end or nothing, so an odd highest is a start */
-export function isReadHead(
-  at: SignalStartAddress,
-  endedOf: ReadonlySet<string> | undefined,
-): boolean {
-  return at.generation % 2 === 1 ||
-    endedOf?.has(scopedWaitKeyPath(at)) === true;
+export function signalStartItems(
+  storeKeys: Iterable<string>,
+): SignalStartItem[] {
+  const items = new Map<string, { at: ScopedWaitKey; generations: number[] }>();
+  for (const storeKey of storeKeys) {
+    const found = signalStartAddressFromKey(storeKey);
+    if (found === undefined) continue;
+    const { generation, ...at } = found;
+    const path = scopedWaitKeyPath(at);
+    const item = items.get(path);
+    if (item) item.generations.push(generation);
+    else items.set(path, { at, generations: [generation] });
+  }
+  return [...items.values()];
 }
 
-export function countOpenItems(storeKeys: Iterable<string>): number {
-  const heads = new Map<string, number>();
-  for (const storeKey of storeKeys) {
-    const at = signalStartAddressFromKey(storeKey);
-    if (at === undefined) continue;
-    const item = scopedWaitKeyPath(at);
-    heads.set(item, Math.max(heads.get(item) ?? 0, at.generation));
-  }
-  let open = 0;
-  for (const generation of heads.values()) if (generation % 2 === 1) open++;
-  return open;
+/** an end is never odd, so an item with an even highest record needs no read */
+export function mayBeOpen(item: SignalStartItem): boolean {
+  return (maxOf(item.generations) ?? 0) % 2 === 1;
 }
 
 export function sentBy(
@@ -531,7 +802,7 @@ export async function endSignalStartOfRun(
     await endSignalStartsOfRuns(store, new Set([run.id]), now, run.workflowId);
     return;
   }
-  const highest = await store.highestSignalStartRecord({
+  const highest = await signalStartHead(store, {
     workflowId: run.workflowId,
     key: run.signalItem.key,
     scopeHash: run.signalItem.scopeHash,
@@ -549,23 +820,22 @@ export async function endSignalStartOfRun(
  * each held item, so it is for deleting runs and runs that recorded no item
  */
 export async function endSignalStartsOfRuns(
-  store: Pick<
-    SignalStartRecords,
-    | "listSignalStartHeads"
-    | "highestSignalStartRecord"
-    | "createSignalStartRecord"
-    | "listSignalStartGenerations"
-    | "removeSignalStartRecord"
-  >,
+  store:
+    & Parameters<typeof endSignalStart>[0]
+    & Pick<SignalStartRecords, "listSignalStartItems">,
   runIds: ReadonlySet<string>,
   now: Date,
   workflowId?: string,
 ): Promise<SignalStart[]> {
   const ended: SignalStart[] = [];
   if (runIds.size === 0) return ended;
-  for (const head of await store.listSignalStartHeads(workflowId)) {
-    if (head.kind !== "start" || !runIds.has(head.runId)) continue;
-    if (await endSignalStart(store, head, now) === "ended") ended.push(head);
+  for (const item of await store.listSignalStartItems(workflowId)) {
+    if (!mayBeOpen(item)) continue;
+    const head = await signalStartHead(store, item.at);
+    if (head.kind !== "found" || head.record.kind !== "start") continue;
+    const start = head.record;
+    if (!runIds.has(start.runId)) continue;
+    if (await endSignalStart(store, start, now) === "ended") ended.push(start);
   }
   return ended;
 }

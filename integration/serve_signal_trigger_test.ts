@@ -35,6 +35,8 @@ import { createWorkflowId } from "../src/domain/workflows/workflow_id.ts";
 import {
   claimSignalStart,
   currentSignalStart,
+  endSignalStart,
+  SIGNAL_START_RETENTION_MS,
 } from "../src/domain/workflows/signal_start_claim.ts";
 import { SIGNAL_TRIGGER_PRINCIPAL } from "../src/domain/access/service_principal.ts";
 import { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
@@ -649,6 +651,98 @@ Deno.test({
         "the one run takes the other signal, held for it, at its wait and succeeds",
       );
       assertEquals((await runsOf(repo, workflow)).length, 1);
+      await settled(here);
+      if (other) await settled(other);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: signals sent to two serves while both remove the items' old records start one run per item",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const workflow = await triggeredWorkflow(repo);
+      const grants = [
+        workflowGrant(["signal", "read"], workflow.name),
+        SERVICE_RUN,
+      ];
+      const items = Array.from({ length: 6 }, (_, each) => `PR-old-${each}`);
+      const store = waitStore(repo);
+      const long = new Date(Date.now() - SIGNAL_START_RETENTION_MS * 2);
+      for (const scope of items) {
+        const claim = await claimSignalStart(store, {
+          workflowId: workflow.id,
+          workflowName: workflow.name,
+          key: KEY,
+          scope,
+          runId: crypto.randomUUID(),
+          receiptId: crypto.randomUUID(),
+          receivedAt: long.toISOString(),
+          submittedBy: "user:caller",
+        }, long);
+        assert(claim.kind === "acquired", claim.kind);
+        await endSignalStart(store, claim.start, long);
+      }
+
+      const race = async (ctx: ConnectionContext, title: string) => {
+        const [, ...frames] = await Promise.all([
+          sweepSignalStarts(ctx),
+          ...items.map((scope) =>
+            signalByKey(ctx, workflow.name, scope, { title, verdict: "ship" })
+          ),
+        ]);
+        return frames.map(replyOf);
+      };
+      const here = serveCtx(repo, grants);
+      const answers: Record<string, unknown>[] = [];
+      let other: ReturnType<typeof serveCtx> | undefined;
+      const host = startProcessHost<"race", Record<string, unknown>[]>(
+        "second-serve",
+        (post) => {
+          const ctx = serveCtx(repo, grants);
+          other = ctx;
+          return () => {
+            race(ctx, "From two").then(post)
+              .catch((error) => post([{ error: String(error) }]));
+          };
+        },
+        (answer) => void answers.push(...answer),
+      );
+      try {
+        host.postMessage("race");
+        answers.push(...await race(here, "From one"));
+        await waitFor(
+          () => answers.length >= items.length * 2,
+          "both serves answer every signal",
+        );
+      } finally {
+        host.terminate();
+      }
+
+      const told = JSON.stringify(answers);
+      assertEquals(
+        answers.filter((answer) => answer.started !== undefined).length,
+        items.length,
+        told,
+      );
+      assertEquals(
+        answers.filter((answer) =>
+          (answer.pending as Record<string, unknown> | undefined)
+            ?.heldForRun === true
+        ).length,
+        items.length,
+        told,
+      );
+      await waitFor(
+        async () =>
+          (await runsOf(repo, workflow)).filter((run) =>
+            run.status === "succeeded"
+          ).length === items.length,
+        "each item's one run takes the signal held for it and succeeds",
+      );
+      assertEquals((await runsOf(repo, workflow)).length, items.length);
       await settled(here);
       if (other) await settled(other);
     });

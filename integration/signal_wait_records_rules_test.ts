@@ -116,6 +116,22 @@ Deno.test("signal wait rules: the key families are what the pattern looks for", 
   );
 });
 
+const SIGNAL_START_LITERAL = /["'`]signal-(?:starts|open|start-floors)\//;
+
+Deno.test("only the claim and its floor name the families of signal starts", async () => {
+  assertPinnedSet(
+    await filesMentioning(SIGNAL_START_LITERAL),
+    [
+      "src/domain/workflows/signal_start_claim.ts",
+      "src/domain/workflows/signal_start_floor.ts",
+    ],
+    "signal start family literals",
+    "Read or write the records of a signal trigger's item through a " +
+      "SignalWaitStore and the functions of signal_start_claim.ts, so an " +
+      "item is removed only behind a floor and a retired record.",
+  );
+});
+
 Deno.test("only pending_signal.ts names the family of pending signals", async () => {
   assertPinnedSet(
     await filesMentioning(PENDING_SIGNAL_LITERAL),

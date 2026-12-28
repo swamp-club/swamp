@@ -21,9 +21,16 @@ import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
 import {
   claimSignalStart,
+  clearRetiredSignalStart,
+  clearVoidSignalStarts,
   endSignalStart,
+  releaseUnrecordedSignalStart,
+  removeSignalStartItem,
+  signalStartHead,
   type SignalStartRequest,
 } from "./signal_start_claim.ts";
+import { raiseSignalStartFloor } from "./signal_start_floor.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
 import { InMemorySignalWaitStore } from "./signal_wait_store_test_helpers.ts";
 
 const NOW = new Date("2026-03-01T00:00:00.000Z");
@@ -105,5 +112,158 @@ Deno.test("claimSignalStart: across any sequence of claims and ends, the item is
       },
     ),
     { numRuns: 50 },
+  );
+});
+
+interface Call {
+  run: () => void;
+}
+
+/** runs actors one store call at a time, in the order the choices give */
+class Interleaving {
+  readonly #waiting: Call[] = [];
+  readonly #store = new InMemorySignalWaitStore();
+
+  /** the store as one actor sees it; after `crashAt` calls every call fails */
+  actor(crashAt = Infinity): {
+    store: InMemorySignalWaitStore;
+    crashed: () => boolean;
+  } {
+    let calls = 0;
+    const store = new Proxy(this.#store, {
+      get: (target, name) => {
+        const member = Reflect.get(target, name, target);
+        if (typeof member !== "function") return member;
+        return (...args: unknown[]) =>
+          new Promise((resolve, reject) => {
+            this.#waiting.push({
+              run: () =>
+                calls++ >= crashAt
+                  ? reject(new Error("crashed"))
+                  : resolve(member.apply(target, args)),
+            });
+          });
+      },
+    });
+    return { store, crashed: () => calls > crashAt };
+  }
+
+  async run(actors: Promise<unknown>[], choices: number[]): Promise<void> {
+    let settled = false;
+    const all = Promise.allSettled(actors).then(() => settled = true);
+    for (let step = 0; !settled; step++) {
+      // lets the actor just answered reach its next store call
+      for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+      if (this.#waiting.length === 0) continue;
+      const choice = choices[step % choices.length] + step;
+      const [call] = this.#waiting.splice(choice % this.#waiting.length, 1);
+      call.run();
+    }
+    await all;
+  }
+
+  get store(): InMemorySignalWaitStore {
+    return this.#store;
+  }
+}
+
+Deno.test("claimSignalStart: claims racing removals and crashes never leave two runs holding an item, and the item can be claimed again", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(fc.nat(97), { minLength: 40, maxLength: 160 }),
+      fc.array(fc.option(fc.integer({ min: 3, max: 12 }), { nil: undefined }), {
+        minLength: 2,
+        maxLength: 4,
+      }),
+      fc.integer({ min: 1, max: 3 }),
+      fc.nat(2),
+      async (choices, claimants, removers, raises) => {
+        const race = new Interleaving();
+        const workflowId = crypto.randomUUID();
+        const at = scopedWaitKey(request(workflowId, "S"));
+        const first = await claimSignalStart(
+          race.store,
+          request(workflowId, "S"),
+          NOW,
+        );
+        assert(first.kind === "acquired");
+        await endSignalStart(race.store, first.start, NOW);
+
+        const holding = new Set<string>();
+        const neverRan = new Set<string>();
+        let most = 0;
+
+        const claimant = async (crashAt: number | undefined) => {
+          const { store, crashed } = race.actor(crashAt);
+          const sent = request(workflowId, "S");
+          try {
+            const claim = await claimSignalStart(store, sent, NOW);
+            if (claim.kind !== "acquired" || crashed()) return;
+            holding.add(sent.runId);
+            most = Math.max(most, holding.size);
+            await store.listSignalStartFloors(workflowId);
+            holding.delete(sent.runId);
+            await endSignalStart(store, claim.start, NOW);
+          } finally {
+            if (crashed()) {
+              holding.delete(sent.runId);
+              neverRan.add(sent.runId);
+            }
+          }
+        };
+        const remover = async (store: InMemorySignalWaitStore) => {
+          const head = await signalStartHead(store, at);
+          if (head.kind === "unreadable") return;
+          if (head.kind === "none") {
+            if (head.retired !== undefined) {
+              await clearRetiredSignalStart(store, at, head.retired);
+              return;
+            }
+            const generations = await store.listSignalStartGenerations(at);
+            await clearVoidSignalStarts(store, { at, generations });
+          } else if (head.record.kind === "end") {
+            await removeSignalStartItem(store, head.record, NOW);
+          } else if (neverRan.has(head.record.runId)) {
+            await releaseUnrecordedSignalStart(store, head.record, NOW, {
+              notStarted: true,
+              mayRemove: () => Promise.resolve(true),
+            });
+          }
+        };
+        const twice = async () => {
+          const { store } = race.actor();
+          await remover(store);
+          await remover(store);
+        };
+        const raiser = async (times: number) => {
+          const { store } = race.actor();
+          for (let each = 1; each <= times; each++) {
+            await raiseSignalStartFloor(store, workflowId, 4 + each * 2);
+          }
+        };
+
+        await race.run([
+          ...claimants.map(claimant),
+          ...Array.from({ length: removers }, twice),
+          raiser(raises),
+        ], choices);
+        assert(most <= 1, `${most} runs held the item at once`);
+
+        // a crashed claim is removed, then the item is free
+        await remover(race.store);
+        await remover(race.store);
+        const last = await claimSignalStart(
+          race.store,
+          request(workflowId, "S"),
+          NOW,
+        );
+        assert(
+          last.kind === "acquired" ||
+            (last.kind === "held" && !neverRan.has(last.start.runId)),
+          `the item is stuck: ${last.kind}`,
+        );
+      },
+    ),
+    { numRuns: 5000 },
   );
 });

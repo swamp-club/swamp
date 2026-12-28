@@ -162,7 +162,12 @@ export class FileSystemControlPlaneStore implements ControlPlaneStore {
       if (entry.isSymlink) continue;
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory) {
-        await this.#collectKeys(fullPath, rootDir, keys);
+        try {
+          await this.#collectKeys(fullPath, rootDir, keys);
+        } catch (error) {
+          // a delete removed the directory it emptied; its siblings still count
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
       } else if (entry.isFile && !entry.name.endsWith(".tmp")) {
         const relative = fullPath.slice(rootDir.length + 1);
         keys.push(relative.replaceAll("\\", "/"));

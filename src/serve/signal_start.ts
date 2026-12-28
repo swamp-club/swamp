@@ -30,19 +30,33 @@ import {
   isInterruption,
 } from "../domain/workflows/run_interruption.ts";
 import { isEndedRunStatus } from "../domain/workflows/signal_wait_cleanup.ts";
+import type { SignalWaitStore } from "../domain/workflows/signal_wait_store.ts";
 import {
+  type ScopedWaitKey,
   scopedWaitKey,
   scopedWaitKeyPath,
 } from "../domain/workflows/wait_scope.ts";
+import { maxOf } from "../domain/array_extrema.ts";
 import { withoutVaultAccess } from "../domain/vaults/run_vault_access.ts";
 import { runDetached } from "../infrastructure/tracing/mod.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
+  clearRetiredSignalStart,
+  clearVoidSignalStarts,
   currentSignalStart,
   endSignalStart,
+  mayBeOpen,
+  releaseUnrecordedSignalStart,
+  removeSignalStartItem,
+  SIGNAL_START_RETENTION_MS,
   signalItemOf,
+  signalOpenKey,
   type SignalStart,
+  signalStartAddressOf,
+  type SignalStartEnd,
+  signalStartHead,
+  type SignalStartItem,
 } from "../domain/workflows/signal_start_claim.ts";
 import type { SignalStartPayload } from "../domain/workflows/signal_start_payload.ts";
 import {
@@ -59,9 +73,11 @@ import {
   type SignalRunStartResult,
   type SignalTriggerStartDeps,
   startHeldSignals,
+  startHeldSignalsOfItem,
 } from "../libswamp/workflows/signal_trigger_start.ts";
 import { RegistryCapacityError } from "./active_run_registry.ts";
 import { HELD_SIGNAL_SWEEP_INTERVAL_MS } from "./continuation_sweep_service.ts";
+import { checkPeerCapability } from "./peer_capability_check.ts";
 import { deleteActiveRun, writeActiveRun } from "./active_run_tracker.ts";
 import { executeWorkflowWithLocks } from "./deps.ts";
 import type { CompletedRunSlot } from "./handlers/run_data_attributes.ts";
@@ -409,6 +425,8 @@ export interface SignalStartSweepOptions {
    * grace period
    */
   ownerAlive?: (owner: OrchestratorOwner) => Promise<boolean>;
+  state?: SignalStartSweepState;
+  isStopping?: () => boolean;
 }
 
 export interface SignalStartSweep {
@@ -417,10 +435,30 @@ export interface SignalStartSweep {
   readonly lookAgainSoon: boolean;
 }
 
+// an older node does not check its claim after making it, so a removal beside
+// one could leave two runs holding an item
+export const SIGNAL_START_REMOVAL_CAPABILITY = "signal-start-removal-1";
+
+/** a backlog is worked off over passes, so none holds up the next */
+export const SIGNAL_START_REMOVALS_PER_PASS = 100;
+export const SIGNAL_START_READS_PER_PASS = 500;
+
+/** what one sweep keeps for the next */
+export interface SignalStartSweepState {
+  /** when each ended item ended, so its record is read once */
+  readonly ended: Map<string, { generation: number; at: number }>;
+  /** the pass left ended items unread or unremoved */
+  more: boolean;
+}
+
+export function newSignalStartSweepState(): SignalStartSweepState {
+  return { ended: new Map(), more: false };
+}
+
 /**
  * releases items whose run ended where no hook saw it, starts again the runs a
- * gone serve lost, and starts the next run for a hold an ended run never took;
- * never throws, a failed sweep is retried
+ * gone serve lost, starts the next run for a hold an ended run never took, and
+ * removes items that ended long ago; never throws, a failed sweep is retried
  */
 export async function sweepSignalStarts(
   ctx: ConnectionContext,
@@ -436,80 +474,290 @@ export async function sweepSignalStarts(
   });
   const deps = signalTriggerStartDeps(ctx, startRun);
   if (!deps) return idle;
-  // elsewhere a missing record may be a peer's this host never received, so it
-  // does not show that the run never started
-  const ownerAlive = waits.localRunAbsenceIsAuthoritative === true
-    ? options.ownerAlive
-    : undefined;
-  let acted = 0;
-  let lookAgainSoon = false;
-  const restart = async (lost: SignalStartPayload): Promise<void> => {
-    const outcome = await restartLostStart(deps, lost);
-    if (outcome === "restarted" || outcome === "dropped") acted++;
-    if (outcome === "left") lookAgainSoon = true;
-  };
+  const pass = new SignalStartPass(
+    ctx,
+    waits.store,
+    deps,
+    now,
+    options.state ?? newSignalStartSweepState(),
+    options.isStopping ?? (() => false),
+    // elsewhere a missing record may be a peer's this host never received, so
+    // it does not show that the run never started
+    waits.localRunAbsenceIsAuthoritative === true
+      ? options.ownerAlive
+      : undefined,
+  );
   try {
-    // before the holds, which came after the signals these runs were lost for
-    for (const at of await waits.store.listSignalStartPayloads()) {
-      try {
-        const kept = await waits.store.findSignalStartPayload(at);
-        if (kept.kind !== "found") continue;
-        if (kept.record.lost) await restart(kept.record);
-        else if (await payloadIsSpent(ctx, kept.record.start)) {
-          await waits.store.removeSignalStartPayload(at);
-        }
-      } catch (error) {
-        warnUnswept(at.runId, error);
-      }
-    }
-    const held = new Set<string>();
-    for (const address of await waits.store.listPendingAddresses()) {
-      held.add(scopedWaitKeyPath(address));
-    }
-    for (
-      const head of await waits.store.listSignalStartHeads(undefined, held)
-    ) {
-      try {
-        if (head.kind === "end") {
-          if (held.has(scopedWaitKeyPath(scopedWaitKey(head)))) {
-            acted += await startHeldSignals(deps, head);
-          }
-          continue;
-        }
-        const holds = await runNoLongerHolds(ctx, head, now, ownerAlive);
-        if (holds === "undecided") lookAgainSoon = true;
-        if (holds === "holds" || holds === "undecided") continue;
-        if (holds === "lost") {
-          const freed = await releaseLostStart(ctx, deps, head, now, {
-            launchFailed: failedLaunches().has(launchOf(head)),
-          });
-          if (freed === "unreadable") continue;
-          acted++;
-          if (freed === "kept") {
-            const lost = await waits.store.findSignalStartPayload(head);
-            if (lost.kind === "found" && lost.record.lost) {
-              await restart(lost.record);
-            }
-          }
-          acted += await startHeldSignals(deps, head);
-          continue;
-        }
-        if (await endSignalStart(waits.store, head, now) === "ended") {
-          if (holds !== "ended") reportReleased(ctx, holds);
-          await dropStartPayload(waits.store, head);
-          acted++;
-          acted += await startHeldSignals(deps, head);
-        }
-      } catch (error) {
-        warnUnswept(head.runId, error);
-      }
-    }
+    await pass.run();
   } catch (error) {
     logger.warn("Could not sweep signal starts: {error}", {
       error: error instanceof Error ? error.message : String(error),
     });
   }
-  return { acted, lookAgainSoon };
+  return { acted: pass.acted, lookAgainSoon: pass.lookAgainSoon };
+}
+
+class SignalStartPass {
+  acted = 0;
+  lookAgainSoon = false;
+  #reads = 0;
+  #removals = 0;
+  #mayRemove: Promise<boolean> | undefined;
+  /** items with a held signal, less those whose holds were looked at */
+  readonly #held = new Map<string, ScopedWaitKey>();
+  /** items whose records could not be read, whose markers are left alone */
+  readonly #unread = new Set<string>();
+  readonly #open: SignalStart[] = [];
+  /** items a lost run still waits to be started again for */
+  readonly #lost = new Set<string>();
+
+  constructor(
+    readonly ctx: ConnectionContext,
+    readonly store: SignalWaitStore,
+    readonly deps: SignalTriggerStartDeps,
+    readonly now: Date,
+    readonly state: SignalStartSweepState,
+    readonly isStopping: () => boolean,
+    readonly ownerAlive: SignalStartSweepOptions["ownerAlive"],
+  ) {}
+
+  async run(): Promise<void> {
+    this.state.more = false;
+    // before the holds, which came after the signals these runs were lost for
+    await this.#sweepPayloads();
+    for (
+      const { slot: _s, number: _n, ...at } of await this.store
+        .listPendingAddresses()
+    ) {
+      this.#held.set(scopedWaitKeyPath(at), at);
+    }
+    // before the items: a marker follows its start, so one listed here with no
+    // start below is stale, not new
+    const marked = await this.store.listOpenSignalStarts();
+    const items = await this.store.listSignalStartItems();
+    for (const item of items) {
+      if (this.isStopping()) return;
+      const path = scopedWaitKeyPath(item.at);
+      await this.#guarded(path, () => this.#sweepItem(path, item));
+    }
+    for (const [path, at] of this.#held) {
+      if (this.isStopping()) return;
+      if (this.#unread.has(path)) continue;
+      await this.#guarded(path, async () => {
+        this.acted += await startHeldSignalsOfItem(this.deps, at);
+      });
+    }
+    await this.#putMarkersRight(marked);
+    const present = new Set(items.map((item) => scopedWaitKeyPath(item.at)));
+    for (const path of this.state.ended.keys()) {
+      if (!present.has(path)) this.state.ended.delete(path);
+    }
+  }
+
+  async #guarded(path: string, sweep: () => Promise<void>): Promise<void> {
+    try {
+      await sweep();
+    } catch (error) {
+      this.#unread.add(path);
+      logger.warn("Could not sweep the signal starts of {item}: {error}", {
+        item: path,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  async #sweepItem(path: string, item: SignalStartItem): Promise<void> {
+    if (
+      !mayBeOpen(item) && !this.#held.has(path) &&
+      await this.#isLeft(path, item)
+    ) return;
+    const head = await signalStartHead(this.store, item.at);
+    if (head.kind === "unreadable") {
+      this.#unread.add(path);
+      return;
+    }
+    if (head.kind === "none") {
+      if (head.retired !== undefined) {
+        await clearRetiredSignalStart(this.store, item.at, head.retired);
+      } else {
+        await clearVoidSignalStarts(this.store, item);
+      }
+      return;
+    }
+    if (head.record.kind === "start") {
+      await this.#sweepStart(path, head.record);
+    } else {
+      await this.#sweepEnd(path, head.record);
+    }
+  }
+
+  /** an ended item this pass has no reason, or no room, to read */
+  async #isLeft(path: string, item: SignalStartItem): Promise<boolean> {
+    const known = this.state.ended.get(path);
+    if (known && known.generation === maxOf(item.generations)) {
+      if (!this.#isOld(known.at) || !await this.#removalAllowed()) return true;
+      if (this.#removals < SIGNAL_START_REMOVALS_PER_PASS) return false;
+    } else if (this.#reads < SIGNAL_START_READS_PER_PASS) {
+      this.#reads++;
+      return false;
+    }
+    this.state.more = true;
+    return true;
+  }
+
+  #isOld(endedAt: number): boolean {
+    return this.now.getTime() - endedAt > SIGNAL_START_RETENTION_MS;
+  }
+
+  async #sweepPayloads(): Promise<void> {
+    for (const at of await this.store.listSignalStartPayloads()) {
+      if (this.isStopping()) return;
+      try {
+        const kept = await this.store.findSignalStartPayload(at);
+        if (kept.kind !== "found") continue;
+        if (kept.record.lost) await this.#restart(kept.record);
+        else if (await payloadIsSpent(this.ctx, kept.record.start)) {
+          await this.store.removeSignalStartPayload(at);
+        }
+      } catch (error) {
+        warnUnswept(at.runId, error);
+      }
+    }
+  }
+
+  async #restart(lost: SignalStartPayload): Promise<void> {
+    const item = scopedWaitKeyPath(scopedWaitKey(lost.start));
+    this.#lost.add(item);
+    const outcome = await restartLostStart(this.deps, lost);
+    if (outcome === "restarted" || outcome === "dropped") {
+      this.#lost.delete(item);
+      this.acted++;
+    }
+    if (outcome === "left") this.lookAgainSoon = true;
+  }
+
+  async #sweepStart(path: string, start: SignalStart): Promise<void> {
+    const holds = await runNoLongerHolds(
+      this.ctx,
+      start,
+      this.now,
+      this.ownerAlive,
+    );
+    if (holds === "undecided") this.lookAgainSoon = true;
+    if (holds === "holds" || holds === "undecided") {
+      this.#open.push(start);
+      this.#held.delete(path);
+      return;
+    }
+    const released = holds === "lost"
+      ? await this.#releaseLost(start)
+      : await this.#release(start, holds);
+    if (!released) {
+      this.#unread.add(path);
+      return;
+    }
+    this.#held.delete(path);
+    this.acted += await startHeldSignals(this.deps, start);
+  }
+
+  async #releaseLost(start: SignalStart): Promise<boolean> {
+    const launchFailed = failedLaunches().has(launchOf(start));
+    const freed = await releaseLostStart(
+      this.ctx,
+      this.deps,
+      start,
+      this.now,
+      launchFailed
+        ? { launchFailed }
+        : { launchFailed, mayRemove: () => this.#removalAllowed() },
+    );
+    if (freed === "unreadable") return false;
+    this.acted++;
+    if (freed === "kept") {
+      const lost = await this.store.findSignalStartPayload(start);
+      if (lost.kind === "found" && lost.record.lost) {
+        await this.#restart(lost.record);
+      }
+    }
+    return true;
+  }
+
+  async #release(
+    start: SignalStart,
+    holds: "ended" | "absent" | WorkflowRun,
+  ): Promise<boolean> {
+    const released = holds === "absent"
+      ? await releaseUnrecordedSignalStart(this.store, start, this.now, {
+        notStarted: false,
+        mayRemove: () => this.#removalAllowed(),
+      })
+      : await endSignalStart(this.store, start, this.now);
+    if (released === "unreadable") return false;
+    if (typeof holds !== "string") reportReleased(this.ctx, holds);
+    await dropStartPayload(this.store, start);
+    this.acted++;
+    return true;
+  }
+
+  async #sweepEnd(path: string, end: SignalStartEnd): Promise<void> {
+    if (this.#held.delete(path)) {
+      this.acted += await startHeldSignals(this.deps, end);
+      return;
+    }
+    const endedAt = new Date(end.recordedAt).getTime();
+    this.state.ended.set(path, { generation: end.generation, at: endedAt });
+    if (!this.#isOld(endedAt)) return;
+    // its records show whether the lost run's signal was sent again
+    if (this.#lost.has(path)) return;
+    if (this.#removals >= SIGNAL_START_REMOVALS_PER_PASS) {
+      this.state.more = true;
+      return;
+    }
+    if (!await this.#removalAllowed()) return;
+    this.#removals++;
+    if (
+      await removeSignalStartItem(this.store, end, this.now) === "removed"
+    ) this.acted++;
+  }
+
+  #removalAllowed(): Promise<boolean> {
+    this.#mayRemove ??= fleetMayRemove(this.ctx);
+    return this.#mayRemove;
+  }
+
+  async #putMarkersRight(
+    marked: Awaited<ReturnType<SignalWaitStore["listOpenSignalStarts"]>>,
+  ): Promise<void> {
+    const open = new Map(this.#open.map((start) => {
+      const at = signalStartAddressOf(start);
+      return [signalOpenKey(at), at];
+    }));
+    for (const at of marked) {
+      if (open.delete(signalOpenKey(at))) continue;
+      if (this.#unread.has(scopedWaitKeyPath(at))) continue;
+      await this.store.unmarkSignalStartOpen(at);
+    }
+    for (const at of open.values()) await this.store.markSignalStartOpen(at);
+  }
+}
+
+async function fleetMayRemove(ctx: ConnectionContext): Promise<boolean> {
+  try {
+    const peers = await checkPeerCapability(ctx.controlPlaneStore, {
+      capability: SIGNAL_START_REMOVAL_CAPABILITY,
+    });
+    if (peers.ok) return true;
+    logger.info(
+      "Keeping the records of items that ended long ago while serve instances too old to remove them safely are live: {instances}",
+      { instances: peers.instances.join(", ") },
+    );
+  } catch (error) {
+    logger.warn(
+      "Keeping the records of items that ended long ago: the serve instances could not be read: {error}",
+      { error: error instanceof Error ? error.message : String(error) },
+    );
+  }
+  return false;
 }
 
 function warnUnswept(runId: string, error: unknown): void {
@@ -547,22 +795,35 @@ async function wasCancelled(
 }
 
 /**
- * runs on the first call and then at most every intervalMs, as the held-signal
- * sweep does: the run-end hook releases items, so this is only the fallback;
- * sooner, after recheckMs, while a gone owner may only look alive
+ * at most every intervalMs, since the run-end hook releases items and this is
+ * the fallback; sooner, after recheckMs, while a gone owner may only look alive,
+ * and at the next call after a pass that left ended items
  */
 export function signalStartSweeper(
   intervalMs: number = HELD_SIGNAL_SWEEP_INTERVAL_MS,
-  options: SignalStartSweepOptions & { recheckMs?: number } = {},
-): (ctx: ConnectionContext, now?: Date) => Promise<number> {
+  options:
+    & Pick<SignalStartSweepOptions, "startRun" | "ownerAlive">
+    & { recheckMs?: number } = {},
+): (
+  ctx: ConnectionContext,
+  now?: Date,
+  isStopping?: () => boolean,
+) => Promise<number> {
   const recheckMs = Math.min(options.recheckMs ?? intervalMs, intervalMs);
+  const state = newSignalStartSweepState();
   let last: number | undefined;
   let wait = intervalMs;
-  return async (ctx, now = new Date()) => {
+  return async (ctx, now = new Date(), isStopping = () => false) => {
     const since = last === undefined ? wait : now.getTime() - last;
-    if (since >= 0 && since < wait) return 0;
+    if (since >= 0 && since < wait && !state.more) return 0;
     last = now.getTime();
-    const swept = await sweepSignalStarts(ctx, now, options);
+    const { startRun, ownerAlive } = options;
+    const swept = await sweepSignalStarts(ctx, now, {
+      startRun,
+      ownerAlive,
+      state,
+      isStopping,
+    });
     wait = swept.lookAgainSoon ? recheckMs : intervalMs;
     return swept.acted;
   };
@@ -617,7 +878,7 @@ async function releaseAfterLaunch(
     run !== null && (!isEndedRunStatus(run.status) || cancelledByShutdown(run))
   ) return;
   if (!launch.started) await dropPayloadOf(ctx, start);
-  await releaseSignalStart(deps, start);
+  await releaseSignalStart(deps, start, { unrecorded: run === null });
 }
 
 /**
@@ -645,18 +906,26 @@ async function releaseFailedLaunch(
   }
 }
 
-/** lost when its serve is gone, or when its launch here failed */
+/**
+ * lost when its serve is gone, or when its launch here failed; mayRemove as in
+ * releaseUnrecordedStart
+ */
 async function releaseLostStart(
   ctx: ConnectionContext,
   deps: SignalTriggerStartDeps,
   start: SignalStart,
   now: Date,
-  launch: { launchFailed: boolean; cancelled?: boolean },
+  launch: {
+    launchFailed: boolean;
+    cancelled?: boolean;
+    mayRemove?: () => Promise<boolean>;
+  },
 ): Promise<"kept" | "freed" | "unreadable"> {
   const stopped = launch.cancelled === true ||
     await wasCancelled(ctx, start.runId);
   const freed = await releaseUnrecordedStart(deps.store, start, now, {
     restart: !stopped,
+    mayRemove: launch.mayRemove,
   });
   if (freed === "unreadable") return freed;
   failedLaunches().delete(launchOf(start));
@@ -681,7 +950,9 @@ async function runNoLongerHolds(
   start: SignalStart,
   now: Date,
   ownerAlive: SignalStartSweepOptions["ownerAlive"],
-): Promise<"holds" | "undecided" | "ended" | "lost" | WorkflowRun> {
+): Promise<
+  "holds" | "undecided" | "ended" | "absent" | "lost" | WorkflowRun
+> {
   if (signalRunsInFlight().has(start.runId)) return "holds";
   if (ctx.activeRunRegistry?.get(start.runId) !== undefined) return "holds";
   let run = await recordOf(ctx, start);
@@ -703,7 +974,7 @@ async function runNoLongerHolds(
   if (
     now.getTime() - since.getTime() >
       SIGNAL_START_ABSENT_GRACE_MS
-  ) return "ended";
+  ) return run === null ? "absent" : "ended";
   return run === null && judged !== undefined && ownerAlive !== undefined &&
       judged.instanceId !== ctx.instanceId
     ? "undecided"

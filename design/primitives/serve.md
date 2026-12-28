@@ -1513,6 +1513,9 @@ not `run`. What serve does, in order:
 - A launch that fails before its run is recorded, while serve stays up, releases
   its item as not started. A retry under the idempotency key starts a run, and
   otherwise the next sweep starts the lost one again.
+- The sweep also removes the records of an item that ended more than 7 days ago.
+  A retry under an idempotency key sent after that starts a new run ("Removing
+  old items" in [signals](../enablers/signals.md#removing-old-items)).
 
 Audit: `workflow.signal.started` carries the receipt, the key and the run. A
 start the deny refuses is an access denial of `run` for
@@ -2047,7 +2050,9 @@ as its instance id. The coordination records:
 | `wait-keys/<workflowId>/<key>/<generation>` | `putIfAbsent` by a `wait_for_signal` step that declares a `key`, before it registers its wait; a release by whoever removes the highest claim | The next step that claims the key; removed with the run record, or with the workflow |
 | `wait-pending/<workflowId>/<key>/<slot>/<number>` | `putIfAbsent` by a signal by key that finds no open wait on a step with `acceptEarly`; a lapse by the sweep over one no wait took | The step that claims the slot, and whoever settles its wait; removed with the claim, or with the workflow |
 | `wait-keys/<workflowId>/<key>/s-<hash>/<generation>`, `wait-pending/<workflowId>/<key>/s-<hash>/<slot>/<number>` | The two rows above, for a step that sets `scope`: one set of records per scope | As above; a lapse of a scope no wait claimed goes a day after it was written |
-| `signal-starts/<workflowId>/<key>/[s-<hash>/]<generation>` | `putIfAbsent` by a signal that starts a run; an end by whoever releases the item | The next signal for the item, and the sweep; removed with the workflow |
+| `signal-starts/<workflowId>/<key>/[s-<hash>/]<generation>` | `putIfAbsent` by a signal that starts a run; an end by whoever releases the item | The next signal for the item, and the sweep, which removes an item's records 7 days after it ended; removed with the workflow |
+| `signal-open/<workflowId>/<key>/[s-<hash>/]<generation>` | The serve that claimed the item, and the sweep where one is missing | The count behind the limit on open items; removed when the item ends, or with the workflow |
+| `signal-start-floors/<workflowId>/<floor>` | The sweep, before it removes an item's records | A signal for an item with no records, which starts above the highest; the newest few are kept, and all go with the workflow |
 | `signal-start-payloads/<workflowId>/<runId>` | The serve that claimed the item, right after the claim | The sweep that starts a lost run again; removed once the run is recorded, or with the workflow |
 | `token-secrets/*`                           | `ControlPlaneVaultProvider`; `encryption-key` is the co-located key, or a marker with `token-secrets` set | Token auth on every instance                                               |
 
