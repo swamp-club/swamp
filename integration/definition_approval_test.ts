@@ -734,3 +734,21 @@ Deno.test("definition approval: a setting that mixes a secret with a runner's te
     assertEquals(fixture.given.length, 1);
   });
 });
+
+Deno.test("definition approval: a deleted definition put back unchanged is refused until an admin saves it", async () => {
+  await withAgent(async (fixture) => {
+    const { send, stored, repo, type, given, approvals } = fixture;
+    const original = Definition.fromData((await stored())!.toData());
+    const deleted = await send(ADMIN, "model.delete", {
+      modelIdOrName: "agent",
+      force: true,
+    });
+    assertEquals(await stored(), undefined, deleted);
+    assertEquals(await approvals(), []);
+    await repo.repoContext.definitionRepo.save(type, original);
+    assertStringIncludes(await fixture.bobRuns(), REFUSED);
+    await fixture.adminSaves("https://ours");
+    const reply = await fixture.bobRuns();
+    assertEquals(given, [ours], reply);
+  });
+});

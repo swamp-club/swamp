@@ -77,6 +77,7 @@ function deps(possessed: boolean): {
         workflow: () => Promise.resolve(undefined),
         keyOwner: () => Promise.resolve(undefined),
         isRestrictedType: () => false,
+        isAdminDefinedType: () => Promise.resolve(false),
         runRecordGuarded: () => Promise.resolve(false),
       },
       possesses: () => Promise.resolve(possessed),

@@ -2679,6 +2679,11 @@ differently from others in three ways.
   approval, not by the vault grants of whoever runs it. A workflow's `vaults:`
   list still applies.
 
+Deleting one through serve removes its approval, so an identical copy put back
+later does not run until an admin saves it. Grants protect serve only: someone who
+can write the repository's files directly can remove a definition without serve,
+which leaves its approval in place, and put the same content back.
+
 The approval covers a secret, never a run. It holds only for a `vault.get` whose
 vault and key are written out in the approved global arguments, and only for the
 argument it is written in. Everything else in the run is read as whoever runs it:

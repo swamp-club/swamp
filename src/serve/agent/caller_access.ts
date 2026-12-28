@@ -183,6 +183,7 @@ function openAccess(
   const sourceIp = caller.access.sourceIp ?? "";
   const agent = running.start({ ...behavior, ceiling }, runId);
   let request;
+  let connection;
   try {
     // refuses a caller that is itself held to a method's ceiling
     request = createAgentRequester({ ctx }, {
@@ -191,12 +192,13 @@ function openAccess(
       sourceIp,
       signal,
     });
+    connection = createCallerReplySocket(caller, sourceIp);
+    setConnectionAgent(connection.socket, agent.key);
   } catch (error) {
     agent.release();
     throw error;
   }
-  const { reply, socket } = createCallerReplySocket(caller, sourceIp);
-  setConnectionAgent(socket, agent.key);
+  const { reply, socket } = connection;
   const readable = resourceDecider(socket, principal, "read", ctx);
   const canonical = canonicalResources(ctx, signal);
   const mayRead = async (owner: DataOwner) => {

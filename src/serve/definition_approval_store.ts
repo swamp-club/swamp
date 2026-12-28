@@ -48,6 +48,10 @@ export class ControlPlaneDefinitionApprovals implements DefinitionApprovals {
     );
   }
 
+  async revoke(definition: Omit<DefinitionContent, "digest">): Promise<void> {
+    await this.#store.delete(keyOf(definition));
+  }
+
   async isApproved(content: DefinitionContent): Promise<boolean> {
     const bytes = await this.#store.get(keyOf(content));
     if (bytes === null) return false;
@@ -63,7 +67,7 @@ export class ControlPlaneDefinitionApprovals implements DefinitionApprovals {
 }
 
 /** hashed, since a pushed definition's id is its writer's own text */
-function keyOf(content: DefinitionContent): string {
+function keyOf(content: Omit<DefinitionContent, "digest">): string {
   const name = JSON.stringify([content.type, content.id]);
   return `${PREFIX}${sha256Hex(name)}.json`;
 }

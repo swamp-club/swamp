@@ -69,6 +69,7 @@ function filterNow(): BaseReadFilter | undefined {
       workflow: () => Promise.resolve(undefined),
       keyOwner: () => Promise.resolve(undefined),
       isRestrictedType: () => false,
+      isAdminDefinedType: () => Promise.resolve(false),
       runRecordGuarded: () => Promise.resolve(false),
     }),
     mayRead: (required) => required.length >= 0,

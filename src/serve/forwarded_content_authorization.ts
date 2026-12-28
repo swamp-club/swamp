@@ -28,6 +28,7 @@ import {
   type AdminDefinedTypes,
   adminDefinedTypes,
   approveAdminDefinition,
+  definitionApprovals,
 } from "./admin_defined_types.ts";
 import { parse as parseYaml } from "@std/yaml";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
@@ -47,7 +48,7 @@ import {
   type KeyFacts,
 } from "../domain/datastore_v3/content_bindings.ts";
 import { bindKey } from "../domain/datastore_v3/intent_key_paths.ts";
-import type { Op, PutOp } from "../domain/datastore_v3/op.ts";
+import type { Op, PutOp, TombstoneOp } from "../domain/datastore_v3/op.ts";
 import {
   type DefinitionKind,
   type PartitionKey,
@@ -200,6 +201,23 @@ export class ForwardedContentAuthority implements ContentAuthority {
     return { message: `${op.intent.kind} content is not checked here` };
   }
 
+  async removing(op: TombstoneOp): Promise<void> {
+    if (op.intent.kind !== "definition.delete") return;
+    const prior = await this.#context().prior(
+      this.#deps.partition,
+      op.key.toString(),
+    );
+    if (prior.kind !== "present") return;
+    const { id, type } = parseRecord(prior.bytes) ?? {};
+    if (typeof id !== "string" || typeof type !== "string") return;
+    const declared = normalizedType(type);
+    if (declared === undefined) return;
+    // first, so a commit that also saves the definition keeps its approval
+    this.#whenLanded.unshift(async () =>
+      await definitionApprovals(this.#deps.ctx)?.revoke({ type: declared, id })
+    );
+  }
+
   /**
    * checked under the forwarded lock, so a commit judged against a record that
    * has since changed is retried instead of appended
@@ -244,7 +262,7 @@ export class ForwardedContentAuthority implements ContentAuthority {
         await record();
       } catch (error) {
         logger
-          .warn`A pushed behavior landed, but recording an admin's approval of it failed, so it will not run until an admin saves it again: ${error}`;
+          .warn`A push landed, but updating the record of what an admin approved failed: a behavior it saved will not run until an admin saves it again, and one it deleted stays approved if restored unchanged: ${error}`;
       }
     }
   }

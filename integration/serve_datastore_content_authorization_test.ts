@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { definitionContent } from "../src/domain/models/definition_approval.ts";
+import { ControlPlaneDefinitionApprovals } from "../src/serve/definition_approval_store.ts";
 import { StepStart } from "../src/domain/workflows/step_start.ts";
 import { NestedRunLink } from "../src/domain/workflows/nested_run_link.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
@@ -1384,6 +1386,7 @@ Deno.test({
             workflow: () => Promise.resolve(undefined),
             keyOwner: () => Promise.resolve(undefined),
             isRestrictedType: () => false,
+            isAdminDefinedType: () => Promise.resolve(false),
             runRecordGuarded: () => Promise.resolve(false),
           },
           possesses: () => Promise.resolve(true),
@@ -2900,5 +2903,53 @@ Deno.test({
       assertEquals(json.code, "invalid_request");
       assertEquals(json.verdicts, undefined);
     });
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: only an admin's push deletes an admin-defined behavior, and its approval goes with it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const admin = grant({
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    for (
+      const [grants, status, left] of [
+        [[writeModels], 403, 1],
+        [[admin], 200, 0],
+      ] as const
+    ) {
+      await withServer(
+        [...grants],
+        async (server) => {
+          const store = new FileSystemControlPlaneStore(
+            join(server.ctx.repoDir, ".swamp"),
+          );
+          server.ctx.controlPlaneStore = store;
+          modelRegistry.get(server.modelType)!.definedBy = "admin";
+          await new ControlPlaneDefinitionApprovals(store).approve(
+            definitionContent(server.modelType, server.model),
+          );
+          const answer = await forward(server, behaviorPartition("web"), [{
+            kind: "tombstone",
+            intent: {
+              kind: "definition.delete",
+              definition: { kind: "model", name: "web" },
+            },
+            key: `config/models/${server.modelType.normalized}/web.yaml`,
+          }]);
+          assertEquals(answer.status, status, JSON.stringify(answer.json));
+          assertEquals(
+            (await store.list("definition-approvals/")).length,
+            left,
+          );
+        },
+        undefined,
+        MANAGED,
+      );
+    }
   },
 });

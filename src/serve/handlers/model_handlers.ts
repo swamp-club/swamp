@@ -21,6 +21,7 @@ import type { ModelMethodRunInput } from "../../libswamp/models/run.ts";
 import {
   adminDefinedTypes,
   approveAdminDefinition,
+  definitionApprovals,
   definitionWriteRestrictions,
 } from "../admin_defined_types.ts";
 import { isPolicyModelType } from "../../domain/models/control_plane_types.ts";
@@ -2359,6 +2360,12 @@ export async function handleModelDelete(
           );
           return;
         }
+
+        // before the delete, so a failure between them leaves no approval behind
+        await definitionApprovals(ctx)?.revoke({
+          type: preview.type,
+          id: preview.id,
+        });
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(

@@ -72,5 +72,6 @@ export interface DefinitionContent {
  */
 export interface DefinitionApprovals {
   approve(content: DefinitionContent): Promise<void>;
+  revoke(definition: Omit<DefinitionContent, "digest">): Promise<void>;
   isApproved(content: DefinitionContent): Promise<boolean>;
 }
