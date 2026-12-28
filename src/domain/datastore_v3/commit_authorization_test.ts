@@ -112,6 +112,9 @@ class FakeResolver implements AggregateResourceResolver {
   keyOwner(key: string) {
     return Promise.resolve(this.owners.get(key));
   }
+  isAdminDefinedType() {
+    return Promise.resolve(false);
+  }
   isRestrictedType(type: ModelType) {
     return this.restricted.has(type.normalized);
   }
@@ -1039,6 +1042,7 @@ function grantAuthority(grants: Partial<Grant>[]): CallerAuthority {
           groups: [],
           client: undefined,
           delegation: undefined,
+          agent: undefined,
         },
         action,
         resource,

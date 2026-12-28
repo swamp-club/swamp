@@ -137,6 +137,7 @@ const CALLER_ACCESS: AccessCaller = {
   sourceIp: "127.0.0.1",
   client: CLIENT,
   delegation: testDelegationOf(CLIENT),
+  agent: undefined,
 };
 
 Deno.test("ceiling: an admin person with an empty ceiling is refused, and the audit event names the principal, client and ceiling", async () => {

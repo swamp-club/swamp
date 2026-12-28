@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { definitionSecrets } from "../models/definition_approval.ts";
 import type { Workflow } from "./workflow.ts";
 import type { Job } from "./job.ts";
 import { Step } from "./step.ts";
@@ -2518,6 +2519,8 @@ export class DefaultStepExecutor implements StepExecutor {
       );
     }
 
+    const secretsOf = await definitionSecrets(modelDef, originalDefinition);
+
     // hashed over the stored definition as authored, before inputs are written
     // into it, so the hash changes only when the definition does and holds no
     // resolved value; direct execution is hashed below in persisted form
@@ -2745,20 +2748,23 @@ export class DefaultStepExecutor implements StepExecutor {
       evaluatedDefinition.getMethodArguments(task.methodName),
     ) as Record<string, unknown>;
 
+    const resolveRuntime = () =>
+      expressionEvaluator.resolveRuntimeExpressionsInDefinition(
+        executedDefinition,
+        ctx.secretRedactor,
+        ctx.expressionContext,
+        authoredExpressions,
+        {
+          secretScope: secretsOf,
+          secretBag: stepSecretBag,
+          rawGlobalArguments: evaluatedDefinition.globalArguments,
+          provenance: definitionProvenance.sanitized,
+          methodName: task.methodName,
+        },
+      );
     const runRuntimePass = async () => {
       try {
-        return await expressionEvaluator.resolveRuntimeExpressionsInDefinition(
-          executedDefinition,
-          ctx.secretRedactor,
-          ctx.expressionContext,
-          authoredExpressions,
-          {
-            secretBag: stepSecretBag,
-            rawGlobalArguments: evaluatedDefinition.globalArguments,
-            provenance: definitionProvenance.sanitized,
-            methodName: task.methodName,
-          },
-        );
+        return await resolveRuntime();
       } catch (error) {
         stepSecretBag.registry.discardProbedValues();
         throw error;
@@ -2976,7 +2982,8 @@ export class DefaultStepExecutor implements StepExecutor {
             evaluatedDefinition,
             runLogger,
             secretBag,
-            secretLoader: expressionEvaluator.secretLoader(ctx.secretRedactor),
+            secretLoader: expressionEvaluator.secretLoader(ctx.secretRedactor)
+              .scopedTo(secretsOf),
             argumentProvenance: runtime.provenance,
             resolvedPlacement,
             clearedPlacement,

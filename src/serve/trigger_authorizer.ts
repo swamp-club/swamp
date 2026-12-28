@@ -206,6 +206,7 @@ function decideServiceRun(
       groups: [],
       client: undefined,
       delegation: undefined,
+      agent: undefined,
     };
     const decision = loader.decisionService.decide(
       accessPrincipal,

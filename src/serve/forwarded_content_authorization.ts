@@ -23,6 +23,14 @@
  * digest so unchanged() detects moves under the lock
  */
 
+import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+import {
+  type AdminDefinedTypes,
+  adminDefinedTypes,
+  approveAdminDefinition,
+  endApproval,
+  isOrdinaryType,
+} from "./admin_defined_types.ts";
 import { parse as parseYaml } from "@std/yaml";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
 import { modelTypeFields } from "../domain/access/access_resources.ts";
@@ -41,7 +49,7 @@ import {
   type KeyFacts,
 } from "../domain/datastore_v3/content_bindings.ts";
 import { bindKey } from "../domain/datastore_v3/intent_key_paths.ts";
-import type { Op, PutOp } from "../domain/datastore_v3/op.ts";
+import type { Op, PutOp, TombstoneOp } from "../domain/datastore_v3/op.ts";
 import {
   type DefinitionKind,
   type PartitionKey,
@@ -82,6 +90,7 @@ import { workflowAccessResource } from "./handlers/resource_resolution.ts";
 import {
   type AccessCaller,
   callerAuthority,
+  callerWouldBeAuthorized,
   type ConnectionContext,
   isAdminOnlyModelType,
   isCallerVaultAuthorized,
@@ -96,6 +105,8 @@ import {
   checkRunStart,
 } from "./forwarded_run_content.ts";
 import { checkDataPut } from "./forwarded_data_content.ts";
+
+const logger = getSwampLogger(["serve", "datastore"]);
 
 export const MAX_CHECKED_CONTENT_BYTES = 16 * 1024 * 1024;
 
@@ -119,6 +130,8 @@ export type PriorRecord =
 export interface ContentCheckContext {
   readonly deps: ForwardedContentDeps;
   readonly authority: RequestAuthority;
+  readonly adminDefined: AdminDefinedTypes;
+  whenLanded(fn: () => Promise<void>): void;
   bytesOf(op: PutOp): Promise<Uint8Array | ContentRefusal>;
   prior(partition: PartitionKey, key: string): Promise<PriorRecord>;
   digest(partition: PartitionKey, key: string): Promise<string | null>;
@@ -142,6 +155,8 @@ export interface ContentCheckContext {
 export class ForwardedContentAuthority implements ContentAuthority {
   readonly #deps: ForwardedContentDeps;
   readonly #authority: RequestAuthority;
+  readonly #adminDefined = adminDefinedTypes();
+  readonly #whenLanded: (() => Promise<void>)[] = [];
   readonly #read = new Map<
     string,
     { partition: PartitionKey; key: string; sha256: string | null }
@@ -188,6 +203,52 @@ export class ForwardedContentAuthority implements ContentAuthority {
     return { message: `${op.intent.kind} content is not checked here` };
   }
 
+  async removing(op: TombstoneOp): Promise<void> {
+    const auto = op.intent.kind === "auto-definition.delete";
+    if (op.intent.kind !== "definition.delete" && !auto) return;
+    const binding = bindKey(op.intent, op.kind, op.key);
+    const type = binding.ok ? binding.type?.normalized : undefined;
+    if (type === undefined || await isOrdinaryType(type, this.#adminDefined)) {
+      return;
+    }
+    const id = op.intent.kind === "auto-definition.delete"
+      ? op.intent.autoDefinition.id
+      : await this.#removedId(op);
+    if (id === undefined) return;
+    const { ctx, v3 } = this.#deps;
+    // first, so a commit that also saves the definition keeps its approval
+    this.#whenLanded.unshift(async () => {
+      // a named definition with its id keeps the approval they share
+      const named = auto
+        ? await namedHolderOf(
+          ctx,
+          id,
+          (prefix) => v3.readModel.holdsRecordsUnder(v3.namespace, prefix),
+        )
+        : null;
+      if (named?.type.normalized === type) return;
+      await endApproval(ctx, { type, id }, this.#adminDefined);
+    });
+  }
+
+  /** undefined when it cannot be read, which never fails the delete */
+  async #removedId(op: TombstoneOp): Promise<string | undefined> {
+    try {
+      const prior = await this.#context().prior(
+        this.#deps.partition,
+        op.key.toString(),
+      );
+      const id = prior.kind === "present"
+        ? parseRecord(prior.bytes)?.id
+        : undefined;
+      return typeof id === "string" ? id : undefined;
+    } catch (error) {
+      logger
+        .warn`Could not read a behavior being deleted, so an admin's approval of it may remain: ${error}`;
+      return undefined;
+    }
+  }
+
   /**
    * checked under the forwarded lock, so a commit judged against a record that
    * has since changed is retried instead of appended
@@ -221,6 +282,22 @@ export class ForwardedContentAuthority implements ContentAuthority {
     return this.#predicate;
   }
 
+  /**
+   * called under the lock the commit landed under, so two commits record in the
+   * order they landed, and never for a retry of one, which may be older than the
+   * last save. A commit that landed is not failed by it
+   */
+  async landed(): Promise<void> {
+    for (const record of this.#whenLanded) {
+      try {
+        await record();
+      } catch (error) {
+        logger
+          .warn`A push landed, but updating the record of what an admin approved failed: a behavior it saved will not run until an admin saves it again, and one it deleted stays approved if restored unchanged: ${error}`;
+      }
+    }
+  }
+
   runIdsJudged(): readonly string[] {
     return [...this.#runIds];
   }
@@ -231,6 +308,8 @@ export class ForwardedContentAuthority implements ContentAuthority {
     return {
       deps,
       authority: this.#authority,
+      adminDefined: this.#adminDefined,
+      whenLanded: (fn) => void this.#whenLanded.push(fn),
       bytesOf: (op) => readPutBytes(deps, op),
       prior: async (partition, key) => {
         const v3 = deps.v3;
@@ -576,11 +655,12 @@ async function behaviorNameRefusal(
   // for a caller who could write that auto-definition: shadowing one of an
   // admin-only type would otherwise route its runs to the caller's behavior
   if (await definitionRepo.isAutoDefinition(holder.definition, holder.type)) {
-    const mayWriteHolder = isAdminOnlyModelType(
-        undefined,
-        holder.type.normalized,
-        ctx.authConfig.restrictedModelTypes,
-      )
+    const mayWriteHolder = await context.adminDefined(holder.type.normalized) ||
+        isAdminOnlyModelType(
+          undefined,
+          holder.type.normalized,
+          ctx.authConfig.restrictedModelTypes,
+        )
       ? context.authority.allows("admin", ADMIN_RESOURCE)
       : context.authority.allows("write", behaviorResource(holder.definition));
     if (mayWriteHolder) return undefined;
@@ -626,7 +706,78 @@ async function checkBehaviorDefinition(
     const name = await behaviorNameRefusal(context, declared);
     if (name !== undefined) return refused(op, name);
   }
-  return await behaviorEditRefusal(context, op, after, before);
+  return await behaviorEditRefusal(context, op, after, before) ??
+    await approved(context, after, before);
+}
+
+/** the definition with this id whose name's config partition holds a record */
+async function namedHolderOf(
+  ctx: ConnectionContext,
+  id: string,
+  holdsRecordsUnder: ContentCheckContext["holdsRecordsUnder"],
+) {
+  const holder = await findDefinitionByIdGlobal(
+    ctx.repoContext.definitionRepo,
+    id,
+  );
+  return holder !== null &&
+      await holdsRecordsUnder(
+        partitionOf({
+          kind: "config",
+          definitionKind: "model",
+          name: holder.definition.name,
+        }).toString(),
+      )
+    ? holder
+    : null;
+}
+
+async function approved(
+  context: ContentCheckContext,
+  after: Definition,
+  before: Definition | undefined,
+  copyOfNamed = false,
+): Promise<undefined> {
+  const { type } = declaredDefinition(after);
+  if (type === undefined || await isOrdinaryType(type, context.adminDefined)) {
+    return;
+  }
+  const { caller, ctx } = context.deps;
+  // the push was already allowed, so a no here is no refusal to audit
+  const byAdmin = () =>
+    callerWouldBeAuthorized(caller, "admin", ADMIN_RESOURCE, ctx);
+  if (before === undefined && !byAdmin()) {
+    const holder = await findDefinitionByIdGlobal(
+      ctx.repoContext.definitionRepo,
+      after.id,
+    );
+    if (holder?.type.normalized !== type) {
+      // an approval can outlive its definition, and is not for whoever puts it
+      // back
+      context.whenLanded(() =>
+        endApproval(ctx, { type, id: after.id }, context.adminDefined)
+      );
+      return;
+    }
+  }
+  context.whenLanded(() =>
+    approveAdminDefinition(
+      ctx,
+      type,
+      after,
+      context.adminDefined,
+      byAdmin,
+      copyOfNamed,
+    )
+  );
+}
+
+async function mayDefineType(
+  context: ContentCheckContext,
+  type: string,
+): Promise<boolean> {
+  return !await context.adminDefined(type) ||
+    context.authority.allows("admin", ADMIN_RESOURCE);
 }
 
 async function behaviorEditRefusal(
@@ -639,6 +790,9 @@ async function behaviorEditRefusal(
   const authority = context.authority;
   const type = declaredDefinition(after).type;
   if (type === undefined) return refused(op, "its type is not a behavior type");
+  if (!await mayDefineType(context, type)) {
+    return refused(op, `only an admin may define a behavior of type ${type}`);
+  }
   if (
     !isAdminOnlyModelType(undefined, type, ctx.authConfig.restrictedModelTypes)
   ) {
@@ -934,24 +1088,17 @@ async function checkAutoDefinition(
   if (identity !== undefined) return refused(op, identity);
   const type = declared.type;
   if (type === undefined) return refused(op, "its type is not a behavior type");
+  if (!await mayDefineType(context, type)) {
+    return refused(op, `only an admin may define a behavior of type ${type}`);
+  }
   const { ctx } = context.deps;
   // an adoption copy of a named definition carries its id, since direct
-  // execution with changed globals saves it here; the holder is named when its
-  // name's config partition holds a record
-  const holder = await findDefinitionByIdGlobal(
-    ctx.repoContext.definitionRepo,
+  // execution with changed globals saves it here
+  const namedHolder = await namedHolderOf(
+    ctx,
     after.id,
+    context.holdsRecordsUnder,
   );
-  const namedHolder = holder !== null &&
-      await context.holdsRecordsUnder(
-        partitionOf({
-          kind: "config",
-          definitionKind: "model",
-          name: holder.definition.name,
-        }).toString(),
-      )
-    ? holder
-    : null;
   if (namedHolder !== null) {
     if (
       namedHolder.type.normalized !== type ||
@@ -977,7 +1124,8 @@ async function checkAutoDefinition(
     withoutGlobals(after) === withoutGlobals(directlyCreated(after)) ||
     (before !== undefined && withoutGlobals(before) === withoutGlobals(after));
   if (!directShape) {
-    return await behaviorEditRefusal(context, op, after, before);
+    return await behaviorEditRefusal(context, op, after, before) ??
+      await approved(context, after, before, namedHolder !== null);
   }
   if (
     !isAdminOnlyModelType(
@@ -1020,7 +1168,7 @@ async function checkAutoDefinition(
       `sensitive global arguments ${leaked.join(", ")} hold literal values`,
     );
   }
-  return undefined;
+  return await approved(context, after, before, namedHolder !== null);
 }
 
 /**

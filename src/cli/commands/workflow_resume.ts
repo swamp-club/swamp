@@ -79,6 +79,7 @@ import {
 } from "../../presentation/renderers/workflow_run.ts";
 import { renderAwaitingParent } from "./nested_run_hints.ts";
 import { awaitingParentOf } from "../../libswamp/workflows/nested_runs.ts";
+import { runAsLocalCaller } from "../local_caller_access.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
   deferCompletedForOutputs,
@@ -488,7 +489,10 @@ export async function resumeRunLocally(
       async () => {
         try {
           try {
-            await consumeStream(resumeGenerator(), handlers);
+            await runAsLocalCaller(
+              unlocked,
+              () => consumeStream(resumeGenerator(), handlers),
+            );
           } catch (error) {
             // An error before `started` is a real failure to resume, not the
             // abort unwinding, so it is reported.

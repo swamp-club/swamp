@@ -197,6 +197,7 @@ Deno.test("streamHeadBase: a partition the caller may not read appears nowhere i
             workflow: () => Promise.resolve(undefined),
             keyOwner: () => Promise.resolve(undefined),
             isRestrictedType: () => false,
+            isAdminDefinedType: () => Promise.resolve(false),
             runRecordGuarded: () => Promise.resolve(false),
           },
           mayRead: (required) => !JSON.stringify(required).includes("hidden"),
@@ -587,6 +588,7 @@ Deno.test("streamHeadBase: a caller who can read none of several store pages in 
           workflow: () => Promise.resolve(undefined),
           keyOwner: () => Promise.resolve(undefined),
           isRestrictedType: () => false,
+          isAdminDefinedType: () => Promise.resolve(false),
           runRecordGuarded: () => Promise.resolve(false),
         },
         mayRead: (required) => !JSON.stringify(required).includes("hidden"),
@@ -622,6 +624,7 @@ const hideByName = (hidden: string) => ({
     workflow: () => Promise.resolve(undefined),
     keyOwner: () => Promise.resolve(undefined),
     isRestrictedType: () => false,
+    isAdminDefinedType: () => Promise.resolve(false),
     runRecordGuarded: () => Promise.resolve(false),
   },
   mayRead: (required: readonly unknown[]) =>

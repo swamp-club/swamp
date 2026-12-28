@@ -64,6 +64,8 @@ export interface AuditSinkEvent {
   readonly principalEmail?: string;
   readonly client?: string;
   readonly delegation?: string;
+  readonly agent?: string;
+  readonly agentRunId?: string;
   readonly sourceIp: string;
   readonly requestId: string;
   readonly methodName?: string;

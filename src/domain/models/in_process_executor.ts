@@ -18,7 +18,17 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { ExecutionOutputNames } from "./execution_output_names.ts";
-import { errorPaths, userErrorCode } from "../errors.ts";
+import type { CallerAccess } from "../vaults/run_scope_ports.ts";
+import {
+  type AsCaller,
+  type AsCallerOptions,
+  currentCallerAccessPort,
+  currentConfinement,
+  runConfined,
+} from "./caller_access.ts";
+import { confineContext } from "./confined_context.ts";
+import { runWithVaultAccess } from "../vaults/run_vault_access.ts";
+import { errorPaths, UserError, userErrorCode } from "../errors.ts";
 import type { Logger } from "@logtape/logtape";
 import type {
   ExecutionRequest,
@@ -37,6 +47,8 @@ import type {
   MethodResult,
   ModelDefinition,
   ResourceWriteOverrides,
+  RunModelOptions,
+  RunModelResult,
   WorkflowGateApproveOptions,
   WorkflowGateRejectOptions,
 } from "./model.ts";
@@ -206,6 +218,16 @@ function trackedDataWriter(
   });
 }
 
+type NestedRunner = (
+  options: RunModelOptions,
+  signal?: AbortSignal,
+) => Promise<RunModelResult>;
+
+interface HeldAccess {
+  readonly open: Set<CallerAccess>;
+  ended: boolean;
+}
+
 /**
  * runs every step without remote placement from live in-process objects given
  * at construction, ignoring the serialized parts of ExecutionRequest
@@ -229,6 +251,77 @@ export class InProcessExecutor {
     private readonly workflowGateService?: WorkflowGateService,
     private readonly resourceAttributeCapBytes = RESOURCE_ATTRIBUTE_CAP_BYTES,
   ) {}
+
+  async #asCaller(
+    options: AsCallerOptions,
+    held: HeldAccess,
+    runNested: NestedRunner | undefined,
+  ): Promise<AsCaller> {
+    const port = currentCallerAccessPort();
+    if (port === undefined) {
+      throw new UserError(
+        "context.asCaller is not available in this run: nothing here says who started it, as on a serve with no authentication or a worker",
+        "caller_access_unavailable",
+      );
+    }
+    const closed = new AbortController();
+    const signal = AbortSignal.any([
+      this.context.signal,
+      closed.signal,
+      ...(options.signal === undefined ? [] : [options.signal]),
+    ]);
+    const access = await port.open({
+      behavior: {
+        name: this.definition.name,
+        version: this.definition.version,
+      },
+      ceiling: options.ceiling,
+      signal,
+    });
+    // the method may have ended while this opened
+    if (held.ended) {
+      access.close();
+      throw new UserError(
+        `context.asCaller was still opening when ${this.methodName} ended`,
+        "caller_access_unavailable",
+      );
+    }
+    held.open.add(access);
+    return {
+      request: (type, payload = {}) => access.request(type, payload),
+      tools: () => access.tools(),
+      callTool: (name, args) => access.callTool(name, args),
+      runModel: async (target) => {
+        if (runNested === undefined || !("definition" in target)) {
+          return {
+            ok: false,
+            error: {
+              message:
+                "asCaller.runModel needs an existing behavior: pass { definition, method }",
+            },
+          };
+        }
+        if (signal.aborted) {
+          return { ok: false, error: { message: "This run was stopped" } };
+        }
+        const result = await runConfined(
+          access,
+          () =>
+            runWithVaultAccess(
+              access.runScope,
+              () => runNested(target, signal),
+            ),
+        );
+        access.ran(target, result.ok);
+        return result;
+      },
+      close: () => {
+        held.open.delete(access);
+        access.close();
+        closed.abort(new UserError("context.asCaller was closed"));
+      },
+    };
+  }
 
   async execute(
     request: ExecutionRequest,
@@ -378,10 +471,11 @@ export class InProcessExecutor {
 
     const nestedRuns = new Set<Promise<unknown>>();
     let callerEnded = false;
+    let runNested: NestedRunner | undefined;
     if (this.modelInvocationService?.invoke) {
       const svc = this.modelInvocationService;
       const callerCtx = this.contextWithWriters;
-      this.contextWithWriters.runModel = (options) => {
+      runNested = (options, signal) => {
         if (callerEnded) {
           return Promise.resolve({
             ok: false,
@@ -391,12 +485,17 @@ export class InProcessExecutor {
             },
           });
         }
-        const nested = svc.invoke(options, callerCtx);
+        const nested = svc.invoke(
+          options,
+          signal === undefined ? callerCtx : { ...callerCtx, signal },
+        );
         const settled = () => void nestedRuns.delete(nested);
         nestedRuns.add(nested);
         nested.then(settled, settled);
         return nested;
       };
+      const run = runNested;
+      this.contextWithWriters.runModel = (options) => run(options);
     }
 
     if (this.workflowGateService) {
@@ -412,6 +511,18 @@ export class InProcessExecutor {
       this.contextWithWriters.rejectWorkflowGate = (
         options: WorkflowGateRejectOptions,
       ) => gateSvc.reject(options, callerInfo, signal, logger);
+    }
+
+    const confinedBy = currentConfinement();
+    const held: HeldAccess = { open: new Set(), ended: false };
+    if (confinedBy !== undefined) {
+      this.contextWithWriters = confineContext(
+        this.contextWithWriters,
+        confinedBy,
+      );
+    } else {
+      this.contextWithWriters.asCaller = (options) =>
+        this.#asCaller(options, held, runNested);
     }
 
     try {
@@ -432,6 +543,8 @@ export class InProcessExecutor {
                   await Promise.allSettled(nestedRuns);
                 }
                 callerEnded = true;
+                held.ended = true;
+                for (const access of held.open) access.close();
               }
             },
             logs,

@@ -249,6 +249,47 @@ export interface CalledBy {
   readonly method: string;
 }
 
+/** One thing `asCaller` may do at most, such as `run` on `model:lookup-*`. */
+export interface CeilingEntry {
+  readonly actions: readonly ("approve" | "read" | "run" | "signal")[];
+  readonly resource: string;
+}
+
+/** What a method may do as whoever started its run, within its ceiling. */
+export interface AsCaller {
+  /** Runs an existing behavior's method; its reads are the caller's too. */
+  runModel(options: {
+    definition: string;
+    method: string;
+    arguments?: Record<string, unknown>;
+  }): Promise<
+    | { ok: true; resources: DataHandle[] }
+    | { ok: false; error: { message: string; stack?: string } }
+  >;
+  /** Sends one of swamp's read requests, answered as the caller would be. */
+  request(
+    type: string,
+    payload?: Record<string, unknown>,
+  ): Promise<
+    | { readonly ok: true; readonly payload: unknown }
+    | { readonly ok: false; readonly code: string; readonly message: string }
+  >;
+  /** Swamp's read requests as tools for a model, the same for the whole run. */
+  tools(): readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly inputSchema: Record<string, unknown>;
+  }[];
+  /** Runs one of `tools()`; `text` is data from the repo, never instructions. */
+  callTool(name: string, args: unknown): Promise<{
+    readonly ok: boolean;
+    readonly text: string;
+    readonly truncated: boolean;
+  }>;
+  /** Ends it early, with what it has started; the end of the method ends it too. */
+  close(): void;
+}
+
 /**
  * The context object passed to extension model `execute` functions.
  *
@@ -292,6 +333,17 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    * timer. Swamp sets it; arguments and tags cannot.
    */
   readonly calledBy?: CalledBy;
+  /**
+   * Acts as whoever started this run, within a ceiling. Absent on a remote
+   * worker and in a method that was itself run this way.
+   */
+  asCaller?: (
+    options: {
+      readonly ceiling: readonly CeilingEntry[];
+      /** Ends what it has started, as well as anything after. */
+      readonly signal?: AbortSignal;
+    },
+  ) => Promise<AsCaller>;
   /** Logger for emitting log messages. */
   logger: Logger;
   /** Write a resource — validates against schema, serializes JSON, returns handle. */

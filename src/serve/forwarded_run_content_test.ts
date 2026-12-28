@@ -90,6 +90,8 @@ function context(
         },
         allowsAll: () => false,
       },
+      adminDefined: () => Promise.resolve(false),
+      whenLanded: () => {},
       bytesOf: (op: PutOp) =>
         Promise.resolve(
           Uint8Array.from(

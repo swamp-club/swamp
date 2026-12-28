@@ -59,6 +59,8 @@ export interface AuditEventInput {
   readonly actor?: ActorIdentity;
   readonly client?: string;
   readonly delegation?: string;
+  readonly agent?: string;
+  readonly agentRunId?: string;
   readonly sourceIp: string;
   readonly requestId: string;
   readonly methodName?: string;
@@ -88,6 +90,8 @@ export function buildAuditEvent(input: AuditEventInput): AuditEvent {
       : {}),
     ...(input.client !== undefined ? { client: input.client } : {}),
     ...(input.delegation !== undefined ? { delegation: input.delegation } : {}),
+    ...(input.agent !== undefined ? { agent: input.agent } : {}),
+    ...(input.agentRunId !== undefined ? { agentRunId: input.agentRunId } : {}),
     sourceIp: input.sourceIp,
     requestId: input.requestId,
     methodName: input.methodName,

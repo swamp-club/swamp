@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { runCallerAccess } from "../../serve/agent/caller_access.ts";
+import { RunningAgents } from "../../domain/agents/running_agents.ts";
 import { FIRE_CLAIM_TTL_MS } from "../../serve/fire_claim_ttl.ts";
 import { HeadBaseDriver } from "../../infrastructure/datastore_v3/head_base/head_base_driver.ts";
 import { InProcessFolder } from "../../infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
@@ -1235,6 +1237,7 @@ export function authorizeCancelRequest(
       groups: [...request.groups],
       client: request.client,
       delegation: request.delegation,
+      agent: undefined,
     },
     "admin",
     { kind: "access", name: "*", fields: {} },
@@ -4446,6 +4449,8 @@ export const serveCommand = new Command()
     if (memberMembershipIndex !== undefined) {
       registerMemberMembershipIndex(repoContext, memberMembershipIndex);
     }
+    // empty until a run starts one, and an unknown agent is refused
+    const runningAgents = new RunningAgents();
     const policySnapshotLoader = new PolicySnapshotLoader(
       repoContext.unifiedDataRepo,
       repoContext.eventBus,
@@ -4456,6 +4461,7 @@ export const serveCommand = new Command()
         writeImpliesTag: !authConfig.tagRequiresExplicitGrant,
         integrations: integrationDirectory,
         delegations: delegationDirectory,
+        agents: runningAgents,
         ...(memberMembershipIndex !== undefined
           ? {
             rememberedMemberships: (principal) =>
@@ -5350,6 +5356,7 @@ export const serveCommand = new Command()
         signalStartOwner: pendingRunOwner,
         steppingDown: leaderSteppingDown,
         tokenAdmission,
+        runningAgents,
         integrationDirectory,
         delegationDirectory,
         repoDir: resolvedRepoDir,
@@ -5430,6 +5437,7 @@ export const serveCommand = new Command()
           }
           : {}),
       };
+    connectionCtx.runCallerAccess = runCallerAccess(connectionCtx);
     auditTakenSignals(connectionCtx);
     capabilityService.setAudit(() => {
       const emitter = connectionCtx.auditEmitter;
@@ -8875,6 +8883,7 @@ export const serveCommand = new Command()
                   sourceIp: cancelRemoteAddr,
                   loginIdentity: cancelLoginIdentity,
                   client: cancelClient,
+                  agent: undefined,
                 },
               },
               { cancelRegistry, activeRunRegistry },
@@ -9225,6 +9234,7 @@ export const serveCommand = new Command()
                     loginIdentity: result.oauthIdentity,
                     client: result.client,
                     delegation: result.delegation,
+                    agent: undefined,
                   },
                   crypto.randomUUID(),
                   "dashboard-session",

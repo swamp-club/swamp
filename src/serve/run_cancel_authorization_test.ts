@@ -121,6 +121,7 @@ Deno.test("run command deciders: with no auth, any caller may", async () => {
     collectives: [],
     groups: [],
     sourceIp: "ip",
+    agent: undefined,
   };
   const target = { name: "wf" };
   assertEquals(await runCancelDecider(ctx, caller)(target), true);

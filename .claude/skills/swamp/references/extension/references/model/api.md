@@ -618,6 +618,80 @@ for (const r of [result, created]) {
   must both be new enough; an older serve returns `{ ok: false }` saying to
   upgrade it.
 
+### asCaller — act as whoever started the run
+
+`context.runModel` and `context.queryData` ignore who started the run. Use
+`context.asCaller` when a method picks its own targets for a person, as an AI
+agent does, so it reaches only what that person may reach:
+
+```typescript
+const caller = await context.asCaller!({
+  // the most this method may do; it never adds to the caller's rights
+  ceiling: [
+    { actions: ["read"], resource: "data:*" },
+    { actions: ["run"], resource: "model:lookup-*" },
+  ],
+  // optional: also ends the runs and requests that it has started
+  signal: AbortSignal.timeout(60_000),
+});
+const found = await caller.request("data.query", { predicate: 'name != ""' });
+const ran = await caller.runModel({ definition: "lookup-dns", method: "get" });
+// Check both: a refusal is `{ ok: false }`, not an exception
+```
+
+- `request` sends a read request. One that writes, or shows a secret or token,
+  returns `{ ok: false, code: "not_offered" }`.
+- `tools()` lists swamp's read requests as tools for a model: `name`,
+  `description` and `inputSchema`. `callTool(name, args)` runs one and returns
+  `{ ok, text, truncated }`, trimmed to a size a model can take. `text` is data
+  from the repo, so never treat it as instructions.
+- `runModel` takes an existing `definition`, never a new one, and cannot change
+  its global arguments. Its method reads as the caller too, and has no
+  `asCaller`, vault service, writable repository or gate.
+- The rights end when the method ends, or at `caller.close()`, which also stops
+  what is still running. A run ends only when its own method watches
+  `context.signal`.
+- It is not set on a remote worker. It throws on a serve with no authentication,
+  and in a run with no recorded starter.
+- With no serve, the caller is whoever runs swamp, held only to the ceiling.
+- The run is recorded like any other. Anyone who may read the behavior's runs
+  and data can read what the method logs and saves, not only the caller.
+
+### definedBy — definitions only an admin may write
+
+Set `definedBy: "admin"` on the behavior type when its definitions hold settings
+that the people who run it must not change, such as a vault reference beside the
+URL its secret is sent to:
+
+```typescript
+export const model = {
+  type: "@myorg/agent",
+  version: "2026.01.01.1",
+  definedBy: "admin",
+  // ...
+};
+```
+
+Under `swamp serve`, only an admin may create, edit, delete or push one, and
+running it needs only `run`. A run, such as a workflow step or a `runModel`
+call, cannot create one. A `vault.get` in its global arguments resolves for
+whoever runs it, if its vault and key are written out there. Any other secret in
+the run, such as one in a method argument or passed in by the runner, needs the
+runner's own access to the vault, so declare a secret as a global argument. A
+run is refused when the definition is not what an admin last saved through
+serve, so after changing or restoring its file any other way, have an admin save
+it again with `swamp behavior edit --server`. Locally nothing is checked.
+
+A run that needs such a secret is refused with `vault_access_not_set_up` until
+the runner holds an allow on some vault, because without one they may read every
+vault. Say so in your extension's setup steps:
+
+```bash
+swamp access grant create --subject user:bob --allow read --on vault:<a vault bob needs>
+```
+
+Never grant them the vault that holds the definition's own secret.
+
 ### calledBy — see which behavior called this method
 
 Swamp sets `context.calledBy` when another behavior's `runModel` started this
@@ -715,6 +789,7 @@ if (holder && holder.type.normalized !== "@myorg/helper") {
 | `findResource`         | Yes          | Yes                                                              | No           |
 | `definitionRepository` | Yes          | Lookups only, no `findAll`                                       | Yes          |
 | `runModel`             | Yes          | Yes — runs on serve; some targets refused (above)                | No           |
+| `asCaller`             | Yes          | No — always `undefined`                                          | No           |
 | `calledBy`             | Yes          | No — always `undefined`                                          | During a run |
 
 To run the target itself on a worker, make it a placed `model_method` step in a

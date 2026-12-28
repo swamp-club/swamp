@@ -43,7 +43,9 @@ export type {
 } from "./test_context.ts";
 
 export type {
+  AsCaller,
   CalledBy,
+  CeilingEntry,
   DataHandle,
   DataHandleMetadata,
   DataWriter,

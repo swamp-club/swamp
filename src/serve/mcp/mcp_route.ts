@@ -24,23 +24,20 @@ import {
 } from "@modelcontextprotocol/server";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
-import { handleMessage } from "../connection.ts";
+import type { handleMessage } from "../connection.ts";
 import type { ConnectionContext } from "../handlers/shared.ts";
 import {
   authenticateHttpCaller,
   type HttpCaller,
 } from "../http_caller_auth.ts";
-import { createCallerReplySocket } from "../http_request_route.ts";
-import {
-  actionReplyForEnd,
-  actionReplyForFrame,
-  DETACHED_ACTION_TYPES,
-} from "../http_action_reply.ts";
-import { parseActionRequest } from "../http_action_request.ts";
-import { ACTION_DEADLINE_MS } from "../http_action_route.ts";
 import { followerHttpForward } from "../follower_requests.ts";
 import type { ServerTokenAuthResult } from "../token_auth.ts";
-import { HTTP_ACTION_TYPES, MCP_PATH } from "../protocol.ts";
+import { MCP_PATH } from "../protocol.ts";
+import {
+  dispatchServeRequest,
+  SERVER_FAILURE_TEXT,
+  withDeadline,
+} from "../request_dispatch.ts";
 import { readBodyWithLimit } from "../webhook.ts";
 import {
   forwardedServeBase,
@@ -60,9 +57,7 @@ import {
   MCP_INSTRUCTIONS,
   MCP_TOOLS,
   MCP_WRITE_REQUEST_TYPES,
-  type McpRequestType,
   type McpToolDeps,
-  type ServeReply,
   toolError,
 } from "./tools.ts";
 
@@ -71,9 +66,6 @@ const logger = getSwampLogger(["serve", "mcp"]);
 export { MCP_PATH };
 
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
-
-const SERVER_FAILURE_TEXT =
-  "The server could not answer; its log has the cause.";
 
 /** a forwarded write waits this long for this node's copy to hold its effect */
 const FORWARDED_BARRIER_MS = 2_000;
@@ -101,9 +93,7 @@ export interface McpRouteDeps {
   readonly workspace?: string;
   readonly hostAddress?: string;
   readonly now?: () => number;
-  /** handleMessage unless a test stands in for the request path */
   readonly dispatch?: typeof handleMessage;
-  /** ACTION_DEADLINE_MS unless a test shortens it */
   readonly deadlineMs?: number;
 }
 
@@ -171,7 +161,19 @@ export function createMcpRoute(deps: McpRouteDeps): McpRoute {
 
   const toolDeps = (call: McpCall): McpToolDeps => ({
     dispatch: (caller, type, payload) =>
-      dispatchServeRequest(deps, call, caller, type, payload),
+      dispatchServeRequest(
+        deps,
+        {
+          sourceIp: call.sourceIp,
+          signal: call.signal,
+          writes: (MCP_WRITE_REQUEST_TYPES as readonly string[]).includes(type),
+          logFailure: (type, error) =>
+            logger.error("MCP request {type} failed: {error}", { type, error }),
+        },
+        caller,
+        type,
+        payload,
+      ),
     health: (caller) => deps.readHealth(mcpReadPrincipal(caller)),
     ...(deps.workspace !== undefined && { workspace: deps.workspace }),
     ...(deps.hostAddress !== undefined && { hostAddress: deps.hostAddress }),
@@ -293,176 +295,4 @@ function writeToolCalled(bytes: Uint8Array): string | undefined {
   }
   const name = (params as { name?: unknown }).name;
   return typeof name === "string" && WRITE_TOOLS.has(name) ? name : undefined;
-}
-
-async function withDeadline<T>(
-  work: Promise<T>,
-  deadlineMs: number,
-): Promise<T | "deadline"> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<"deadline">((resolve) => {
-    timer = setTimeout(() => resolve("deadline"), deadlineMs);
-  });
-  try {
-    return await Promise.race([work, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-interface Frame {
-  readonly type?: string;
-  readonly id?: string;
-  readonly payload?: unknown;
-  readonly error?: { code?: string; message?: string; details?: unknown };
-  readonly event?: Record<string, unknown>;
-}
-
-/** the request's id and text, built by the action route's rules where it has them */
-function requestFrame(
-  type: McpRequestType,
-  payload: Record<string, unknown>,
-): { id: string; text: string } | ServeReply {
-  if (HTTP_ACTION_TYPES.has(type)) {
-    const parsed = parseActionRequest({ type, payload }, { anonymous: false });
-    if (!parsed.ok) {
-      return {
-        ok: false,
-        code: "invalid_request",
-        message: parsed.reason === "invalid_request"
-          ? parsed.message
-          : "Invalid request",
-      };
-    }
-    return { id: parsed.requestId, text: parsed.frame };
-  }
-  const id = crypto.randomUUID();
-  return { id, text: JSON.stringify({ type, id, payload }) };
-}
-
-/** an action type answers as the action route would; any other, with its reply */
-function settledBy(
-  type: McpRequestType,
-  id: string,
-  frame: Frame,
-): ServeReply | undefined {
-  if (frame.id !== id) return undefined;
-  if (HTTP_ACTION_TYPES.has(type)) {
-    const reply = actionReplyForFrame(
-      type,
-      frame as Parameters<typeof actionReplyForFrame>[1],
-      id,
-    );
-    return reply === undefined ? undefined : fromActionReply(reply);
-  }
-  if (frame.type === "error") {
-    return {
-      ok: false,
-      code: frame.error?.code ?? "internal_error",
-      message: frame.error?.message ?? "",
-    };
-  }
-  if (type === "model.method.run") {
-    // the run is registered and carries on; its id is all a caller needs
-    const event = frame.type === "event" ? frame.event : undefined;
-    return event?.kind === "run.accepted" && typeof event.runId === "string"
-      ? { ok: true, payload: { runId: event.runId } }
-      : undefined;
-  }
-  return frame.type === type ? { ok: true, payload: frame.payload } : undefined;
-}
-
-/** answered once the run starts, which carries on after the call */
-const MCP_DETACHED_TYPES: ReadonlySet<string> = new Set([
-  ...DETACHED_ACTION_TYPES,
-  "model.method.run",
-]);
-
-function fromActionReply(
-  reply: ReturnType<typeof actionReplyForEnd>,
-): ServeReply {
-  const body = reply.body;
-  if (reply.status < 300) {
-    return { ok: true, payload: body.data };
-  }
-  return {
-    ok: false,
-    code: String(body.code ?? "action_failed"),
-    message: String(body.message ?? ""),
-    details: body,
-  };
-}
-
-async function dispatchServeRequest(
-  deps: McpRouteDeps,
-  call: McpCall,
-  caller: HttpCaller,
-  type: McpRequestType,
-  payload: Record<string, unknown>,
-): Promise<ServeReply> {
-  const request = requestFrame(type, payload);
-  if ("ok" in request) return request;
-  const detached = MCP_DETACHED_TYPES.has(type);
-  if (detached && !deps.ctx.activeRunRegistry) {
-    return {
-      ok: false,
-      code: "runs_unavailable",
-      message: "This server can't keep a run going after the request ends",
-    };
-  }
-  const writes = (MCP_WRITE_REQUEST_TYPES as readonly string[]).includes(type);
-  const { reply, socket, activeRequests } = createCallerReplySocket(
-    caller,
-    call.sourceIp,
-  );
-  let settle!: (answer: ServeReply) => void;
-  const answer = new Promise<ServeReply>((resolve) => {
-    settle = resolve;
-  });
-  reply.onFrame = (text) => {
-    const settled = settledBy(type, request.id, JSON.parse(text) as Frame);
-    if (settled === undefined) return;
-    settle(settled);
-    // a detached run carries on: closing only stops listening, as --detach does
-    if (detached) queueMicrotask(() => reply.close());
-  };
-  // a write carries on past a disconnect, as on the action route
-  const abandon = () => reply.close(1001, "client disconnected");
-  if (!writes) call.signal.addEventListener("abort", abandon, { once: true });
-  // never awaited: its finally always settles the answer, and the deadline bounds the wait
-  void (async () =>
-    await (deps.dispatch ?? handleMessage)(
-      socket,
-      deps.ctx,
-      activeRequests,
-      new MessageEvent("message", { data: request.text }),
-      caller.access.principal,
-    ))().catch((error: unknown) => {
-      logger.error("MCP request {type} failed: {error}", {
-        type,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }).finally(() => {
-      settle(
-        HTTP_ACTION_TYPES.has(type)
-          ? fromActionReply(actionReplyForEnd(request.id))
-          : { ok: false, code: "internal_error", message: SERVER_FAILURE_TEXT },
-      );
-      call.signal.removeEventListener("abort", abandon);
-      reply.close();
-    });
-  const settled = await withDeadline(
-    answer,
-    deps.deadlineMs ?? ACTION_DEADLINE_MS,
-  );
-  if (settled !== "deadline") return settled;
-  // a read has no effect worth finishing; a write's work carries on
-  if (!writes) reply.close(1001, "deadline");
-  return {
-    ok: false,
-    code: "still_working",
-    message: writes
-      ? "The action may have taken effect; read its status before retrying"
-      : "The read took too long; try again",
-  };
 }

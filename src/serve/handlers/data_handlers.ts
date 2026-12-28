@@ -639,7 +639,7 @@ async function authorizeWorkflowData(
  * workflow the run is recorded under; a refusal is audited but never replied,
  * and all failures are one not-found naming only the argument
  */
-function servedLatestRunResolver(
+export function servedLatestRunResolver(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
@@ -680,7 +680,7 @@ function servedLatestRunResolver(
  * unreadable definition all fail as one not-found naming only the argument, so
  * the error says nothing about what the caller may not read
  */
-function servedModelResolver(
+export function servedModelResolver(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,

@@ -37,6 +37,11 @@ import type { ConditionOutcome, PolicySnapshot } from "./policy_snapshot.ts";
 import { principalToString } from "./principal.ts";
 import { isControlPlaneRecordResource } from "./control_plane_records.ts";
 import type { PrincipalContext } from "./principal_context.ts";
+import {
+  AGENT_CEILING_GRANT_ID,
+  AGENT_UNKNOWN_GRANT_ID,
+  type AgentLookup,
+} from "./agent_ceiling.ts";
 import { readAccessFingerprint } from "./read_access_fingerprint.ts";
 import type { Subject } from "./subject.ts";
 import {
@@ -167,6 +172,8 @@ export interface GrantBasedAccessDecisionServiceOptions {
   readonly integrations?: IntegrationLookup;
   /** absent, every delegation is unknown and so refused */
   readonly delegations?: DelegationLookup;
+  /** absent, every agent is unknown and so refused */
+  readonly agents?: AgentLookup;
   /**
    * only for explaining what an integration's ceiling allows a person, where no
    * delegation exists; serve never sets it
@@ -323,7 +330,7 @@ function serviceTriggerDefault(
   };
 }
 
-function budgetExceededSubject(accessPrincipal: AccessPrincipal): Subject {
+function refusedSubject(accessPrincipal: AccessPrincipal): Subject {
   return {
     kind: accessPrincipal.principal.kind === "service" ? "service" : "user",
     name: accessPrincipal.principal.id,
@@ -346,6 +353,10 @@ export function integrationRefusalReason(grantId: string): string | undefined {
       return "the integration is not registered";
     case INTEGRATION_REVOKED_GRANT_ID:
       return "the integration was revoked";
+    case AGENT_CEILING_GRANT_ID:
+      return "above the agent's ceiling";
+    case AGENT_UNKNOWN_GRANT_ID:
+      return "the agent is not defined";
     default:
       return undefined;
   }
@@ -377,6 +388,15 @@ export function isConsentRefusal(
     ?.effect === "allow";
 }
 
+function withoutAgent(principal: AccessPrincipal): AccessPrincipal {
+  return { ...principal, agent: undefined };
+}
+
+function isAgentRefusal(decision: AccessDecision): boolean {
+  return decision.grantId === AGENT_CEILING_GRANT_ID ||
+    decision.grantId === AGENT_UNKNOWN_GRANT_ID;
+}
+
 const MAX_CACHED_FINGERPRINTS = 4096;
 
 export class GrantBasedAccessDecisionService implements AccessDecisionService {
@@ -384,6 +404,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
   readonly #implications: Implications;
   readonly #integrations: IntegrationLookup | undefined;
   readonly #delegations: DelegationLookup | undefined;
+  readonly #agents: AgentLookup | undefined;
   readonly #explainWithoutDelegation: boolean;
   readonly #rememberedMemberships:
     | ((principal: AccessPrincipal) => MembershipSet | undefined)
@@ -402,6 +423,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     };
     this.#integrations = options.integrations;
     this.#delegations = options.delegations;
+    this.#agents = options.agents;
     this.#explainWithoutDelegation = options.explainWithoutDelegation === true;
     this.#rememberedMemberships = options.rememberedMemberships;
   }
@@ -468,7 +490,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     const refuse = (grantId: string): AccessDecision => ({
       effect: "deny",
       grantId,
-      subject: budgetExceededSubject(principal),
+      subject: refusedSubject(principal),
     });
     if (integration.kind === "none") {
       return principal.delegation === undefined
@@ -497,12 +519,48 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       : refuse(DELEGATION_CEILING_GRANT_ID);
   }
 
+  /**
+   * what the caller may do, narrowed by the agent's ceiling. The admin fallback
+   * is applied here, for a read the ceiling names, because the caller's own
+   * fallback asks for admin on access:*, which no ceiling covers
+   */
+  #narrowToAgent(
+    agent: string,
+    caller: AccessPrincipal,
+    callerDecision: AccessDecision | null,
+    action: Action,
+    resource: Pick<AccessResource, "kind" | "name">,
+  ): AccessDecision | null {
+    if (callerDecision?.effect === "deny") return callerDecision;
+    const standing = this.#agents?.standingOf(agent) ??
+      { kind: "unknown" as const };
+    const refuse = (grantId: string): AccessDecision => ({
+      effect: "deny",
+      grantId,
+      subject: refusedSubject(caller),
+    });
+    if (standing.kind === "unknown") return refuse(AGENT_UNKNOWN_GRANT_ID);
+    if (!standing.ceiling.allows(action, resource)) {
+      return refuse(AGENT_CEILING_GRANT_ID);
+    }
+    if (callerDecision !== null || action !== "read") return callerDecision;
+    const fallback = adminFallbackDecision(this, caller);
+    return fallback === null ? null : { ...fallback, adminFallback: true };
+  }
+
   /** for showing a person's grants: what a ceiling could never let through */
   grantUsableThroughClient(
     principal: AccessPrincipal,
     grant: Grant,
     action: Action,
   ): boolean {
+    if (principal.agent !== undefined) {
+      const standing = this.#agents?.standingOf(principal.agent);
+      if (
+        standing?.kind !== "active" ||
+        !standing.ceiling.overlaps(action, grant.resource)
+      ) return false;
+    }
     const integration = integrationOfClient(principal.client);
     if (integration.kind === "none") return principal.delegation === undefined;
     if (integration.kind === "malformed") return false;
@@ -566,6 +624,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     }
     const principalKey = principalToString(principal.principal);
     const remembered = this.#rememberedMemberships?.(principal);
+    const agent = this.#agentFingerprint(principal.agent);
     const key = JSON.stringify([
       principalKey,
       [...principal.collectives].sort(),
@@ -575,6 +634,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       [...restrictedTypes].sort(),
       principal.client ?? null,
       principal.delegation ?? null,
+      ...(agent === undefined ? [] : [agent]),
     ]);
     const cached = cache.get(key);
     if (cached !== undefined) return cached;
@@ -584,10 +644,21 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       localGroups,
       this.#candidates(principal, localGroups, remembered),
       restrictedTypes,
+      agent,
     );
     if (cache.size >= MAX_CACHED_FINGERPRINTS) cache.clear();
     cache.set(key, fingerprint);
     return fingerprint;
+  }
+
+  /** a ceiling changes without a new snapshot, so its content is part of the key */
+  #agentFingerprint(agent: string | undefined): string | undefined {
+    if (agent === undefined) return undefined;
+    const standing = this.#agents?.standingOf(agent);
+    return JSON.stringify([
+      agent,
+      standing?.kind === "active" ? standing.ceiling.canonical() : null,
+    ]);
   }
 
   decide(
@@ -598,6 +669,16 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     // any action on a control-plane record is managing access, so it is decided
     // as admin
     if (isControlPlaneRecordResource(resource)) action = "admin";
+    if (principal.agent !== undefined) {
+      const caller = withoutAgent(principal);
+      return this.#narrowToAgent(
+        principal.agent,
+        caller,
+        this.decide(caller, action, resource),
+        action,
+        resource,
+      );
+    }
     const refusal = this.#integrationRefusal(principal, action, resource);
     if (refusal) return refusal;
     const snapshot = this.#snapshot;
@@ -639,7 +720,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
           return {
             effect: "deny",
             grantId: "aggregate-budget-exceeded",
-            subject: budgetExceededSubject(principal),
+            subject: refusedSubject(principal),
           };
         }
       }
@@ -669,7 +750,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
           return {
             effect: "deny",
             grantId: "aggregate-budget-exceeded",
-            subject: budgetExceededSubject(principal),
+            subject: refusedSubject(principal),
           };
         }
       }
@@ -700,6 +781,15 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     // any action on a control-plane record is managing access, so it is
     // explained as admin
     if (isControlPlaneRecordResource(resource)) action = "admin";
+    if (principal.agent !== undefined) {
+      const caller = withoutAgent(principal);
+      const decision = this.decide(principal, action, resource);
+      if (decision !== null && isAgentRefusal(decision)) return [decision];
+      const explained = this.explain(caller, action, resource);
+      return decision === null
+        ? explained.filter((entry) => entry.adminFallback !== true)
+        : explained;
+    }
     const refusal = this.#integrationRefusal(principal, action, resource);
     if (refusal) return [refusal];
     const snapshot = this.#snapshot;
@@ -793,6 +883,16 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     action: Action,
     kind: ResourceKind,
   ): AccessDecision | null {
+    if (principal.agent !== undefined) {
+      const caller = withoutAgent(principal);
+      return this.#narrowToAgent(
+        principal.agent,
+        caller,
+        this.decideAll(caller, action, kind),
+        action,
+        { kind, name: "*" },
+      );
+    }
     const refusal = this.#integrationRefusal(principal, action, {
       kind,
       name: "*",
@@ -837,6 +937,16 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     action: Action,
     kind: ResourceKind,
   ): boolean {
+    if (principal.agent !== undefined) {
+      const standing = this.#agents?.standingOf(principal.agent);
+      if (
+        standing?.kind !== "active" ||
+        !standing.ceiling.allowsSomewhere(action, kind)
+      ) return false;
+      const caller = withoutAgent(principal);
+      return this.hasAnyGrantForKind(caller, action, kind) ||
+        (action === "read" && adminFallbackDecision(this, caller) !== null);
+    }
     const integration = integrationOfClient(principal.client);
     if (integration.kind === "malformed") return false;
     const consented = this.#consentedCeiling(

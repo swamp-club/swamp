@@ -185,6 +185,7 @@ export async function handleSignalHttpRequest(
     collectives: [],
     groups: [],
     sourceIp,
+    agent: undefined,
   };
 
   if (ctx.authConfig.mode !== "none") {
@@ -216,6 +217,7 @@ export async function handleSignalHttpRequest(
       loginIdentity: auth.oauthIdentity,
       client: auth.client,
       delegation: auth.delegation,
+      agent: undefined,
     };
   }
 

@@ -22,6 +22,15 @@ import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 export const AUDIT_CSV_HEADER =
   "id,timestamp,instanceId,category,action,stage,outcome,principalKind,principalId,initiatedBy,client,sourceIp,requestId,resourceKind,resourceName,decision.effect,decision.grantId,detail";
 
+/** no column of its own, so an export where no agent acted keeps its format */
+function detailOf(e: AuditEvent): string {
+  return [
+    ...(e.agent === undefined ? [] : [`agent=${e.agent}`]),
+    ...(e.agentRunId === undefined ? [] : [`agentRunId=${e.agentRunId}`]),
+    ...(e.detail ? [e.detail] : []),
+  ].join(" ");
+}
+
 export function formatAuditCsvRow(e: AuditEvent): string {
   const fields = [
     e.id,
@@ -41,7 +50,7 @@ export function formatAuditCsvRow(e: AuditEvent): string {
     e.resourceName,
     e.decision?.effect ?? "",
     e.decision?.grantId ?? "",
-    e.detail ?? "",
+    detailOf(e),
   ];
   return fields.map((f) => {
     let s = String(f);

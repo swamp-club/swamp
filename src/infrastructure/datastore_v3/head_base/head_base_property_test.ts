@@ -78,6 +78,7 @@ function filterOf(kind: number): BaseReadFilter | undefined {
       workflow: () => Promise.resolve(undefined),
       keyOwner: () => Promise.resolve(undefined),
       isRestrictedType: () => false,
+      isAdminDefinedType: () => Promise.resolve(false),
       runRecordGuarded: () => Promise.resolve(false),
     },
     mayRead: (required) => !hides(required),

@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import type { z } from "zod";
 import { Ceiling } from "../src/domain/access/ceiling.ts";
+import { AGENT_CEILING_GRANT_ID } from "../src/domain/access/agent_ceiling.ts";
 import {
   type GrantBasedAccessDecisionService,
   INTEGRATION_CEILING_GRANT_ID,
@@ -39,6 +40,7 @@ import {
   saveRun,
   saveWorkflow,
   sendRequest,
+  type ServeCtxOptions,
   withServeRepo,
 } from "./serve_request_harness.ts";
 
@@ -52,8 +54,6 @@ const ACTIVE_RUN = "11111111-1111-4111-8111-222222222222";
 const NO_CEILING_DECISION: Readonly<Record<string, string>> = {
   "server.version":
     "the version handshake, which a client needs before it can do anything",
-  "access.can-i":
-    "explains the caller's own rights: both modes go through the ceiling, and it changes nothing",
   "audit.unsubscribe":
     "drops the caller's own subscription, which a ceiling refused opening",
   "cancel":
@@ -131,7 +131,7 @@ interface Recorded {
   readonly allows: number;
 }
 
-function recording(ctx: ConnectionContext): {
+function recording(ctx: ConnectionContext, ceilingGrantId: string): {
   ctx: ConnectionContext;
   take(): Recorded;
 } {
@@ -140,7 +140,7 @@ function recording(ctx: ConnectionContext): {
   let allows = 0;
   const note = (decision: unknown) => {
     const d = decision as { effect?: string; grantId?: string } | null;
-    if (d?.grantId === INTEGRATION_CEILING_GRANT_ID) ceilingDenies++;
+    if (d?.grantId === ceilingGrantId) ceilingDenies++;
     else if (d?.effect === "allow") allows++;
     return decision;
   };
@@ -184,123 +184,166 @@ const EVERYTHING = (["workflow", "model", "data", "vault", "access"] as const)
     })
   );
 
-Deno.test({
-  name:
-    "ceiling rules: every request type reaches the ceiling with an empty one, on an admin person's token",
-  // a refused request starts nothing, so nothing should outlive it
-  sanitizeOps: false,
-  sanitizeResources: false,
-  fn: async () => {
-    await withServeRepo(async (repo) => {
-      const model = await saveModel(repo, "rule-model");
-      const workflow = await saveWorkflow(repo, "rule-flow", model);
-      const run = await saveRun(repo, workflow);
-      const named: Record<string, unknown> = {
-        workflowIdOrName: workflow.name,
-        workflow: workflow.name,
-        modelIdOrName: model.name,
-        runId: (run as { id?: unknown }).id,
-      };
-      const registry = new ActiveRunRegistry();
-      registry.register({
-        runId: ACTIVE_RUN,
-        kind: "workflow",
-        resourceName: workflow.name,
-        resourceId: workflow.id,
-        controller: new AbortController(),
-        eventLog: [],
-        subscribers: new Set(),
-      } as unknown as ActiveRun);
-      // these only decide once a real target resolves
-      const realTargets: Record<string, unknown> = {
-        "model.edit": { modelIdOrName: model.name, content: "name: edited" },
-        "workflow.edit": {
-          workflowIdOrName: workflow.name,
-          content: "name: edited",
-        },
-        "vault.edit": { vaultNameOrId: "any-vault", content: "name: edited" },
-        "run.attach": { runId: ACTIVE_RUN },
-        "workflow.cancel": {
-          runId: ACTIVE_RUN,
-          workflowIdOrName: workflow.name,
-        },
-        "workflow.signal": {
-          workflow: workflow.name,
-          key: "a-key",
-          payload: {},
-        },
-      };
-      const { ctx, take } = recording(
-        createServeCtx(repo, EVERYTHING, {
-          activeRunRegistry: registry,
-          // authorization refuses before a federation handler reaches the hub
-          federationHub: {} as NonNullable<ConnectionContext["federationHub"]>,
-          integrations: {
-            standingOf: () => ({ kind: "active", ceiling: Ceiling.empty() }),
-          },
-        }),
-      );
-      const unchecked: string[] = [];
-      const allowed: string[] = [];
-      const seen = new Set<string>();
-      // a member-only type validates only on a serve that built a member
-      const member = recording(
-        createServeCtx(repo, EVERYTHING, {
-          federationMember: {} as NonNullable<
-            ConnectionContext["federationMember"]
-          >,
-          integrations: {
-            standingOf: () => ({ kind: "active", ceiling: Ceiling.empty() }),
-          },
-        }),
-      );
-      const typeOf = (schema: z.ZodType) =>
-        ((schema as z.ZodObject).shape.type as z.ZodLiteral<string>).value;
-      const hubSchemas = serverRequestSchemas({ federationHub: true });
-      const hubTypes = new Set(hubSchemas.map(typeOf));
-      const walks = [
-        ...hubSchemas.map((schema) => ({ schema, ctx, take })),
-        ...serverRequestSchemas({ federationMember: true })
-          .filter((schema) => !hubTypes.has(typeOf(schema)))
-          .map((schema) => ({ schema, ctx: member.ctx, take: member.take })),
-      ];
-      for (const { schema, ctx, take } of walks) {
-        const shape = (schema as z.ZodObject).shape;
-        const type = (shape.type as z.ZodLiteral<string>).value;
-        seen.add(type);
-        const base = minimal(shape.payload);
-        const payload = realTargets[type] ?? withNamedTargets(base, named);
-        take();
-        await sendRequest(
-          ctx,
-          { type, id: crypto.randomUUID(), payload } as never,
-          undefined,
-          { client: CLIENT, awaitRuns: false },
-        );
-        const { ceilingDenies, allows } = take();
-        if (allows > 0) allowed.push(type);
-        if (ceilingDenies > 0) continue;
-        unchecked.push(type);
-      }
-      assertEquals(allowed, [], "allowed under an empty ceiling");
-      assertEquals(
-        unchecked.filter((type) => !NO_CEILING_DECISION[type]).sort(),
-        [],
-        "These request types reached no ceiling decision. Authorize them through the decision service, or list one in NO_CEILING_DECISION with the reason",
-      );
-      assertEquals(
-        Object.keys(NO_CEILING_DECISION).filter((type) => !seen.has(type)),
-        [],
-        "NO_CEILING_DECISION names a request type that no longer exists",
-      );
-      assertEquals(
-        Object.keys(NO_CEILING_DECISION).filter((type) =>
-          !unchecked.includes(type)
-        ),
-        [],
-        "NO_CEILING_DECISION lists a type that does reach the ceiling now",
-      );
-      assert(seen.size > 100, "the schema walk found too few request types");
-    });
+interface Limited {
+  readonly name: string;
+  readonly connection: { readonly client?: string; readonly agent?: string };
+  readonly ceilings: Pick<ServeCtxOptions, "agents" | "integrations">;
+  readonly ceilingGrantId: string;
+  readonly noDecision: Readonly<Record<string, string>>;
+  /** types that decide the caller's own rights, and why that is safe */
+  readonly asksAsTheCaller: Readonly<Record<string, string>>;
+}
+
+const ASKS_AS_THE_CALLER: Readonly<Record<string, string>> = {
+  "access.can-i":
+    "explains the caller's own rights to the caller, and changes nothing",
+};
+
+const LIMITED: readonly Limited[] = [
+  {
+    name: "ceiling rules: every request type reaches the ceiling",
+    connection: { client: CLIENT },
+    ceilings: {
+      integrations: {
+        standingOf: () => ({ kind: "active", ceiling: Ceiling.empty() }),
+      },
+    },
+    ceilingGrantId: INTEGRATION_CEILING_GRANT_ID,
+    noDecision: NO_CEILING_DECISION,
+    asksAsTheCaller: {},
   },
-});
+  {
+    name: "agent ceiling rules: every request type reaches the agent's ceiling",
+    connection: { agent: "helper" },
+    ceilings: {
+      agents: {
+        standingOf: () => ({ kind: "active", ceiling: Ceiling.empty() }),
+      },
+    },
+    ceilingGrantId: AGENT_CEILING_GRANT_ID,
+    noDecision: { ...NO_CEILING_DECISION, ...ASKS_AS_THE_CALLER },
+    asksAsTheCaller: ASKS_AS_THE_CALLER,
+  },
+];
+
+for (const limited of LIMITED) {
+  Deno.test({
+    name: `${limited.name} with an empty one, on an admin person's token`,
+    // a refused request starts nothing, so nothing should outlive it
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      await withServeRepo(async (repo) => {
+        const model = await saveModel(repo, "rule-model");
+        const workflow = await saveWorkflow(repo, "rule-flow", model);
+        const run = await saveRun(repo, workflow);
+        const named: Record<string, unknown> = {
+          workflowIdOrName: workflow.name,
+          workflow: workflow.name,
+          modelIdOrName: model.name,
+          runId: (run as { id?: unknown }).id,
+        };
+        const registry = new ActiveRunRegistry();
+        registry.register({
+          runId: ACTIVE_RUN,
+          kind: "workflow",
+          resourceName: workflow.name,
+          resourceId: workflow.id,
+          controller: new AbortController(),
+          eventLog: [],
+          subscribers: new Set(),
+        } as unknown as ActiveRun);
+        // these only decide once a real target resolves
+        const realTargets: Record<string, unknown> = {
+          "model.edit": { modelIdOrName: model.name, content: "name: edited" },
+          "workflow.edit": {
+            workflowIdOrName: workflow.name,
+            content: "name: edited",
+          },
+          "vault.edit": { vaultNameOrId: "any-vault", content: "name: edited" },
+          "run.attach": { runId: ACTIVE_RUN },
+          "workflow.cancel": {
+            runId: ACTIVE_RUN,
+            workflowIdOrName: workflow.name,
+          },
+          "workflow.signal": {
+            workflow: workflow.name,
+            key: "a-key",
+            payload: {},
+          },
+        };
+        const { ctx, take } = recording(
+          createServeCtx(repo, EVERYTHING, {
+            activeRunRegistry: registry,
+            // authorization refuses before a federation handler reaches the hub
+            federationHub: {} as NonNullable<
+              ConnectionContext["federationHub"]
+            >,
+            ...limited.ceilings,
+          }),
+          limited.ceilingGrantId,
+        );
+        const unchecked: string[] = [];
+        const allowed: string[] = [];
+        const seen = new Set<string>();
+        // a member-only type validates only on a serve that built a member
+        const member = recording(
+          createServeCtx(repo, EVERYTHING, {
+            federationMember: {} as NonNullable<
+              ConnectionContext["federationMember"]
+            >,
+            ...limited.ceilings,
+          }),
+          limited.ceilingGrantId,
+        );
+        const typeOf = (schema: z.ZodType) =>
+          ((schema as z.ZodObject).shape.type as z.ZodLiteral<string>).value;
+        const hubSchemas = serverRequestSchemas({ federationHub: true });
+        const hubTypes = new Set(hubSchemas.map(typeOf));
+        const walks = [
+          ...hubSchemas.map((schema) => ({ schema, ctx, take })),
+          ...serverRequestSchemas({ federationMember: true })
+            .filter((schema) => !hubTypes.has(typeOf(schema)))
+            .map((schema) => ({ schema, ctx: member.ctx, take: member.take })),
+        ];
+        for (const { schema, ctx, take } of walks) {
+          const shape = (schema as z.ZodObject).shape;
+          const type = (shape.type as z.ZodLiteral<string>).value;
+          seen.add(type);
+          const base = minimal(shape.payload);
+          const payload = realTargets[type] ?? withNamedTargets(base, named);
+          take();
+          await sendRequest(
+            ctx,
+            { type, id: crypto.randomUUID(), payload } as never,
+            undefined,
+            { ...limited.connection, awaitRuns: false },
+          );
+          const { ceilingDenies, allows } = take();
+          if (allows > 0 && !limited.asksAsTheCaller[type]) allowed.push(type);
+          if (ceilingDenies > 0) continue;
+          unchecked.push(type);
+        }
+        assertEquals(allowed, [], "allowed under an empty ceiling");
+        assertEquals(
+          unchecked.filter((type) => !limited.noDecision[type]).sort(),
+          [],
+          "These request types reached no ceiling decision. Authorize them through the decision service, or list one in NO_CEILING_DECISION with the reason",
+        );
+        assertEquals(
+          Object.keys(limited.noDecision).filter((type) => !seen.has(type)),
+          [],
+          "NO_CEILING_DECISION names a request type that no longer exists",
+        );
+        assertEquals(
+          Object.keys(limited.noDecision).filter((type) =>
+            !unchecked.includes(type)
+          ),
+          [],
+          "NO_CEILING_DECISION lists a type that does reach the ceiling now",
+        );
+        assert(seen.size > 100, "the schema walk found too few request types");
+      });
+    },
+  });
+}

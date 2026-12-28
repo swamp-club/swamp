@@ -647,6 +647,7 @@ Deno.test("PolicySnapshotLoader.decisionService: defaults to run implying approv
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const resource = { kind: "workflow" as const, name: "deploy", fields: {} };
   assertEquals(loader.decisionService.runImpliesApprove, true);
@@ -679,6 +680,7 @@ Deno.test("PolicySnapshotLoader.decisionService: keeps runImpliesApprove false a
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const resource = { kind: "workflow" as const, name: "deploy", fields: {} };
 
@@ -780,6 +782,7 @@ Deno.test("PolicySnapshotLoader.setDecisionOptions: the next decision uses the n
     groups: [],
     client: undefined,
     delegation: undefined,
+    agent: undefined,
   };
   const resource = { kind: "workflow" as const, name: "deploy", fields: {} };
   try {

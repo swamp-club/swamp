@@ -59,6 +59,7 @@ import {
   type OwnerDefinition,
 } from "../data/mod.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
+import type { AsCaller, AsCallerOptions } from "./caller_access.ts";
 import type { OutputRepository } from "./repositories.ts";
 import type { DataRecord } from "../data/data_record.ts";
 import type {
@@ -358,6 +359,12 @@ export interface MethodContext {
    * targets
    */
   runModel?: (options: RunModelOptions) => Promise<RunModelResult>;
+
+  /**
+   * acts as whoever started this run, within a ceiling. Absent on a remote
+   * worker and in a method that was itself run this way
+   */
+  asCaller?: (options: AsCallerOptions) => Promise<AsCaller>;
 
   /**
    * approves a suspended manual_approval gate; the workflow stays suspended
@@ -712,6 +719,12 @@ export interface ModelDefinition<
    * version
    */
   upgrades?: VersionUpgrade[];
+
+  /**
+   * "admin": under serve, only an admin may write a definition of this type,
+   * and it runs only as an admin last saved it. Running stays a `run` grant
+   */
+  definedBy?: "admin";
 
   /**
    * lazily builds the bundle for out-of-process execution when a step

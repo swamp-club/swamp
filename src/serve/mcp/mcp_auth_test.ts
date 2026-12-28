@@ -43,6 +43,7 @@ function callerOf(
       collectives: ["acme"],
       groups: ["ops"],
       sourceIp: "127.0.0.1",
+      agent: undefined,
       ...extra,
     },
     principal: principalId,

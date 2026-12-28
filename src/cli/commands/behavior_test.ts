@@ -288,6 +288,7 @@ Deno.test("behaviorRunCommand: describes the run in behavior words, otherwise as
       .replaceAll("holds the model lock", "holds the behavior lock")
       .replace("No model matches", "No behavior matches")
       .replace("The model does not define", "The behavior does not define")
+      .replace("may define a model of", "may define a behavior of")
       .replace("'swamp model reconnect'", "'swamp behavior reconnect'"),
   );
   assertStringIncludes(behaviorRunCommand.getDescription(), "model_not_found");

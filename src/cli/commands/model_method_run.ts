@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { runAsLocalCaller } from "../local_caller_access.ts";
 import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { showNextStepOnce } from "../next_step_hints.ts";
 import { ServerVersionReplySchema } from "../../serve/reply_schemas.ts";
@@ -273,6 +274,8 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
                              come from a vault; --last-evaluated cannot replay it
     missing_deps             Required extension dependencies are not installed
     method_execution_failed  The method returned an error
+    definition_not_approved  Only an admin may define a ${syntax.surface} of this type; a run cannot
+                             save one, or use one that is not as an admin last saved it
     wrong_state              The lifecycle state does not allow this method
     lifecycle_changed        The recorded state belongs to a lifecycle that no longer applies
     lifecycle_invalid        The lifecycle is not valid
@@ -453,6 +456,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           repoDir,
           repoContext,
           datastoreConfig,
+          datastoreResolver,
           syncService,
           vaultsDir,
         } = await requireInitializedRepoUnlocked({
@@ -1142,73 +1146,86 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                     },
                   });
                   let heldFailed = false;
-                  await runUnderModelLocks(modelLocks, () =>
-                    consumeStream(
-                      modelMethodRun(libCtx, runDeps, {
-                        modelIdOrName,
-                        ...(lockedDefinitionId === undefined
-                          ? {}
-                          : { lockedDefinitionId }),
-                        methodName,
-                        inputs: inputSets[i],
-                        literalInputs: options.literalInputs === true,
-                        ...(dataInputs.keys.length > 0
-                          ? {
-                            dataInputPaths: dataInputs.keys.map(dottedKeyPath),
-                          }
-                          : {}),
-                        lastEvaluated,
-                        typeArg,
-                        definitionName,
-                        definitionTags,
-                        runtimeTags,
-                        skipCheckNames: options.skipCheck as
-                          | string[]
-                          | undefined,
-                        skipCheckLabels: options.skipCheckLabel as
-                          | string[]
-                          | undefined,
-                        skipAllChecks: options.skipChecks as
-                          | boolean
-                          | undefined,
-                        skipReportNames: options.skipReport as
-                          | string[]
-                          | undefined,
-                        skipReportLabels: options.skipReportLabel as
-                          | string[]
-                          | undefined,
-                        skipAllReports: options.skipReports as
-                          | boolean
-                          | undefined,
-                        reportNames: options.report as string[] | undefined,
-                        reportLabels: options.reportLabel as
-                          | string[]
-                          | undefined,
-                        swampSha: GIT_SHA || undefined,
-                        autoGc,
-                        traceparent: resolveTraceparent(
-                          options.traceparent as string | undefined,
-                        ),
-                        tracestate: resolveTracestate(
-                          options.tracestate as string | undefined,
-                        ),
-                        initiatedBy,
-                      }),
-                      holdResults
-                        ? {
-                          ...handlers,
-                          completed: (e) => {
-                            if (e.run.status === "failed") heldFailed = true;
-                            heldResults.push({
-                              render: (run) =>
-                                handlers.completed({ ...e, run }),
-                              run: e.run,
-                              runIndex: i,
-                            });
-                          },
-                        }
-                        : handlers,
-                    ));
+                  await runAsLocalCaller(
+                    {
+                      repoDir,
+                      repoContext,
+                      datastoreConfig,
+                      datastoreResolver,
+                    },
+                    () =>
+                      runUnderModelLocks(modelLocks, () =>
+                        consumeStream(
+                          modelMethodRun(libCtx, runDeps, {
+                            modelIdOrName,
+                            ...(lockedDefinitionId === undefined
+                              ? {}
+                              : { lockedDefinitionId }),
+                            methodName,
+                            inputs: inputSets[i],
+                            literalInputs: options.literalInputs === true,
+                            ...(dataInputs.keys.length > 0
+                              ? {
+                                dataInputPaths: dataInputs.keys.map(
+                                  dottedKeyPath,
+                                ),
+                              }
+                              : {}),
+                            lastEvaluated,
+                            typeArg,
+                            definitionName,
+                            definitionTags,
+                            runtimeTags,
+                            skipCheckNames: options.skipCheck as
+                              | string[]
+                              | undefined,
+                            skipCheckLabels: options.skipCheckLabel as
+                              | string[]
+                              | undefined,
+                            skipAllChecks: options.skipChecks as
+                              | boolean
+                              | undefined,
+                            skipReportNames: options.skipReport as
+                              | string[]
+                              | undefined,
+                            skipReportLabels: options.skipReportLabel as
+                              | string[]
+                              | undefined,
+                            skipAllReports: options.skipReports as
+                              | boolean
+                              | undefined,
+                            reportNames: options.report as string[] | undefined,
+                            reportLabels: options.reportLabel as
+                              | string[]
+                              | undefined,
+                            swampSha: GIT_SHA || undefined,
+                            autoGc,
+                            traceparent: resolveTraceparent(
+                              options.traceparent as string | undefined,
+                            ),
+                            tracestate: resolveTracestate(
+                              options.tracestate as string | undefined,
+                            ),
+                            initiatedBy,
+                          }),
+                          holdResults
+                            ? {
+                              ...handlers,
+                              completed: (e) => {
+                                if (e.run.status === "failed") {
+                                  heldFailed = true;
+                                }
+                                heldResults.push({
+                                  render: (run) =>
+                                    handlers.completed({ ...e, run }),
+                                  run: e.run,
+                                  runIndex: i,
+                                });
+                              },
+                            }
+                            : handlers,
+                        )),
+                  );
 
                   if (abort.signal.aborted) {
                     Deno.exitCode = 1;

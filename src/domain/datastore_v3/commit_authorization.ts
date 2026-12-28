@@ -108,6 +108,8 @@ export interface AggregateResourceResolver {
   workflow(workflowId: string): Promise<ResolvedWorkflow | undefined>;
   keyOwner(key: string): Promise<KeyOwnership | undefined>;
   isRestrictedType(type: ModelType): boolean;
+  /** the type's own declaration, where isRestrictedType is the operator's list */
+  isAdminDefinedType(type: ModelType): Promise<boolean>;
   /** serve-driven or holding a decision; a record it cannot read counts */
   runRecordGuarded(workflowId: string, runId: string): Promise<boolean>;
 }
@@ -163,6 +165,7 @@ export interface ContentRefusal {
  */
 export interface ContentAuthority {
   check(op: PutOp, commit: readonly Op[]): Promise<ContentRefusal | undefined>;
+  removing?(op: TombstoneOp): Promise<void>;
 }
 
 /**
@@ -396,6 +399,7 @@ export async function authorizeCommit(
   }
   if (content === "deferred") return { ok: true };
   for (const [index, op] of ops.entries()) {
+    if (op.kind === "tombstone") await content.removing?.(op);
     if (!isContentChecked(op)) continue;
     const refusal = await content.check(op, ops);
     if (refusal !== undefined) {
@@ -512,6 +516,9 @@ export async function writeAccessOf(
     ) {
       return { action: "admin", resource: ADMIN_RESOURCE };
     }
+    if (await removesAdminDefined(op, resolver)) {
+      return { action: "admin", resource: ADMIN_RESOURCE };
+    }
     const write = await definitionAccessOf(op, intent.definition, resolver);
     // a saved evaluation is decided as model.evaluate and workflow.evaluate
     // decide saving one: run on what it evaluates
@@ -528,7 +535,8 @@ export async function writeAccessOf(
     }
     if (
       isControlPlaneModelType(modelType.normalized) ||
-      resolver.isRestrictedType(modelType)
+      resolver.isRestrictedType(modelType) ||
+      await removesAdminDefined(op, resolver)
     ) {
       return { action: "admin", resource: ADMIN_RESOURCE };
     }
@@ -981,6 +989,17 @@ function vaultDefinitionMethod(intent: Intent): VaultMethod {
     default:
       return "edit";
   }
+}
+
+/** a removal carries no content, so the content check that asks this never sees it */
+async function removesAdminDefined(
+  op: PutOp | TombstoneOp,
+  resolver: AggregateResourceResolver,
+): Promise<boolean> {
+  if (op.kind !== "tombstone") return false;
+  const binding = bindKey(op.intent, op.kind, op.key);
+  return binding.ok && binding.type !== undefined &&
+    await resolver.isAdminDefinedType(binding.type);
 }
 
 async function definitionAccessOf(

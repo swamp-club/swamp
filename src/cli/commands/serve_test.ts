@@ -2232,6 +2232,7 @@ for (const effect of ["deny", null] as const) {
             groups: ["ops"],
             client: undefined,
             delegation: undefined,
+            agent: undefined,
           },
           "admin",
           { kind: "access", name: "*", fields: {} },

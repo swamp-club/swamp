@@ -23,7 +23,6 @@ import {
   workspaceAccessResource,
   workspaceLogAccessResource,
 } from "../../domain/access/access_resources.ts";
-import { isIntegrationClient } from "../../domain/access/client.ts";
 import {
   type Principal,
   principalToString,
@@ -73,6 +72,7 @@ import {
   type ConnectionContext,
   getConnectionTokenExpiresAt,
   handlerLibSwampContext,
+  isCeilinged,
   isRootAdmin,
   sanitizeErrorForClient,
   send,
@@ -251,8 +251,7 @@ export async function handleWorkspaceList(
   if (data === undefined) return;
   const caller = accessCallerOf(socket, principal);
   // a caller under a ceiling sees only the workspaces it could get
-  const ceilinged = isIntegrationClient(caller.client) ||
-    caller.delegation !== undefined;
+  const ceilinged = isCeilinged(caller);
   const workspaces = ceilinged
     ? data.workspaces.filter((summary) =>
       wouldAuthorize(
@@ -302,7 +301,7 @@ function mayApprove(
   ctx: ConnectionContext,
 ): boolean {
   const caller = accessCallerOf(socket, principal);
-  if (isIntegrationClient(caller.client) || caller.delegation !== undefined) {
+  if (isCeilinged(caller)) {
     return false;
   }
   const resource = workspaceAccessResource(name);
@@ -440,12 +439,14 @@ export async function handleWorkspaceSignIn(
   }
   const caller = accessCallerOf(socket, principal);
   // a workspace token would not carry the caller's ceiling
-  if (isIntegrationClient(caller.client) || caller.delegation !== undefined) {
+  if (isCeilinged(caller)) {
     sendError(
       socket,
       requestId,
       SIGN_IN_REFUSED_FOR_INTEGRATION_CODE,
-      "A caller acting through an integration or a delegation cannot sign in to a workspace.",
+      caller.agent === undefined
+        ? "A caller acting through an integration or a delegation cannot sign in to a workspace."
+        : "An agent cannot sign in to a workspace.",
     );
     return;
   }

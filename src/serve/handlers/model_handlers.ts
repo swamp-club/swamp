@@ -17,6 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { ModelMethodRunInput } from "../../libswamp/models/run.ts";
+import {
+  adminDefinedTypes,
+  approveAdminDefinition,
+  definitionWriteRestrictions,
+  endApproval,
+  endApprovalOfChanged,
+} from "../admin_defined_types.ts";
 import { isPolicyModelType } from "../../domain/models/control_plane_types.ts";
 import {
   INTEGRATION_DATA_NAME,
@@ -217,7 +225,6 @@ import { RegistryCapacityError } from "../active_run_registry.ts";
 import { RunEventBuffer } from "../run_event_buffer.ts";
 import { deleteActiveRun, writeActiveRun } from "../active_run_tracker.ts";
 import {
-  type AccessCaller,
   accessCallerOf,
   authorizeAnyOrReject,
   authorizeOrReject,
@@ -234,6 +241,7 @@ import {
   isAllowed,
   isAppRequestId,
   isAuthorized,
+  isCeilinged,
   LibSwampStreamError,
   lockTimeoutErrorForClient,
   pushChangedToRemote,
@@ -291,7 +299,6 @@ import {
 } from "../../domain/expressions/expression_references.ts";
 import { containsVaultExpression } from "../../domain/expressions/expression_evaluation_service.ts";
 import { extractExpressions } from "../../domain/expressions/expression_parser.ts";
-import { isIntegrationClient } from "../../domain/access/client.ts";
 import {
   authorizeExpressionReferences,
   authorizeRunInputExpressions,
@@ -797,32 +804,75 @@ function resolvedRunAllowed(
     }, ctx);
 }
 
-// a direct run that creates or changes its definition is decided as
-// model.create and model.edit are, whatever run allowed
-function definitionSaveAllowed(
+function isAccessAdmin(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
-  found: DefinitionLookupResult,
-  created: boolean,
   ctx: ConnectionContext,
+  of?: AccessResource,
 ): boolean {
-  const resource = modelAccessResource(found);
-  return isAdminOnlyModelType(
-      undefined,
-      found.type.normalized,
-      ctx.authConfig.restrictedModelTypes,
-    )
-    ? isAuthorized(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: resource.fields,
-    }, ctx)
-    : isAuthorized(socket, requestId, principal, "write", resource, ctx) &&
-      (!created ||
-        creationTagResources(resource, found.definition.tags).every((tagged) =>
-          isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
-        ));
+  return isAuthorized(
+    socket,
+    requestId,
+    principal,
+    "admin",
+    { kind: "access", name: "*", fields: of?.fields ?? {} },
+    ctx,
+  );
+}
+
+function directRunSaves(
+  socket: WebSocket,
+  requestId: string,
+  principal: Principal | null,
+  ctx: ConnectionContext,
+): Required<
+  Pick<ModelMethodRunInput, "authorizeDefinitionSave" | "definitionSaved">
+> {
+  const adminDefined = adminDefinedTypes();
+  return {
+    // decided as model.create and model.edit are, whatever run allowed
+    authorizeDefinitionSave: async (type, definition, created) => {
+      const resource = modelAccessResource({ definition, type });
+      if (
+        await adminDefined(type.normalized) ||
+        isAdminOnlyModelType(
+          undefined,
+          type.normalized,
+          ctx.authConfig.restrictedModelTypes,
+        )
+      ) {
+        return isAccessAdmin(socket, requestId, principal, ctx, resource);
+      }
+      return isAuthorized(
+        socket,
+        requestId,
+        principal,
+        "write",
+        resource,
+        ctx,
+      ) &&
+        (!created ||
+          creationTagResources(resource, definition.tags).every((tagged) =>
+            isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
+          ));
+    },
+    definitionSaved: (type, definition) =>
+      approveAdminDefinition(
+        ctx,
+        type.normalized,
+        definition,
+        adminDefined,
+        () =>
+          isAccessAdmin(
+            socket,
+            requestId,
+            principal,
+            ctx,
+            modelAccessResource({ definition, type }),
+          ),
+      ),
+  };
 }
 
 /**
@@ -939,10 +989,6 @@ async function rebuildPolicyAfterRun(ctx: ConnectionContext): Promise<void> {
   if (loader === undefined) return;
   if (ctx.followerGate?.role === "follower") await loader.narrowRelease();
   else await loader.load();
-}
-
-function isCeilinged(caller: AccessCaller): boolean {
-  return isIntegrationClient(caller.client) || caller.delegation !== undefined;
 }
 
 // a ceiling names behaviors, never types, so it cannot vouch for running a type
@@ -1240,15 +1286,7 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
-                      authorizeDefinitionSave: (type, definition, created) =>
-                        definitionSaveAllowed(
-                          socket,
-                          requestId,
-                          principal,
-                          { definition, type },
-                          created,
-                          ctx,
-                        ),
+                      ...directRunSaves(socket, requestId, principal, ctx),
                       skipAllReports: payload.skipAllReports ||
                         isDirectExecution,
                       skipReportNames: payload.skipReportNames,
@@ -1642,15 +1680,7 @@ export async function handleModelMethodRun(
                           found,
                           ctx,
                         ),
-                      authorizeDefinitionSave: (type, definition, created) =>
-                        definitionSaveAllowed(
-                          socket,
-                          requestId,
-                          principal,
-                          { definition, type },
-                          created,
-                          ctx,
-                        ),
+                      ...directRunSaves(socket, requestId, principal, ctx),
                       skipAllReports: payload.skipAllReports ||
                         isDirectExecution,
                       skipReportNames: payload.skipReportNames,
@@ -2101,11 +2131,16 @@ export async function handleModelCreate(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   if (
     isAdminOnlyModelType(
       payload.typeArg,
       undefined,
-      ctx.authConfig.restrictedModelTypes,
+      await definitionWriteRestrictions(
+        ctx.authConfig.restrictedModelTypes,
+        payload.typeArg,
+        adminDefined,
+      ),
     )
   ) {
     if (
@@ -2174,7 +2209,20 @@ export async function handleModelCreate(
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(
-          modelCreate(libCtx, deps, {
+          modelCreate(libCtx, {
+            ...deps,
+            createAndSave: async (type, ...rest) => {
+              const created = await deps.createAndSave(type, ...rest);
+              await approveAdminDefinition(
+                ctx,
+                type.normalized,
+                created,
+                adminDefined,
+                () => isAccessAdmin(socket, requestId, principal, ctx),
+              );
+              return created;
+            },
+          }, {
             typeArg: payload.typeArg,
             name: payload.name ?? "",
             globalArguments: payload.globalArguments,
@@ -2229,6 +2277,7 @@ export async function handleModelDelete(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   const resolved = await resolveModelTarget(
     ctx.repoContext.definitionRepo,
     payload.modelIdOrName,
@@ -2237,7 +2286,11 @@ export async function handleModelDelete(
   const { action, resolution: target } = restrictedModelAuthorization(
     resolved,
     "write",
-    ctx.authConfig.restrictedModelTypes,
+    await definitionWriteRestrictions(
+      ctx.authConfig.restrictedModelTypes,
+      resolved.status === "found" ? resolved.modelType : undefined,
+      adminDefined,
+    ),
   );
   if (
     !authorizeResolved(
@@ -2308,6 +2361,13 @@ export async function handleModelDelete(
           );
           return;
         }
+
+        // before the delete, so a failure between them leaves no approval behind
+        await endApproval(
+          ctx,
+          { type: preview.type, id: preview.id },
+          adminDefined,
+        );
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(
@@ -3684,6 +3744,7 @@ export async function handleModelEdit(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   if (rejectEditWithoutContent(socket, requestId, payload.content)) return;
 
   // authorize the model by its canonical name and full fields, not the raw
@@ -3707,7 +3768,14 @@ export async function handleModelEdit(
     }
     : null;
   const authorization = current
-    ? modelEditAuthorization(current, ctx.authConfig.restrictedModelTypes)
+    ? modelEditAuthorization(
+      current,
+      await definitionWriteRestrictions(
+        ctx.authConfig.restrictedModelTypes,
+        current.modelType,
+        adminDefined,
+      ),
+    )
     : {
       action: "write" as const,
       resource: unresolvedAccessResource("model", payload.modelIdOrName),
@@ -3757,8 +3825,52 @@ export async function handleModelEdit(
         );
 
         let result: Record<string, unknown> | undefined;
+        let approvalKept = false;
         await consumeStream(
-          modelEdit(libCtx, deps, {
+          modelEdit(libCtx, {
+            ...deps,
+            updateFromStdin: async (stored, type, content, beforeSave) => {
+              const saved = await deps.updateFromStdin(
+                stored,
+                type,
+                content,
+                async (updated) => {
+                  if (beforeSave && !await beforeSave(updated)) return false;
+                  try {
+                    await endApprovalOfChanged(
+                      ctx,
+                      type.normalized,
+                      updated,
+                      adminDefined,
+                    );
+                    return true;
+                  } catch (error) {
+                    logger
+                      .error`An edit was not saved, since serve could not end what an admin approved before it: ${error}`;
+                    approvalKept = true;
+                    return false;
+                  }
+                },
+              );
+              if (saved && await adminDefined(type.normalized)) {
+                await approveAdminDefinition(
+                  ctx,
+                  type.normalized,
+                  saved,
+                  adminDefined,
+                  () =>
+                    isAccessAdmin(
+                      socket,
+                      requestId,
+                      principal,
+                      ctx,
+                      modelAccessResource({ definition: saved, type }),
+                    ),
+                );
+              }
+              return saved;
+            },
+          }, {
             modelIdOrName: resolved.definition.id,
             byId: true,
             expectedName: resolved.definition.name,
@@ -3771,7 +3883,11 @@ export async function handleModelEdit(
             authorizeUpdate: async (before, after) => {
               const { action, resource } = modelEditAuthorization(
                 after,
-                ctx.authConfig.restrictedModelTypes,
+                await definitionWriteRestrictions(
+                  ctx.authConfig.restrictedModelTypes,
+                  after.modelType,
+                  adminDefined,
+                ),
               );
               if (
                 !authorizeOrReject(
@@ -3829,7 +3945,11 @@ export async function handleModelEdit(
               result = e.data as unknown as Record<string, unknown>;
             },
             error: (e) => {
-              throw new Error(e.error.message);
+              throw new Error(
+                approvalKept
+                  ? "The edit was not saved: the server's record of what an admin approved could not be updated. Try again later."
+                  : e.error.message,
+              );
             },
           },
         );

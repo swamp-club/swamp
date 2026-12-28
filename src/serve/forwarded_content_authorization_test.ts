@@ -68,6 +68,7 @@ function deps(possessed: boolean): {
         collectives: [],
         groups: [],
         sourceIp: "127.0.0.1",
+        agent: undefined,
       },
       requestId: crypto.randomUUID(),
       resolver: {
@@ -76,6 +77,7 @@ function deps(possessed: boolean): {
         workflow: () => Promise.resolve(undefined),
         keyOwner: () => Promise.resolve(undefined),
         isRestrictedType: () => false,
+        isAdminDefinedType: () => Promise.resolve(false),
         runRecordGuarded: () => Promise.resolve(false),
       },
       possesses: () => Promise.resolve(possessed),

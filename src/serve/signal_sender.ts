@@ -131,6 +131,7 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
         collectives: [],
         groups: [],
         sourceIp: LOCAL_SOURCE_IP,
+        agent: undefined,
       };
       const requestId = crypto.randomUUID();
       let named = request.workflow;

@@ -122,6 +122,7 @@ Deno.test("grant files with misspelled types: denies match in any spelling, allo
       groups: [],
       client: undefined,
       delegation: undefined,
+      agent: undefined,
     };
     const ops = {
       principal: { kind: "user" as const, id: "ops" },
@@ -129,6 +130,7 @@ Deno.test("grant files with misspelled types: denies match in any spelling, allo
       groups: [],
       client: undefined,
       delegation: undefined,
+      agent: undefined,
     };
 
     assertEquals(

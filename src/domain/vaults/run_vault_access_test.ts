@@ -496,3 +496,46 @@ Deno.test("checkStepAccess: a nested scope keeps the outer step policy", async (
     StepAccessDeniedError,
   );
 });
+
+Deno.test("RunVaultAccess.forDefinition: refused while either the starter or the resumer is limited by nothing", async () => {
+  const limited = policyAllowing("user:alice", { crm: ["read"] });
+  const unlimited: VaultPrincipalPolicy = {
+    principal: "user:bob",
+    decide: () => ({ allowed: true, byDefault: true, reason: "no grants" }),
+  };
+  for (
+    const [starter, resumer] of [[limited, unlimited], [unlimited, limited]]
+  ) {
+    const denials: VaultAccessDenial[] = [];
+    const access = RunVaultAccess.create({
+      policy: starter,
+      onDenied: (denial) => void denials.push(denial),
+    }).narrowedBy(RunVaultAccess.create({ policy: resumer }))
+      .forDefinition("helper");
+    const error = await assertRejects(
+      () => access.check("agents", "read", "get", "key"),
+      VaultAccessDeniedError,
+    );
+    assertEquals(error.code, "vault_access_not_set_up");
+    assertStringIncludes(error.message, "--subject user:bob --allow read");
+    assertEquals(denials.map((denial) => denial.principal), ["user:bob"]);
+  }
+  await RunVaultAccess.create({ policy: limited }).forDefinition("helper")
+    .check("agents", "read", "get", "key");
+});
+
+Deno.test("RunVaultAccess.forDefinition: an approval overrides a refusal by grants, never one for want of a known runner", async () => {
+  const refusing = (notByApproval?: string): VaultPrincipalPolicy => ({
+    principal: "user:bob",
+    decide: () => ({ allowed: false, notByApproval, reason: "refused" }),
+  });
+  const read = (policy: VaultPrincipalPolicy) =>
+    RunVaultAccess.create({ policy }).forDefinition("helper")
+      .check("agents", "read", "get", "key");
+  await read(refusing());
+  const error = await assertRejects(
+    () => read(refusing("no longer known")),
+    VaultAccessDeniedError,
+  );
+  assertEquals(error.code, "vault_access_denied");
+});

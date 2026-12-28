@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { carryApproval } from "./definition_approval.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type RemoteRunModel,
@@ -2283,6 +2284,11 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           );
           await context.definitionRepository.save(
             context.modelType,
+            diskUpgrade.definition,
+          );
+          await carryApproval(
+            modelDef,
+            originalDefinition,
             diskUpgrade.definition,
           );
           context.logger

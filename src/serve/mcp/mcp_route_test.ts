@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import type { ServeAuthConfig } from "../../domain/access/serve_auth_config.ts";
 import type { Principal } from "../../domain/access/principal.ts";
@@ -443,6 +444,37 @@ Deno.test("mcp route: a tool that throws answers a generic tool error, never the
   assertEquals(result.isError, true);
   assertEquals(result.content[0].text.includes("/srv/repo"), false);
   assertStringIncludes(result.content[0].text, "could not answer");
+});
+
+Deno.test("mcp route: a tool that throws is logged as an MCP request, under serve's mcp category", async () => {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      { category: [], lowestLevel: "error", sinks: ["capture"] },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    const response = await routeOf({
+      dispatch: () => Promise.reject(new Error("the disk is full")),
+    }).handle(
+      modern(
+        "tools/call",
+        { name: "workflow_get", arguments: { workflow: "w" } },
+        "workflow_get",
+      ),
+      uniqueIp(),
+    );
+    await response.body?.cancel();
+  } finally {
+    await reset();
+  }
+  assertEquals(
+    records.map((r) => [r.category.slice(-2), r.message.join("")]),
+    [[["serve", "mcp"], "MCP request workflow.get failed: the disk is full"]],
+  );
 });
 
 Deno.test("mcp route: GET answers 405, since the endpoint keeps no stream", async () => {

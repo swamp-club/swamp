@@ -125,6 +125,10 @@ export function EventDetail({ event, id }: { event: AuditEvent; id: string }) {
       <DetailField label="Principal kind" value={event.principalKind} />
       <DetailField label="Principal ID" value={event.principalId} />
       {event.client && <DetailField label="Client" value={event.client} />}
+      {event.agent && <DetailField label="Agent" value={event.agent} />}
+      {event.agentRunId && (
+        <DetailField label="Agent run" value={event.agentRunId} />
+      )}
       {event.principalUsername && (
         <DetailField label="Username" value={event.principalUsername} />
       )}

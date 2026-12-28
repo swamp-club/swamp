@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VAULT_ACCESS_NOT_SET_UP } from "../vaults/run_vault_access.ts";
 import { UserError } from "../errors.ts";
 import {
   markModelWording,
@@ -135,7 +136,8 @@ export const SECRET_REFERENCE_INVALID = "secret_reference_invalid";
 export type SecretRefusalCode =
   | typeof SECRET_OPERATION_UNSUPPORTED
   | typeof SECRET_DESTINATION_REFUSED
-  | typeof SECRET_REFERENCE_INVALID;
+  | typeof SECRET_REFERENCE_INVALID
+  | typeof VAULT_ACCESS_NOT_SET_UP;
 
 export function secretRefusalCode(
   error: unknown,
@@ -146,7 +148,9 @@ export function secretRefusalCode(
     const { code, cause } = error as { code?: unknown; cause?: unknown };
     if (
       code === SECRET_OPERATION_UNSUPPORTED ||
-      code === SECRET_DESTINATION_REFUSED || code === SECRET_REFERENCE_INVALID
+      code === SECRET_DESTINATION_REFUSED ||
+      code === SECRET_REFERENCE_INVALID ||
+      code === VAULT_ACCESS_NOT_SET_UP
     ) return code;
     error = cause;
   }

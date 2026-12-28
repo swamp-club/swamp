@@ -44,6 +44,7 @@ import {
   handleAccessTokenReveal,
   handleAccessTokenRevoke,
   handleAccessTokenRotate,
+  verdictOf,
   withServerTokenWriteLock,
 } from "./access_handlers.ts";
 import {
@@ -2024,4 +2025,20 @@ Deno.test("handleAccessCheck: reports the admin fallback for a subject holding a
       .decisions[0].adminFallback,
     true,
   );
+});
+
+Deno.test("verdictOf: the first decision decides, and only an open deny makes a yes uncertain", () => {
+  const of = (effect: "allow" | "deny", open = false) => ({
+    effect,
+    grantId: "g",
+    subject: { kind: "user" as const, name: "alice" },
+    ...(open ? { dependsOn: ["inputs"] } : {}),
+  });
+  assertEquals(verdictOf([]), "no");
+  assertEquals(verdictOf([of("deny"), of("allow")]), "no");
+  assertEquals(verdictOf([of("deny", true)]), "no");
+  assertEquals(verdictOf([of("allow")]), "yes");
+  assertEquals(verdictOf([of("allow"), of("allow", true)]), "yes");
+  assertEquals(verdictOf([of("allow", true)]), "depends");
+  assertEquals(verdictOf([of("allow"), of("deny", true)]), "depends");
 });
