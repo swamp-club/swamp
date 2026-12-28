@@ -24,6 +24,7 @@ import {
   getDatastoreDirectories,
   isCustomDatastoreConfig,
 } from "../../domain/datastore/datastore_config.ts";
+import type { DatastoreEngine } from "../../domain/datastore/datastore_format.ts";
 import {
   type NamespaceContaminationSummary,
   UNPUSHED_REPAIR_EXTENSIONS,
@@ -363,6 +364,90 @@ export interface DoctorDatastoresData {
   v3ContentFinding?: V3ContentSummary;
   v3KeptLineagesFinding?: V3KeptLineageFinding[];
   v3ReplicaRestorableFinding?: V3ReplicaRestorableFinding;
+  /** absent from a server that predates it */
+  checksNotRun?: readonly string[];
+}
+
+/** which datastores each optional check says something about */
+const CHECKS: ReadonlyArray<{
+  readonly check: string;
+  readonly dep: keyof DoctorDatastoresDeps;
+  readonly applies: (kind: {
+    readonly v3: boolean;
+    readonly custom: boolean;
+    readonly namespaced: boolean;
+    readonly retention: boolean;
+  }) => boolean;
+}> = [
+  {
+    check: "namespace_migration",
+    dep: "checkUnmigratedData",
+    applies: (k) => k.namespaced,
+  },
+  {
+    check: "namespace_contamination",
+    dep: "checkNamespaceContamination",
+    applies: (k) => k.namespaced && k.custom && !k.v3,
+  },
+  {
+    check: "unreadable_versions",
+    dep: "checkUnreadableVersions",
+    applies: (k) => !k.custom && !k.v3,
+  },
+  {
+    check: "mixed_kind_names",
+    dep: "checkMixedKindNames",
+    applies: () => true,
+  },
+  {
+    check: "rename_markers",
+    dep: "checkRenameMarkers",
+    applies: (k) => k.v3 || !k.custom,
+  },
+  {
+    check: "orphaned_logs",
+    dep: "checkOrphanedLogs",
+    applies: (k) => !k.custom && !k.v3,
+  },
+  {
+    check: "unpushed_files",
+    dep: "checkUnpushedFiles",
+    applies: (k) => k.custom && !k.v3,
+  },
+  {
+    check: "catalog_completeness",
+    dep: "checkCatalogCompleteness",
+    applies: () => true,
+  },
+  { check: "v3_directories", dep: "checkV3Filter", applies: (k) => k.v3 },
+  { check: "retention", dep: "checkRetention", applies: (k) => k.retention },
+  { check: "v3_content", dep: "checkV3Content", applies: (k) => k.v3 },
+  {
+    check: "v3_kept_lineages",
+    dep: "checkV3KeptLineages",
+    applies: (k) => k.v3,
+  },
+  {
+    check: "v3_replica_restorable",
+    dep: "checkV3ReplicaRestorable",
+    applies: (k) => k.v3,
+  },
+];
+
+export function checksNotRun(
+  deps: DoctorDatastoresDeps,
+  config: DatastoreConfig,
+  options: DoctorDatastoresOptions,
+): string[] {
+  const kind = {
+    v3: deps.engine === "v3",
+    custom: isCustomDatastoreConfig(config),
+    namespaced: config.namespace !== undefined,
+    retention: options.retention === true,
+  };
+  return CHECKS.filter(({ dep, applies }) =>
+    applies(kind) && deps[dep] === undefined
+  ).map(({ check }) => check);
 }
 
 export interface DoctorDatastoresOptions {
@@ -375,6 +460,8 @@ export type DoctorDatastoresEvent =
   | { kind: "error"; error: SwampError };
 
 export interface DoctorDatastoresDeps {
+  /** what the marker says; a filesystem config may leave its format out */
+  engine: DatastoreEngine;
   getDatastoreConfig: () => Promise<DatastoreConfig>;
   checkHealth: (
     config: DatastoreConfig,
@@ -504,6 +591,7 @@ export async function* doctorDatastores(
 
       const config = await deps.getDatastoreConfig();
       const isCustom = isCustomDatastoreConfig(config);
+      const v3 = deps.engine === "v3";
       const healthFindings: DatastoreHealthFinding[] = [];
       const vaultMismatchFindings: VaultMismatchFinding[] = [];
       let contaminationFinding: NamespaceContaminationFinding | undefined;
@@ -530,14 +618,14 @@ export async function* doctorDatastores(
           config.namespace,
           getDatastoreDirectories(config),
         ) ||
-          (config.format === 3 && isReservedNamespaceName(config.namespace)));
+          (v3 && isReservedNamespaceName(config.namespace)));
       if (config.namespace && namespaceCollides) {
         healthFindings.push({
           check: "reserved_namespace",
           passed: false,
           // a v3 checkout refuses to open on a reserved name, and the v2 steps
           // to move off it are refused on v3
-          message: config.format === 3 &&
+          message: v3 &&
               isReservedNamespaceName(config.namespace)
             ? reservedV3NamespaceMessage(config.namespace)
             : layoutCollisionMessage(config.namespace),
@@ -696,13 +784,25 @@ export async function* doctorDatastores(
       if (deps.checkCatalogCompleteness) {
         const isLazy = isCustom &&
           (config as CustomDatastoreConfig).hydrationStrategy === "lazy";
-        const summary = await deps.checkCatalogCompleteness();
+        let summary: CatalogCompletenessSummary | null = null;
+        try {
+          summary = await deps.checkCatalogCompleteness();
+        } catch (error) {
+          healthFindings.push({
+            check: "catalog_completeness",
+            passed: false,
+            message:
+              `Could not compare the catalog index with the data on disk: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+          });
+        }
         if (
           summary &&
           (summary.shortfalls.length > 0 || summary.surplus.length > 0)
         ) {
           const repairAdvice = catalogRepairAdvice(
-            config.format === 3,
+            v3,
             renameDamage,
           );
           catalogCompletenessFinding = { ...summary, repairAdvice };
@@ -917,6 +1017,7 @@ export async function* doctorDatastores(
           ...(v3ContentFinding ? { v3ContentFinding } : {}),
           ...(v3KeptLineagesFinding ? { v3KeptLineagesFinding } : {}),
           ...(v3ReplicaRestorableFinding ? { v3ReplicaRestorableFinding } : {}),
+          checksNotRun: checksNotRun(deps, config, options),
         },
       };
     })(),

@@ -761,6 +761,7 @@ export const DoctorDatastoresReplySchema = dataOf(
   accepting<DoctorDatastoresData>()(z.object({
     datastoreType: text,
     healthFindings: z.array(z.object({ passed: z.boolean(), message: text })),
+    checksNotRun: texts.optional(),
     vaultMismatchFindings: z.array(
       z.object({ vaultName: text, vaultType: text }),
     ),

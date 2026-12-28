@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { DatastoreEngine } from "../../domain/datastore/datastore_format.ts";
 import type { OrphanedLog } from "../../domain/data/orphaned_logs.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join, SEPARATOR } from "@std/path";
@@ -25,6 +26,7 @@ import { createLibSwampContext } from "../context.ts";
 import {
   cacheWipeRefusal,
   type CatalogCompletenessSummary,
+  checksNotRun,
   doctorDatastores,
   type DoctorDatastoresDeps,
   type DoctorDatastoresEvent,
@@ -74,6 +76,7 @@ function makeDeps(
   vaults: Array<{ name: string; type: string }>,
 ): DoctorDatastoresDeps {
   return {
+    engine: config.format === 3 ? "v3" : "v2",
     getDatastoreConfig: () => Promise.resolve(config),
     checkHealth: () => Promise.resolve(healthResult),
     getVaultConfigs: () => Promise.resolve(vaults),
@@ -223,6 +226,7 @@ Deno.test("doctorDatastores: flags un-migrated data when namespace is set", asyn
     namespace: "infra",
   };
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(configWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -253,6 +257,7 @@ Deno.test("doctorDatastores: passes when all data is under namespace", async () 
     namespace: "infra",
   };
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(configWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -303,6 +308,7 @@ const customConfigWithNs: DatastoreConfig = {
 
 Deno.test("doctorDatastores: detects namespace contamination", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(customConfigWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -343,6 +349,7 @@ Deno.test("doctorDatastores: detects namespace contamination", async () => {
 
 Deno.test("doctorDatastores: passes when no contamination found", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(customConfigWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -376,6 +383,7 @@ Deno.test("doctorDatastores: skips contamination check for filesystem datastores
     namespace: "my-ns",
   };
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(fsConfigWithNs),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -401,6 +409,7 @@ Deno.test("doctorDatastores: skips contamination check for filesystem datastores
 
 Deno.test("doctorDatastores: skips contamination check when no namespace", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () => Promise.resolve(customConfig),
     checkHealth: () =>
       Promise.resolve({ healthy: true, message: "OK", latencyMs: 1 }),
@@ -1270,6 +1279,7 @@ Deno.test("repairCatalogDuplicateLatest: repairs with confirm", async () => {
 Deno.test("doctorDatastores: reports a namespace named after a layout directory and skips the un-migrated data check", async () => {
   let unmigratedChecked = false;
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () =>
       Promise.resolve({ ...filesystemConfig, namespace: "data" }),
     checkHealth: () =>
@@ -1307,6 +1317,7 @@ Deno.test("doctorDatastores: reports a namespace named after a layout directory 
 
 Deno.test("doctorDatastores: reports a namespace equal to a configured datastore directory", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () =>
       Promise.resolve({
         ...filesystemConfig,
@@ -1335,6 +1346,7 @@ Deno.test("doctorDatastores: reports a namespace equal to a configured datastore
 
 Deno.test("doctorDatastores: no reserved_namespace finding for an ordinary namespace", async () => {
   const deps: DoctorDatastoresDeps = {
+    engine: "v2",
     getDatastoreConfig: () =>
       Promise.resolve({ ...filesystemConfig, namespace: "infra" }),
     checkHealth: () =>
@@ -3178,6 +3190,116 @@ Deno.test("doctorDatastores: a mixed_kind_names scan that throws fails the check
   );
   assertEquals(finding.passed, false);
   assertStringIncludes(finding.message, "catalog locked");
+});
+
+Deno.test("doctorDatastores: a catalog_completeness scan that throws fails the check alone (swamp-club#6535)", async () => {
+  const events = await collect<DoctorDatastoresEvent>(
+    doctorDatastores(createLibSwampContext(), {
+      ...makeDeps(
+        filesystemConfig,
+        { healthy: true, message: "ok", latencyMs: 1 },
+        [],
+      ),
+      checkCatalogCompleteness: () =>
+        Promise.reject(new Error("catalog closed")),
+    }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assert(completed?.kind === "completed");
+  const [health, catalog] = completed.data.healthFindings;
+  assertEquals([health.check, health.passed], ["health", true]);
+  assertEquals(
+    [catalog.check, catalog.passed],
+    ["catalog_completeness", false],
+  );
+  assertStringIncludes(catalog.message, "catalog closed");
+});
+
+Deno.test("checksNotRun: names the missing checks that say something about the datastore, and no other (swamp-club#6535)", () => {
+  const given = makeDeps(
+    filesystemConfig,
+    { healthy: true, message: "ok", latencyMs: 1 },
+    [],
+  );
+  const always = ["mixed_kind_names", "catalog_completeness"];
+  const v3 = [
+    "v3_directories",
+    "v3_content",
+    "v3_kept_lineages",
+    "v3_replica_restorable",
+  ];
+  const bucket: DatastoreConfig = {
+    type: "@test/bucket",
+    config: {},
+    datastorePath: "bucket",
+  };
+  const cases: [
+    string,
+    DatastoreConfig,
+    boolean,
+    string[],
+    DatastoreEngine?,
+  ][] = [
+    ["format 2 filesystem", filesystemConfig, false, [
+      ...always,
+      "unreadable_versions",
+      "rename_markers",
+      "orphaned_logs",
+    ]],
+    ["format 3 filesystem", { ...filesystemConfig, format: 3 }, false, [
+      ...always,
+      "rename_markers",
+      ...v3,
+    ]],
+    [
+      "format 3 filesystem whose config leaves the format out",
+      filesystemConfig,
+      false,
+      [
+        ...always,
+        "rename_markers",
+        ...v3,
+      ],
+      "v3",
+    ],
+    ["format 2 bucket", bucket, false, [...always, "unpushed_files"]],
+    ["format 3 bucket", { ...bucket, format: 3 }, false, [
+      ...always,
+      "rename_markers",
+      ...v3,
+    ]],
+    ["namespaced format 2 bucket", { ...bucket, namespace: "team" }, false, [
+      ...always,
+      "namespace_migration",
+      "namespace_contamination",
+      "unpushed_files",
+    ]],
+    ["retention asked for", bucket, true, [
+      ...always,
+      "unpushed_files",
+      "retention",
+    ]],
+  ];
+  for (const [name, config, retention, expected, marked] of cases) {
+    const engine = marked ?? (config.format === 3 ? "v3" : "v2");
+    assertEquals(
+      checksNotRun({ ...given, engine }, config, { retention }).sort(),
+      expected.sort(),
+      name,
+    );
+  }
+  assertEquals(
+    checksNotRun(
+      {
+        ...given,
+        checkMixedKindNames: () => Promise.resolve([]),
+        checkCatalogCompleteness: () => Promise.resolve(null),
+      },
+      bucket,
+      {},
+    ),
+    ["unpushed_files"],
+  );
 });
 
 const RENAMED_TWICE: RenameDamage = {

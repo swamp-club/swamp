@@ -423,6 +423,7 @@ export {
   catalogRepairAdvice,
   type CatalogShortfall,
   type CatalogSurplus,
+  checksNotRun,
   type DatastoreFormatMarkerRepairData,
   type DatastoreHealthFinding,
   doctorDatastores,
@@ -479,6 +480,13 @@ export {
   type V3ContentSummary,
   type VaultMismatchFinding,
 } from "./datastores/doctor_datastores.ts";
+export {
+  compareCatalogToDisk,
+  findCatalogSurplus,
+  findUnmigratedData,
+  scanV2RenameDamage,
+  scanV3RenameDamage,
+} from "./datastores/datastore_scans.ts";
 export {
   repairV2IndexDamage,
   type RepairV2IndexDamageDeps,

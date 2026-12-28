@@ -141,6 +141,18 @@ import {
   type DoctorDatastoresDeps,
 } from "../../libswamp/datastores/doctor_datastores.ts";
 import {
+  compareCatalogToDisk,
+  findUnmigratedData,
+  scanV2RenameDamage,
+  scanV3RenameDamage,
+} from "../../libswamp/datastores/datastore_scans.ts";
+import { catchUpServeReadModel } from "../datastore_api.ts";
+import { scanOrphanedLogs } from "../../domain/data/orphaned_logs.ts";
+import { scanMixedKindNames } from "../../infrastructure/persistence/mixed_kind_data_names.ts";
+import { namespaceFromResolver } from "../../infrastructure/persistence/repository_factory.ts";
+import { scanUnreadableVersions } from "../../infrastructure/persistence/unreadable_data_versions.ts";
+import { v3CheckoutFilterRefusal } from "../../infrastructure/datastore_v3/v3_datastore.ts";
+import {
   doctorExtensions,
   type DoctorExtensionsDeps,
   type DoctorRegistryDeps,
@@ -2167,7 +2179,13 @@ export async function handleDoctorDatastores(
     const libCtx = handlerLibSwampContext(ctx);
     await datastoreTypeRegistry.ensureLoaded();
     const repoDir = ctx.repoDir;
+    const { catalogStore, unifiedDataRepo: dataRepo } = ctx.repoContext;
+    const namespace = namespaceFromResolver(ctx.datastoreResolver);
+    const engine = resolverEngine(ctx.datastoreResolver);
+    const v2Filesystem = engine === "v2" &&
+      !isCustomDatastoreConfig(ctx.datastoreConfig);
     const deps: DoctorDatastoresDeps = {
+      engine,
       getDatastoreConfig: async () => {
         const markerRepo = new RepoMarkerRepository();
         const marker = await markerRepo.read(RepoPath.create(repoDir));
@@ -2222,9 +2240,45 @@ export async function handleDoctorDatastores(
           ),
           new Date(),
         ),
-      // checkout-local state and chunk stats only
-      ...(resolverEngine(ctx.datastoreResolver) === "v3"
+      // from serve's own checkout. What compares a cache with its bucket is
+      // left to that checkout's CLI, and the reply names it as not run
+      checkUnmigratedData: findUnmigratedData,
+      checkMixedKindNames: () =>
+        Promise.resolve().then(() =>
+          scanMixedKindNames(catalogStore, namespace)
+        ),
+      checkCatalogCompleteness: () =>
+        compareCatalogToDisk(catalogStore, dataRepo, namespace, {
+          surplus: v2Filesystem,
+        }),
+      ...(v2Filesystem
         ? {
+          checkUnreadableVersions: () =>
+            scanUnreadableVersions(dataRepo, catalogStore, namespace),
+          checkOrphanedLogs: () => scanOrphanedLogs(dataRepo),
+          checkRenameMarkers: () =>
+            scanV2RenameDamage(dataRepo, catalogStore, namespace),
+        }
+        : {}),
+      // checkout-local state and chunk stats only
+      ...(engine === "v3"
+        ? {
+          checkRenameMarkers: async () => {
+            const location = await v3DatastoreConfigOf(
+              repoDir,
+              ctx.datastoreResolver.config(),
+            );
+            await catchUpServeReadModel(v3DatastoreFor(repoDir, location));
+            return await scanV3RenameDamage(repoDir, namespace, dataRepo);
+          },
+          checkV3Filter: (config: DatastoreConfig) =>
+            Promise.resolve(
+              v3CheckoutFilterRefusal(
+                repoDir,
+                config.directories,
+                config.exclude,
+              ),
+            ),
           checkV3Content: (config: DatastoreConfig) =>
             inspectV3Content({ repoDir, datastoreConfig: config }),
           checkV3KeptLineages: (config: DatastoreConfig) =>

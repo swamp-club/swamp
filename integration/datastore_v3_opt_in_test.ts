@@ -927,9 +927,10 @@ Deno.test("v3 opt-in: serve's doctor datastores reports a v3 checkout's at-risk 
     );
     try {
       db.exec("PRAGMA busy_timeout=5000");
+      // refused just now, so doctor's catch-up does not retry it
       db.prepare(
-        "INSERT INTO at_risk_copies (namespace, sha256, record_key, blob, size, created_at, last_attempt) VALUES ('', ?, 'data/m/held/1/raw', NULL, 9, 1, 1)",
-      ).run("b".repeat(64));
+        "INSERT INTO at_risk_copies (namespace, sha256, record_key, blob, size, created_at, last_attempt) VALUES ('', ?, 'data/m/held/1/raw', NULL, 9, 1, ?)",
+      ).run("b".repeat(64), Date.now());
     } finally {
       db.close();
     }

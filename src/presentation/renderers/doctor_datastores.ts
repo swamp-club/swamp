@@ -421,6 +421,13 @@ class LogDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
             );
           }
         }
+        if (data.checksNotRun !== undefined && data.checksNotRun.length > 0) {
+          writeOutput(
+            `${yellow("⚠")} Not checked here: ${
+              escapeControlCharacters(data.checksNotRun.join(", "))
+            }. Run 'swamp doctor datastores' in the server's own checkout to check them.`,
+          );
+        }
 
         if (data.contaminationFinding) {
           const cf = data.contaminationFinding;
@@ -590,6 +597,7 @@ class JsonDoctorDatastoresRenderer implements DoctorDatastoresRenderer {
                 null,
               mixedKindNamesFinding: data.mixedKindNamesFinding ?? null,
               renameDamageFinding: data.renameDamageFinding ?? null,
+              checksNotRun: data.checksNotRun ?? null,
               retentionFinding: data.retentionFinding ?? null,
               v3ContentFinding: data.v3ContentFinding ?? null,
               v3KeptLineagesFinding: data.v3KeptLineagesFinding ?? null,

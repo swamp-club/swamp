@@ -1151,6 +1151,32 @@ const MIXED: MixedKindNamesSummary = {
   }],
 };
 
+Deno.test("createDoctorDatastoresRenderer: names the checks that were not run without failing for them, in both modes (swamp-club#6535)", () => {
+  const run = (mode: "log" | "json", checksNotRun?: string[]) => {
+    const renderer = createDoctorDatastoresRenderer(mode);
+    const out = captureStdout(() =>
+      renderer.handlers().completed({
+        kind: "completed",
+        data: { ...data(), checksNotRun },
+      })
+    );
+    return { out: stripAnsiCode(out), status: renderer.overallStatus };
+  };
+  const missing = ["unpushed_files", "namespace_contamination"];
+  const log = run("log", missing);
+  assertStringIncludes(
+    log.out,
+    "Not checked here: unpushed_files, namespace_contamination.",
+  );
+  assertEquals(log.status, run("log", []).status);
+  for (const complete of [[], undefined]) {
+    assertEquals(run("log", complete).out.includes("Not checked"), false);
+  }
+  assertEquals(JSON.parse(run("json", missing).out).checksNotRun, missing);
+  assertEquals(JSON.parse(run("json", []).out).checksNotRun, []);
+  assertEquals(JSON.parse(run("json").out).checksNotRun, null);
+});
+
 const RENAMED: RenameDamageSummary = {
   damaged: 1,
   findings: [{
