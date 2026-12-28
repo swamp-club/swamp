@@ -647,9 +647,13 @@ Deno.test("ServeRunVaultPolicy: a revoked token fails closed once vault grants e
   );
 });
 
-Deno.test("ServeRunVaultPolicy: an approval reads a secret whatever the runner's grants, until their token is revoked", async () => {
+Deno.test("ServeRunVaultPolicy: an approval reads a secret whatever the runner's grants, but no reserved vault, and none once their token is revoked", async () => {
   const limited = [grant({ resource: { kind: "vault", pattern: "erp" } })];
-  const read = (grants: Grant[], state: ServerToken["state"]) =>
+  const read = (
+    grants: Grant[],
+    state: ServerToken["state"],
+    vault = "agents",
+  ) =>
     RunVaultAccess.create({
       policy: new ServeRunVaultPolicy({
         authMode: "token",
@@ -662,8 +666,13 @@ Deno.test("ServeRunVaultPolicy: an approval reads a secret whatever the runner's
         idpGroups: [],
         collectives: [],
       }),
-    }).byApproval().check("agents", "read", "get", "key");
+    }).byApproval().check(vault, "read", "get", "key");
   await read(limited, "active");
+  const reserved = await assertRejects(
+    () => read(limited, "active", "_token-secrets"),
+    VaultAccessDeniedError,
+  );
+  assertStringIncludes(reserved.message, "is a reserved vault");
   for (const grants of [limited, []]) {
     const error = await assertRejects(
       () => read(grants, "revoked"),

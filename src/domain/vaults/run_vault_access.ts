@@ -62,8 +62,8 @@ export interface VaultAccessDecision {
    * knows the key decides
    */
   undetermined?: boolean;
-  /** why nothing can say whose run this is; no approval reads a secret for it */
-  unidentified?: string;
+  /** why no admin's approval of a definition may set this decision aside */
+  notByApproval?: string;
 }
 
 export interface VaultDecideOptions {
@@ -302,21 +302,21 @@ export class RunVaultAccess {
       }
     }
     for (const policy of this.approvedReaders) {
-      const { unidentified } = await policy.decide(
+      const { notByApproval } = await policy.decide(
         vaultName,
         action,
         method,
         secretKey,
         options,
       );
-      if (unidentified === undefined) continue;
+      if (notByApproval === undefined) continue;
       return {
         allowed: false,
         denial: {
           vaultName,
           action,
           principal: policy.principal,
-          reason: unidentified,
+          reason: notByApproval,
         },
       };
     }

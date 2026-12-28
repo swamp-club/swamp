@@ -223,12 +223,14 @@ function decideKnownKey(
 ): RunVaultDecision {
   const admin = principal !== null && isAccessAdmin(service, principal);
   if (isReservedVaultName(vaultName) && !admin) {
+    const reason =
+      `'${vaultName}' is a reserved vault, usable by a serve run only for an access admin`;
     return {
       allowed: false,
       rule: "reserved",
       restricted: false,
-      reason:
-        `'${vaultName}' is a reserved vault, usable by a serve run only for an access admin`,
+      notByApproval: reason,
+      reason,
     };
   }
   if (!service.snapshot.hasGrantOfKind("vault")) {
@@ -398,7 +400,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
     const service = this.#deps.policySnapshotLoader?.decisionService;
     if (!service) {
       const reason = "no policy snapshot is loaded";
-      return { allowed: false, reason, unidentified: reason };
+      return { allowed: false, reason, notByApproval: reason };
     }
     const principal = await this.#accessPrincipal();
     const decision = decideRunVaultAccess(
@@ -420,7 +422,7 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
       );
     }
     return principal === null
-      ? { ...decision, unidentified: this.#unavailableReason() }
+      ? { ...decision, notByApproval: this.#unavailableReason() }
       : decision;
   }
 
