@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
+import type { UnreadableConfigFile } from "../unreadable_config_file.ts";
 import type { Definition, DefinitionId } from "./definition.ts";
 
 /**
@@ -94,6 +95,12 @@ export interface DefinitionRepository {
   findAllIncludingAutoGlobal?(): Promise<
     { definition: Definition; type: ModelType; auto?: true }[]
   >;
+
+  /**
+   * every file that may hold a definition no lookup can return; optional: a
+   * repository without files has none
+   */
+  findUnreadableDefinitions?(): Promise<UnreadableConfigFile[]>;
 
   /**
    * reads from where the repository last saw it, without scanning; null when

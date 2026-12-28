@@ -26,7 +26,9 @@ import type { DirectTypeResolver } from "../domain/workflows/execution_service.t
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
 import { resolveOrCreateDefinition } from "../libswamp/models/direct_execution.ts";
+import { errorPaths, markErrorPaths } from "../domain/errors.ts";
 import { orphanedOwnersFinder } from "../libswamp/models/orphaned_owners.ts";
+import { unreadableDefinitionsLookup } from "../libswamp/unreadable_definitions.ts";
 import { getAutoResolver } from "./auto_resolver_context.ts";
 
 /**
@@ -123,6 +125,10 @@ export function createDirectTypeResolver(
           autoDefRepo.getPath(type, id as DefinitionId),
         orphansReconnectable: repoContext.commitLog === undefined,
         datastoreUnchecked: () => unchecked,
+        unreadableDefinitions: unreadableDefinitionsLookup(
+          repoContext.definitionRepo,
+          repoDir,
+        ),
         findOrphanedOwners: orphanedOwnersFinder(
           repoContext.definitionRepo,
           repoContext.dataQueryService,
@@ -141,7 +147,12 @@ export function createDirectTypeResolver(
       provenance,
       creation,
     );
-    if (!result.ok) throw new Error(result.error.message);
+    if (!result.ok) {
+      throw markErrorPaths(
+        new Error(result.error.message),
+        errorPaths(result.error.cause),
+      );
+    }
     return {
       definition: result.definition,
       modelType: result.modelType,

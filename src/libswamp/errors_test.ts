@@ -35,6 +35,7 @@ import {
   wordedError,
   wordedText,
 } from "../domain/behavior_wording.ts";
+import { sanitizeErrorForClient } from "../serve/handlers/shared.ts";
 import { StepStartUnrecordedError } from "../domain/workflows/step_start.ts";
 import {
   ServeLeaseLapsedLatch,
@@ -331,4 +332,44 @@ Deno.test("isDataServiceFallback: the mark survives carrying model wording", () 
   const thrown = wordedError(wordedText((w) => `No ${w.noun} named x`));
   const carried = carryModelWording(thrown, dataServiceError(thrown));
   assertEquals(isDataServiceFallback(carried), true);
+});
+
+Deno.test("behaviorOrphaned: while a definition file cannot be read, it is named and nothing that deletes data is suggested", () => {
+  for (const reconnectable of [true, false]) {
+    for (const unchecked of [true, false]) {
+      const error = behaviorOrphaned(
+        "sh1",
+        [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }],
+        reconnectable,
+        unchecked,
+        { text: "models/sh1.yaml (empty)", paths: ["models/sh1.yaml"] },
+      );
+      assertEquals(errorPaths(userErrorFromSwampError(error)), [
+        "models/sh1.yaml",
+      ]);
+      assertEquals(error.code, "behavior_orphaned");
+      assertEquals(error.message.includes("prune"), false);
+      assertEquals(error.message.includes("reconnect"), false);
+      assertEquals(
+        error.message.endsWith(
+          "The definition may be in a file that could not be read: models/sh1.yaml (empty). Fix or restore each file, then run the command again.",
+        ),
+        true,
+      );
+    }
+  }
+});
+
+Deno.test("behaviorOrphaned: serve passes the message naming an unreadable file on to its client", () => {
+  const { message } = behaviorOrphaned(
+    "sh1",
+    [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }],
+    false,
+    false,
+    {
+      text: ".swamp/auto-definitions/command/shell/sh1.yaml (empty)",
+      paths: [".swamp/auto-definitions/command/shell/sh1.yaml"],
+    },
+  );
+  assertEquals(sanitizeErrorForClient(new Error(message)), message);
 });

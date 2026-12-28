@@ -992,3 +992,31 @@ Deno.test("modelGet: withLifecycleGraph still graphs a lifecycle whose record ca
   assertEquals(data.lifecycle?.state, null);
   assertEquals(data.lifecycle?.graph?.initial, "draft");
 });
+
+Deno.test("modelGet: an orphan report names the definition files that could not be read, asking only once data is orphaned", async () => {
+  let asked = 0;
+  const deps: ModelGetDeps = {
+    ...makeDeps({ lookupResult: null }),
+    findOrphanedOwners: (idOrName) =>
+      Promise.resolve(
+        idOrName === "sh1"
+          ? [{ modelType: "command/shell", modelId: "id-1", modelName: "sh1" }]
+          : [],
+      ),
+    unreadableDefinitions: () => {
+      asked++;
+      return Promise.resolve({
+        text: "models/sh1.yaml (empty)",
+        paths: ["models/sh1.yaml"],
+      });
+    },
+  };
+  await collect(modelGet(createLibSwampContext(), deps, "never-ran"));
+  assertEquals(asked, 0);
+  const events = await collect(modelGet(createLibSwampContext(), deps, "sh1"));
+  const error = events.find((e) => e.kind === "error");
+  assert(error?.kind === "error");
+  assertEquals(error.error.code, "behavior_orphaned");
+  assert(error.error.message.includes("models/sh1.yaml (empty)"));
+  assertEquals(error.error.message.includes("prune"), false);
+});

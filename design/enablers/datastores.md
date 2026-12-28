@@ -690,9 +690,17 @@ exists. The check reads one snapshot per pass of both `models/` and
 `swamp serve` alike (serve does not answer it from its definition index, which
 skips a definition it cannot type). So auto-definition-backed behaviors (ones
 auto-created by a direct run or a workflow, and installed `@swamp/*` behaviors)
-count as live and are never pruned. A definition whose declared type is invalid,
-or an id-named auto-definition the datastore could not materialise, aborts the
-prune and deletes nothing. Groups with
+count as live and are never pruned. A definition whose declared type is invalid
+aborts the prune and deletes nothing.
+
+A group counts as orphaned only when every file that could define it was read.
+Before the first group without a live definition is reported, the prune refuses
+(`definitions_unreadable`) and deletes nothing if a definition file is empty,
+does not parse, is a symlink without a target, or is an auto-definition the
+datastore could not materialise. Workflow report data is held back the same way
+by an empty or broken file under `workflows/`, and only by those. The preview and
+`--dry-run` refuse too. The error names the files relative to the repository and
+never quotes them. Groups with
 no live definition are removed by the definition-free `delete(type, modelId,
 dataName)`, which deletes all versions on disk and their catalog rows.
 
@@ -1047,7 +1055,9 @@ that reads only the cache would treat the name as new.
   error for a missed name or id. The catalog is local, so this sees only data
   the checkout has pulled; recovery is the primary path. On v3, where
   `reconnect` refuses, the message names only `swamp data prune`
-  (`orphansReconnectable`).
+  (`orphansReconnectable`). While a definition file cannot be read, the
+  definition may be in it, so the message names the files and suggests neither
+  (`unreadableDefinitions`).
 - **A first run locks what it created**: a direct run whose definition did not
   exist creates it, or adopts the one another run just created, under the
   per-name create lock (an adopting run saves its own global arguments there, as

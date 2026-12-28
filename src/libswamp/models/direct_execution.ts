@@ -79,6 +79,7 @@ import {
   jsonSuffixHint,
 } from "../../domain/inputs/input_validation_service.ts";
 import type { SwampError } from "../errors.ts";
+import type { UnreadableDefinitionsLookup } from "../unreadable_definitions.ts";
 import {
   behaviorOrphaned,
   validationFailed,
@@ -110,6 +111,7 @@ export interface DirectExecutionDeps {
   orphansReconnectable?: boolean;
   /** true once the lookup could not reach the datastore */
   datastoreUnchecked?: () => boolean;
+  unreadableDefinitions?: UnreadableDefinitionsLookup;
   /** absent where no catalog is at hand; a create then checks nothing */
   findOrphanedOwners?: (
     name: string,
@@ -590,6 +592,7 @@ export async function resolveOrCreateDefinition(
           orphaned,
           deps.orphansReconnectable,
           deps.datastoreUnchecked?.(),
+          await deps.unreadableDefinitions?.(),
         ),
       };
     }

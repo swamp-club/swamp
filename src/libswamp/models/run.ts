@@ -391,6 +391,7 @@ export interface ModelMethodRunDeps {
   findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
   orphansReconnectable?: boolean;
   datastoreUnchecked?: DirectExecutionDeps["datastoreUnchecked"];
+  unreadableDefinitions?: DirectExecutionDeps["unreadableDefinitions"];
   runTracker?: RunTrackerRepository;
   eventBus?: EventBus;
   workflowRepo?:
@@ -694,6 +695,7 @@ export async function* modelMethodRun(
                     findOrphanedOwners: deps.findOrphanedOwners,
                     orphansReconnectable: deps.orphansReconnectable,
                     datastoreUnchecked: deps.datastoreUnchecked,
+                    unreadableDefinitions: deps.unreadableDefinitions,
                   },
                   typeArg,
                   input.definitionName,
