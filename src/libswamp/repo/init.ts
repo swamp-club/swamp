@@ -112,7 +112,7 @@ export interface RepoInitData {
   /**
    * The repository's default vault: `created` is false when a vault named
    * `default` already existed and was kept. `null` when init was told not
-   * to set one up.
+   * to set one up, or the datastore holds the vault configs (managedConfig).
    */
   vault: { name: string; type: string; created: boolean } | null;
   /** absent when the caller does not register workspaces */

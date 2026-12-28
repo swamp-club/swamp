@@ -168,7 +168,9 @@ export const repoInitCommand = new Command()
   .arguments("[path:string]")
   .option(
     "-f, --force",
-    "Reinitialize if already exists (not an alias for --yes)",
+    "Reinitialize if already exists: replaces the enrolled tools and rewrites " +
+      "swamp's files for them, and keeps the other settings in .swamp.yaml " +
+      "(not an alias for --yes)",
   )
   .type("toolName", new ToolNameType())
   .option("-t, --tool <tool:toolName>", TOOL_FLAG_DESCRIPTION, {

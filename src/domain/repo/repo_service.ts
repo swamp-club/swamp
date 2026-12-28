@@ -239,7 +239,7 @@ export interface RepoInitOptions {
   /**
    * when given, init creates the default local_encryption vault unless one
    * exists and records it as defaultVault (a force reinit keeps the recorded
-   * one); omitted means no vault
+   * one, and sets none up when managedConfig is on); omitted means no vault
    */
   defaultVaultStore?: DefaultVaultStore;
 }
@@ -472,11 +472,10 @@ export class RepoService {
     const isAlreadyInit = await this.isInitialized(repoPath);
 
     let removedTools: string[] = [];
-    let existingDefaultVault: string | undefined;
+    let existingMarker: RepoMarkerData | null = null;
 
     if (isAlreadyInit) {
-      const existingMarker = await this.markerRepo.read(repoPath);
-      existingDefaultVault = existingMarker?.defaultVault;
+      existingMarker = await this.markerRepo.read(repoPath);
       const existingTools = existingMarker?.tools ?? [];
 
       if (!options.force) {
@@ -485,7 +484,8 @@ export class RepoService {
             `Repository already initialized at ${repoPath.value} ` +
               `(tools: ${formatToolsList(existingTools)}). ` +
               "To change the enrolled tools, run: swamp repo upgrade --tool <tool>. " +
-              "To reinitialize from scratch, run: swamp repo init --force --tool <tool>",
+              "To rewrite swamp's files for a tool and keep the other settings in " +
+              ".swamp.yaml, run: swamp repo init --force --tool <tool>",
           ),
           [repoPath.value],
         );
@@ -498,7 +498,10 @@ export class RepoService {
 
     await ensureDir(repoPath.value);
 
-    const markerData = this.markerRepo.createInitMarker(this.currentVersion);
+    const markerData = existingMarker
+      ? this.markerRepo.createUpgradeMarker(existingMarker, this.currentVersion)
+      : this.markerRepo.createInitMarker(this.currentVersion);
+    markerData.repoId ??= crypto.randomUUID();
     markerData.tools = tools;
     if (options.serverAddress) {
       markerData.serverAddress = options.serverAddress;
@@ -507,9 +510,14 @@ export class RepoService {
     await this.createDataDirectoryStructure(repoPath);
 
     let vault: RepoInitVault | null = null;
-    if (options.defaultVaultStore) {
+    // under managedConfig vault configs live in the datastore's config tier,
+    // which this store does not write
+    if (
+      options.defaultVaultStore &&
+      existingMarker?.datastore?.managedConfig !== true
+    ) {
       vault = await this.ensureDefaultVault(options.defaultVaultStore);
-      markerData.defaultVault = existingDefaultVault ?? vault.name;
+      markerData.defaultVault ??= vault.name;
     }
 
     let skillsCopied = await this.installGlobalSkills(tools);

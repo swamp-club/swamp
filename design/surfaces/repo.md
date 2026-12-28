@@ -58,6 +58,11 @@ not conflict.
 - `swamp repo upgrade --tool <X> [--tool <Y>...]` replaces it.
 - Plain `swamp repo upgrade` (no `--tool`) keeps `marker.tools` and re-syncs
   scaffolding for every enrolled tool.
+- `swamp repo init --force` on an existing repo replaces the enrolled list
+  (`claude` without `--tool`) and rewrites the scaffolding. Every other
+  `.swamp.yaml` setting is kept, `datastore` and `repoId` included; only
+  `--server` replaces `serverAddress`, and swamp's `.gitignore` section becomes
+  managed. It is not a way to reset the datastore: `swamp datastore setup` is.
 - `--tool none` clears the list and cannot be combined with other tool values.
 - Duplicate `--tool` values are deduped at the CLI.
 

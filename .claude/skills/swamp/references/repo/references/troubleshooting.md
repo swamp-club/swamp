@@ -54,11 +54,9 @@ cat .swamp.yaml
 # Check for YAML syntax errors
 ```
 
-**Solution**: Fix the YAML or reinitialize:
-
-```bash
-swamp repo init --force --json
-```
+**Solution**: Fix the YAML by hand or restore the file from version control.
+`swamp repo init --force` cannot repair it: it reads the file and keeps its
+settings.
 
 #### .swamp.yaml Missing Fields
 
@@ -178,13 +176,18 @@ cp -r .swamp/ .swamp.backup/
 cp .swamp.yaml .swamp.yaml.backup
 ```
 
-**Step 2: Reinitialize**
+**Step 2: Correct `.swamp.yaml`**
+
+Restore it from version control or fix it by hand. The next step keeps its
+settings, wrong ones included.
+
+**Step 3: Rewrite swamp's files**
 
 ```bash
-swamp repo init --force --json
+swamp repo init --force --tool <tool> --json
 ```
 
-**Step 3: Verify**
+**Step 4: Verify**
 
 ```bash
 swamp behavior search --json
