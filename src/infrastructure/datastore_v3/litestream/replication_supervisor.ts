@@ -312,13 +312,18 @@ async function superviseHeld(
         await stopSignalledChild(child, options.stopWaitMs, deps);
         return "stop-requested";
       }
-      // SIGKILL with no final sync: frames not yet uploaded were never
-      // acknowledged, and the lineage may already be another node's
       if (await ownerGone(options, deps)) {
-        child.kill("SIGKILL");
-        await child.exited.catch(() => {});
-        await cleanUp(paths);
-        return "owner-gone";
+        // SIGKILL with no final sync: frames not yet uploaded were never
+        // acknowledged, and the lineage may already be another node's
+        const stopped = await whileUnused(paths, async () => {
+          child.kill("SIGKILL");
+          await child.exited.catch(() => {});
+          await cleanUp(paths);
+          return true;
+        });
+        if (stopped) return "owner-gone";
+        // still used: never the idle exit below, whose stop uploads
+        continue;
       }
       const idle = shouldIdleExit(
         await lastUsedAt(paths),
@@ -329,30 +334,43 @@ async function superviseHeld(
       // Never stop while a check runs: it covers what this sidecar uploaded.
       if (!idle || verifier.running) continue;
       // Idle for the whole timeout: stop only while no command uses it.
-      const use = await Deno.open(paths.useLock, {
-        read: true,
-        write: true,
-        create: true,
-      });
-      try {
-        if (!await use.tryLock(true)) continue;
+      const stopped = await whileUnused(paths, async () => {
         // A command may have used and released it since the check above.
         if (
           !shouldIdleExit(await lastUsedAt(paths), deps.now(), options.idleMs)
         ) {
-          continue;
+          return false;
         }
         await stopChild(child, options.stopWaitMs, deps);
         await cleanUp(paths);
-        return "idle";
-      } finally {
-        unlockAndClose(use);
-      }
+        return true;
+      });
+      if (stopped) return "idle";
     }
   } finally {
     await verifier.stop();
     if (!exited) child.kill("SIGKILL");
     await cleanUp(paths);
+  }
+}
+
+/**
+ * runs `stop` holding use.lock exclusively, so no command shares the sidecar or
+ * starts to; false when one does
+ */
+async function whileUnused(
+  paths: ReplicationPaths,
+  stop: () => Promise<boolean>,
+): Promise<boolean> {
+  const use = await Deno.open(paths.useLock, {
+    read: true,
+    write: true,
+    create: true,
+  });
+  try {
+    return await use.tryLock(true) && await stop();
+  } finally {
+    unlockAndClose(use);
   }
 }
 

@@ -38,7 +38,10 @@ and the `_control/` records this layout sits beside.
    [Phase 4A](#phase-4a-replication-cost-on-a-bucket-model-swamp-club3357)).
    In team mode the serve leader keeps one running for as long as it holds the
    lease. A sidecar serve starts is owned by it: it exits within a tick of
-   serve's death by any signal, while a stopped (frozen) owner is not dead. The
+   serve's death by any signal, while a stopped (frozen) owner is not dead. A
+   CLI command may be sharing it: then it exits within a tick of the last such
+   command's release instead, since that command holds the writer lease and
+   its closing sync needs the sidecar (swamp-club#6495). The
    kill skips the final sync, because frames not yet uploaded were never
    acknowledged. A graceful stop's closing sync is the durability point, so the
    owned sidecar SIGKILLed after it loses nothing. Serve never reuses a sidecar
@@ -948,6 +951,10 @@ its whole life, so the kernel drops it when the supervisor dies. A command:
    then refused, never killed: a supervisor just launched holds the lock before
    it rewrites a record a dead sidecar left on another boot or pid namespace. A
    presence file another user owns is refused at once.
+
+**An owned sidecar's exit** once its serve is gone, like the idle exit, happens
+only while the supervisor holds `use.lock` exclusively, so it never takes the
+sidecar from a command that shares it.
 
 **The idle exit** comes after five minutes with no use: `use.lock`'s mtime is
 the last use, and the supervisor stops Litestream only while it holds

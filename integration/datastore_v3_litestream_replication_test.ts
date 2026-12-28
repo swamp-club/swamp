@@ -49,6 +49,7 @@ import {
   stopSidecarsAtTeardown,
   TEST_TIMINGS,
   withReplicationEnv,
+  withStandInOwner,
   writeCommand,
 } from "./datastore_v3_litestream_helpers.ts";
 import { replicaPathFor } from "../src/domain/datastore_v3/replication_lineage.ts";
@@ -801,29 +802,6 @@ Deno.test({
   },
 });
 
-/** a stand-in for the serve that owns a sidecar */
-async function withStandInOwner(
-  fn: (owner: Deno.ChildProcess) => Promise<void>,
-): Promise<void> {
-  const owner = new Deno.Command("sleep", {
-    args: ["600"],
-    stdin: "null",
-    stdout: "null",
-    stderr: "null",
-  }).spawn();
-  try {
-    await fn(owner);
-  } finally {
-    try {
-      owner.kill("SIGCONT");
-      owner.kill("SIGKILL");
-    } catch {
-      // Exited already.
-    }
-    await owner.status;
-  }
-}
-
 async function replicaFiles(dir: string): Promise<Set<string>> {
   const names = new Set<string>();
   const walk = async (at: string): Promise<void> => {
@@ -955,17 +933,8 @@ Deno.test({
           pid: other.pid,
           process: { ...here, startTime: "not-its-start-time" },
         });
-        // the owner-gone kill may cut off this closing sync, or come before Litestream answers
-        await writeCommand(env, 1).catch((error) => {
-          const cutOff = error instanceof V3ReplicationError &&
-            error.message.includes("the Litestream sidecar failed");
-          const neverAnswered =
-            error instanceof V3ReplicationUnavailableError &&
-            error.message.includes(
-              "the Litestream sidecar exited before it started",
-            );
-          if (!cutOff && !neverAnswered) throw error;
-        });
+        // the command holds the sidecar, so its closing sync is never cut off
+        await writeCommand(env, 1);
         // the sidecar may already have judged its owner gone and removed this
         const litestreamPid = (await presenceOf(env))?.litestreamPid;
         const supervisors = env.launchedSupervisors();
@@ -1021,6 +990,54 @@ Deno.test({
             replicaPathFor(env.replicaRoot, presence.lineageFence),
           ),
           local,
+        );
+      });
+    }, { timings: OWNED_TIMINGS });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 replication: a command sharing an owned sidecar still confirms its commits when the owner dies under it, and the sidecar goes once it is released (swamp-club#6495)",
+  ignore,
+  async fn() {
+    await withReplicationEnv(async (env) => {
+      await withStandInOwner(async (owner) => {
+        setV3SidecarOwner(await ownerOf(owner));
+        await writeCommand(env, 1);
+        const owned = (await presenceOf(env))!;
+        // from here on this process is a CLI command, which owns no sidecar
+        setV3SidecarOwner(undefined);
+        await holdV3Writer(env.config, env.repoDir);
+        assertEquals(
+          (await presenceOf(env))?.supervisorPid,
+          owned.supervisorPid,
+        );
+        owner.kill("SIGKILL");
+        await owner.status;
+        // the ticks an unused sidecar would stop in, the command still writing
+        const goneSince = Date.now();
+        let commits = 1;
+        while (Date.now() - goneSince < 6 * TEST_TIMINGS.tickMs) {
+          await commitIn(env, 1);
+          commits++;
+          await new Promise((done) => setTimeout(done, 50));
+        }
+        assert(!sidecarGone(owned), "the command still uses the sidecar");
+        // fails unless the closing sync confirms every commit
+        await closeV3Datastores();
+        await waitFor(
+          () => sidecarGone(owned),
+          "the owned sidecar to stop once no command uses it",
+          { timeoutMs: 5_000 },
+        );
+        assertEquals(await presenceOf(env), undefined);
+        assertEquals(
+          await restoredCommitCount(
+            env,
+            replicaPathFor(env.replicaRoot, owned.lineageFence),
+          ),
+          commits,
         );
       });
     }, { timings: OWNED_TIMINGS });
