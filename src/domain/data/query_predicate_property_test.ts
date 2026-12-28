@@ -225,3 +225,23 @@ Deno.test("assertTypeChecks: an accepted expression over typed fields never fail
     { numRuns: 1000 },
   );
 });
+
+Deno.test("assertTypeChecks: a mismatch is refused beside any nesting of ternaries over typed fields", () => {
+  const { ternary } = fc.letrec<{ ternary: string; branch: string }>((tie) => ({
+    ternary: fc.tuple(tie("branch"), tie("branch")).map(([a, b]) =>
+      `(isLatest ? ${a} : ${b})`
+    ),
+    branch: fc.oneof(
+      { maxDepth: 3 },
+      fc.constantFrom("name", "size", "streaming", "tags", "attributes"),
+      tie("ternary"),
+    ),
+  }));
+  fc.assert(
+    fc.property(ternary, (expression) => {
+      assertEquals(passesTypeCheck(expression), true, expression);
+      const mismatched = `${expression} == null || name == 5`;
+      assertEquals(passesTypeCheck(mismatched), false, mismatched);
+    }),
+  );
+});

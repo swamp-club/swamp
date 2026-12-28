@@ -537,6 +537,7 @@ Deno.test("assertTypeChecks: reports an integer division or modulo by a literal 
     ["1/0 == 1", "division by zero"],
     ["1u/0u == 1u", "division by zero"],
     ["1 % 0 == 1", "modulo by zero"],
+    ["1 / -0 == 1", "division by zero"],
     ['name == "x" && size > 1/0', "division by zero"],
     ["attributes.items.exists(i, i == 1/0)", "division by zero"],
   ];
@@ -573,6 +574,44 @@ Deno.test("assertTypeChecks: refuses a predicate that is not a bool, and leaves 
 Deno.test("assertTypeChecks: passes a ternary over two field types, which evaluates", () => {
   assertTypeChecks(env, "(isLatest ? size : 1) == 5", "query predicate");
   assertTypeChecks(env, "isLatest ? name : null", "--select");
+  assertTypeChecks(
+    env,
+    '(isLatest ? size : (streaming ? name : 1)) == 5 && name == "x"',
+    "query predicate",
+  );
+});
+
+Deno.test("assertTypeChecks: a ternary over two field types does not hide a mismatch beside it, inside a branch or in its condition", () => {
+  for (
+    const expression of [
+      "(isLatest ? size : 1) == 5 || name == 5",
+      '(isLatest ? size : name) == "x" && name == 5',
+      "isLatest ? name : [name == 5]",
+      "(name == 5 ? size : 1) == 5",
+      "isLatest ? name : (streaming ? size : name == 5)",
+    ]
+  ) {
+    assertStringIncludes(
+      refusalOf(expression),
+      "no such overload: string == int",
+    );
+  }
+});
+
+Deno.test("assertTypeChecks: integer arithmetic on size names the cast, and a clock call names a comparison that type-checks", () => {
+  assertStringIncludes(refusalOf("size % 2 == 0"), "use int(size)");
+  assertStringIncludes(refusalOf("1 + version == 2"), "int(version)");
+  assertEquals(refusalOf("name == 5").includes("int(size)"), false);
+  assertTypeChecks(env, "int(size) % 2 == 0", "query predicate");
+  assertStringIncludes(
+    refusalOf("now() > timestamp(createdAt)"),
+    'compare timestamp(createdAt) against a timestamp("...") literal',
+  );
+  assertTypeChecks(
+    env,
+    'timestamp(createdAt) > timestamp("2020-01-01T00:00:00Z")',
+    "query predicate",
+  );
 });
 
 Deno.test("validateFieldReferences: unknown-field error names the query functions", () => {

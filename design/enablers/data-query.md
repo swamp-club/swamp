@@ -639,7 +639,7 @@ Functions: latestRun("<workflow>"), model("<model name or definition id>"),
 ```
 
 A `now()` call adds that a query cannot read the clock and should compare
-against a `timestamp("...")` literal.
+`timestamp(createdAt)` against a `timestamp("...")` literal.
 
 The same step checks both expressions against the type of each field
 (`src/domain/data/query_field_types.ts`), so a comparison across types fails
