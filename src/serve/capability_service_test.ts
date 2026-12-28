@@ -19,7 +19,7 @@
 
 import { assertRejects } from "@std/assert";
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { CapabilityService } from "./capability_service.ts";
+import { CapabilityService, sanitizeRpcError } from "./capability_service.ts";
 import { DispatchRegistry } from "./dispatch_registry.ts";
 import type { ActiveDispatch } from "./dispatch_registry.ts";
 import { ModelType } from "../domain/models/model_type.ts";
@@ -137,6 +137,19 @@ function withDispatch(dispatches: DispatchRegistry, workerName = "worker-1") {
     definitionTags: {},
   });
 }
+
+Deno.test("sanitizeRpcError: withholds a message that names a server path, and passes one that does not", () => {
+  for (const path of ["/tmp/r/a.yaml", "/Volumes/w/a.yaml", "/mnt/w/a.yaml"]) {
+    assertEquals(
+      sanitizeRpcError(new Error(`cannot read '${path}'`)),
+      "Capability verb failed — internal error",
+    );
+  }
+  assertEquals(
+    sanitizeRpcError(new Error("Model not found: my-model")),
+    "Model not found: my-model",
+  );
+});
 
 Deno.test("registerHandlers: refuses malformed capability params before the verb runs", async () => {
   const workerSide: RpcChannel = new RpcChannel({

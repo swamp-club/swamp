@@ -26,23 +26,10 @@ import {
   type AuditStage,
   createAuditEvent,
 } from "./audit_event.ts";
-
-const ABSOLUTE_PATH_PATTERN =
-  /(?:^|[\s"'`(])\/(?:opt|home|var|tmp|etc|usr|root|Users|private|proc|sys|mnt|srv|run)\//;
-
-const WINDOWS_PATH_PATTERN = /[A-Z]:\\/i;
-
-const SWAMP_INTERNAL_PATH_PATTERN = /\/.swamp\//;
+import { namesServerPath } from "../server_path.ts";
 
 function sanitize(value: string): string {
-  if (
-    ABSOLUTE_PATH_PATTERN.test(value) ||
-    WINDOWS_PATH_PATTERN.test(value) ||
-    SWAMP_INTERNAL_PATH_PATTERN.test(value)
-  ) {
-    return "[redacted]";
-  }
-  return value;
+  return namesServerPath(value) ? "[redacted]" : value;
 }
 
 export interface AuditEventInput {

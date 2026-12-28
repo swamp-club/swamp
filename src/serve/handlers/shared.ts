@@ -81,6 +81,10 @@ import {
   withRunUnknownSteps,
 } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { UserError } from "../../domain/errors.ts";
+import {
+  namesServerPath,
+  replaceServerPaths,
+} from "../../domain/server_path.ts";
 import { secretRefusalCode } from "../../domain/expressions/errors.ts";
 import {
   createLibSwampContext,
@@ -219,13 +223,6 @@ export async function pushChangedToRemote(
 
 export const MAX_CLIENT_ERROR_LENGTH = 512;
 
-export const ABSOLUTE_PATH_PATTERN =
-  /(?:^|[\s"'`(])\/(?:opt|home|var|tmp|etc|usr|root|Users|private|proc|sys|mnt|srv|run)\//;
-
-export const WINDOWS_PATH_PATTERN = /[A-Z]:\\/i;
-
-export const SWAMP_INTERNAL_PATH_PATTERN = /\/.swamp\//;
-
 const withheldErrorLogger = getSwampLogger(["serve", "error"]);
 
 /**
@@ -234,11 +231,7 @@ const withheldErrorLogger = getSwampLogger(["serve", "error"]);
  */
 export function sanitizeErrorForClient(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  if (
-    ABSOLUTE_PATH_PATTERN.test(raw) ||
-    WINDOWS_PATH_PATTERN.test(raw) ||
-    SWAMP_INTERNAL_PATH_PATTERN.test(raw)
-  ) {
+  if (namesServerPath(raw)) {
     withheldErrorLogger.warn(
       "Error withheld from client ({type}): {message}",
       {
@@ -260,14 +253,9 @@ export function sanitizeErrorForClient(error: unknown): string {
  * not the whole message
  */
 export function describeErrorForClient(message: string): string {
-  const redacted = message
-    .replace(
-      /(^|[\s"'`(])\/(?:opt|home|var|tmp|etc|usr|root|Users|private|proc|sys|mnt|srv|run)\/[^\s"'`)]*/g,
-      "$1<server path>",
-    )
-    .replace(/[A-Z]:\\[^\s"'`)]*/gi, "<server path>")
-    .replace(/[^\s"'`(]*\/\.swamp\/[^\s"'`)]*/g, "<server path>");
-  return sanitizeErrorForClient(redacted);
+  return sanitizeErrorForClient(
+    replaceServerPaths(message, "<server path>"),
+  );
 }
 
 // Exception class names (e.g. "LockTimeoutError") are safe to surface — they
@@ -281,12 +269,6 @@ export function exceptionTypeForClient(error: unknown): string | undefined {
   return undefined;
 }
 
-function isPathLike(value: string): boolean {
-  return ABSOLUTE_PATH_PATTERN.test(value) ||
-    WINDOWS_PATH_PATTERN.test(value) ||
-    SWAMP_INTERNAL_PATH_PATTERN.test(value);
-}
-
 export interface LockTimeoutClientError {
   code: "lock_timeout";
   message: string;
@@ -296,7 +278,7 @@ export interface LockTimeoutClientError {
 export function lockTimeoutErrorForClient(
   error: LockTimeoutError,
 ): LockTimeoutClientError {
-  const safeLockKey = isPathLike(error.lockKey)
+  const safeLockKey = namesServerPath(error.lockKey)
     ? "behavior lock"
     : error.lockKey;
   const message = error.holder
