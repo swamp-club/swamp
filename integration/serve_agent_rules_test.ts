@@ -130,3 +130,24 @@ Deno.test("agent rules: only a person's or serve's own caller leaves the agent u
     "a decision for an agent without its name gets the caller's full rights",
   );
 });
+
+Deno.test("agent rules: a definition's approval is recorded only where the writer is checked to be an admin", async () => {
+  assertPinnedSet(
+    await sites(
+      /\.approve\(\s*\w*[tT]ype\b|\.approve\(\s*ModelType\b|\.approve\(modelDef\b/g,
+    ),
+    [
+      // an installed type's upgrade of content already approved
+      "src/domain/models/definition_approval.ts#1",
+      "src/serve/admin_defined_types.ts#1",
+    ],
+    "records of an admin's approval",
+    "a write that records one itself approves whatever anyone saves; call approveAdminDefinition",
+  );
+  assertPinnedSet(
+    await sites(/new ControlPlaneDefinitionApprovals\(/g),
+    ["src/serve/admin_defined_types.ts#1"],
+    "openings of the approval store",
+    "another opening can record an approval without the admin check",
+  );
+});

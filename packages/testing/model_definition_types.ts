@@ -155,6 +155,8 @@ export interface ModelDefinition<
   checks?: Record<string, CheckDefinition<z.infer<TGlobalArgs>>>;
   reports?: string[];
   upgrades?: VersionUpgrade[];
+  /** Under serve, only an admin may write a definition of this type. */
+  definedBy?: "admin";
 }
 
 /**

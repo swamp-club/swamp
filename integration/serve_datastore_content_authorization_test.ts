@@ -291,6 +291,62 @@ Deno.test({
 
 Deno.test({
   name:
+    "forwarded content: a push by someone who may write, but is no admin, approves nothing, whenever the type's rule is learned",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const writer = grant({
+      actions: ["read", "write", "run", "tag"],
+      resource: { kind: "model", pattern: "*" },
+    });
+    const statuses = new Set<number>();
+    // the rule appears at each lookup of it in turn, as for a type that loads
+    // while the push is being decided
+    for (let unseen = 0; unseen < 5; unseen++) {
+      await withServer(
+        [writer],
+        async (server) => {
+          const store = new FileSystemControlPlaneStore(
+            join(server.ctx.repoDir, ".swamp"),
+          );
+          server.ctx.controlPlaneStore = store;
+          let lookups = 0;
+          Object.defineProperty(
+            modelRegistry.get(server.modelType)!,
+            "definedBy",
+            {
+              configurable: true,
+              get: () => lookups++ < unseen ? undefined : "admin",
+            },
+          );
+          const answer = await forward(server, behaviorPartition("web"), [
+            webEdit(
+              server,
+              editedWeb(server, (data) => {
+                data.tags = { env: "pushed" };
+              }),
+            ),
+          ]);
+          statuses.add(answer.status);
+          assertEquals(await store.list("definition-approvals/"), []);
+          lookups = unseen;
+          const frames = await sendRequest(server.ctx, {
+            type: "model.method.run",
+            id: crypto.randomUUID(),
+            payload: { modelIdOrName: "web", methodName: "noop" },
+          });
+          assert(JSON.stringify(frames).includes("definition_not_approved"));
+        },
+        undefined,
+        MANAGED,
+      );
+    }
+    assert(statuses.has(200) && statuses.size > 1, [...statuses].join());
+  },
+});
+
+Deno.test({
+  name:
     "forwarded content: an added expression reading data the writer may not read is refused on both paths",
   sanitizeOps: false,
   sanitizeResources: false,

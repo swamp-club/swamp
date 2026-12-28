@@ -29,10 +29,9 @@ import type { ConnectionContext } from "./handlers/shared.ts";
  * for one that cannot be loaded here: its runs are refused by the record of
  * what an admin saved, whoever wrote the definition
  */
-export async function isAdminDefinedType(
-  type: string | undefined,
+async function isAdminDefinedType(
+  type: string,
 ): Promise<boolean> {
-  if (type === undefined) return false;
   try {
     const modelType = ModelType.create(type);
     await modelRegistry.ensureTypeLoaded(modelType);
@@ -42,6 +41,25 @@ export async function isAdminDefinedType(
   }
 }
 
+/** whether a type's behaviors are an admin's to define */
+export type AdminDefinedTypes = (type: string) => Promise<boolean>;
+
+/**
+ * one answer per type for the whole of one write. A type can load while a write
+ * is decided, and its check and its record must not differ on the rule
+ */
+export function adminDefinedTypes(): AdminDefinedTypes {
+  const answers = new Map<string, Promise<boolean>>();
+  return (type) => {
+    let answer = answers.get(type);
+    if (answer === undefined) {
+      answer = isAdminDefinedType(type);
+      answers.set(type, answer);
+    }
+    return answer;
+  };
+}
+
 /**
  * the types whose definitions need an admin to write, for a check that takes
  * the configured list. Never for a run: `run` stays an ordinary grant
@@ -49,8 +67,9 @@ export async function isAdminDefinedType(
 export async function definitionWriteRestrictions(
   restrictedModelTypes: readonly string[],
   type: string | undefined,
+  adminDefined: AdminDefinedTypes,
 ): Promise<readonly string[]> {
-  return type !== undefined && await isAdminDefinedType(type)
+  return type !== undefined && await adminDefined(type)
     ? [...restrictedModelTypes, type]
     : restrictedModelTypes;
 }
@@ -64,14 +83,17 @@ export function definitionApprovals(
 }
 
 /**
- * records content whose write was just allowed, which for such a type only an
- * admin's is. With no authentication nobody is known to be an admin
+ * records what an admin saves. It asks for itself whether the writer is one, so
+ * no write path can forget to. With no authentication nobody is known to be
  */
 export async function approveAdminDefinition(
   ctx: Pick<ConnectionContext, "controlPlaneStore" | "authConfig">,
   type: string,
   definition: Definition,
+  adminDefined: AdminDefinedTypes,
+  byAdmin: () => boolean,
 ): Promise<void> {
-  if (ctx.authConfig.mode === "none" || !await isAdminDefinedType(type)) return;
+  if (ctx.authConfig.mode === "none" || !await adminDefined(type)) return;
+  if (!byAdmin()) return;
   await definitionApprovals(ctx)?.approve(ModelType.create(type), definition);
 }

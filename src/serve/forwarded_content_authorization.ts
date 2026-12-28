@@ -24,8 +24,9 @@
  */
 
 import {
+  type AdminDefinedTypes,
+  adminDefinedTypes,
   approveAdminDefinition,
-  isAdminDefinedType,
 } from "./admin_defined_types.ts";
 import { parse as parseYaml } from "@std/yaml";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
@@ -123,6 +124,7 @@ export type PriorRecord =
 export interface ContentCheckContext {
   readonly deps: ForwardedContentDeps;
   readonly authority: RequestAuthority;
+  readonly adminDefined: AdminDefinedTypes;
   bytesOf(op: PutOp): Promise<Uint8Array | ContentRefusal>;
   prior(partition: PartitionKey, key: string): Promise<PriorRecord>;
   digest(partition: PartitionKey, key: string): Promise<string | null>;
@@ -146,6 +148,7 @@ export interface ContentCheckContext {
 export class ForwardedContentAuthority implements ContentAuthority {
   readonly #deps: ForwardedContentDeps;
   readonly #authority: RequestAuthority;
+  readonly #adminDefined = adminDefinedTypes();
   readonly #read = new Map<
     string,
     { partition: PartitionKey; key: string; sha256: string | null }
@@ -235,6 +238,7 @@ export class ForwardedContentAuthority implements ContentAuthority {
     return {
       deps,
       authority: this.#authority,
+      adminDefined: this.#adminDefined,
       bytesOf: (op) => readPutBytes(deps, op),
       prior: async (partition, key) => {
         const v3 = deps.v3;
@@ -580,7 +584,7 @@ async function behaviorNameRefusal(
   // for a caller who could write that auto-definition: shadowing one of an
   // admin-only type would otherwise route its runs to the caller's behavior
   if (await definitionRepo.isAutoDefinition(holder.definition, holder.type)) {
-    const mayWriteHolder = await isAdminDefinedType(holder.type.normalized) ||
+    const mayWriteHolder = await context.adminDefined(holder.type.normalized) ||
         isAdminOnlyModelType(
           undefined,
           holder.type.normalized,
@@ -642,7 +646,13 @@ async function approved(
 ): Promise<undefined> {
   const { type } = declaredDefinition(after);
   if (type !== undefined) {
-    await approveAdminDefinition(context.deps.ctx, type, after);
+    await approveAdminDefinition(
+      context.deps.ctx,
+      type,
+      after,
+      context.adminDefined,
+      () => context.authority.allows("admin", ADMIN_RESOURCE),
+    );
   }
 }
 
@@ -650,7 +660,7 @@ async function mayDefineType(
   context: ContentCheckContext,
   type: string,
 ): Promise<boolean> {
-  return !await isAdminDefinedType(type) ||
+  return !await context.adminDefined(type) ||
     context.authority.allows("admin", ADMIN_RESOURCE);
 }
 

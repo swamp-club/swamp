@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  adminDefinedTypes,
   approveAdminDefinition,
   definitionWriteRestrictions,
 } from "../admin_defined_types.ts";
@@ -800,6 +801,22 @@ function resolvedRunAllowed(
     }, ctx);
 }
 
+function isAccessAdmin(
+  socket: WebSocket,
+  requestId: string,
+  principal: Principal | null,
+  ctx: ConnectionContext,
+): boolean {
+  return isAuthorized(
+    socket,
+    requestId,
+    principal,
+    "admin",
+    { kind: "access", name: "*", fields: {} },
+    ctx,
+  );
+}
+
 // a direct run that creates or changes its definition is decided as
 // model.create and model.edit are, whatever run allowed
 async function definitionSaveAllowed(
@@ -811,25 +828,31 @@ async function definitionSaveAllowed(
   ctx: ConnectionContext,
 ): Promise<boolean> {
   const resource = modelAccessResource(found);
-  // the run has loaded the type it saves
-  const adminDefined = modelRegistry.get(found.type)?.definedBy === "admin";
-  const allowed = adminDefined || isAdminOnlyModelType(
-      undefined,
-      found.type.normalized,
-      ctx.authConfig.restrictedModelTypes,
-    )
-    ? isAuthorized(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: resource.fields,
-    }, ctx)
-    : isAuthorized(socket, requestId, principal, "write", resource, ctx) &&
-      (!created ||
-        creationTagResources(resource, found.definition.tags).every((tagged) =>
-          isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
-        ));
+  const adminDefined = adminDefinedTypes();
+  const allowed =
+    await adminDefined(found.type.normalized) || isAdminOnlyModelType(
+        undefined,
+        found.type.normalized,
+        ctx.authConfig.restrictedModelTypes,
+      )
+      ? isAuthorized(socket, requestId, principal, "admin", {
+        kind: "access",
+        name: "*",
+        fields: resource.fields,
+      }, ctx)
+      : isAuthorized(socket, requestId, principal, "write", resource, ctx) &&
+        (!created ||
+          creationTagResources(resource, found.definition.tags).every((
+            tagged,
+          ) => isAuthorized(socket, requestId, principal, "tag", tagged, ctx)));
   if (allowed) {
-    await approveAdminDefinition(ctx, found.type.normalized, found.definition);
+    await approveAdminDefinition(
+      ctx,
+      found.type.normalized,
+      found.definition,
+      adminDefined,
+      () => isAccessAdmin(socket, requestId, principal, ctx),
+    );
   }
   return allowed;
 }
@@ -2106,6 +2129,7 @@ export async function handleModelCreate(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   if (
     isAdminOnlyModelType(
       payload.typeArg,
@@ -2113,6 +2137,7 @@ export async function handleModelCreate(
       await definitionWriteRestrictions(
         ctx.authConfig.restrictedModelTypes,
         payload.typeArg,
+        adminDefined,
       ),
     )
   ) {
@@ -2186,7 +2211,13 @@ export async function handleModelCreate(
             ...deps,
             createAndSave: async (type, ...rest) => {
               const created = await deps.createAndSave(type, ...rest);
-              await approveAdminDefinition(ctx, type.normalized, created);
+              await approveAdminDefinition(
+                ctx,
+                type.normalized,
+                created,
+                adminDefined,
+                () => isAccessAdmin(socket, requestId, principal, ctx),
+              );
               return created;
             },
           }, {
@@ -2244,6 +2275,7 @@ export async function handleModelDelete(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   const resolved = await resolveModelTarget(
     ctx.repoContext.definitionRepo,
     payload.modelIdOrName,
@@ -2255,6 +2287,7 @@ export async function handleModelDelete(
     await definitionWriteRestrictions(
       ctx.authConfig.restrictedModelTypes,
       resolved.status === "found" ? resolved.modelType : undefined,
+      adminDefined,
     ),
   );
   if (
@@ -3702,6 +3735,7 @@ export async function handleModelEdit(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const adminDefined = adminDefinedTypes();
   if (rejectEditWithoutContent(socket, requestId, payload.content)) return;
 
   // authorize the model by its canonical name and full fields, not the raw
@@ -3730,6 +3764,7 @@ export async function handleModelEdit(
       await definitionWriteRestrictions(
         ctx.authConfig.restrictedModelTypes,
         current.modelType,
+        adminDefined,
       ),
     )
     : {
@@ -3798,6 +3833,7 @@ export async function handleModelEdit(
                 await definitionWriteRestrictions(
                   ctx.authConfig.restrictedModelTypes,
                   after.modelType,
+                  adminDefined,
                 ),
               );
               if (
@@ -3849,6 +3885,8 @@ export async function handleModelEdit(
                   ctx,
                   resolved.type.normalized,
                   after,
+                  adminDefined,
+                  () => isAccessAdmin(socket, requestId, principal, ctx),
                 );
                 return true;
               }

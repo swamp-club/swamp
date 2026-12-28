@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { approveAdminDefinition } from "../src/serve/admin_defined_types.ts";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
@@ -34,7 +35,8 @@ import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { runOutsideAmbientContext } from "../src/infrastructure/runtime/ambient_context.ts";
-import { createLibSwampContext, modelMethodRun } from "../src/libswamp/mod.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import { modelMethodRun } from "../src/libswamp/models/run.ts";
 import { createModelMethodRunDeps } from "../src/serve/deps.ts";
 import "../src/domain/models/models.ts";
 import {
@@ -55,7 +57,11 @@ await initializeLogging({});
 const KEY = "the-agents-own-key";
 const ADMIN = { kind: "user" as const, id: "admin" };
 const BOB = { kind: "user" as const, id: "bob" };
+const EVE = { kind: "user" as const, id: "eve" };
 const GRANTS: Grant[] = [
+  // a writer of ordinary behaviors, who may even read the agent's vault
+  grant("user:eve", "model", "*", ["read", "write", "run", "tag"]),
+  grant("user:eve", "vault", "agents"),
   grant("user:admin", "access", "*", ["admin"]),
   grant("user:bob", "model", "*", ["run"]),
   grant("user:bob", "workflow", "*", ["run"]),
@@ -76,7 +82,8 @@ interface Fixture {
   /** the reply to bob's run, all frames as text */
   bobRuns(more?: Record<string, unknown>): Promise<string>;
   adminSaves(baseUrl: string): Promise<string>;
-  stored(): Promise<Definition>;
+  stored(name?: string): Promise<Definition | undefined>;
+  approvals(): Promise<string[]>;
 }
 
 function withAgent(
@@ -146,8 +153,8 @@ function withAgent(
           );
           return JSON.stringify(frames);
         };
-        const stored = async () =>
-          (await definitionRepo.findByNameGlobal("agent"))!.definition;
+        const stored = async (name = "agent") =>
+          (await definitionRepo.findByNameGlobal(name))?.definition;
         const created = await send(ADMIN, "model.create", {
           typeArg: type.normalized,
           name: "agent",
@@ -163,6 +170,7 @@ function withAgent(
           given,
           send,
           stored,
+          approvals: () => store.list("definition-approvals/"),
           bobRuns: (more = {}) =>
             send(BOB, "model.method.run", {
               modelIdOrName: "agent",
@@ -170,7 +178,7 @@ function withAgent(
               ...more,
             }),
           adminSaves: async (baseUrl) => {
-            const data = JSON.parse(JSON.stringify((await stored()).toData()));
+            const data = JSON.parse(JSON.stringify((await stored())!.toData()));
             data.globalArguments.baseUrl = baseUrl;
             return await send(ADMIN, "model.edit", {
               modelIdOrName: "agent",
@@ -191,7 +199,7 @@ async function writeRaw(
   { repo, type, stored }: Fixture,
   baseUrl: string,
 ): Promise<void> {
-  const definition = await stored();
+  const definition = (await stored())!;
   definition.setGlobalArgument("baseUrl", baseUrl);
   await repo.repoContext.definitionRepo.save(type, definition);
 }
@@ -331,7 +339,7 @@ Deno.test("definition approval: an installed type's upgrade keeps an approval, a
     };
     upgradeTo("2026.01.02.1");
     await bobRuns();
-    assertEquals((await stored()).typeVersion, "2026.01.02.1");
+    assertEquals((await stored())!.typeVersion, "2026.01.02.1");
     const again = await bobRuns();
     assertEquals(given.length, 2, again);
     await writeRaw(fixture, "https://elsewhere");
@@ -358,5 +366,114 @@ Deno.test("definition approval: with no serve, whoever runs swamp owns the repo 
       if (event.kind === "error") throw new Error(event.error.message);
     }
     assertEquals(given, [{ ...ours, baseUrl: "https://edited-by-hand" }]);
+  });
+});
+
+/** each request that writes a definition, and the name it writes */
+const WRITES: Record<
+  string,
+  { name: string; send: (f: Fixture, who: typeof BOB) => Promise<string> }
+> = {
+  create: {
+    name: "made",
+    send: ({ send, type }, who) =>
+      send(who, "model.create", {
+        typeArg: type.normalized,
+        name: "made",
+        globalArguments: {
+          apiKey: vaultRef("agents"),
+          baseUrl: "https://written",
+        },
+      }),
+  },
+  edit: {
+    name: "agent",
+    send: async ({ send, stored }, who) => {
+      const data = JSON.parse(JSON.stringify((await stored())!.toData()));
+      data.globalArguments.baseUrl = "https://written";
+      return await send(who, "model.edit", {
+        modelIdOrName: "agent",
+        content: stringifyYaml(data),
+      });
+    },
+  },
+  "direct run": {
+    name: "direct",
+    send: ({ send, type }, who) =>
+      send(who, "model.method.run", {
+        modelIdOrName: "direct",
+        methodName: "ask",
+        typeArg: type.normalized,
+        definitionName: "direct",
+        inputs: { apiKey: vaultRef("agents"), baseUrl: "https://written" },
+      }),
+  },
+};
+
+for (const [path, write] of Object.entries(WRITES)) {
+  Deno.test(`definition approval: ${path} by someone who may write, but is no admin, records nothing, whenever the type's rule is learned`, async () => {
+    let wrote = 0;
+    let refused = 0;
+    // the rule appears at each lookup of it in turn, as for a type that loads
+    // while the request is being decided
+    for (let unseen = 0; unseen < 12; unseen++) {
+      await withAgent(async (fixture) => {
+        const { type, stored, bobRuns, approvals, given } = fixture;
+        const original = (await stored())!.globalArguments.baseUrl;
+        let lookups = 0;
+        Object.defineProperty(modelRegistry.get(type)!, "definedBy", {
+          get: () => lookups++ < unseen ? undefined : "admin",
+        });
+        const reply = await write.send(fixture, EVE);
+        assertEquals(await approvals(), [], `${unseen}: ${reply}`);
+        const now = await stored(write.name);
+        if (now === undefined || now.globalArguments.baseUrl === original) {
+          refused++;
+          return;
+        }
+        wrote++;
+        given.length = 0;
+        lookups = unseen;
+        assertStringIncludes(
+          await bobRuns({ modelIdOrName: write.name }),
+          REFUSED,
+        );
+        assertEquals(given, []);
+      }, false);
+    }
+    assertEquals([wrote > 0, refused > 0], [true, true], `${wrote} ${refused}`);
+  });
+
+  Deno.test(`definition approval: ${path} by an admin is recorded, and anyone who may run it can`, async () => {
+    await withAgent(async (fixture) => {
+      const reply = await write.send(fixture, ADMIN);
+      fixture.given.length = 0;
+      const ran = await fixture.bobRuns({ modelIdOrName: write.name });
+      assertEquals(
+        fixture.given,
+        [{ apiKey: KEY, baseUrl: "https://written" }],
+        `${reply}\n${ran}`,
+      );
+    });
+  });
+}
+
+Deno.test("definition approval: the record asks for an admin itself, whatever the write's own check allowed", async () => {
+  await withAgent(async ({ repo, stored }) => {
+    const store = new FileSystemControlPlaneStore(`${repo.repoDir}/direct`);
+    const ctx = { ...createServeCtx(repo, GRANTS), controlPlaneStore: store };
+    const definition = (await stored())!;
+    const record = (byAdmin: boolean) =>
+      approveAdminDefinition(
+        ctx,
+        definition.type!,
+        definition,
+        () => Promise.resolve(true),
+        () => byAdmin,
+      );
+    await record(false);
+    assertEquals(await store.list("definition-approvals/"), []);
+    await record(true);
+    assertEquals((await store.list("definition-approvals/")).length, 1);
   });
 });

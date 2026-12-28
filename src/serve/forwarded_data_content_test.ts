@@ -45,6 +45,7 @@ function context(stored: Record<string, string>): ContentCheckContext {
       partition: partitionOf({ kind: "model", type: TYPE, id: ID }),
     } as ContentCheckContext["deps"],
     authority: { allows: () => true, allowsAll: () => true },
+    adminDefined: () => Promise.resolve(false),
     bytesOf: (op: PutOp) =>
       Promise.resolve(
         Uint8Array.from(
