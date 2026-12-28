@@ -33,6 +33,11 @@ import {
 } from "../src/domain/workflows/signal_wait_records.ts";
 import { WAIT_KEY_RECORD_PREFIX } from "../src/domain/workflows/wait_key_claim.ts";
 import { PENDING_SIGNAL_PREFIX } from "../src/domain/workflows/pending_signal.ts";
+import {
+  SIGNAL_OPEN_PREFIX,
+  SIGNAL_START_PREFIX,
+} from "../src/domain/workflows/signal_start_claim.ts";
+import { SIGNAL_START_FLOOR_PREFIX } from "../src/domain/workflows/signal_start_floor.ts";
 
 function mentions(source: string, pattern: RegExp): boolean {
   return source.split("\n").some((line) =>
@@ -117,6 +122,25 @@ Deno.test("signal wait rules: the key families are what the pattern looks for", 
 });
 
 const SIGNAL_START_LITERAL = /["'`]signal-(?:starts|open|start-floors)\//;
+
+Deno.test("signal wait rules: the families of signal starts are what the pattern looks for", () => {
+  for (
+    const prefix of [
+      SIGNAL_START_PREFIX,
+      SIGNAL_OPEN_PREFIX,
+      SIGNAL_START_FLOOR_PREFIX,
+    ]
+  ) {
+    assertEquals(
+      mentions(`const P = "${prefix}";`, SIGNAL_START_LITERAL),
+      true,
+    );
+  }
+  assertEquals(
+    mentions('const P = "signal-start-payloads/";', SIGNAL_START_LITERAL),
+    false,
+  );
+});
 
 Deno.test("only the claim and its floor name the families of signal starts", async () => {
   assertPinnedSet(

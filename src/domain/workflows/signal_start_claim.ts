@@ -64,7 +64,7 @@ export const SIGNAL_START_RECORD_MAX_BYTES = 16 * 1024;
 /** a retry follows only a lost create, so more means heavy contention */
 export const SIGNAL_START_CLAIM_ATTEMPTS = 8;
 
-/** listings of an item whose records change while they are read */
+/** reads of an item before it is given up as changing too fast to read */
 const HEAD_READS = 4;
 
 /**
@@ -335,9 +335,8 @@ async function headAmong(
 }
 
 /**
- * a start counts over the end it was claimed over, and an end made for a run
- * nobody recorded over its start: either may be written after its item was
- * removed. A generation is answered when the record there cannot be read
+ * a start counts over the end it was claimed over, an unrecorded end over its
+ * start; either can be written after its item was removed
  */
 async function countsAt(
   store: HeadReads,
@@ -478,7 +477,7 @@ export async function claimSignalStart(
       stored.record.runId !== start.runId ||
       stored.record.owner?.instanceId !== start.owner?.instanceId
     ) continue; // another claimant, an end or a removal took the generation
-    if (await signalStartStands(store, stored.record)) {
+    if (await stands(store, stored.record)) {
       await bestEffort(() =>
         store.markSignalStartOpen({ ...at, generation: start.generation })
       );
@@ -497,16 +496,24 @@ export async function claimSignalStart(
  * and the create. A floor raised meanwhile may have let another claimant start
  * above this one, so an item claimed over an old floor is given up
  */
-export async function signalStartStands(
+async function stands(
   store: HeadReads & Pick<SignalStartRecords, "listSignalStartFloors">,
   start: SignalStart,
 ): Promise<boolean> {
+  return await isHead(store, start) && await floorIsAsClaimed(store, start);
+}
+
+async function isHead(store: HeadReads, start: SignalStart): Promise<boolean> {
   const head = await signalStartHead(store, scopedWaitKey(start));
-  if (
-    head.kind !== "found" || head.record.kind !== "start" ||
-    head.record.runId !== start.runId ||
-    head.record.generation !== start.generation
-  ) return false;
+  return head.kind === "found" && head.record.kind === "start" &&
+    head.record.runId === start.runId &&
+    head.record.generation === start.generation;
+}
+
+async function floorIsAsClaimed(
+  store: Pick<SignalStartRecords, "listSignalStartFloors">,
+  start: SignalStart,
+): Promise<boolean> {
   return start.floor === undefined ||
     await signalStartFloor(store, start.workflowId) === start.floor;
 }
@@ -559,7 +566,11 @@ export async function endSignalStart(
         : {}),
     };
     const stored = await store.createSignalStartRecord(end);
-    if (stored.kind === "found") {
+    // a removal can have retired the item first: read again
+    if (
+      stored.kind === "found" && stored.record.kind === "end" &&
+      stored.record.runId === start.runId
+    ) {
       await bestEffort(() =>
         store.unmarkSignalStartOpen({ ...at, generation: start.generation })
       );
@@ -571,10 +582,8 @@ export async function endSignalStart(
 }
 
 /**
- * removes an item whose highest record is this one: an end, or a start that
- * never held the item, over which nothing may be claimed. The order is what
- * keeps two claimants apart: floor, then the retired record, then the rest,
- * lowest first
+ * the order keeps two claimants apart: floor, then the retired record, then the
+ * rest, lowest first
  */
 export async function removeSignalStartItem(
   store: Pick<
@@ -625,10 +634,11 @@ export async function releaseUnrecordedSignalStart(
   now: Date,
   options: { notStarted: boolean; mayRemove: () => Promise<boolean> },
 ): Promise<"released" | "unreadable"> {
-  if (!await signalStartStands(store, start) && await options.mayRemove()) {
-    await removeSignalStartItem(store, start, now);
-    return "released";
-  }
+  if (
+    await isHead(store, start) && !await floorIsAsClaimed(store, start) &&
+    await options.mayRemove() &&
+    await removeSignalStartItem(store, start, now) === "removed"
+  ) return "released";
   const ended = await endSignalStart(store, start, now, {
     notStarted: options.notStarted,
     unrecorded: true,

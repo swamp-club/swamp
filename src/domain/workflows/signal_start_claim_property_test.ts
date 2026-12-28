@@ -249,7 +249,6 @@ Deno.test("claimSignalStart: claims racing removals and crashes never leave two 
         ], choices);
         assert(most <= 1, `${most} runs held the item at once`);
 
-        // a crashed claim is removed, then the item is free
         await remover(race.store);
         await remover(race.store);
         const last = await claimSignalStart(

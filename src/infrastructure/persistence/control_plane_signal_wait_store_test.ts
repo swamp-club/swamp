@@ -41,6 +41,7 @@ import { FileSystemControlPlaneStore } from "./fs_control_plane_store.ts";
 import {
   claimSignalStart,
   endSignalStart,
+  removeSignalStartItem,
   signalStartHead,
   type SignalStartRequest,
 } from "../../domain/workflows/signal_start_claim.ts";
@@ -960,4 +961,93 @@ Deno.test("ControlPlaneSignalWaitStore: a start's payload is replaced, found, li
   }]);
   await store.removeSignalStartPayload(starts[1]);
   assertEquals((await store.findSignalStartPayload(starts[1])).kind, "absent");
+});
+
+async function withEachStore(
+  fn: (store: ControlPlaneSignalWaitStore) => Promise<void>,
+): Promise<void> {
+  await fn(new ControlPlaneSignalWaitStore(memoryStore()));
+  await withTempDir((dir) =>
+    fn(new ControlPlaneSignalWaitStore(new FileSystemControlPlaneStore(dir)))
+  );
+}
+
+Deno.test("ControlPlaneSignalWaitStore: the marker of an open item is listed at its address, counted for its workflow, and removed alone", async () => {
+  await withEachStore(async (store) => {
+    const workflowId = crypto.randomUUID();
+    const marks = [
+      { ...scopedWaitKey({ workflowId, key: "pr-opened" }), generation: 1 },
+      {
+        ...scopedWaitKey({ workflowId, key: "pr-opened", scope: "A/ü" }),
+        generation: 3,
+      },
+      {
+        ...scopedWaitKey({ workflowId: crypto.randomUUID(), key: "other" }),
+        generation: 5,
+      },
+    ];
+    for (const at of marks) await store.markSignalStartOpen(at);
+    await store.markSignalStartOpen(marks[0]);
+    const byGeneration = async () =>
+      (await store.listOpenSignalStarts()).sort((a, b) =>
+        a.generation - b.generation
+      );
+    assertEquals(await byGeneration(), marks);
+    assertEquals(await store.countOpenSignalStarts(workflowId), 2);
+    assertEquals(await store.listSignalStartItems(), []);
+
+    // the unscoped marker's address is a prefix of the scoped one's
+    await store.unmarkSignalStartOpen(marks[0]);
+    await store.unmarkSignalStartOpen(marks[0]);
+    assertEquals(await byGeneration(), marks.slice(1));
+    assertEquals(await store.countOpenSignalStarts(workflowId), 1);
+  });
+});
+
+Deno.test("ControlPlaneSignalWaitStore: a workflow's floors are listed as created and removed one at a time, apart from its items", async () => {
+  await withEachStore(async (store) => {
+    const workflowId = crypto.randomUUID();
+    const other = crypto.randomUUID();
+    for (const floor of [4, 12, 4]) {
+      await store.createSignalStartFloor(workflowId, floor);
+    }
+    await store.createSignalStartFloor(other, 2);
+    const floors = async () =>
+      (await store.listSignalStartFloors(workflowId)).sort((a, b) => a - b);
+    assertEquals(await floors(), [4, 12]);
+    await store.removeSignalStartFloor(workflowId, 4);
+    await store.removeSignalStartFloor(workflowId, 4);
+    assertEquals(await floors(), [12]);
+    assertEquals(await store.listSignalStartFloors(other), [2]);
+    assertEquals(await store.listSignalStartItems(), []);
+    assertEquals(await store.listOpenSignalStarts(), []);
+  });
+});
+
+Deno.test("ControlPlaneSignalWaitStore: an ended item is removed, and its next run starts above the floor", async () => {
+  await withEachStore(async (store) => {
+    const workflowId = crypto.randomUUID();
+    const first = await claimSignalStart(
+      store,
+      startRequest(workflowId, "A"),
+      OPENED,
+    );
+    assert(first.kind === "acquired");
+    await endSignalStart(store, first.start, OPENED);
+    const head = await signalStartHead(store, scopedWaitKey(first.start));
+    assert(head.kind === "found");
+    assertEquals(
+      await removeSignalStartItem(store, head.record, OPENED),
+      "removed",
+    );
+    assertEquals(await store.listSignalStartItems(), []);
+    assertEquals(await store.listOpenSignalStarts(), []);
+    const next = await claimSignalStart(
+      store,
+      startRequest(workflowId, "A"),
+      OPENED,
+    );
+    assert(next.kind === "acquired");
+    assertEquals(next.start.generation, 5);
+  });
 });

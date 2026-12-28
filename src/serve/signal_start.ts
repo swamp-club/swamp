@@ -443,12 +443,13 @@ export const SIGNAL_START_REMOVAL_CAPABILITY = "signal-start-removal-1";
 export const SIGNAL_START_REMOVALS_PER_PASS = 100;
 export const SIGNAL_START_READS_PER_PASS = 500;
 
-/** what one sweep keeps for the next */
 export interface SignalStartSweepState {
   /** when each ended item ended, so its record is read once */
   readonly ended: Map<string, { generation: number; at: number }>;
   /** the pass left ended items unread or unremoved */
   more: boolean;
+  /** the older instances last logged as the reason nothing is removed */
+  keptFor?: string;
 }
 
 export function newSignalStartSweepState(): SignalStartSweepState {
@@ -721,7 +722,7 @@ class SignalStartPass {
   }
 
   #removalAllowed(): Promise<boolean> {
-    this.#mayRemove ??= fleetMayRemove(this.ctx);
+    this.#mayRemove ??= fleetMayRemove(this.ctx, this.state);
     return this.#mayRemove;
   }
 
@@ -741,15 +742,24 @@ class SignalStartPass {
   }
 }
 
-async function fleetMayRemove(ctx: ConnectionContext): Promise<boolean> {
+async function fleetMayRemove(
+  ctx: ConnectionContext,
+  state: SignalStartSweepState,
+): Promise<boolean> {
   try {
     const peers = await checkPeerCapability(ctx.controlPlaneStore, {
       capability: SIGNAL_START_REMOVAL_CAPABILITY,
     });
-    if (peers.ok) return true;
+    if (peers.ok) {
+      state.keptFor = undefined;
+      return true;
+    }
+    const instances = peers.instances.join(", ");
+    if (state.keptFor === instances) return false;
+    state.keptFor = instances;
     logger.info(
       "Keeping the records of items that ended long ago while serve instances too old to remove them safely are live: {instances}",
-      { instances: peers.instances.join(", ") },
+      { instances },
     );
   } catch (error) {
     logger.warn(

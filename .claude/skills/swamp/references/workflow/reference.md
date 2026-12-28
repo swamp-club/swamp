@@ -1339,7 +1339,8 @@ swamp workflow resume release --run <run-id>   # not needed when serve auto-resu
   gives up its item at the next sweep, so the item's next signal starts a new
   run; recovering and resuming the old run then runs it beside that one. A retry
   under an idempotency key is answered with the run it started for 7 days after
-  that item's last run ended; later it starts a new run.
+  that item's last run ended; later it starts a new run. Do not go back to an
+  older serve on a datastore after that: it cannot read items being removed.
 - `acceptEarly` holds a signal by key that arrives before the wait opens,
   instead of refusing it `no_open_wait`. The signal's result then has
   `pending: true`, the receipt and `heldUntil`, and names no wait or run: it is

@@ -596,3 +596,49 @@ Deno.test("releaseUnrecordedSignalStart: a start that held its item is ended, an
     assertEquals((await currentSignalStart(store, start)).kind, "free");
   }
 });
+
+Deno.test("endSignalStart: a retired record in the way is not taken for the end, and the item it frees reads as ended", async () => {
+  const store = new InMemorySignalWaitStore();
+  const start = await acquire(store, request());
+  const create = store.createSignalStartRecord.bind(store);
+  store.createSignalStartRecord = async (record) => {
+    store.createSignalStartRecord = create;
+    assertEquals(await removeSignalStartItem(store, start, NOW), "removed");
+    // cut off before it cleared the item
+    await create(start);
+    await create({
+      kind: "retired",
+      workflowId: start.workflowId,
+      key: start.key,
+      scope: start.scope,
+      generation: start.generation + 1,
+      recordedAt: NOW.toISOString(),
+    });
+    return await create(record);
+  };
+  assertEquals(await endSignalStart(store, start, NOW), "ended");
+  const head = await signalStartHead(store, scopedWaitKey(start));
+  assertEquals(head, { kind: "none", retired: start.generation + 1 });
+});
+
+Deno.test("releaseUnrecordedSignalStart: an item released meanwhile is left as it is, without raising the floor", async () => {
+  const store = new InMemorySignalWaitStore();
+  const start = await acquire(store, request());
+  await raiseSignalStartFloor(store, start.workflowId, 8);
+  await endSignalStart(store, start, NOW);
+  const next = await acquire(
+    store,
+    request({ workflowId: start.workflowId, scope: start.scope }),
+  );
+  assertEquals(
+    await releaseUnrecordedSignalStart(store, start, NOW, {
+      notStarted: true,
+      mayRemove: () => Promise.resolve(true),
+    }),
+    "released",
+  );
+  assertEquals(await signalStartFloor(store, start.workflowId), 8);
+  const current = await currentSignalStart(store, next);
+  assert(current.kind === "held");
+  assertEquals(current.start.runId, next.runId);
+});
