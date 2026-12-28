@@ -2675,8 +2675,22 @@ differently from others in three ways.
   installed. Only the last recorded content counts, so **an admin who restores
   an earlier definition must save it again through serve**. An installed type's
   own upgrade of an approved definition stays approved.
-- **Secrets.** Its secrets resolve by that approval, not by the vault grants of
-  whoever runs it. A workflow's `vaults:` list still applies.
+- **Secrets.** The secrets named in its global arguments resolve by that
+  approval, not by the vault grants of whoever runs it. A workflow's `vaults:`
+  list still applies.
+
+The approval covers a secret, never a run. It holds only for a `vault.get` whose
+vault and key are written out in the approved global arguments, and only for the
+argument it is written in. Everything else in the run is read as whoever runs it:
+
+- a `vault.get` in a run's inputs, a step's inputs or a `runModel` argument, even
+  one naming the same secret, so a runner cannot have the secret put where they
+  can read it back
+- a `vault.get` that takes its vault or key from an input, or shares its argument
+  with any other expression
+- a `vault.get` in a method argument, since a runner may set the arguments next
+  to it and so choose where the secret is sent
+- every secret of a step placed on a remote worker
 
 A run never creates one or changes its global arguments, through `runModel` or a
 workflow step, whoever started it: nobody would have approved the result.

@@ -51,11 +51,14 @@ export class ControlPlaneDefinitionApprovals implements DefinitionApprovals {
   async isApproved(content: DefinitionContent): Promise<boolean> {
     const bytes = await this.#store.get(keyOf(content));
     if (bytes === null) return false;
-    const record = ApprovalSchema.safeParse(
-      JSON.parse(new TextDecoder().decode(bytes)),
-    );
-    return record.success &&
-      record.data.digest === content.digest;
+    let record: unknown;
+    try {
+      record = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return false;
+    }
+    const parsed = ApprovalSchema.safeParse(record);
+    return parsed.success && parsed.data.digest === content.digest;
   }
 }
 

@@ -91,6 +91,7 @@ async function forward(
   partition: PartitionKey,
   ops: unknown[],
   token = "alice-token",
+  retryOf?: { expectedSeq: number; txnId: string },
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   const head = await server.v3.commitStore.head(server.v3.namespace, partition);
   return await post(
@@ -101,6 +102,7 @@ async function forward(
     commitBody({
       expectedSeq: head.seq,
       txnId: crypto.randomUUID(),
+      ...retryOf,
       ops,
       chunks: [],
     }),
@@ -281,6 +283,25 @@ Deno.test({
         modelRegistry.get(server.modelType)!.definedBy = "admin";
         assertEquals(await refusal(server), true);
         await push(server, "after");
+        assertEquals(await refusal(server), false);
+        // a client that saw no answer sends its commit again, after a newer one
+        const partition = behaviorPartition("web");
+        const { seq } = await server.v3.commitStore.head(
+          server.v3.namespace,
+          partition,
+        );
+        const older = { expectedSeq: seq, txnId: crypto.randomUUID() };
+        const ops = [webEdit(
+          server,
+          editedWeb(server, (data) => {
+            data.tags = { env: "older" };
+          }),
+        )];
+        const first = await forward(server, partition, ops, undefined, older);
+        assertEquals(first.status, 200, JSON.stringify(first.json));
+        await push(server, "newer");
+        const again = await forward(server, partition, ops, undefined, older);
+        assertEquals(again.status, 200, JSON.stringify(again.json));
         assertEquals(await refusal(server), false);
         // one commit, so the good definition in it does not land either
         const answer = await forward(server, behaviorPartition("web"), [

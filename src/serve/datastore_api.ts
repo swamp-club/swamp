@@ -1908,7 +1908,7 @@ class DatastoreApi {
             signal,
             held,
           );
-          await judged.landed();
+          if (!appended.duplicate) await judged.landed();
           return appended;
         });
         if (result === undefined) return { leadUnconfirmed: true as const };
@@ -3940,7 +3940,7 @@ class DatastoreApi {
         if (lease === "lost") return "lease-lost" as const;
         try {
           const appended = await commitForwarded(this.#v3, request, signal);
-          await content.landed();
+          if (!appended.duplicate) await content.landed();
           return appended;
         } catch (error) {
           if (error instanceof StaleSeqError) return "seq-gap" as const;

@@ -20,7 +20,11 @@
 import type { Definition } from "../definitions/definition.ts";
 import { sha256Hex } from "../serve/federation_secret.ts";
 import { UserError } from "../errors.ts";
+import { freeRoots } from "../expressions/cel_grammar.ts";
+import { extractExpressions } from "../expressions/expression_parser.ts";
 import { canonicalJson } from "../expressions/expression_references.ts";
+import { indexPath, keyPath } from "../expressions/provenance_map.ts";
+import type { SecretScope } from "../vaults/secret_loader.ts";
 import type { DefinitionContent } from "../vaults/run_scope_ports.ts";
 import {
   currentVaultAccess,
@@ -42,13 +46,12 @@ export function definitionContent(
   };
 }
 
-/** how a run reads the secrets its definition names */
-export interface DefinitionSecrets {
-  /** absent: as the run's own principal, like any definition */
-  readonly within?: <T>(fn: () => T) => T;
-}
-
-const AS_THE_RUN: DefinitionSecrets = {};
+/**
+ * by an approval, a run reads only the secrets the approved content itself
+ * names in its settings. Everything else, whatever it stands for, is read as
+ * the run's own principal, since whoever runs it may have supplied it
+ */
+export type DefinitionSecrets = SecretScope | undefined;
 
 /**
  * a definition only an admin may write reads its secrets by that admin's
@@ -63,9 +66,9 @@ export async function definitionSecrets(
     readonly altered?: string;
   } = {},
 ): Promise<DefinitionSecrets> {
-  if (modelDef.definedBy !== "admin") return AS_THE_RUN;
+  if (modelDef.definedBy !== "admin") return undefined;
   const access = currentVaultAccess();
-  if (access === undefined || access.policies.length === 0) return AS_THE_RUN;
+  if (access === undefined || access.policies.length === 0) return undefined;
   if (options.altered !== undefined) {
     throw refused(definition, options.altered);
   }
@@ -85,7 +88,40 @@ export async function definitionSecrets(
       "its content is not what an admin last saved through this server, or it was saved before its type was installed here",
     );
   }
-  return { within: runForDefinition };
+  return settingsSecrets(definition);
+}
+
+/**
+ * a method argument is left out: whoever runs the method may set the ones next
+ * to it, and so choose where its secret goes. So is a setting that reads
+ * anything but the vault, since that may be what picks the secret
+ */
+function settingsSecrets(definition: Definition): SecretScope {
+  const named = new Map<string, Set<string>>();
+  const mixed = new Set<string>();
+  for (
+    const { path, raw, celExpression } of extractExpressions({
+      globalArguments: definition.globalArguments,
+    })
+  ) {
+    const roots = freeRoots(celExpression);
+    if (roots?.size === 1 && roots.has("vault")) {
+      named.set(path, (named.get(path) ?? new Set()).add(raw));
+    } else {
+      mixed.add(path);
+    }
+  }
+  for (const path of mixed) named.delete(path);
+  return {
+    within: runForDefinition,
+    holdsExpression: ({ path, raw }) => named.get(path)?.has(raw) === true,
+    holdsKeys: (keys) =>
+      named.has(keys.reduce<string>(
+        (path, key) =>
+          typeof key === "number" ? indexPath(path, key) : keyPath(path, key),
+        "",
+      )),
+  };
 }
 
 /**

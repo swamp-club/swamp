@@ -182,10 +182,10 @@ function openAccess(
   },
 ): CallerAccess {
   const sourceIp = caller.access.sourceIp ?? "";
-  // refuses a caller that is itself held to a method's ceiling
   const agent = running.start({ ...behavior, ceiling }, runId);
   let request;
   try {
+    // refuses a caller that is itself held to a method's ceiling
     request = createAgentRequester({ ctx }, {
       agent: agent.key,
       caller,

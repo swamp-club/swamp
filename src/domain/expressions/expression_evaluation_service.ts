@@ -96,7 +96,7 @@ import type {
 } from "../secrets/mod.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { secretOccurrencesOf } from "../vaults/secret_occurrences.ts";
-import type { SecretLoader } from "../vaults/secret_loader.ts";
+import type { SecretLoader, SecretScope } from "../vaults/secret_loader.ts";
 import type { ProbeRedactor } from "../vaults/secret_reference_check.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import {
@@ -481,6 +481,7 @@ interface UnevaluatedPolicy {
 }
 
 interface RuntimePassOptions {
+  secretScope?: SecretScope;
   skipPath?: (path: string) => boolean;
   unevaluated?: UnevaluatedPolicy;
 }
@@ -1243,6 +1244,8 @@ export class ExpressionEvaluationService {
        * with nothing substituted into them even from a shared raw text
        */
       methodName?: string;
+      /** absent: every secret is read in the run's own vault scope */
+      secretScope?: SecretScope;
       /**
        * true leaves a failed expression as its authored text, records it in
        * failedExpressions and goes on; false, the default, fails the pass with
@@ -1307,6 +1310,7 @@ export class ExpressionEvaluationService {
           isDescription(path) ||
           (methodName !== undefined &&
             isOutsideMethodDelivery(path, methodName)),
+        secretScope: options.secretScope,
         unevaluated: options.keepUnevaluated &&
           { keep: options.keepUnevaluated, into: failedExpressions },
       },
@@ -1621,9 +1625,18 @@ export class ExpressionEvaluationService {
 
     const values = new Map<string, unknown>();
     const origins = new Map<string, SpliceOrigin>();
+    const { secretScope } = pass;
+    // a value is shared by every place with the same text, so one place outside
+    // the scope keeps them all out of it
+    const unscoped = new Set(
+      expressions.filter((expr) => !secretScope?.holdsExpression(expr))
+        .map((expr) => expr.raw),
+    );
     for (const expr of expressions) {
       try {
-        const value = await resolve(expr, context);
+        const value = secretScope === undefined || unscoped.has(expr.raw)
+          ? await resolve(expr, context)
+          : await secretScope.within(() => resolve(expr, context));
         values.set(expr.raw, value);
         // A deferred reference left unresolved is the authored text itself.
         if (value !== expr.raw) {

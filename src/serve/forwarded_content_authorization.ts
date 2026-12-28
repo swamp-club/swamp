@@ -236,7 +236,8 @@ export class ForwardedContentAuthority implements ContentAuthority {
 
   /**
    * called under the lock the commit landed under, so two commits record in the
-   * order they landed. A commit that landed is not failed by it
+   * order they landed, and never for a retry of one, which may be older than the
+   * last save. A commit that landed is not failed by it
    */
   async landed(): Promise<void> {
     for (const record of this.#whenLanded) {

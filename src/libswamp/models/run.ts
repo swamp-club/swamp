@@ -1506,14 +1506,14 @@ export async function* modelMethodRun(
                     runtimeContext,
                     authoredExpressions,
                     {
+                      secretScope: secretsOf,
                       secretBag: stepSecretBag,
                       rawGlobalArguments: evaluatedDefinition.globalArguments,
                       provenance: placementProvenance,
                       methodName: input.methodName,
                     },
                   );
-              const runtimeResult = await (secretsOf.within?.(resolveRuntime) ??
-                resolveRuntime());
+              const runtimeResult = await resolveRuntime();
               evaluatedDefinition = runtimeResult.definition;
               // Definition tags reach data artifacts and the catalog as they
               // are, so a sensitive value in one becomes its placeholder.
@@ -1743,7 +1743,7 @@ export async function* modelMethodRun(
                         {
                           secretLoader: evaluationService.secretLoader(
                             redactor,
-                          ).runningWithin(secretsOf.within),
+                          ).scopedTo(secretsOf),
                           onArgumentsValidated: saveEvaluation,
                           argumentProvenance: runtimeResult.provenance,
                           unreadReferences: sensitiveValues,

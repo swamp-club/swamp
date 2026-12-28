@@ -704,7 +704,7 @@ export class ModelInvocationService {
           childContext,
           {
             secretLoader: this.#deps.evaluationService.secretLoader(redactor)
-              .runningWithin(secretsOf.within),
+              .scopedTo(secretsOf),
             unreadReferences: sensitiveValues,
             argumentProvenance,
           },
@@ -899,14 +899,14 @@ export class ModelInvocationService {
           runtimeContext,
           authoredExpressions,
           {
+            secretScope: secretsOf,
             secretBag: stepSecretBag,
             rawGlobalArguments: evaluatedDefinition.globalArguments,
             provenance: executedProvenance,
             methodName,
           },
         );
-    const runtimeResult = await (secretsOf.within?.(resolveRuntime) ??
-      resolveRuntime());
+    const runtimeResult = await resolveRuntime();
     const resolvedDefinition = runtimeResult.definition;
     // Definition tags reach data artifacts and the catalog as they are, so a
     // sensitive value in one becomes its placeholder.

@@ -73,6 +73,8 @@ interface Fixture {
   readonly repo: ServeRepo;
   readonly type: ModelType;
   readonly given: { apiKey: string; baseUrl: string }[];
+  /** what each run of it was asked */
+  readonly asked: unknown[];
   send(
     who: typeof BOB,
     type: string,
@@ -93,6 +95,7 @@ function withAgent(
     const type = ModelType.create(`test/agent-${crypto.randomUUID()}`);
     const caller = ModelType.create(`test/caller-${crypto.randomUUID()}`);
     const given: Fixture["given"] = [];
+    const asked: unknown[] = [];
     modelRegistry.register({
       type,
       version: "2026.01.01.1",
@@ -100,12 +103,14 @@ function withAgent(
       globalArguments: z.object({
         apiKey: z.string().meta({ sensitive: true }),
         baseUrl: z.string(),
+        headers: z.array(z.record(z.string(), z.string())).optional(),
       }),
       methods: {
         ask: {
           description: "uses its key",
-          arguments: z.object({}),
-          execute: (_args: unknown, context: MethodContext) => {
+          arguments: z.object({ prompt: z.string().optional() }),
+          execute: (args: unknown, context: MethodContext) => {
+            asked.push((args as { prompt?: string }).prompt);
             given.push({ ...context.globalArgs } as typeof given[number]);
             return Promise.resolve({});
           },
@@ -181,6 +186,7 @@ function withAgent(
           repo,
           type,
           given,
+          asked,
           send,
           stored,
           approvals: () => store.list("definition-approvals/"),
@@ -545,5 +551,191 @@ Deno.test("definition approval: a run never creates one, whoever started it", as
       assertEquals(await stored("squatted"), undefined);
     }
     assertEquals(given, []);
+  });
+});
+
+/** the agent's own key, and one of a vault its definition never names */
+const NAMED = vaultRef("agents");
+const UNNAMED = vaultRef("others");
+const OTHER_KEY = "somebody-elses-key";
+
+async function saveStep(
+  { repo }: Fixture,
+  inputs: Record<string, unknown>,
+): Promise<void> {
+  await repo.repoContext.workflowRepo.save(Workflow.create({
+    name: "asks",
+    inputs: {
+      type: "object",
+      properties: { text: { type: "string" } },
+    },
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "ask",
+            task: StepTask.modelMethod("agent", "ask", inputs),
+          }),
+        ],
+      }),
+    ],
+  }));
+}
+
+const SUPPLIED: Record<
+  string,
+  (fixture: Fixture, prompt: string) => Promise<string>
+> = {
+  "a run's input": ({ bobRuns }, prompt) => bobRuns({ inputs: { prompt } }),
+  "a workflow step's input": async (fixture, prompt) => {
+    await saveStep(fixture, { prompt });
+    return await fixture.send(BOB, "workflow.run", {
+      workflowIdOrName: "asks",
+    });
+  },
+  "a workflow's input": async (fixture, prompt) => {
+    await saveStep(fixture, { prompt: "${{ inputs.text }}" });
+    return await fixture.send(BOB, "workflow.run", {
+      workflowIdOrName: "asks",
+      inputs: { text: prompt },
+    });
+  },
+  "a method that runs it": ({ send }, prompt) =>
+    send(BOB, "model.method.run", {
+      modelIdOrName: "caller",
+      methodName: "call",
+      inputs: { settings: { prompt } },
+    }),
+};
+
+for (const [route, ask] of Object.entries(SUPPLIED)) {
+  for (
+    const [what, text] of Object.entries({
+      "a vault its definition never names": UNNAMED,
+      "the very secret its definition names": NAMED,
+      "its settings": "${{ self.globalArguments.apiKey }}",
+    })
+  ) {
+    Deno.test(`definition approval: ${route} cannot read ${what} by the admin's approval`, async () => {
+      await withAgent(async (fixture) => {
+        await createVault(fixture.repo.repoDir, "others", OTHER_KEY);
+        const reply = await ask(fixture, text);
+        for (const prompt of fixture.asked) {
+          assertEquals(String(prompt).includes(KEY), false, reply);
+          assertEquals(String(prompt).includes(OTHER_KEY), false, reply);
+        }
+      });
+    });
+  }
+
+  Deno.test(`definition approval: ${route} in plain text reaches it, with its own key`, async () => {
+    await withAgent(async (fixture) => {
+      const reply = await ask(fixture, "hello");
+      assertEquals(fixture.asked, ["hello"], reply);
+      assertEquals(fixture.given, [ours], reply);
+    });
+  });
+}
+
+/** an admin saves the agent with its definition's text changed */
+async function adminRewrites(
+  { stored, send }: Fixture,
+  change: (data: Record<string, Record<string, unknown>>) => void,
+): Promise<string> {
+  const data = JSON.parse(JSON.stringify((await stored())!.toData()));
+  change(data);
+  return await send(ADMIN, "model.edit", {
+    modelIdOrName: "agent",
+    content: stringifyYaml(data),
+  });
+}
+
+Deno.test("definition approval: a runner cannot pick the secret an approved expression reads", async () => {
+  await withAgent(async (fixture) => {
+    await createVault(fixture.repo.repoDir, "others", OTHER_KEY);
+    const saved = await adminRewrites(fixture, (data) => {
+      data.inputs = {
+        type: "object",
+        properties: { vault: { type: "string" } },
+      };
+      data.globalArguments.apiKey = NAMED.replace(
+        /(['"])agents\1/,
+        "inputs.vault",
+      );
+    });
+    assertStringIncludes(
+      (await fixture.stored())!.globalArguments.apiKey as string,
+      "inputs.vault",
+      saved,
+    );
+    for (const vault of ["agents", "others"]) {
+      assertStringIncludes(
+        await fixture.bobRuns({ inputs: { vault } }),
+        `vault '${vault}' is refused`,
+      );
+    }
+    assertEquals(fixture.given, []);
+  });
+});
+
+Deno.test("definition approval: a secret in a method argument is read as whoever runs it", async () => {
+  await withAgent(async (fixture) => {
+    await adminRewrites(fixture, (data) => {
+      data.methods = { ask: { arguments: { prompt: NAMED } } };
+    });
+    assertStringIncludes(await fixture.bobRuns(), "vault 'agents' is refused");
+    assertEquals(fixture.asked, []);
+  });
+});
+
+Deno.test("definition approval: someone who may read a vault themselves may still pass its secret in", async () => {
+  await withAgent(async (fixture) => {
+    const reply = await fixture.send(EVE, "model.method.run", {
+      modelIdOrName: "agent",
+      methodName: "ask",
+      inputs: { prompt: NAMED },
+    });
+    assertEquals(fixture.asked, [KEY], reply);
+  });
+});
+
+Deno.test("definition approval: another secret in place of the approved one is not approved", async () => {
+  await withAgent(async (fixture) => {
+    await createVault(fixture.repo.repoDir, "agentz", OTHER_KEY);
+    const definition = (await fixture.stored())!;
+    definition.setGlobalArgument("apiKey", vaultRef("agentz"));
+    await fixture.repo.repoContext.definitionRepo.save(
+      fixture.type,
+      definition,
+    );
+    assertStringIncludes(await fixture.bobRuns(), REFUSED);
+    assertEquals(fixture.given, []);
+  });
+});
+
+Deno.test("definition approval: a setting that mixes a secret with a runner's text is read as the runner, and one deep in a list by approval", async () => {
+  await withAgent(async (fixture) => {
+    await adminRewrites(fixture, (data) => {
+      data.globalArguments.headers = [{ "x-api.key": NAMED }];
+    });
+    const reply = await fixture.bobRuns();
+    assertEquals(
+      (fixture.given[0] as unknown as Record<string, unknown>)?.headers,
+      [{ "x-api.key": KEY }],
+      reply,
+    );
+    await adminRewrites(fixture, (data) => {
+      data.inputs = {
+        type: "object",
+        properties: { more: { type: "string" } },
+      };
+      data.globalArguments.baseUrl = `${NAMED}\${{ inputs.more }}`;
+    });
+    assertStringIncludes(
+      await fixture.bobRuns({ inputs: { more: "x" } }),
+      "vault 'agents' is refused",
+    );
+    assertEquals(fixture.given.length, 1);
   });
 });

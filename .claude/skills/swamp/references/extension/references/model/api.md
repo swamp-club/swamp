@@ -663,11 +663,14 @@ export const model = {
 ```
 
 Under `swamp serve`, only an admin may create, edit, delete or push one, and
-running it needs only `run`. A run, such as a workflow step or a `runModel` call,
-cannot create one. Its secrets resolve for whoever runs it. A run is
-refused when the definition is not what an admin last saved through serve, so
-after changing or restoring its file any other way, have an admin save it again
-with `swamp behavior edit --server`. Locally nothing is checked.
+running it needs only `run`. A run, such as a workflow step or a `runModel`
+call, cannot create one. A `vault.get` in its global arguments resolves for
+whoever runs it, if its vault and key are written out there. Any other secret in
+the run, such as one in a method argument or passed in by the runner, needs the
+runner's own access to the vault, so declare a secret as a global argument. A
+run is refused when the definition is not what an admin last saved through
+serve, so after changing or restoring its file any other way, have an admin save
+it again with `swamp behavior edit --server`. Locally nothing is checked.
 
 ### calledBy — see which behavior called this method
 

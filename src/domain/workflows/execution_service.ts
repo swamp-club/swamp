@@ -2755,6 +2755,7 @@ export class DefaultStepExecutor implements StepExecutor {
         ctx.expressionContext,
         authoredExpressions,
         {
+          secretScope: secretsOf,
           secretBag: stepSecretBag,
           rawGlobalArguments: evaluatedDefinition.globalArguments,
           provenance: definitionProvenance.sanitized,
@@ -2763,8 +2764,7 @@ export class DefaultStepExecutor implements StepExecutor {
       );
     const runRuntimePass = async () => {
       try {
-        return await (secretsOf.within?.(resolveRuntime) ??
-          resolveRuntime());
+        return await resolveRuntime();
       } catch (error) {
         stepSecretBag.registry.discardProbedValues();
         throw error;
@@ -2983,7 +2983,7 @@ export class DefaultStepExecutor implements StepExecutor {
             runLogger,
             secretBag,
             secretLoader: expressionEvaluator.secretLoader(ctx.secretRedactor)
-              .runningWithin(secretsOf.within),
+              .scopedTo(secretsOf),
             argumentProvenance: runtime.provenance,
             resolvedPlacement,
             clearedPlacement,
