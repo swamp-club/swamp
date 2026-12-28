@@ -66,7 +66,7 @@ export async function loadedTimerTypes(
 ): Promise<string[]> {
   const { bearing, unverified } = registry.timerBearingTypes();
   for (const type of [...bearing, ...unverified]) {
-    if (registry.get(type) !== undefined) continue;
+    // a registered type too: the extension attaching its lifecycle may still be loading
     try {
       await registry.getOrLoad(type);
     } catch (error) {
