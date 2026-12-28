@@ -30,6 +30,7 @@ import {
   enrolledDataPlaneUrl,
   releaseWorkerCacheDir,
   runWorker,
+  type RunWorkerOptions,
   type WorkerStatusEvent,
 } from "./connect.ts";
 import {
@@ -431,7 +432,9 @@ class RejectingSocket {
   close(): void {}
 }
 
-const restarting = () => Promise.resolve(true);
+const restarting = () => Promise.resolve("restarting" as const);
+const unreachable = () => Promise.resolve("unreachable" as const);
+const answered = () => Promise.resolve("answered" as const);
 
 function fakeClock() {
   const clock = {
@@ -460,7 +463,7 @@ Deno.test("runWorker: pre-enrollment failures give up once the retry budget is s
         preEnrollRetryBudgetMs: 10_000,
         now: clock.now,
         sleep: clock.sleep,
-        isServeRestarting: restarting,
+        probeServe: restarting,
         onStatus: (event) => events.push(event),
         createSocket: () => {
           socketCount++;
@@ -522,9 +525,9 @@ Deno.test("runWorker: a failure serve is not restarting, such as a DNS failure, 
         swampVersion: "1.2.3",
         now: clock.now,
         sleep: clock.sleep,
-        isServeRestarting: (failure) => {
+        probeServe: (failure) => {
           probed.push(failure);
-          return Promise.resolve(false);
+          return unreachable();
         },
         createSocket: () => {
           socketCount++;
@@ -578,7 +581,7 @@ Deno.test("runWorker: the default retry budget names minutes when it gives up", 
         swampVersion: "1.2.3",
         now: clock.now,
         sleep: clock.sleep,
-        isServeRestarting: restarting,
+        probeServe: restarting,
         createSocket: () => new RejectingSocket() as unknown as WebSocket,
       }),
     Error,
@@ -605,7 +608,7 @@ Deno.test("runWorker: an enrolled worker rides out a serve restart longer than a
     signal: controller.signal,
     now: clock.now,
     sleep: clock.sleep,
-    isServeRestarting: restarting,
+    probeServe: restarting,
     onStatus: (event) => {
       events.push(event);
       if (event.kind !== "enrolled") return;
@@ -643,6 +646,99 @@ Deno.test("runWorker: an enrolled worker rides out a serve restart longer than a
     30_000,
     30_000,
   ]);
+});
+
+/** a worker that enrolls once, is dropped, then meets `failing`, `recoversAfter` times */
+async function dropAfterEnrolling(
+  failing: () => WebSocket,
+  options: Partial<RunWorkerOptions> & { recoversAfter?: number } = {},
+) {
+  const { recoversAfter, ...workerOptions } = options;
+  const clock = fakeClock();
+  const controller = new AbortController();
+  let socketCount = 0;
+  let enrolled = 0;
+  let first: FakeSocket | undefined;
+  const result = await runWorker({
+    url: "ws://test:1",
+    token: "ci.s",
+    swampVersion: "1.2.3",
+    signal: controller.signal,
+    now: clock.now,
+    sleep: clock.sleep,
+    ...workerOptions,
+    onStatus: (event) => {
+      if (event.kind !== "enrolled") return;
+      if (++enrolled === 2) controller.abort();
+      else queueMicrotask(() => first!.drop());
+    },
+    createSocket: () => {
+      socketCount++;
+      if (socketCount > 1 && socketCount - 2 !== recoversAfter) {
+        return failing();
+      }
+      const socket = new FakeSocket((channel) => {
+        channel.register(
+          RemoteMethod.enroll,
+          () => Promise.resolve(enrollResult("ci")),
+        );
+      });
+      first ??= socket;
+      return socket as unknown as WebSocket;
+    },
+  }).catch((error: Error) => error);
+  return { result, enrolled, failures: socketCount - 1, sleeps: clock.sleeps };
+}
+
+Deno.test("runWorker: an enrolled worker rides out a network it cannot reach serve through", async () => {
+  const { enrolled, sleeps } = await dropAfterEnrolling(
+    () => new RejectingSocket() as unknown as WebSocket,
+    { probeServe: unreachable, recoversAfter: 6 },
+  );
+  assertEquals(enrolled, 2);
+  assertEquals(sleeps, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+});
+
+Deno.test("runWorker: an enrolled worker gives up on an unreachable serve once the retry budget is spent", async () => {
+  const { result } = await dropAfterEnrolling(
+    () => new RejectingSocket() as unknown as WebSocket,
+    { probeServe: unreachable },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "for 5m0s — giving up");
+});
+
+for (
+  const [name, message, probeServe] of [
+    ["names", "connect: Invalid status code: 401", undefined],
+    ["hides", "connect: tcp connect error", answered],
+  ] as const
+) {
+  Deno.test(`runWorker: an enrolled worker that serve refuses stops after 3 attempts when the socket error ${name} the status`, async () => {
+    const { result, failures } = await dropAfterEnrolling(
+      () => new RejectingSocket(message) as unknown as WebSocket,
+      { probeServe },
+    );
+    assertInstanceOf(result, Error);
+    assertStringIncludes(result.message, "3 consecutive times");
+    assertEquals(failures, 3);
+  });
+}
+
+Deno.test("runWorker: an enrolled worker whose token was revoked while it was away stops at the first answer", async () => {
+  const { result, failures } = await dropAfterEnrolling(
+    () =>
+      rejectingEnroll(
+        new RpcError({
+          code: "token_revoked",
+          message: "Enrollment token 'ci' has been revoked",
+        }),
+      ),
+    { probeServe: unreachable },
+  );
+  assertInstanceOf(result, Error);
+  assertStringIncludes(result.message, "revoked");
+  assertEquals(failures, 1);
 });
 
 Deno.test("runWorker: 'does not exist' enrollment failure stops immediately", async () => {
@@ -687,7 +783,7 @@ Deno.test("runWorker: the retry budget restarts after a successful enrollment", 
     preEnrollRetryBudgetMs: 10_000,
     now: clock.now,
     sleep: clock.sleep,
-    isServeRestarting: restarting,
+    probeServe: restarting,
     onStatus: (event) => {
       events.push(event);
       if (event.kind !== "enrolled") return;
@@ -1283,7 +1379,7 @@ Deno.test("runWorker: a busy serve is waited out for as long as it asks plus jit
     now: clock.now,
     sleep: clock.sleep,
     random: () => jitter.shift()!,
-    isServeRestarting: () => Promise.resolve(false),
+    probeServe: answered,
     onStatus: (event) => {
       if (event.kind === "enrolled") controller.abort();
     },
@@ -1313,7 +1409,7 @@ Deno.test("runWorker: a serve that stays busy is given up on when the retry budg
         now: clock.now,
         sleep: clock.sleep,
         random: () => 0,
-        isServeRestarting: () => Promise.resolve(false),
+        probeServe: answered,
         createSocket: () => busySocket({ retryAfterMs: 5_000 }),
       }),
     Error,
@@ -1341,7 +1437,7 @@ Deno.test("runWorker: a busy delay is bounded, and a malformed one falls back to
         now: clock.now,
         sleep: clock.sleep,
         random: () => 0,
-        isServeRestarting: () => Promise.resolve(false),
+        probeServe: answered,
         createSocket: () => busySocket(details),
       })
     );

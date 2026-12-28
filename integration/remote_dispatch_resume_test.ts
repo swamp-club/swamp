@@ -196,6 +196,42 @@ resumeTest(
 );
 
 resumeTest(
+  "dispatch resume: a step survives a network that closes every connection, its worker retrying within serve's hold",
+  () => {
+    let proxy: CutProxy;
+    const sleeps: number[] = [];
+    return withFixture({
+      through: (orchestrator) => proxy = startCutProxy(orchestrator.serverUrl),
+      worker: {
+        sleep: (ms) => {
+          if (sleeps.push(ms) === 7) proxy.closeNewConnections = false;
+          return Promise.resolve();
+        },
+      },
+    }, async (f) => {
+      const result = f.orchestrator.dispatchService.executeRemote(
+        f.request("gated"),
+      );
+      result.catch(() => {});
+      await waitFor(() => f.starts() === 1, "step started");
+      proxy.closeNewConnections = true;
+      f.orchestrator.dropConnections();
+      await waitFor(
+        () => f.events.filter((e) => e.kind === "enrolled").length === 2,
+        "worker reconnected",
+      );
+      assertEquals(
+        sleeps,
+        [1_000, 2_000, 4_000, 8_000, 10_000, 10_000, 10_000],
+      );
+      await f.open();
+      assertEquals((await result).workerName, "it-worker");
+      assertEquals(f.starts(), 1);
+    });
+  },
+);
+
+resumeTest(
   "dispatch resume: a result produced while disconnected is delivered on reconnect",
   () =>
     withFixture({}, async (f) => {

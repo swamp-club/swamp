@@ -2228,16 +2228,22 @@ function isConnectionRefused(error: unknown): boolean {
   return false;
 }
 
-/** serve is restarting when nothing listens or a proxy answers 502/503/504 */
-export async function probeServeRestarting(
+/**
+ * Why a connect to serve failed: nothing listens or a proxy answers
+ * 502/503/504, no HTTP answer came at all, or serve or a proxy answered.
+ */
+export type ServeProbe = "restarting" | "unreachable" | "answered";
+
+export async function probeServe(
   wsUrl: string,
   headers: Record<string, string> = {},
   caCerts?: string[],
-): Promise<boolean> {
+): Promise<ServeProbe> {
   const probe = await probeHandshake(wsUrl, headers, caCerts);
-  return probe.status === undefined
-    ? probe.refused
-    : RESTART_STATUSES.has(probe.status);
+  if (probe.status === undefined) {
+    return probe.refused ? "restarting" : "unreachable";
+  }
+  return RESTART_STATUSES.has(probe.status) ? "restarting" : "answered";
 }
 
 async function probeHandshake(

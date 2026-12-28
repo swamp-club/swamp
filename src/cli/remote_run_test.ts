@@ -53,7 +53,7 @@ import {
   MalformedServerReplyError,
   openServerSubscription,
   probeHandshakeStatus,
-  probeServeRestarting,
+  probeServe,
   READ_REQUEST_TYPES,
   readTokenFile,
   remoteGateRefusalUserError,
@@ -2022,28 +2022,47 @@ Deno.test({
 
 Deno.test({
   name:
-    "probeServeRestarting: a refused connect or a 502/503/504 reads as restarting, any other status does not",
+    "probeServe: tells a restarting serve, one that answered and one out of reach apart",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
     assertEquals(
-      await probeServeRestarting(`ws://127.0.0.1:${freePort()}`),
-      true,
+      await probeServe(`ws://127.0.0.1:${freePort()}`),
+      "restarting",
     );
-    for (const [status, restarting] of [[503, true], [401, false]] as const) {
+    for (
+      const [status, expected] of [
+        [503, "restarting"],
+        [401, "answered"],
+        [404, "answered"],
+      ] as const
+    ) {
       const server = Deno.serve(
         { port: 0, hostname: "127.0.0.1", onListen: () => {} },
         () => new Response(null, { status }),
       );
       try {
         assertEquals(
-          await probeServeRestarting(`ws://127.0.0.1:${server.addr.port}`),
-          restarting,
+          await probeServe(`ws://127.0.0.1:${server.addr.port}`),
+          expected,
           String(status),
         );
       } finally {
         await server.shutdown();
       }
+    }
+    const resets = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+    const accepting = (async () => {
+      for await (const conn of resets) conn.close();
+    })();
+    try {
+      assertEquals(
+        await probeServe(`ws://127.0.0.1:${resets.addr.port}`),
+        "unreachable",
+      );
+    } finally {
+      resets.close();
+      await accepting;
     }
   },
 });

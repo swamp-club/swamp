@@ -56,8 +56,9 @@ import {
   createTlsHttpClient,
   diagnoseTlsMessage,
   getDefaultHttpClient,
-  probeServeRestarting,
+  probeServe,
   RESTART_STATUSES,
+  type ServeProbe,
 } from "../cli/remote_run.ts";
 
 const logger = getSwampLogger(["worker", "connect"]);
@@ -69,6 +70,8 @@ const REFRESH_FRACTION = 2 / 3;
 
 const RECONNECT_BASE_DELAY_MS = 1_000;
 const RECONNECT_MAX_DELAY_MS = 30_000;
+// leaves several attempts inside the time serve holds a dispatch
+const HELD_RECONNECT_MAX_DELAY_MS = 10_000;
 
 // long enough to ride out a serve restart; measured from the first failure of a streak
 const PRE_ENROLL_RETRY_BUDGET_MS = 5 * 60_000;
@@ -136,7 +139,7 @@ export interface RunWorkerOptions {
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
-  isServeRestarting?: (failure: string) => Promise<boolean>;
+  probeServe?: (failure: string) => Promise<ServeProbe>;
   dispatchHoldMs?: number;
   pingIntervalMs?: number;
   pingTimeoutMs?: number;
@@ -297,12 +300,13 @@ async function runWorkerFrom(
   const sleep = options.sleep ?? abortableDelay;
   let failureStreakStartMs: number | null = null;
   let otherFailures = 0;
-  let lastFailureRestarting = false;
+  let lastFailureRiddenOut = false;
+  let hasEnrolled = false;
   let busyDelayMs: number | undefined;
   const random = options.random ?? Math.random;
-  const isServeRestarting = options.isServeRestarting ??
+  const probe = options.probeServe ??
     ((failure: string) =>
-      serveRestartingFromFailure(
+      probeServeAfterFailure(
         failure,
         options.url,
         options.headers,
@@ -350,9 +354,10 @@ async function runWorkerFrom(
             dispatches.active--;
           },
         }));
+      hasEnrolled = true;
       failureStreakStartMs = null;
       otherFailures = 0;
-      lastFailureRestarting = false;
+      lastFailureRiddenOut = false;
       busyDelayMs = undefined;
       options.onStatus?.({ kind: "disconnected", reason: outcome });
       delayMs = RECONNECT_BASE_DELAY_MS;
@@ -371,11 +376,13 @@ async function runWorkerFrom(
       }
       const message = diagnoseTlsMessage(raw) ?? raw;
       busyDelayMs = enrollBusyDelayMs(error, delayMs, random);
-      // a busy serve is waited out on the same budget as a restarting one
-      lastFailureRestarting = busyDelayMs !== undefined ||
-        await isServeRestarting(raw);
+      const serve = busyDelayMs === undefined ? await probe(raw) : "busy";
+      // an unreachable serve may be a wrong address until one enrollment proves
+      // the address right
+      lastFailureRiddenOut = serve === "busy" || serve === "restarting" ||
+        (serve === "unreachable" && hasEnrolled);
       let giveUp: string | undefined;
-      if (lastFailureRestarting) {
+      if (lastFailureRiddenOut) {
         otherFailures = 0;
         const failedAtMs = now();
         failureStreakStartMs ??= failedAtMs;
@@ -404,13 +411,16 @@ async function runWorkerFrom(
     ) {
       break;
     }
+    const backoffMs = running.holding
+      ? Math.min(delayMs, HELD_RECONNECT_MAX_DELAY_MS)
+      : delayMs;
     // the last sleep is cut short so one final attempt lands at the budget
-    const sleepMs = lastFailureRestarting && failureStreakStartMs !== null
+    const sleepMs = lastFailureRiddenOut && failureStreakStartMs !== null
       ? Math.min(
-        busyDelayMs ?? delayMs,
+        busyDelayMs ?? backoffMs,
         budgetMs - (now() - failureStreakStartMs),
       )
-      : delayMs;
+      : backoffMs;
     options.onStatus?.({ kind: "retrying", delayMs: sleepMs });
     await observeExecutionWork("enrollment.retry", {
       "swamp.enrollment.attempt": attempt,
@@ -501,15 +511,17 @@ function enrollBusyDelayMs(
 
 // a status the upgrade carried decides; without one only the probe can tell a
 // refusal from a DNS failure or a timeout
-async function serveRestartingFromFailure(
+async function probeServeAfterFailure(
   failure: string,
   url: string,
   headers: Record<string, string> | undefined,
   caCerts: string[] | undefined,
-): Promise<boolean> {
+): Promise<ServeProbe> {
   const status = failure.match(/Invalid status code: (\d+)/);
-  if (status) return RESTART_STATUSES.has(Number(status[1]));
-  return await probeServeRestarting(url, headers, caCerts);
+  if (status) {
+    return RESTART_STATUSES.has(Number(status[1])) ? "restarting" : "answered";
+  }
+  return await probeServe(url, headers, caCerts);
 }
 
 function formatElapsed(ms: number): string {

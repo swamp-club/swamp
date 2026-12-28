@@ -32,6 +32,8 @@ export interface CutProxy {
   holdReplies(): () => void;
   /** while true, a new connection is cut as soon as it carries a request */
   loseNewRequests: boolean;
+  /** while true, a new connection is closed as soon as it is accepted */
+  closeNewConnections: boolean;
   /** requests sent into a cut connection, its control sockets left out */
   lostRequests(): number;
   dataRequests(): number;
@@ -52,6 +54,7 @@ export function startCutProxy(target: string): CutProxy {
   let held: Promise<void> | undefined;
 
   const serve = async (client: Deno.TcpConn) => {
+    if (proxy.closeNewConnections) return client.close();
     const upstream = await Deno.connect({
       hostname: "127.0.0.1",
       port: Number(port),
@@ -114,6 +117,7 @@ export function startCutProxy(target: string): CutProxy {
 
   const proxy: CutProxy = {
     loseNewRequests: false,
+    closeNewConnections: false,
     url: `${protocol}//127.0.0.1:${listener.addr.port}`,
     cut: (lost, options) => {
       for (const connection of connections) {

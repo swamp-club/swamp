@@ -151,9 +151,10 @@ private network):
   `--duration` is a hard deadline that disconnects the worker, so rotate before
   it.
 - Give it a stable `--cache-dir`, and run it under something that restarts it:
-  `swamp worker connect` exits after three failed reconnects (about 7 seconds),
-  which a serve on S3 can take to start again. `swamp worker daemon` exists but
-  is experimental.
+  once connected, `swamp worker connect` rides out a lost network or a serve
+  restart for up to 5 minutes, then exits. A network cut of up to about 50
+  seconds also keeps the step it runs; a serve restart does not.
+  `swamp worker daemon` exists but is experimental.
 - The agent signs in on each worker machine (`codex login --device-auth`, which
   ChatGPT's security settings must allow, or Claude's own login), as the user
   the worker runs as. A worker installed as a system service may run as another
