@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../errors.ts";
+import {
+  type DefinitionSecrets,
+  definitionSecrets,
+} from "./definition_approval.ts";
 import { currentConfinement } from "./caller_access.ts";
 import { getLogger } from "@logtape/logtape";
 import { hostname } from "node:os";
@@ -547,6 +552,20 @@ export class ModelInvocationService {
       routedMethodArgs = routed.methodArgs;
     }
 
+    let secretsOf: DefinitionSecrets;
+    try {
+      secretsOf = await definitionSecrets(
+        modelDef,
+        definition,
+        Object.keys(routedGlobalArgs).length > 0
+          ? { altered: "this call changes its settings" }
+          : {},
+      );
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { ok: false, error: { message: error.message } };
+    }
+
     const redactor = callerContext.redactor ?? this.#deps.commonDeps.redactor;
     let childDefinition: Definition;
     let secretBag: VaultSecretBag;
@@ -564,6 +583,7 @@ export class ModelInvocationService {
         // typed-secrets option, so every reference is checked anew and no
         // caller sentinel is shared
         callerContext.vaultSecrets?.registry.independent(),
+        secretsOf,
       );
       childDefinition = resolved.definition;
       secretBag = resolved.secretBag;
@@ -682,7 +702,8 @@ export class ModelInvocationService {
           methodName,
           childContext,
           {
-            secretLoader: this.#deps.evaluationService.secretLoader(redactor),
+            secretLoader: this.#deps.evaluationService.secretLoader(redactor)
+              .runningWithin(secretsOf.within),
             unreadReferences: sensitiveValues,
             argumentProvenance,
           },
@@ -801,7 +822,8 @@ export class ModelInvocationService {
     routedGlobalArgs: Record<string, unknown>,
     routedMethodArgs: Record<string, unknown>,
     redactor: MethodContext["redactor"],
-    registry?: SecretBagRegistry,
+    registry: SecretBagRegistry | undefined,
+    secretsOf: DefinitionSecrets,
   ): Promise<{
     definition: Definition;
     secretBag: VaultSecretBag;
@@ -868,19 +890,22 @@ export class ModelInvocationService {
         rawProvenance.subtree("globalArguments"),
       ),
     });
-    const runtimeResult = await evaluationService
-      .resolveRuntimeExpressionsInDefinition(
-        executedDefinition,
-        redactor,
-        runtimeContext,
-        authoredExpressions,
-        {
-          secretBag: stepSecretBag,
-          rawGlobalArguments: evaluatedDefinition.globalArguments,
-          provenance: executedProvenance,
-          methodName,
-        },
-      );
+    const resolveRuntime = () =>
+      evaluationService
+        .resolveRuntimeExpressionsInDefinition(
+          executedDefinition,
+          redactor,
+          runtimeContext,
+          authoredExpressions,
+          {
+            secretBag: stepSecretBag,
+            rawGlobalArguments: evaluatedDefinition.globalArguments,
+            provenance: executedProvenance,
+            methodName,
+          },
+        );
+    const runtimeResult = await (secretsOf.within?.(resolveRuntime) ??
+      resolveRuntime());
     const resolvedDefinition = runtimeResult.definition;
     // Definition tags reach data artifacts and the catalog as they are, so a
     // sensitive value in one becomes its placeholder.

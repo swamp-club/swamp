@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { definitionWriteRestrictions } from "../admin_defined_types.ts";
+import {
+  approveAdminDefinition,
+  definitionWriteRestrictions,
+} from "../admin_defined_types.ts";
 import { isPolicyModelType } from "../../domain/models/control_plane_types.ts";
 import {
   INTEGRATION_DATA_NAME,
@@ -799,18 +802,18 @@ function resolvedRunAllowed(
 
 // a direct run that creates or changes its definition is decided as
 // model.create and model.edit are, whatever run allowed
-function definitionSaveAllowed(
+async function definitionSaveAllowed(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
   found: DefinitionLookupResult,
   created: boolean,
   ctx: ConnectionContext,
-): boolean {
+): Promise<boolean> {
   const resource = modelAccessResource(found);
   // the run has loaded the type it saves
   const adminDefined = modelRegistry.get(found.type)?.definedBy === "admin";
-  return adminDefined || isAdminOnlyModelType(
+  const allowed = adminDefined || isAdminOnlyModelType(
       undefined,
       found.type.normalized,
       ctx.authConfig.restrictedModelTypes,
@@ -825,6 +828,10 @@ function definitionSaveAllowed(
         creationTagResources(resource, found.definition.tags).every((tagged) =>
           isAuthorized(socket, requestId, principal, "tag", tagged, ctx)
         ));
+  if (allowed) {
+    await approveAdminDefinition(ctx, found.type.normalized, found.definition);
+  }
+  return allowed;
 }
 
 /**
@@ -2175,7 +2182,14 @@ export async function handleModelCreate(
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(
-          modelCreate(libCtx, deps, {
+          modelCreate(libCtx, {
+            ...deps,
+            createAndSave: async (type, ...rest) => {
+              const created = await deps.createAndSave(type, ...rest);
+              await approveAdminDefinition(ctx, type.normalized, created);
+              return created;
+            },
+          }, {
             typeArg: payload.typeArg,
             name: payload.name ?? "",
             globalArguments: payload.globalArguments,
@@ -3830,7 +3844,14 @@ export async function handleModelEdit(
                 ),
                 "allowed",
               );
-              if (!refusal) return true;
+              if (!refusal) {
+                await approveAdminDefinition(
+                  ctx,
+                  resolved.type.normalized,
+                  after,
+                );
+                return true;
+              }
               sendError(socket, requestId, "unauthorized", refusal.message);
               return false;
             },

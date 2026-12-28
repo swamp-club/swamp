@@ -23,6 +23,8 @@
  * allow scopes the principal; data grants play no part
  */
 
+import type { DefinitionApprovals } from "../domain/models/definition_approval.ts";
+import { definitionApprovals } from "./admin_defined_types.ts";
 import type { CallerAccessPort } from "../domain/models/caller_access.ts";
 import {
   memberMembershipIndexFor,
@@ -537,6 +539,8 @@ export type RunCallerAccess = (
 export interface RunVaultScopeContext extends RunVaultPolicyDeps {
   /** absent: no method of a run may act as its caller */
   readonly runCallerAccess?: RunCallerAccess;
+  /** absent: no definition that needs an admin's approval runs */
+  readonly definitionApprovals?: DefinitionApprovals;
   /** absent: a run's steps are never judged */
   readonly stepRules?: () => StepRules;
   readonly auditEmitter?: AuditEmitter;
@@ -556,6 +560,7 @@ export function runVaultScopeContext(
     | "delegationDirectory"
     | "tokenAdmission"
     | "runCallerAccess"
+    | "controlPlaneStore"
   >,
 ): RunVaultScopeContext {
   const authConfig = ctx.authConfig;
@@ -568,6 +573,7 @@ export function runVaultScopeContext(
     }),
     policySnapshotLoader: ctx.policySnapshotLoader,
     runCallerAccess: ctx.runCallerAccess,
+    definitionApprovals: definitionApprovals(ctx),
     readTokenRecord: (name) => readServerTokenRecord(ctx.repoContext, name),
     tokenMemberships: (record) =>
       tokenMemberships(record, memberMembershipIndexFor(ctx.repoContext)),
@@ -663,6 +669,7 @@ export function createRunVaultScope(
     policy,
     onDenied: (denial) =>
       emitRunVaultDenial(ctx, inputs, policy.principal, denial, scope.runId),
+    definitionApprovals: ctx.definitionApprovals,
     callerAccess: ctx.runCallerAccess?.(
       inputs,
       () => policy.accessPrincipal(),
@@ -745,6 +752,7 @@ export function resumeRunVaultScope(
         scope.runId,
       );
     },
+    definitionApprovals: ctx.definitionApprovals,
     callerAccess: ctx.runCallerAccess?.(
       actsAs,
       () => resumerPolicy.accessPrincipal(),

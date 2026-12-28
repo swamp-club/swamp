@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../../domain/errors.ts";
+import {
+  type DefinitionSecrets,
+  definitionSecrets,
+} from "../../domain/models/definition_approval.ts";
 import type { FiringAnchor } from "../../domain/models/firing_anchor.ts";
 import { isContentRef } from "../../domain/data/log_content_ref.ts";
 import type { DeferredExpression } from "../../domain/expressions/deferred_expression.ts";
@@ -460,7 +465,7 @@ export interface ModelMethodRunInput {
     type: ModelType,
     definition: Definition,
     created: boolean,
-  ) => boolean;
+  ) => boolean | Promise<boolean>;
   runtimeTags?: Record<string, string>;
   skipCheckNames?: string[];
   skipCheckLabels?: string[];
@@ -682,7 +687,7 @@ export async function* modelMethodRun(
                       ? save
                       : async (type, definition) => {
                         const created = !lookedUp.has(definition.id);
-                        if (!authorizeSave(type, definition, created)) {
+                        if (!await authorizeSave(type, definition, created)) {
                           throw new DefinitionSaveRefused(
                             definitionName,
                             created,
@@ -875,6 +880,29 @@ export async function* modelMethodRun(
                   modelType.normalized,
                   availableMethods,
                 ),
+              });
+              return;
+            }
+
+            // before any expression of it is evaluated, and on the content that
+            // will be, never on what is stored by then
+            let secretsOf: DefinitionSecrets;
+            try {
+              secretsOf = await inPrepare(definitionSecrets)(
+                modelDef,
+                definition,
+                input.lastEvaluated
+                  ? { altered: "a cached evaluation of it is not checked" }
+                  : {},
+              );
+            } catch (error) {
+              if (!(error instanceof UserError)) throw error;
+              yield prepareFailed({
+                kind: "error",
+                error: {
+                  code: error.code ?? "definition_not_approved",
+                  message: error.message,
+                },
               });
               return;
             }
@@ -1463,19 +1491,22 @@ export async function* modelMethodRun(
               // expressions are left as authored, neither checked, loaded nor
               // failed on, as its failed definition-pass expressions are never
               // asserted.
-              const runtimeResult = await evaluationService
-                .resolveRuntimeExpressionsInDefinition(
-                  executedDefinition,
-                  redactor,
-                  runtimeContext,
-                  authoredExpressions,
-                  {
-                    secretBag: stepSecretBag,
-                    rawGlobalArguments: evaluatedDefinition.globalArguments,
-                    provenance: placementProvenance,
-                    methodName: input.methodName,
-                  },
-                );
+              const resolveRuntime = () =>
+                evaluationService
+                  .resolveRuntimeExpressionsInDefinition(
+                    executedDefinition,
+                    redactor,
+                    runtimeContext,
+                    authoredExpressions,
+                    {
+                      secretBag: stepSecretBag,
+                      rawGlobalArguments: evaluatedDefinition.globalArguments,
+                      provenance: placementProvenance,
+                      methodName: input.methodName,
+                    },
+                  );
+              const runtimeResult = await (secretsOf.within?.(resolveRuntime) ??
+                resolveRuntime());
               evaluatedDefinition = runtimeResult.definition;
               // Definition tags reach data artifacts and the catalog as they
               // are, so a sensitive value in one becomes its placeholder.
@@ -1705,7 +1736,7 @@ export async function* modelMethodRun(
                         {
                           secretLoader: evaluationService.secretLoader(
                             redactor,
-                          ),
+                          ).runningWithin(secretsOf.within),
                           onArgumentsValidated: saveEvaluation,
                           argumentProvenance: runtimeResult.provenance,
                           unreadReferences: sensitiveValues,

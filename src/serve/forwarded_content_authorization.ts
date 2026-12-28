@@ -23,7 +23,10 @@
  * digest so unchanged() detects moves under the lock
  */
 
-import { isAdminDefinedType } from "./admin_defined_types.ts";
+import {
+  approveAdminDefinition,
+  isAdminDefinedType,
+} from "./admin_defined_types.ts";
 import { parse as parseYaml } from "@std/yaml";
 import type { AccessResource } from "../domain/access/access_decision_service.ts";
 import { modelTypeFields } from "../domain/access/access_resources.ts";
@@ -628,7 +631,19 @@ async function checkBehaviorDefinition(
     const name = await behaviorNameRefusal(context, declared);
     if (name !== undefined) return refused(op, name);
   }
-  return await behaviorEditRefusal(context, op, after, before);
+  return await behaviorEditRefusal(context, op, after, before) ??
+    await approved(context, after);
+}
+
+/** nothing to refuse, so an admin's content is recorded as what they saved */
+async function approved(
+  context: ContentCheckContext,
+  after: Definition,
+): Promise<undefined> {
+  const { type } = declaredDefinition(after);
+  if (type !== undefined) {
+    await approveAdminDefinition(context.deps.ctx, type, after);
+  }
 }
 
 async function mayDefineType(
@@ -993,7 +1008,8 @@ async function checkAutoDefinition(
     withoutGlobals(after) === withoutGlobals(directlyCreated(after)) ||
     (before !== undefined && withoutGlobals(before) === withoutGlobals(after));
   if (!directShape) {
-    return await behaviorEditRefusal(context, op, after, before);
+    return await behaviorEditRefusal(context, op, after, before) ??
+      await approved(context, after);
   }
   if (
     !isAdminOnlyModelType(
@@ -1036,7 +1052,7 @@ async function checkAutoDefinition(
       `sensitive global arguments ${leaked.join(", ")} hold literal values`,
     );
   }
-  return undefined;
+  return await approved(context, after);
 }
 
 /**

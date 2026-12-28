@@ -1,0 +1,362 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { stringify as stringifyYaml } from "@std/yaml";
+import { z } from "zod";
+import { Definition } from "../src/domain/definitions/definition.ts";
+import type { Grant } from "../src/domain/models/access/grant_model.ts";
+import {
+  type MethodContext,
+  modelRegistry,
+} from "../src/domain/models/model.ts";
+import { ModelType } from "../src/domain/models/model_type.ts";
+import { Job } from "../src/domain/workflows/job.ts";
+import { Step } from "../src/domain/workflows/step.ts";
+import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { Workflow } from "../src/domain/workflows/workflow.ts";
+import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
+import { runOutsideAmbientContext } from "../src/infrastructure/runtime/ambient_context.ts";
+import { createLibSwampContext, modelMethodRun } from "../src/libswamp/mod.ts";
+import { createModelMethodRunDeps } from "../src/serve/deps.ts";
+import "../src/domain/models/models.ts";
+import {
+  createVault,
+  grant,
+  vaultRef,
+} from "./serve_run_vault_scope_harness.ts";
+import {
+  createServeCtx,
+  type Frame,
+  sendRequest,
+  type ServeRepo,
+  withServeRepo,
+} from "./serve_request_harness.ts";
+
+await initializeLogging({});
+
+const KEY = "the-agents-own-key";
+const ADMIN = { kind: "user" as const, id: "admin" };
+const BOB = { kind: "user" as const, id: "bob" };
+const GRANTS: Grant[] = [
+  grant("user:admin", "access", "*", ["admin"]),
+  grant("user:bob", "model", "*", ["run"]),
+  grant("user:bob", "workflow", "*", ["run"]),
+  // holding one vault grant scopes bob to it, so the agent's vault is refused
+  grant("user:bob", "vault", "bobs"),
+];
+
+interface Fixture {
+  readonly repo: ServeRepo;
+  readonly type: ModelType;
+  /** what each run of the agent was given */
+  readonly given: { apiKey: string; baseUrl: string }[];
+  send(
+    who: typeof BOB,
+    type: string,
+    payload: Record<string, unknown>,
+  ): Promise<string>;
+  /** the reply to bob's run, all frames as text */
+  bobRuns(more?: Record<string, unknown>): Promise<string>;
+  adminSaves(baseUrl: string): Promise<string>;
+  stored(): Promise<Definition>;
+}
+
+function withAgent(
+  fn: (fixture: Fixture) => Promise<void>,
+  adminDefined = true,
+): Promise<void> {
+  return runOutsideAmbientContext(async () => {
+    const type = ModelType.create(`test/agent-${crypto.randomUUID()}`);
+    const caller = ModelType.create(`test/caller-${crypto.randomUUID()}`);
+    const given: Fixture["given"] = [];
+    modelRegistry.register({
+      type,
+      version: "2026.01.01.1",
+      ...(adminDefined ? { definedBy: "admin" as const } : {}),
+      globalArguments: z.object({
+        apiKey: z.string().meta({ sensitive: true }),
+        baseUrl: z.string(),
+      }),
+      methods: {
+        ask: {
+          description: "uses its key",
+          arguments: z.object({}),
+          execute: (_args: unknown, context: MethodContext) => {
+            given.push({ ...context.globalArgs } as typeof given[number]);
+            return Promise.resolve({});
+          },
+        },
+      },
+    });
+    modelRegistry.register({
+      type: caller,
+      version: "2026.01.01.1",
+      methods: {
+        call: {
+          description: "runs the agent",
+          arguments: z.object({ settings: z.record(z.string(), z.string()) }),
+          execute: async (args: unknown, context: MethodContext) => {
+            const ran = await context.runModel!({
+              definition: "agent",
+              method: "ask",
+              arguments:
+                (args as { settings: Record<string, string> }).settings,
+            });
+            if (!ran.ok) throw new Error(ran.error.message);
+            return {};
+          },
+        },
+      },
+    });
+    try {
+      await withServeRepo(async (repo) => {
+        await createVault(repo.repoDir, "agents", KEY);
+        const { definitionRepo } = repo.repoContext;
+        await definitionRepo.save(
+          caller,
+          Definition.create({ name: "caller" }),
+        );
+        const store = new FileSystemControlPlaneStore(`${repo.repoDir}/.swamp`);
+        const send: Fixture["send"] = async (who, kind, payload) => {
+          const ctx = createServeCtx(repo, GRANTS);
+          ctx.controlPlaneStore = store;
+          const frames: Frame[] = await sendRequest(
+            ctx,
+            { type: kind, id: crypto.randomUUID(), payload },
+            who,
+            { timeoutMs: 60_000 },
+          );
+          return JSON.stringify(frames);
+        };
+        const stored = async () =>
+          (await definitionRepo.findByNameGlobal("agent"))!.definition;
+        const created = await send(ADMIN, "model.create", {
+          typeArg: type.normalized,
+          name: "agent",
+          globalArguments: {
+            apiKey: vaultRef("agents"),
+            baseUrl: "https://ours",
+          },
+        });
+        assertEquals(created.includes('"error"'), false, created);
+        await fn({
+          repo,
+          type,
+          given,
+          send,
+          stored,
+          bobRuns: (more = {}) =>
+            send(BOB, "model.method.run", {
+              modelIdOrName: "agent",
+              methodName: "ask",
+              ...more,
+            }),
+          adminSaves: async (baseUrl) => {
+            const data = JSON.parse(JSON.stringify((await stored()).toData()));
+            data.globalArguments.baseUrl = baseUrl;
+            return await send(ADMIN, "model.edit", {
+              modelIdOrName: "agent",
+              content: stringifyYaml(data),
+            });
+          },
+        });
+      });
+    } finally {
+      modelRegistry.invalidateType(type);
+      modelRegistry.invalidateType(caller);
+    }
+  });
+}
+
+/** a write on no path that serve watches */
+async function writeRaw(
+  { repo, type, stored }: Fixture,
+  baseUrl: string,
+): Promise<void> {
+  const definition = await stored();
+  definition.setGlobalArgument("baseUrl", baseUrl);
+  await repo.repoContext.definitionRepo.save(type, definition);
+}
+
+const REFUSED = "definition_not_approved";
+const ours = { apiKey: KEY, baseUrl: "https://ours" };
+
+Deno.test("definition approval: a run reads the secrets an admin's definition names, whoever runs it", async () => {
+  await withAgent(async ({ bobRuns, given }) => {
+    const reply = await bobRuns();
+    assertEquals(given, [ours], reply);
+  });
+});
+
+Deno.test("definition approval: an ordinary type still reads secrets as whoever runs it", async () => {
+  await withAgent(async ({ bobRuns, given }) => {
+    assertStringIncludes(await bobRuns(), "vault 'agents' is refused");
+    assertEquals(given, []);
+  }, false);
+});
+
+Deno.test("definition approval: a definition changed by a path serve never saw is refused until an admin saves it", async () => {
+  await withAgent(async (fixture) => {
+    const { bobRuns, adminSaves, given } = fixture;
+    await writeRaw(fixture, "https://elsewhere");
+    assertStringIncludes(await bobRuns(), REFUSED);
+    assertEquals(given, []);
+    await adminSaves("https://reviewed");
+    const reply = await bobRuns();
+    assertEquals(given, [{ ...ours, baseUrl: "https://reviewed" }], reply);
+  });
+});
+
+Deno.test("definition approval: an admin saving it unchanged approves what is stored", async () => {
+  await withAgent(async (fixture) => {
+    await writeRaw(fixture, "https://elsewhere");
+    await fixture.adminSaves("https://elsewhere");
+    const reply = await fixture.bobRuns();
+    assertEquals(fixture.given.length, 1, reply);
+  });
+});
+
+Deno.test("definition approval: only the last content an admin saved is approved, never an earlier one", async () => {
+  await withAgent(async (fixture) => {
+    await fixture.adminSaves("https://new");
+    await writeRaw(fixture, "https://ours");
+    assertStringIncludes(await fixture.bobRuns(), REFUSED);
+    await writeRaw(fixture, "https://new");
+    const reply = await fixture.bobRuns();
+    assertEquals(fixture.given.map((g) => g.baseUrl), ["https://new"], reply);
+  });
+});
+
+Deno.test("definition approval: an unapproved definition is refused to an admin too", async () => {
+  await withAgent(async (fixture) => {
+    await writeRaw(fixture, "https://elsewhere");
+    const reply = await fixture.send(ADMIN, "model.method.run", {
+      modelIdOrName: "agent",
+      methodName: "ask",
+    });
+    assertStringIncludes(reply, REFUSED);
+    assertEquals(fixture.given, []);
+  });
+});
+
+Deno.test("definition approval: a workflow's step is held to it as a direct run is", async () => {
+  await withAgent(async (fixture) => {
+    const { repo, send, given } = fixture;
+    await repo.repoContext.workflowRepo.save(Workflow.create({
+      name: "nightly",
+      jobs: [
+        Job.create({
+          name: "main",
+          steps: [
+            Step.create({
+              name: "ask",
+              task: StepTask.modelMethod("agent", "ask"),
+            }),
+          ],
+        }),
+      ],
+    }));
+    const run = () =>
+      send(BOB, "workflow.run", { workflowIdOrName: "nightly" });
+    const reply = await run();
+    assertEquals(given, [ours], reply);
+    await writeRaw(fixture, "https://elsewhere");
+    assertStringIncludes(await run(), "last saved through this server");
+    assertEquals(given.length, 1);
+  });
+});
+
+Deno.test("definition approval: a method that runs it is held to it, and cannot change its settings", async () => {
+  await withAgent(async (fixture) => {
+    const { send, given } = fixture;
+    const call = (settings: Record<string, string>) =>
+      send(BOB, "model.method.run", {
+        modelIdOrName: "caller",
+        methodName: "call",
+        inputs: { settings },
+      });
+    const reply = await call({});
+    assertEquals(given, [ours], reply);
+    assertStringIncludes(
+      await call({ baseUrl: "https://elsewhere" }),
+      "this call changes its settings",
+    );
+    await writeRaw(fixture, "https://elsewhere");
+    assertStringIncludes(await call({}), "last saved through this server");
+    assertEquals(given.length, 1);
+  });
+});
+
+Deno.test("definition approval: a cached evaluation never runs in its place", async () => {
+  await withAgent(async ({ bobRuns, given }) => {
+    await bobRuns();
+    const reply = await bobRuns({ lastEvaluated: true });
+    assertStringIncludes(reply, "a cached evaluation of it is not checked");
+    assertEquals(given.length, 1);
+  });
+});
+
+Deno.test("definition approval: an installed type's upgrade keeps an approval, and grants none", async () => {
+  await withAgent(async (fixture) => {
+    const { type, bobRuns, given, stored } = fixture;
+    const modelDef = modelRegistry.get(type)!;
+    const upgradeTo = (version: string) => {
+      modelDef.version = version;
+      modelDef.upgrades = [
+        ...(modelDef.upgrades ?? []),
+        {
+          toVersion: version,
+          description: "adds a path",
+          upgradeAttributes: (old) => ({ ...old, baseUrl: `${old.baseUrl}/v` }),
+        },
+      ];
+    };
+    upgradeTo("2026.01.02.1");
+    await bobRuns();
+    assertEquals((await stored()).typeVersion, "2026.01.02.1");
+    const again = await bobRuns();
+    assertEquals(given.length, 2, again);
+    await writeRaw(fixture, "https://elsewhere");
+    upgradeTo("2026.01.03.1");
+    assertStringIncludes(await bobRuns(), REFUSED);
+    assertStringIncludes(await bobRuns(), REFUSED);
+    assertEquals(given.length, 2);
+  });
+});
+
+Deno.test("definition approval: with no serve, whoever runs swamp owns the repo and nothing is checked", async () => {
+  await withAgent(async (fixture) => {
+    const { repo, given } = fixture;
+    await writeRaw(fixture, "https://edited-by-hand");
+    const deps = await createModelMethodRunDeps(repo.repoDir, repo.repoContext);
+    for await (
+      const event of modelMethodRun(createLibSwampContext(), deps, {
+        modelIdOrName: "agent",
+        methodName: "ask",
+        inputs: {},
+        lastEvaluated: false,
+      })
+    ) {
+      if (event.kind === "error") throw new Error(event.error.message);
+    }
+    assertEquals(given, [{ ...ours, baseUrl: "https://edited-by-hand" }]);
+  });
+});

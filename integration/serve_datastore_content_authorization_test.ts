@@ -35,6 +35,7 @@ import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
+import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import {
   type PartitionKey,
   partitionOf,
@@ -234,6 +235,57 @@ Deno.test({
       webSocket: false,
       forwarded: false,
     });
+  },
+});
+
+Deno.test({
+  name:
+    "forwarded content: an admin's push approves an admin-defined behavior, and one pushed before its type was installed runs only once an admin saves it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const admin = grant({
+      actions: ["admin"],
+      resource: { kind: "access", pattern: "*" },
+    });
+    const push = async (server: Server, env: string) => {
+      const answer = await forward(server, behaviorPartition("web"), [
+        webEdit(
+          server,
+          editedWeb(server, (data) => {
+            data.tags = { env };
+          }),
+        ),
+      ]);
+      assertEquals(answer.status, 200, JSON.stringify(answer.json));
+    };
+    const refusal = async (server: Server) => {
+      const frames = await sendRequest(server.ctx, {
+        type: "model.method.run",
+        id: crypto.randomUUID(),
+        payload: { modelIdOrName: "web", methodName: "noop" },
+      });
+      return JSON.stringify(frames).includes("definition_not_approved");
+    };
+    const withStore = (server: Server) => {
+      server.ctx.controlPlaneStore = new FileSystemControlPlaneStore(
+        join(server.ctx.repoDir, ".swamp"),
+      );
+    };
+    await withServer(
+      [admin],
+      async (server) => {
+        withStore(server);
+        // as for a type this server cannot load yet, nothing says who defines it
+        await push(server, "before");
+        modelRegistry.get(server.modelType)!.definedBy = "admin";
+        assertEquals(await refusal(server), true);
+        await push(server, "after");
+        assertEquals(await refusal(server), false);
+      },
+      undefined,
+      MANAGED,
+    );
   },
 });
 

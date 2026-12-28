@@ -26,6 +26,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { UserError } from "../errors.ts";
 import type { CallerAccessPort } from "../models/caller_access.ts";
+import type { DefinitionApprovals } from "../models/definition_approval.ts";
 import {
   StepAccessDeniedError,
   type StepAccessDeniedHook,
@@ -133,6 +134,8 @@ export interface RunVaultAccessOptions {
   onStepDenied?: StepAccessDeniedHook;
   /** absent: no method of the run may act as whoever started it */
   callerAccess?: CallerAccessPort;
+  /** absent: no definition that needs an admin's approval has one */
+  definitionApprovals?: DefinitionApprovals;
 }
 
 export class VaultAccessDeniedError extends UserError {
@@ -174,6 +177,7 @@ export class RunVaultAccess {
     private readonly deniedHooks: readonly DeniedHookEntry[],
     private readonly stepPolicies: readonly StepPolicyEntry[] = [],
     readonly callerAccess?: CallerAccessPort,
+    readonly definitionApprovals?: DefinitionApprovals,
   ) {}
 
   static create(options: RunVaultAccessOptions): RunVaultAccess {
@@ -190,6 +194,7 @@ export class RunVaultAccess {
         ? [{ policy: options.stepPolicy, onDenied: options.onStepDenied }]
         : [],
       options.callerAccess,
+      options.definitionApprovals,
     );
   }
 
@@ -220,6 +225,19 @@ export class RunVaultAccess {
       [...this.stepPolicies, ...inner.stepPolicies],
       // the inner run's own starter, so no outer scope lends it other rights
       inner.callerAccess ?? this.callerAccess,
+      inner.definitionApprovals ?? this.definitionApprovals,
+    );
+  }
+
+  /** for secrets a definition may read whoever runs it; a workflow's list still holds */
+  withoutPrincipals(): RunVaultAccess {
+    return new RunVaultAccess(
+      [],
+      this.allowLists,
+      this.deniedHooks,
+      this.stepPolicies,
+      this.callerAccess,
+      this.definitionApprovals,
     );
   }
 
@@ -360,6 +378,12 @@ export function runWithVaultAccess<T>(
 
 export function currentVaultAccess(): RunVaultAccess | undefined {
   return ambientVaultAccess.getStore() ?? undefined;
+}
+
+/** runs fn held to the run's allow-lists but not to its principal */
+export function runForDefinition<T>(fn: () => T): T {
+  const access = currentVaultAccess();
+  return ambientVaultAccess.run(access?.withoutPrincipals() ?? null, fn);
 }
 
 export async function checkStepAccess(

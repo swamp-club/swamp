@@ -17,8 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { Definition } from "../domain/definitions/definition.ts";
+import type { DefinitionApprovals } from "../domain/models/definition_approval.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
+import { ControlPlaneDefinitionApprovals } from "./definition_approval_store.ts";
+import type { ConnectionContext } from "./handlers/shared.ts";
 
 /**
  * whether the type declares that only an admin may define its behaviors. False
@@ -49,4 +53,25 @@ export async function definitionWriteRestrictions(
   return type !== undefined && await isAdminDefinedType(type)
     ? [...restrictedModelTypes, type]
     : restrictedModelTypes;
+}
+
+export function definitionApprovals(
+  ctx: Pick<ConnectionContext, "controlPlaneStore">,
+): DefinitionApprovals | undefined {
+  return ctx.controlPlaneStore === undefined
+    ? undefined
+    : new ControlPlaneDefinitionApprovals(ctx.controlPlaneStore);
+}
+
+/**
+ * records content whose write was just allowed, which for such a type only an
+ * admin's is. With no authentication nobody is known to be an admin
+ */
+export async function approveAdminDefinition(
+  ctx: Pick<ConnectionContext, "controlPlaneStore" | "authConfig">,
+  type: string,
+  definition: Definition,
+): Promise<void> {
+  if (ctx.authConfig.mode === "none" || !await isAdminDefinedType(type)) return;
+  await definitionApprovals(ctx)?.approve(ModelType.create(type), definition);
 }

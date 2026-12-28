@@ -83,6 +83,7 @@ export class SecretLoader {
   // Unset for a loader over another source, which reads every value itself.
   #vaultService?: () => Promise<VaultService>;
   readonly #redactor?: ProbeRedactor;
+  #within?: <T>(fn: () => T) => T;
 
   constructor(
     vaultService: () => Promise<VaultService>,
@@ -106,11 +107,22 @@ export class SecretLoader {
     return loader;
   }
 
+  /** runs every load through `within`, such as another vault scope */
+  runningWithin(within: (<T>(fn: () => T) => T) | undefined): SecretLoader {
+    this.#within = within;
+    return this;
+  }
+
   /**
    * a failed read throws before anything is delivered, naming the vault, key
    * and location, never a value
    */
-  async load(bag: VaultSecretBag, data: unknown): Promise<VaultSecretBag> {
+  load(bag: VaultSecretBag, data: unknown): Promise<VaultSecretBag> {
+    const load = () => this.#load(bag, data);
+    return this.#within === undefined ? load() : this.#within(load);
+  }
+
+  async #load(bag: VaultSecretBag, data: unknown): Promise<VaultSecretBag> {
     const references = new Map<string, ReferenceOnlyEntry>();
     const walk = (value: unknown): void => {
       if (typeof value === "string") {
