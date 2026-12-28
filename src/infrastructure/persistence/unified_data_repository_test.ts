@@ -25,6 +25,7 @@ import {
   assertStrictEquals,
   assertStringIncludes,
 } from "@std/assert";
+import { walk } from "@std/fs";
 import { dirname, join, relative, SEPARATOR } from "@std/path";
 import { hostname } from "node:os";
 import { processHostIdentity } from "../runtime/process.ts";
@@ -2304,6 +2305,102 @@ Deno.test("rename: records the rename forward in the catalog", async () => {
         r.model_id === modelId && r.data_name === "old" && r.is_latest === 1
       ),
       false,
+    );
+  });
+});
+
+/** every file under the behavior's data, and its rows and forwards */
+async function renameState(
+  repo: FileSystemUnifiedDataRepository,
+  catalogStore: CatalogStore,
+  modelId: string,
+  names: readonly string[],
+) {
+  const root = dirname(repo.getDataNameDir(testType, modelId, "any"));
+  const files: Record<string, string> = {};
+  for await (const entry of walk(root, { includeDirs: false })) {
+    files[relative(root, entry.path)] = await Deno.readTextFile(entry.path);
+  }
+  return {
+    files,
+    rows: [...catalogStore.iterate()].map((r) =>
+      `${r.data_name}@${r.version}:${r.is_latest}`
+    ).sort(),
+    forwards: names.map((name) =>
+      catalogStore.findRenameTarget(
+        SOLO_NAMESPACE,
+        testType.normalized,
+        modelId,
+        name,
+      )
+    ),
+  };
+}
+
+Deno.test("rename: a name already renamed is refused naming its current name, and nothing changes (swamp-club#6508)", async () => {
+  await withRenameRepo(async (repo, catalogStore, modelId) => {
+    const names = ["old", "mid", "now", "other"];
+    const bytes = (n: number) => new Uint8Array([48 + n]);
+    for (const n of [1, 2, 3]) {
+      await repo.save(testType, modelId, makeData("old"), bytes(n));
+    }
+    await repo.rename(testType, modelId, "old", "mid");
+    const once = await renameState(repo, catalogStore, modelId, names);
+    await assertRejects(
+      () => repo.rename(testType, modelId, "old", "other"),
+      Error,
+      'Data "old" is already renamed to "mid". Rename "mid" instead',
+    );
+    assertEquals(
+      await renameState(repo, catalogStore, modelId, names),
+      once,
+    );
+
+    await repo.rename(testType, modelId, "mid", "now");
+    const twice = await renameState(repo, catalogStore, modelId, names);
+    for (const name of ["old", "mid"]) {
+      await assertRejects(
+        () => repo.rename(testType, modelId, name, "other"),
+        Error,
+        `Data "${name}" is already renamed to "now". Rename "now" instead`,
+      );
+    }
+    assertEquals(
+      await renameState(repo, catalogStore, modelId, names),
+      twice,
+    );
+    assertEquals(await repo.getContent(testType, modelId, "now"), bytes(3));
+  });
+});
+
+Deno.test("rename: a renamed name whose new name was deleted is refused (swamp-club#6508)", async () => {
+  await withRenameRepo(async (repo, _catalogStore, modelId) => {
+    await repo.save(testType, modelId, makeData("old"), new Uint8Array([1]));
+    await repo.rename(testType, modelId, "old", "new");
+    await repo.delete(testType, modelId, "new");
+    await assertRejects(
+      () => repo.rename(testType, modelId, "old", "other"),
+      Error,
+      'Data "old" is already deleted or renamed',
+    );
+    assertEquals(await repo.listVersions(testType, modelId, "other"), []);
+  });
+});
+
+Deno.test("rename: a name saved again after its rename renames its own newest version (swamp-club#6508)", async () => {
+  await withRenameRepo(async (repo, _catalogStore, modelId) => {
+    await repo.save(testType, modelId, makeData("old"), new Uint8Array([1]));
+    await repo.rename(testType, modelId, "old", "new");
+    await repo.save(testType, modelId, makeData("old"), new Uint8Array([2]));
+    const result = await repo.rename(testType, modelId, "old", "other");
+    assertEquals(result.copiedVersion, 3);
+    assertEquals(
+      await repo.getContent(testType, modelId, "other"),
+      new Uint8Array([2]),
+    );
+    assertEquals(
+      await repo.getContent(testType, modelId, "new"),
+      new Uint8Array([1]),
     );
   });
 });

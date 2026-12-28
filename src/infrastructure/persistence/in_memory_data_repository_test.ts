@@ -364,6 +364,55 @@ Deno.test("rename: creates new entry and tombstones old", async () => {
   assertEquals(content, TEST_CONTENT);
 });
 
+Deno.test("rename: a name already renamed is refused naming its current name, and nothing changes (swamp-club#6508)", async () => {
+  const { repo } = createRepo();
+  const rename = async (from: string, to: string) =>
+    await repo.rename(TEST_TYPE, TEST_MODEL_ID, from, to);
+  const versionsOf = async (name: string) =>
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, name);
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "old" }),
+    TEST_CONTENT,
+  );
+  await rename("old", "mid");
+  await rename("mid", "now");
+  const before = [await versionsOf("old"), await versionsOf("mid")];
+  for (const name of ["old", "mid"]) {
+    await assertRejects(
+      () => rename(name, "other"),
+      Error,
+      `Data "${name}" is already renamed to "now". Rename "now" instead`,
+    );
+  }
+  assertEquals(await versionsOf("other"), []);
+  assertEquals([await versionsOf("old"), await versionsOf("mid")], before);
+
+  await rename("now", "other");
+  assertEquals(
+    await repo.getContent(TEST_TYPE, TEST_MODEL_ID, "other"),
+    TEST_CONTENT,
+  );
+});
+
+Deno.test("rename: a renamed name whose new name was deleted is refused (swamp-club#6508)", async () => {
+  const { repo } = createRepo();
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "old" }),
+    TEST_CONTENT,
+  );
+  await repo.rename(TEST_TYPE, TEST_MODEL_ID, "old", "new");
+  await repo.delete(TEST_TYPE, TEST_MODEL_ID, "new");
+  await assertRejects(
+    async () => await repo.rename(TEST_TYPE, TEST_MODEL_ID, "old", "other"),
+    Error,
+    'Data "old" is already deleted or renamed',
+  );
+});
+
 Deno.test("findAllGlobal: reports the rename markers it walks past", async () => {
   const { repo } = createRepo();
   await repo.save(

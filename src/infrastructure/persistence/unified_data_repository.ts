@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { alreadyRenamedError } from "../../domain/data/already_renamed_error.ts";
 import { createHash } from "node:crypto";
 import { yieldToEventLoop } from "../stream/async_queue.ts";
 import { existsSync } from "@std/fs";
@@ -2180,12 +2181,19 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, oldName),
     }, async () => {
-      const oldData = await this.findByName(type, modelId, oldName);
+      // read by its number: without one, a renamed name answers its new name's latest
+      const latest = await this.getLatestVersion(type, modelId, oldName);
+      const oldData = latest === null
+        ? null
+        : await this.findByName(type, modelId, oldName, latest);
       if (!oldData) {
         throw new Error(`Data "${oldName}" not found`);
       }
       if (oldData.isDeleted) {
-        throw new Error(`Data "${oldName}" is already deleted or renamed`);
+        throw alreadyRenamedError(
+          oldName,
+          await this.findByName(type, modelId, oldName),
+        );
       }
 
       const existingNew = await this.findByName(type, modelId, newName);

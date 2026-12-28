@@ -580,7 +580,7 @@ Deno.test("compaction: whichever partitions a copy has installed, and whether or
         { kind: "edit", name: "old", key: 0, text: "a" },
         { kind: "edit", name: "old", key: 0, text: undefined },
         { kind: "compact" },
-      ]]],
+      ], undefined]],
     },
   );
   assertGreater(forgotten, 0);

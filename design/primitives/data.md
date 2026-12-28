@@ -585,7 +585,9 @@ What each removal keeps:
   (`src/domain/data/data_rename_service.ts`, `unified_data_repository.ts`),
   and so does a latest-only `data query` with an exact `name == "<old>"` term,
   through the catalog's rename forwards
-  ([data-query.md](../enablers/data-query.md#rename-forwards)).
+  ([data-query.md](../enablers/data-query.md#rename-forwards)). A name whose
+  latest version is such a tombstone is refused, naming the name its data has
+  now, so a tombstone always carries the name it is stored under.
 
 `gc`, `prune` and `delete` take the global datastore lock. On a remote
 datastore they push their deletions in the same sync. `gc --dry-run` and
