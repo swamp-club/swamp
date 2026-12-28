@@ -167,6 +167,19 @@ class Interleaving {
   }
 }
 
+/** two crashed claims share a generation, and the first one's end stays */
+const STRAY_END: [number[], (number | undefined)[], number, number] = [
+  // deno-fmt-ignore
+  [
+    44, 7, 80, 10, 86, 2, 37, 11, 1, 29, 14, 47, 16, 6, 0, 78, 96, 69, 49, 97,
+    72, 58, 2, 69, 16, 0, 0, 7, 0, 21, 0, 0, 0, 21, 42, 13, 0, 0, 28, 0, 5, 0,
+    0, 0, 0, 0, 33, 43, 0, 0, 0, 0, 0, 0, 0, 0,
+  ],
+  [9, 6],
+  3,
+  1,
+];
+
 Deno.test("claimSignalStart: claims racing removals and crashes never leave two runs holding an item, and the item can be claimed again", async () => {
   await fc.assert(
     fc.asyncProperty(
@@ -263,6 +276,6 @@ Deno.test("claimSignalStart: claims racing removals and crashes never leave two 
         );
       },
     ),
-    { numRuns: 5000 },
+    { numRuns: 5001, examples: [STRAY_END] },
   );
 });

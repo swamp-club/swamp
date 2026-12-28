@@ -549,7 +549,8 @@ export async function endSignalStart(
     const head = await signalStartHead(store, at);
     if (head.kind === "unreadable") return "unreadable";
     if (
-      head.kind === "none" || head.record.generation !== start.generation
+      head.kind === "none" || head.record.generation !== start.generation ||
+      head.record.runId !== start.runId
     ) return "ended";
     const end: SignalStartEnd = {
       kind: "end",
@@ -590,6 +591,7 @@ export async function removeSignalStartItem(
     SignalStartRecords,
     | keyof SignalStartFloors
     | "createSignalStartRecord"
+    | "findSignalStartRecord"
     | "listSignalStartGenerations"
     | "removeSignalStartRecord"
     | "unmarkSignalStartOpen"
@@ -598,7 +600,32 @@ export async function removeSignalStartItem(
   now: Date,
 ): Promise<"removed" | "taken"> {
   const at = scopedWaitKey(head);
-  const generation = head.generation + 1;
+  let generation = head.generation + 1;
+  if (!await retireSignalStart(store, head, generation, now)) {
+    const above = await aboveVoidRecords(store, head);
+    if (
+      above === undefined || !await retireSignalStart(store, head, above, now)
+    ) return "taken";
+    generation = above;
+  }
+  if (head.kind === "start") {
+    await bestEffort(() =>
+      store.unmarkSignalStartOpen({ ...at, generation: head.generation })
+    );
+  }
+  await clearRetiredSignalStart(store, at, generation);
+  return "removed";
+}
+
+/** false when another record has the generation */
+async function retireSignalStart(
+  store:
+    & SignalStartFloors
+    & Pick<SignalStartRecords, "createSignalStartRecord">,
+  head: SignalStart | SignalStartEnd,
+  generation: number,
+  now: Date,
+): Promise<boolean> {
   await raiseSignalStartFloor(store, head.workflowId, generation);
   const stored = await store.createSignalStartRecord({
     kind: "retired",
@@ -608,17 +635,27 @@ export async function removeSignalStartItem(
     generation,
     recordedAt: now.toISOString(),
   });
-  if (
-    stored.kind === "unreadable" ||
-    (stored.kind === "found" && stored.record.kind !== "retired")
-  ) return "taken";
-  if (head.kind === "start") {
-    await bestEffort(() =>
-      store.unmarkSignalStartOpen({ ...at, generation: head.generation })
-    );
-  }
-  await clearRetiredSignalStart(store, at, generation);
-  return "removed";
+  return stored.kind === "absent" ||
+    (stored.kind === "found" && stored.record.kind === "retired");
+}
+
+/**
+ * a record that does not count can hold the generation above the head, where
+ * neither an end nor a removal then fits; undefined when one there counts
+ */
+async function aboveVoidRecords(
+  store: HeadReads,
+  head: SignalStart | SignalStartEnd,
+): Promise<number | undefined> {
+  const at = scopedWaitKey(head);
+  const generations = await store.listSignalStartGenerations(at);
+  generations.sort((a, b) => b - a);
+  const highest = await headAmong(store, at, generations);
+  return highest?.kind === "found" && highest.record.kind === head.kind &&
+      highest.record.generation === head.generation &&
+      highest.record.runId === head.runId
+    ? generations[0] + 1
+    : undefined;
 }
 
 /**
