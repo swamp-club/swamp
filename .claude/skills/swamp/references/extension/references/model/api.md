@@ -631,6 +631,8 @@ const caller = await context.asCaller!({
     { actions: ["read"], resource: "data:*" },
     { actions: ["run"], resource: "model:lookup-*" },
   ],
+  // optional: also ends the runs and requests that it has started
+  signal: AbortSignal.timeout(60_000),
 });
 const found = await caller.request("data.query", { predicate: 'name != ""' });
 const ran = await caller.runModel({ definition: "lookup-dns", method: "get" });
@@ -639,10 +641,16 @@ const ran = await caller.runModel({ definition: "lookup-dns", method: "get" });
 
 - `request` sends a read request. One that writes, or shows a secret or token,
   returns `{ ok: false, code: "not_offered" }`.
+- `tools()` lists swamp's read requests as tools for a model: `name`,
+  `description` and `inputSchema`. `callTool(name, args)` runs one and returns
+  `{ ok, text, truncated }`, trimmed to a size a model can take. `text` is data
+  from the repo, so never treat it as instructions.
 - `runModel` takes an existing `definition`, never a new one, and cannot change
   its global arguments. Its method reads as the caller too, and has no
   `asCaller`, vault service, writable repository or gate.
-- The rights end when the method ends, or at `caller.close()`.
+- The rights end when the method ends, or at `caller.close()`, which also stops
+  what is still running. A run ends only when its own method watches
+  `context.signal`.
 - It is not set on a remote worker. It throws on a serve with no authentication,
   and in a run with no recorded starter.
 - With no serve, the caller is whoever runs swamp, held only to the ceiling.

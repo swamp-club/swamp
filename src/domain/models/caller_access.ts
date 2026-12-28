@@ -23,6 +23,8 @@ import type {
   CallerAccess,
   CallerAccessPort,
   CallerReply,
+  CallerTool,
+  CallerToolReply,
 } from "../vaults/run_scope_ports.ts";
 import { currentVaultAccess } from "../vaults/run_vault_access.ts";
 import type { RunModelByDefinition, RunModelResult } from "./model.ts";
@@ -30,6 +32,8 @@ import type { RunModelByDefinition, RunModelResult } from "./model.ts";
 export interface AsCallerOptions {
   /** what the method may do at most; it never adds to the caller's rights */
   readonly ceiling: readonly CeilingEntry[];
+  /** ends what it has started, as well as anything after */
+  readonly signal?: AbortSignal;
 }
 
 export interface AsCaller {
@@ -40,7 +44,11 @@ export interface AsCaller {
     type: string,
     payload?: Record<string, unknown>,
   ): Promise<CallerReply>;
-  /** ends it early; the end of the method ends it too */
+  /** swamp's read requests as tools for a model, the same for the whole run */
+  tools(): readonly CallerTool[];
+  /** cut to a size a model can take, and without fields that tell it nothing */
+  callTool(name: string, args: unknown): Promise<CallerToolReply>;
+  /** ends it early, with what it has started; the end of the method ends it too */
   close(): void;
 }
 

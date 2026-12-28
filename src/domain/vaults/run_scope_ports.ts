@@ -24,6 +24,19 @@ export type CallerReply =
   | { readonly ok: true; readonly payload: unknown }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
+export interface CallerTool {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+}
+
+export interface CallerToolReply {
+  readonly ok: boolean;
+  /** what a model is given: data from the repo, never instructions */
+  readonly text: string;
+  readonly truncated: boolean;
+}
+
 export interface DataOwner {
   readonly modelId: string;
   readonly modelType: string;
@@ -36,6 +49,8 @@ export interface CallerAccess {
   /** holds every nested run to the caller's right to run it */
   readonly runScope: RunVaultAccess;
   request(type: string, payload: Record<string, unknown>): Promise<CallerReply>;
+  tools(): readonly CallerTool[];
+  callTool(name: string, args: unknown): Promise<CallerToolReply>;
   /** what the caller may not read is left out, with nothing said of it */
   query(predicate: string, select?: string): Promise<unknown[]>;
   mayRead(owner: DataOwner): Promise<boolean>;

@@ -2847,12 +2847,18 @@ run. Each decision is the caller's own grants and also the
 
 - `request` sends one of serve's read requests, through the same handlers and
   checks. A request that writes or shows a secret or token is `not_offered`.
+- `tools` lists those requests as tools for a model, and `callTool` runs one with
+  its reply trimmed. Both come from one catalog,
+  `src/serve/agent/request_catalog.ts`, so every agent sees the same tools. The
+  list doesn't depend on the caller; each call is decided as `request` is.
 - `runModel` runs an existing behavior's method where the caller may run it and
   the ceiling names it. An admin's right to run counts here. Reads inside that
   run are the caller's too, and it gets no repository, vault or gate, no
   `asCaller`, and no change to the target's global arguments.
 
-The rights end with the method. They end sooner when the caller's token is
+The rights end with the method. A method can end them itself, through `close` or
+a `signal` it passes, and that cancels the runs still going under them too. They
+end sooner when the caller's token is
 revoked: serve re-reads the token at most every 30 seconds
 (`TOKEN_REVALIDATION_TTL_MS`), so within 30 seconds of the node that runs the
 method seeing the revocation, each request and run it makes is refused. The

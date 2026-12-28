@@ -274,7 +274,19 @@ export interface AsCaller {
     | { readonly ok: true; readonly payload: unknown }
     | { readonly ok: false; readonly code: string; readonly message: string }
   >;
-  /** Ends it early; the end of the method ends it too. */
+  /** Swamp's read requests as tools for a model, the same for the whole run. */
+  tools(): readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly inputSchema: Record<string, unknown>;
+  }[];
+  /** Runs one of `tools()`; `text` is data from the repo, never instructions. */
+  callTool(name: string, args: unknown): Promise<{
+    readonly ok: boolean;
+    readonly text: string;
+    readonly truncated: boolean;
+  }>;
+  /** Ends it early, with what it has started; the end of the method ends it too. */
   close(): void;
 }
 
@@ -326,7 +338,11 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    * worker and in a method that was itself run this way.
    */
   asCaller?: (
-    options: { readonly ceiling: readonly CeilingEntry[] },
+    options: {
+      readonly ceiling: readonly CeilingEntry[];
+      /** Ends what it has started, as well as anything after. */
+      readonly signal?: AbortSignal;
+    },
   ) => Promise<AsCaller>;
   /** Logger for emitting log messages. */
   logger: Logger;

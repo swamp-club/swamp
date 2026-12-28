@@ -47,6 +47,8 @@ import type {
   MethodResult,
   ModelDefinition,
   ResourceWriteOverrides,
+  RunModelOptions,
+  RunModelResult,
   WorkflowGateApproveOptions,
   WorkflowGateRejectOptions,
 } from "./model.ts";
@@ -216,6 +218,11 @@ function trackedDataWriter(
   });
 }
 
+type NestedRunner = (
+  options: RunModelOptions,
+  signal?: AbortSignal,
+) => Promise<RunModelResult>;
+
 interface HeldAccess {
   readonly open: Set<CallerAccess>;
   ended: boolean;
@@ -248,6 +255,7 @@ export class InProcessExecutor {
   async #asCaller(
     options: AsCallerOptions,
     held: HeldAccess,
+    runNested: NestedRunner | undefined,
   ): Promise<AsCaller> {
     const port = currentCallerAccessPort();
     if (port === undefined) {
@@ -256,13 +264,19 @@ export class InProcessExecutor {
         "caller_access_unavailable",
       );
     }
+    const closed = new AbortController();
+    const signal = AbortSignal.any([
+      this.context.signal,
+      closed.signal,
+      ...(options.signal === undefined ? [] : [options.signal]),
+    ]);
     const access = await port.open({
       behavior: {
         name: this.definition.name,
         version: this.definition.version,
       },
       ceiling: options.ceiling,
-      signal: this.context.signal,
+      signal,
     });
     // the method may have ended while this opened
     if (held.ended) {
@@ -273,11 +287,12 @@ export class InProcessExecutor {
       );
     }
     held.open.add(access);
-    const runModel = this.contextWithWriters?.runModel;
     return {
       request: (type, payload = {}) => access.request(type, payload),
+      tools: () => access.tools(),
+      callTool: (name, args) => access.callTool(name, args),
       runModel: async (target) => {
-        if (runModel === undefined || !("definition" in target)) {
+        if (runNested === undefined || !("definition" in target)) {
           return {
             ok: false,
             error: {
@@ -286,9 +301,16 @@ export class InProcessExecutor {
             },
           };
         }
+        if (signal.aborted) {
+          return { ok: false, error: { message: "This run was stopped" } };
+        }
         const result = await runConfined(
           access,
-          () => runWithVaultAccess(access.runScope, () => runModel(target)),
+          () =>
+            runWithVaultAccess(
+              access.runScope,
+              () => runNested(target, signal),
+            ),
         );
         access.ran(target, result.ok);
         return result;
@@ -296,6 +318,7 @@ export class InProcessExecutor {
       close: () => {
         held.open.delete(access);
         access.close();
+        closed.abort(new UserError("context.asCaller was closed"));
       },
     };
   }
@@ -448,10 +471,11 @@ export class InProcessExecutor {
 
     const nestedRuns = new Set<Promise<unknown>>();
     let callerEnded = false;
+    let runNested: NestedRunner | undefined;
     if (this.modelInvocationService?.invoke) {
       const svc = this.modelInvocationService;
       const callerCtx = this.contextWithWriters;
-      this.contextWithWriters.runModel = (options) => {
+      runNested = (options, signal) => {
         if (callerEnded) {
           return Promise.resolve({
             ok: false,
@@ -461,12 +485,17 @@ export class InProcessExecutor {
             },
           });
         }
-        const nested = svc.invoke(options, callerCtx);
+        const nested = svc.invoke(
+          options,
+          signal === undefined ? callerCtx : { ...callerCtx, signal },
+        );
         const settled = () => void nestedRuns.delete(nested);
         nestedRuns.add(nested);
         nested.then(settled, settled);
         return nested;
       };
+      const run = runNested;
+      this.contextWithWriters.runModel = (options) => run(options);
     }
 
     if (this.workflowGateService) {
@@ -493,7 +522,7 @@ export class InProcessExecutor {
       );
     } else {
       this.contextWithWriters.asCaller = (options) =>
-        this.#asCaller(options, held);
+        this.#asCaller(options, held, runNested);
     }
 
     try {

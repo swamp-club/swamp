@@ -19,25 +19,18 @@
 
 import { z } from "zod";
 import { sanitizeErrorForClient } from "../handlers/shared.ts";
+import type { CallerTool } from "../../domain/vaults/run_scope_ports.ts";
 import type { ServeReply, ServerRequestType } from "../request_dispatch.ts";
 import type { AgentRequester } from "./agent_request.ts";
 import { fitJson, jsonBytes } from "./reply_limit.ts";
 import { CATALOG_TOOLS, type CatalogTool } from "./request_catalog.ts";
 import { toolArguments, toolInputSchema } from "./tool_schema.ts";
-import { matchScore, searchRepo, wordsOf } from "./vocabulary.ts";
+import { searchRepo } from "./vocabulary.ts";
 
-export const TOOL_SEARCH = "tool_search";
-export const TOOL_LOAD = "tool_load";
+export const REPO_SEARCH = "repo_search";
 
 export const MAX_TOOL_REPLY_BYTES = 32 * 1024;
 const REPLY_NOTE_BYTES = 256;
-const MAX_FOUND_TOOLS = 8;
-
-export interface ToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly inputSchema: Record<string, unknown>;
-}
 
 export interface ToolOutcome {
   readonly ok: boolean;
@@ -52,12 +45,6 @@ const SearchArguments = z.strictObject({
   ),
 });
 
-const LoadArguments = z.strictObject({
-  tools: z.array(z.string().max(64)).min(1).max(CATALOG_TOOLS.length).describe(
-    "The names of the tools to load.",
-  ),
-});
-
 const TOOLS = new Map(CATALOG_TOOLS.map((tool) => [tool.tool, tool]));
 
 const failed = (text: string): ToolOutcome => ({
@@ -68,54 +55,36 @@ const failed = (text: string): ToolOutcome => ({
 
 export class AgentToolSession {
   readonly #request: AgentRequester;
-  /** in load order, so the tools a model was already sent keep their place */
-  readonly #loaded = new Set<string>();
 
-  constructor(request: AgentRequester, initial: readonly string[] = []) {
+  constructor(request: AgentRequester) {
     this.#request = request;
-    for (const name of initial) {
-      if (!TOOLS.has(name)) throw new Error(`No tool is named ${name}`);
-      this.#loaded.add(name);
-    }
   }
 
-  static names(): readonly string[] {
-    return CATALOG_TOOLS.map((tool) => tool.tool);
-  }
-
-  definitions(): ToolDefinition[] {
+  /**
+   * every tool, from the start: a provider may refuse a model's earlier
+   * reasoning once the tools it was offered change
+   */
+  definitions(): CallerTool[] {
     return [
       {
-        name: TOOL_SEARCH,
+        name: REPO_SEARCH,
         description:
-          "Find what this repo has that fits some words: tools, and the behaviors with their methods and the workflows you may read. Start here when you do not know a name.",
+          "Find what this repo has that fits some words: the behaviors with their methods and the workflows you may read. Start here when you do not know a name.",
         inputSchema: toolInputSchema(SearchArguments),
       },
-      {
-        name: TOOL_LOAD,
-        description: "Load tools by name, so that you can call them.",
-        inputSchema: toolInputSchema(LoadArguments),
-      },
-      ...[...this.#loaded].map((name) => {
-        const tool = TOOLS.get(name)!;
-        return {
-          name,
-          description: tool.description,
-          inputSchema: toolInputSchema(toolArguments(tool)),
-        };
-      }),
+      ...CATALOG_TOOLS.map((tool) => ({
+        name: tool.tool,
+        description: tool.description,
+        inputSchema: toolInputSchema(toolArguments(tool)),
+      })),
     ];
   }
 
   async call(name: string, args: unknown): Promise<ToolOutcome> {
-    if (name === TOOL_SEARCH) return await this.#search(args);
-    if (name === TOOL_LOAD) return this.#load(args);
+    if (name === REPO_SEARCH) return await this.#search(args);
     const tool = TOOLS.get(name);
     if (tool === undefined) {
       return failed(`There is no tool named ${JSON.stringify(name)}.`);
-    }
-    if (!this.#loaded.has(name)) {
-      return failed(`Load ${name} with ${TOOL_LOAD} first.`);
     }
     const parsed = toolArguments(tool).safeParse(args ?? {});
     if (!parsed.success) return invalidArguments(parsed.error);
@@ -127,49 +96,12 @@ export class AgentToolSession {
     return { ...toolOutcome(tool, reply), request: tool.request };
   }
 
-  #load(args: unknown): ToolOutcome {
-    const parsed = LoadArguments.safeParse(args);
-    if (!parsed.success) return invalidArguments(parsed.error);
-    const unknown = parsed.data.tools.filter((name) => !TOOLS.has(name));
-    for (const name of parsed.data.tools) {
-      if (TOOLS.has(name)) this.#loaded.add(name);
-    }
-    if (unknown.length > 0) {
-      return failed(`There is no tool named ${unknown.join(", ")}.`);
-    }
-    return {
-      ok: true,
-      text: `Loaded ${parsed.data.tools.join(", ")}.`,
-      truncated: false,
-    };
-  }
-
   async #search(args: unknown): Promise<ToolOutcome> {
     const parsed = SearchArguments.safeParse(args);
     if (!parsed.success) return invalidArguments(parsed.error);
     const found = await searchRepo(this.#request, parsed.data.query);
-    return limited({
-      tools: findTools(parsed.data.query).map((tool) => ({
-        name: tool.tool,
-        description: tool.description,
-        loaded: this.#loaded.has(tool.tool),
-      })),
-      ...found,
-    }, MAX_TOOL_REPLY_BYTES);
+    return limited(found, MAX_TOOL_REPLY_BYTES);
   }
-}
-
-function findTools(query: string): CatalogTool[] {
-  const words = wordsOf(query);
-  return CATALOG_TOOLS
-    .map((tool) => ({
-      tool,
-      score: matchScore(words, tool.tool, tool.description),
-    }))
-    .filter(({ score }) => score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, MAX_FOUND_TOOLS)
-    .map(({ tool }) => tool);
 }
 
 function invalidArguments(error: z.ZodError): ToolOutcome {

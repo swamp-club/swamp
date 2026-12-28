@@ -49,14 +49,14 @@ const MAX_WITH_METHODS = 5;
 const MAX_WORKFLOWS_READ = 10_000;
 const MAX_OVERVIEW_BYTES = 4 * 1024;
 
-export function wordsOf(query: string): string[] {
+function wordsOf(query: string): string[] {
   return [
     ...new Set(query.toLowerCase().split(/[^\p{L}\p{N}@/]+/u).filter(Boolean)),
   ];
 }
 
 /** a word in the name counts for more than one in the text beside it */
-export function matchScore(
+function matchScore(
   words: readonly string[],
   name: string,
   text: string,

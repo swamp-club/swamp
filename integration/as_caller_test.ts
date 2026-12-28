@@ -90,6 +90,7 @@ type Tool = (context: MethodContext) => Promise<unknown>;
 interface Setup {
   readonly act: Act;
   readonly ceiling?: CeilingEntry[];
+  readonly signal?: AbortSignal;
   readonly tool?: Tool;
 }
 
@@ -109,7 +110,7 @@ interface Fixture {
 }
 
 async function withAskerIn(
-  { act, ceiling = EVERYTHING, tool = () => Promise.resolve() }: Setup,
+  { act, ceiling = EVERYTHING, signal, tool = () => Promise.resolve() }: Setup,
   fn: (fixture: Fixture) => Promise<void>,
 ): Promise<void> {
   const suffix = crypto.randomUUID().slice(0, 8);
@@ -124,7 +125,7 @@ async function withAskerIn(
         kind: "read",
         arguments: z.object({}),
         execute: async (_args: unknown, context: MethodContext) => {
-          await act(await context.asCaller!({ ceiling }), context);
+          await act(await context.asCaller!({ ceiling, signal }), context);
           return {};
         },
       },
@@ -394,6 +395,109 @@ Deno.test("asCaller: secrets, writes and unknown requests are not offered, whoev
   }, async ({ ask }) => {
     await ask([ADMIN]);
     assertEquals(codes, Array(4 + INHERITED.length).fill("not_offered"));
+  });
+});
+
+/** as a method that watches its signal does: it ends when it is stopped */
+const untilStopped = (signal: AbortSignal) =>
+  new Promise<never>((_resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  });
+
+Deno.test("asCaller: its signal stops a running tool and what the tool started, and not the method", async () => {
+  const stop = new AbortController();
+  const stopped: string[] = [];
+  let depth = 0;
+  let after: unknown;
+  let methodStopped: boolean | undefined;
+  await withAsker({
+    signal: stop.signal,
+    act: async (asCaller, context) => {
+      const ran = await asCaller.runModel(RUN_TOOL);
+      assertEquals(ran.ok, false);
+      after = await asCaller.runModel(RUN_TOOL);
+      methodStopped = context.signal.aborted;
+    },
+    tool: async (context) => {
+      const name = ["tool", "nested"][depth++];
+      const nested = name === "tool"
+        ? context.runModel!(RUN_TOOL)
+        : Promise.resolve(stop.abort(new Error("out of time")));
+      await untilStopped(context.signal).catch(() => stopped.push(name));
+      await nested;
+      context.signal.throwIfAborted();
+    },
+  }, async ({ ask }) => {
+    const frames = await ask([ADMIN]);
+    assert(frames.every((frame) => frame.type !== "error"), text(frames));
+    assertEquals(stopped.toSorted(), ["nested", "tool"]);
+    assertEquals(depth, 2, "a tool started after the stop");
+    assertEquals(after, {
+      ok: false,
+      error: { message: "This run was stopped" },
+    });
+    assertEquals(methodStopped, false);
+  });
+});
+
+Deno.test("asCaller: closing it stops a tool that is still running", async () => {
+  let toolStopped = false;
+  const started = Promise.withResolvers<void>();
+  await withAsker({
+    act: async (asCaller) => {
+      const running = asCaller.runModel(RUN_TOOL);
+      await started.promise;
+      asCaller.close();
+      assertEquals((await running).ok, false);
+      assertEquals((await asCaller.runModel(RUN_TOOL)).ok, false);
+    },
+    tool: async (context) => {
+      started.resolve();
+      await untilStopped(context.signal).catch(() => toolStopped = true);
+      context.signal.throwIfAborted();
+    },
+  }, async ({ ask, audit }) => {
+    await ask([ADMIN]);
+    assert(toolStopped);
+    const runs = audit.filter((event) => event.agent !== undefined);
+    assert(
+      runs.some((event) =>
+        event.action === "model.method.run" && event.outcome === "failure"
+      ),
+      text(runs),
+    );
+  });
+});
+
+Deno.test("asCaller: its ready-made tools show what the caller may read, under serve and locally", async () => {
+  let names: string[] = [];
+  const replies: string[] = [];
+  await withAsker({
+    act: async (asCaller) => {
+      names = asCaller.tools().map((tool) => tool.name);
+      const read = async (name: string, args: unknown) => {
+        const reply = await asCaller.callTool(name, args);
+        replies.push(`${reply.ok} ${reply.text}`);
+      };
+      await read("data_query", { predicate: ALL, select: "name" });
+      await read("vault_get", { name: "erp" });
+      asCaller.close();
+      await read("data_query", { predicate: ALL });
+    },
+  }, async ({ repo, ask, askLocally }) => {
+    await saveTwo(repo);
+    await ask([ASK, may("read", "data", "open-*")]);
+    assert(names.includes("repo_search") && names.includes("data_query"));
+    assertEquals(names.filter((name) => /vault|token|delete/.test(name)), []);
+    const [query, vault, late] = replies.splice(0);
+    assertStringIncludes(query, "open-item");
+    assert(!query.includes("closed-item"), query);
+    assertStringIncludes(vault, "false There is no tool");
+    assert(late.startsWith("false "), late);
+    await askLocally();
+    assertStringIncludes(replies[0], "closed-item");
   });
 });
 

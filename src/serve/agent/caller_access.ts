@@ -67,7 +67,8 @@ import {
   type RunCallerAccess,
   type RunPrincipalInputs,
 } from "../run_vault_access_policy.ts";
-import { createAgentRequester } from "./agent_request.ts";
+import { type AgentRequester, createAgentRequester } from "./agent_request.ts";
+import { AgentToolSession } from "./tool_session.ts";
 
 /**
  * An admin holds no run grant, so their right to run a tool is the admin
@@ -214,6 +215,16 @@ function openAccess(
     agent: agent.key,
   };
   const requestId = crypto.randomUUID();
+  const send: AgentRequester = async (type, payload) => {
+    try {
+      await standing();
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      return { ok: false, code: error.code ?? "", message: error.message };
+    }
+    return await request(type, payload);
+  };
+  const session = new AgentToolSession(send);
   const starter: RunPrincipalInputs = {
     source: "session",
     principal,
@@ -247,14 +258,11 @@ function openAccess(
         methodName: target.method,
       }));
     },
-    request: async (type, payload) => {
-      try {
-        await standing();
-      } catch (error) {
-        if (!(error instanceof UserError)) throw error;
-        return { ok: false, code: error.code ?? "", message: error.message };
-      }
-      return await request(type as ServerRequestType, payload);
+    request: (type, payload) => send(type as ServerRequestType, payload),
+    tools: () => session.definitions(),
+    callTool: async (name, args) => {
+      const { ok, text, truncated } = await session.call(name, args);
+      return { ok, text, truncated };
     },
     mayRead,
     query: async (predicate, select) => {
