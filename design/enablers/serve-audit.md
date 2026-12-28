@@ -84,15 +84,35 @@ Handler → authorizeOrReject / audited() → AuditEmitter → RingBuffer → [c
    `swamp audit verify` reports the chain broken there. Max size is
    configurable (default 100MB).
 6. **StoreSink** batches events and, on a timer or a full batch, writes
-   date-partitioned JSONL (`events/YYYY-MM-DD/<uuid>.jsonl`) to every
-   configured **AuditStore** target. Each target can set its own retention
-   (`retention.days`); a target without one takes the repository's
-   `.swamp.yaml` `garbageCollection.audit` (else `retention`) when
-   `automatic` is on, rounded up to
-   whole days (swamp-club#3473). Old date partitions are deleted
-   automatically. The repository default is read when serve starts, so a
-   change to it needs a restart.
+   date-partitioned JSONL (`events/YYYY-MM-DD/<sequence>-<uuid>.jsonl`) to
+   every configured **AuditStore** target. `<sequence>` is the highest sequence
+   in the object, 16 digits with leading zeros, so a listing shows which object
+   is newest (see [Recovering the chain head](#recovering-the-chain-head)).
+   Each target can set its own retention (`retention.days`); a target without
+   one takes the repository's `.swamp.yaml` `garbageCollection.audit` (else
+   `retention`) when `automatic` is on, rounded up to whole days
+   (swamp-club#3473). Old date partitions are deleted automatically. The
+   repository default is read when serve starts, so a change to it needs a
+   restart.
 7. **RemoteAuditStore** adapts `ControlPlaneStore` with a key prefix.
+
+## Recovering the chain head
+
+A serve that starts with neither WAL segments nor `chain-state.json`, such as a
+container with an empty disk, takes the chain position from its first audit
+store before it listens (`recoverChainHead`, swamp-club#6428). It lists the
+newest day that has events, up to 14 days back, and reads objects from the
+highest sequence in the name downwards until no remaining name is higher than
+the best event found. That is normally one read, however many events the day
+holds. The name only orders the reads: sequence and digest come from the event.
+
+Objects named `<uuid>.jsonl`, with no sequence, are those written by earlier
+versions. Any of them may hold the head, also while a node on an earlier
+version still writes to the store, so all of that day's are read, 16 at a time.
+Earlier versions read every object of the day whatever its name, so both can
+share a store and nothing is migrated.
+
+If a read fails, the chain starts again from sequence 1.
 
 ## Delivery to sinks
 

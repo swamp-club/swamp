@@ -639,6 +639,7 @@ import {
   type AuditStore,
   AuditWal,
 } from "../../domain/serve_audit/mod.ts";
+import { recoverChainHead } from "../../serve/audit_chain_recovery.ts";
 import { StoreSink } from "../../serve/audit_sinks/store_sink.ts";
 import { WalSink } from "../../serve/audit_sinks/wal_sink.ts";
 import { WebSocketSink } from "../../serve/audit_sinks/websocket_sink.ts";
@@ -1450,61 +1451,6 @@ export async function respondToRunCancel(
       callerNestedRunReadDecider(ctx, caller),
     ),
   }, reason));
-}
-
-const CHAIN_RECONSTRUCT_LOOKBACK_DAYS = 14;
-
-async function reconstructChainStateFromStore(
-  store: AuditStore,
-): Promise<{ sequence: number; previousDigest: string } | null> {
-  try {
-    let latestSeq = -1;
-    let latestDigest = "";
-    let found = false;
-    for (let d = 0; d < CHAIN_RECONSTRUCT_LOOKBACK_DAYS; d++) {
-      const date = new Date(Date.now() - d * 86_400_000).toISOString().slice(
-        0,
-        10,
-      );
-      const keys = await store.list(`events/${date}/`);
-      for (const key of keys) {
-        const data = await store.get(key);
-        if (!data) continue;
-        const text = new TextDecoder().decode(data);
-        for (const line of text.split("\n")) {
-          if (!line.trim()) continue;
-          try {
-            const event = JSON.parse(line) as Record<string, unknown>;
-            const seq = event.sequence;
-            const digest = event.digest;
-            if (
-              event.version === 1 &&
-              typeof seq === "number" &&
-              typeof digest === "string"
-            ) {
-              if (seq > latestSeq) {
-                latestSeq = seq;
-                latestDigest = digest;
-                found = true;
-              }
-            }
-          } catch {
-            // skip malformed
-          }
-        }
-      }
-      if (found) break;
-    }
-    if (found) {
-      return {
-        sequence: latestSeq,
-        previousDigest: latestDigest,
-      };
-    }
-  } catch {
-    // best-effort reconstruction
-  }
-  return null;
 }
 
 function cancelNotFoundMessage(
@@ -5667,9 +5613,7 @@ export const serveCommand = new Command()
           );
         }
         if (!chainState) {
-          const reconstructed = await reconstructChainStateFromStore(
-            auditStores[0],
-          );
+          const reconstructed = await recoverChainHead(auditStores[0]);
           if (reconstructed) {
             chainState = new AuditChainState(
               reconstructed.sequence,

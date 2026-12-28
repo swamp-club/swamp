@@ -28,6 +28,7 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 import { createAuditEvent } from "../../domain/serve_audit/audit_event.ts";
+import { sequenceOfAuditKey } from "../../domain/serve_audit/audit_event_key.ts";
 import type { AuditStore } from "../../domain/serve_audit/audit_store.ts";
 import { withSpan } from "../../infrastructure/tracing/mod.ts";
 import { withCapturedSpans } from "../../infrastructure/tracing/span_test_helpers.ts";
@@ -144,6 +145,34 @@ Deno.test("StoreSink: partitions by date", async () => {
   const keys = [...store.written.keys()].sort();
   assertStringIncludes(keys[0], "events/2026-09-04/");
   assertStringIncludes(keys[1], "events/2026-09-05/");
+});
+
+Deno.test("StoreSink: names each date's object with the highest sequence it holds", async () => {
+  const store = createMockStore();
+  const sink = new StoreSink({ stores: [store], flushIntervalMs: 60_000 });
+  const chained = (sequence: number, timestamp: string) => ({
+    ...makeEvent("a", timestamp),
+    version: 1,
+    sequence,
+    digest: "d",
+  });
+
+  await sink.write([
+    chained(8, "2026-09-04T23:59:58.000Z"),
+    chained(9, "2026-09-04T23:59:59.000Z"),
+    chained(10, "2026-09-05T00:00:00.000Z"),
+  ]);
+  await sink.flush();
+  await sink.write([makeEvent("unchained", "2026-09-06T00:00:00.000Z")]);
+  await sink.close();
+
+  assertEquals(
+    [...store.written.keys()].map((key) => [
+      key.split("/")[1],
+      sequenceOfAuditKey(key),
+    ]),
+    [["2026-09-04", 9], ["2026-09-05", 10], ["2026-09-06", null]],
+  );
 });
 
 Deno.test("StoreSink: writes to multiple stores", async () => {
