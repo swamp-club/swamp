@@ -70,6 +70,24 @@ Deno.test("AgentToolSession: sends defaults the model may override, and fixed ar
   assertEquals(fixed.ok, false);
 });
 
+Deno.test("AgentToolSession: a tool or argument named as an object's own parts is unknown", async () => {
+  const { request, sent } = answering({});
+  const session = loaded(request);
+  for (
+    const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]
+  ) {
+    assertEquals((await session.call(name, {})).ok, false, name);
+    assertEquals(
+      (await session.call("tool_load", { tools: [name] })).ok,
+      false,
+      name,
+    );
+    const args = JSON.parse(`{"predicate": "true", "${name}": 1}`);
+    assertEquals((await session.call("data_query", args)).ok, false, name);
+  }
+  assertEquals(sent, []);
+});
+
 Deno.test("AgentToolSession: dropped fields go from the record, never from a person's own data", async () => {
   const { request } = answering({
     "data.query": results([{

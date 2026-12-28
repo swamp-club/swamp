@@ -37,10 +37,14 @@ async function sites(pattern: RegExp): Promise<string[]> {
 }
 
 Deno.test("agent rules: only the agent runtime names a connection's agent", async () => {
-  // the agent's own requester, and the declaration
+  // a method acting as its caller, the requester, and the declaration
   assertPinnedSet(
     await sites(/\bsetConnectionAgent\(/g),
-    ["src/serve/agent/agent_request.ts#1", "src/serve/handlers/shared.ts#1"],
+    [
+      "src/serve/agent/agent_request.ts#1",
+      "src/serve/agent/caller_access.ts#1",
+      "src/serve/handlers/shared.ts#1",
+    ],
     "calls that set a connection's agent",
     "an agent set from anything a client sends lets that client choose its ceiling",
   );
@@ -61,6 +65,27 @@ Deno.test("agent rules: one predicate says whether a caller is under a ceiling",
   );
 });
 
+Deno.test("agent rules: only asCaller.runModel lets an agent run on its caller's admin right", async () => {
+  assertPinnedSet(
+    (await sites(/\badminFallbackDecision\(/g)).filter((site) =>
+      site.startsWith("src/serve/agent/")
+    ),
+    ["src/serve/agent/caller_access.ts#1"],
+    "admin fallbacks made for an agent",
+    "a request that rests on it can run whatever the ceiling names",
+  );
+  // the declaration, and the step policy of asCaller.runModel
+  assertPinnedSet(
+    await sites(/\btoolRunDecisions\(/g),
+    [
+      "src/serve/agent/caller_access.ts#1",
+      "src/serve/agent/caller_access.ts#2",
+    ],
+    "uses of the admin right for a tool run",
+    "a request that rests on it can run whatever the ceiling names",
+  );
+});
+
 Deno.test("agent rules: no request names an agent for its own connection", async () => {
   assertEquals(await sites(/payload\??\.agent\b/g), []);
 });
@@ -76,6 +101,8 @@ const AGENT_LEFT_UNDEFINED = [
   "src/libswamp/extensions/doctor_signal_triggers.ts#1",
   "src/serve/admin_auth.ts#1",
   "src/serve/admin_auth.ts#2",
+  // the caller's own admin right, once the ceiling has named the run
+  "src/serve/agent/caller_access.ts#1",
   "src/serve/datastore_api.ts#1",
   // access.can-i answers what the caller may do
   "src/serve/handlers/access_handlers.ts#1",

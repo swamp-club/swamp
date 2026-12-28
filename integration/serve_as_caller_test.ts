@@ -144,6 +144,9 @@ async function withAsker(
   }
 }
 
+/** names every plain object answers to */
+const INHERITED = ["constructor", "__proto__", "toString", "hasOwnProperty"];
+
 const RUN_TOOL = { definition: "tool", method: "look" };
 const ALL = 'name != ""';
 const text = (value: unknown) => JSON.stringify(value) ?? "";
@@ -283,7 +286,7 @@ Deno.test("asCaller: secrets, writes and unknown requests are not offered, whoev
           "access.token.list",
           "model.delete",
           "no.such.request",
-          "constructor",
+          ...INHERITED,
         ]
       ) {
         const reply = await asCaller.request(type);
@@ -292,7 +295,38 @@ Deno.test("asCaller: secrets, writes and unknown requests are not offered, whoev
     },
   }, async ({ ask }) => {
     await ask([ADMIN]);
-    assertEquals(codes, Array(5).fill("not_offered"));
+    assertEquals(codes, Array(4 + INHERITED.length).fill("not_offered"));
+  });
+});
+
+Deno.test("asCaller: a behavior, method or argument named as an object's own parts is unknown", async () => {
+  const outcomes: [string, string][] = [];
+  let toolRan = false;
+  await withAsker({
+    act: async (asCaller) => {
+      const said = async (
+        expected: string,
+        options: Parameters<AsCaller["runModel"]>[0],
+      ) => {
+        const ran = await asCaller.runModel(options);
+        outcomes.push([expected, ran.ok ? "ran" : ran.error.message]);
+      };
+      for (const name of INHERITED) {
+        await said("not found", { ...RUN_TOOL, definition: name });
+        await said("not found on", { ...RUN_TOOL, method: name });
+        // as a model sends it: JSON makes __proto__ a key of its own
+        const args = JSON.parse(`{"${name}": {"address": "mine"}}`);
+        await said("Unknown argument", { ...RUN_TOOL, arguments: args });
+      }
+    },
+    tool: () => Promise.resolve(void (toolRan = true)),
+  }, async ({ ask }) => {
+    await ask([ADMIN]);
+    assertEquals(outcomes.length, 3 * INHERITED.length);
+    for (const [expected, message] of outcomes) {
+      assertStringIncludes(message, expected);
+    }
+    assertEquals(toolRan, false);
   });
 });
 

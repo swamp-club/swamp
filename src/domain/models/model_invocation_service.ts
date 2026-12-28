@@ -248,12 +248,22 @@ interface RoutedArgs {
   methodArgs: Record<string, unknown>;
 }
 
+/** a name every object inherits, such as constructor, is no method */
+function ownMethod(
+  modelDef: ModelDefinition,
+  name: string,
+): ModelDefinition["methods"][string] | undefined {
+  return Object.hasOwn(modelDef.methods, name)
+    ? modelDef.methods[name]
+    : undefined;
+}
+
 function routeArguments(
   args: Record<string, unknown>,
   methodName: string,
   modelDef: ModelDefinition,
 ): RoutedArgs | RunModelResult {
-  const method = modelDef.methods[methodName];
+  const method = ownMethod(modelDef, methodName);
   if (!method) {
     return wordedFailure((w) =>
       `Method "${methodName}" not found on ${w.noun} type "${modelDef.type.normalized}".`
@@ -278,7 +288,10 @@ function routeArguments(
   const unknownKeys: string[] = [];
 
   for (const [key, value] of Object.entries(args)) {
-    if (methodKeys.has(key)) {
+    // assigning it would replace the object's prototype, not add an argument
+    if (key === "__proto__") {
+      unknownKeys.push(key);
+    } else if (methodKeys.has(key)) {
       methodArgs[key] = value;
     } else if (globalKeys.has(key)) {
       globalArgs[key] = value;
@@ -907,7 +920,7 @@ export class ModelInvocationService {
       const schemas = [
         [modelDef.globalArguments, resolvedDefinition.globalArguments],
         [
-          modelDef.methods[methodName]?.arguments,
+          ownMethod(modelDef, methodName)?.arguments,
           resolvedDefinition.getMethodArguments(methodName),
         ],
       ] as const;
@@ -959,7 +972,7 @@ export class ModelInvocationService {
       );
     }
 
-    if (!modelDef.methods[options.method]) {
+    if (!ownMethod(modelDef, options.method)) {
       return wordedFailure((w) =>
         `Method "${options.method}" not found on ${w.noun} type "${modelDef.type.normalized}".`
       );
@@ -987,7 +1000,7 @@ export class ModelInvocationService {
       );
     }
 
-    if (!modelDef.methods[options.method]) {
+    if (!ownMethod(modelDef, options.method)) {
       return wordedFailure((w) =>
         `Method "${options.method}" not found on ${w.noun} type "${options.modelType}".`
       );
