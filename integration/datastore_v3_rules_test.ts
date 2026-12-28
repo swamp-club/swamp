@@ -331,6 +331,10 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // serve's own background confirm warns in its own words, not a command's
   "src/serve/unconfirmed_replication.ts -> src/domain/datastore_v3/litestream_replication.ts",
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/writer_lease.ts",
+  // a run's step waits until its start is published under the run's own lease
+  "src/serve/run_publisher.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
+  "src/serve/run_publisher.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
+  "src/serve/run_publisher.ts -> src/domain/datastore_v3/writer_lease.ts",
   // swamp-club#3690: the first v3 open of a checkout refuses one whose
   // .swamp holds records, and `doctor datastores --repair` moves them aside.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_checkout_join.ts",

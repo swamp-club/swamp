@@ -2612,6 +2612,9 @@ model"), all dormant. The opt-in is a later issue.
   run's record, so a step it shows started never reads as `pending`.
   `workflow history get` and `workflow cancel` read a running run's journal
   too, and show such a step `running`.
+- **Published start** (swamp-club#6492): a step start that, with everything its
+  run committed before it, the replica holds and a takeover restores. On a
+  replicating datastore a step serve runs works only once its start is one.
 
 **Partitions are aggregates.** A partition key is built only by
 `partitionOf()` (`partition_key.ts`) from the identity of the aggregate it
@@ -2825,8 +2828,20 @@ these.
    `forEach` iteration a paced save added), or holds from an older start,
    reads as `unknown`. A step that ends while a sibling still runs stays
    paced, so recovery may ask about a parallel step that had already ended;
-   that is the safe direction, and an end marker could not stand in for the
-   record, which holds the step's outputs. Starts are never removed during a
+   that is the safe direction. Where serve runs the workflow on a replicating
+   datastore, the journal also takes each step's end, holding what the record
+   says of that step, its outputs included (swamp-club#6492): a start is
+   published there before its step works, and without the ends before it a
+   finished step would look cut off. Committing the whole record instead stored
+   538 MiB for 500 steps, against 7 MiB. An end names the attempt it belongs to,
+   compared for equality and never by time, so a step a resume reset is not
+   taken as ended. The whole record is committed instead for a step that ran a
+   nested run, whose own last record may still be staged, and for one whose
+   record holds a vault reference, which only the record tells from the same
+   text. An older swamp refuses an entry with an end and counts the step as cut
+   off, as before. A forwarded commit may not carry one. Once the
+   run's last record is committed its ends are removed, also those of a process
+   that died, and compaction frees their space. Starts are never removed during a
    run: a removal staged with a record save could land without that save. A
    recovery's reset withdraws the start of a step it resets only once the
    committed record already shows that step settled, and a run's starts go

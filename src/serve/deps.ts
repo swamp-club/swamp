@@ -24,6 +24,7 @@ import {
   repoUnitOfWorkFactory,
   runInRootUnitOfWork,
 } from "../infrastructure/persistence/repo_unit_of_work.ts";
+import { serveRunPublisher } from "./run_publisher.ts";
 import { WorkflowRunCheckpointer } from "../infrastructure/persistence/workflow_run_checkpointer.ts";
 import { withCommittedUnknownSteps } from "./handlers/shared.ts";
 import {
@@ -762,7 +763,15 @@ export async function executeWorkflowWithLocks(
     )
     : undefined;
 
-  const runCheckpointer = new WorkflowRunCheckpointer(repoContext);
+  const publisher = await serveRunPublisher(
+    repoDir,
+    repoContext,
+    datastoreConfig,
+    signal,
+  );
+  const runCheckpointer = new WorkflowRunCheckpointer(repoContext, {
+    publisher,
+  });
   const deps = await createWorkflowRunDeps(
     repoDir,
     repoContext,
@@ -935,6 +944,15 @@ export async function executeWorkflowWithLocks(
     );
     throw withCommittedUnknownSteps(error, runCheckpointer);
   }).finally(() => runCheckpointer.close());
+  // no reply waits for this run's end, so nothing else would confirm it soon
+  if (
+    options.triggerSource === "webhook" || options.triggerSource === "schedule"
+  ) {
+    await publisher?.published().catch((error) => {
+      logger
+        .warn`The end of a ${options.triggerSource} run is saved here and is not published yet: ${error}`;
+    });
+  }
 }
 
 async function finishRunTelemetry(

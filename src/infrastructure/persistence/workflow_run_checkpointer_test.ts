@@ -1091,3 +1091,256 @@ Deno.test("WorkflowRunCheckpointer: a flush landing while a trailing checkpoint 
   await waitFor(() => commitLog.calls() === 2, "the pushed-back checkpoint");
   await checkpointer.close();
 });
+
+/** a publisher whose publishes the test settles, over the appends it covers */
+function heldPublisher(appended: () => number) {
+  const waiting: {
+    readonly covers: number;
+    readonly resolve: () => void;
+    readonly reject: (error: unknown) => void;
+  }[] = [];
+  return {
+    waiting,
+    published: () =>
+      new Promise<void>((resolve, reject) => {
+        waiting.push({ covers: appended(), resolve, reject });
+      }),
+  };
+}
+
+async function publishedRun(
+  repo: YamlWorkflowRunRepository,
+  run: WorkflowRun,
+  answer: () => Promise<OpenUnitAppend> = () => Promise.resolve("committed"),
+) {
+  const commitLog = journalEngine(answer);
+  const publisher = heldPublisher(() => commitLog.appended.length);
+  const checkpointer = new WorkflowRunCheckpointer(
+    { commitLog, workflowRunRepo: repo },
+    { intervalMs: 60_000, now: () => 0, publisher },
+  );
+  const save = async () => {
+    await repo.save(createWorkflowId(run.workflowId), run);
+    await checkpointer.checkpoint(run);
+  };
+  run.start();
+  await save();
+  run.jobs[0].start();
+  return { commitLog, publisher, checkpointer, save };
+}
+
+Deno.test("WorkflowRunCheckpointer: with a publisher, a step's start resolves only once a publish covers it and the end of the step before it", async () => {
+  await withRunRepo(async (repo) => {
+    const run = twoStepRun();
+    const { commitLog, publisher, checkpointer, save } = await publishedRun(
+      repo,
+      run,
+    );
+    const [a, b] = run.jobs[0].steps;
+    a.start(new Date(1_000));
+    let started = false;
+    const first = save().then(() => started = true);
+    await waitFor(() => publisher.waiting.length === 1, "the first publish");
+    assertEquals(started, false);
+    assertEquals(publisher.waiting[0].covers, 2);
+    publisher.waiting[0].resolve();
+    await first;
+
+    a.succeed();
+    b.start(new Date(2_000));
+    const second = save();
+    await waitFor(() => publisher.waiting.length === 2, "the second publish");
+    // the record, a's start, a's end and b's start
+    assertEquals(publisher.waiting[1].covers, 4);
+    assertEquals(commitLog.appended.map((entry) => entry.kind), [
+      "run.update",
+      "run-start.save",
+      "run-start.save",
+      "run-start.save",
+    ]);
+    publisher.waiting[1].resolve();
+    await second;
+    assertEquals(checkpointer.committedUnknownSteps(run.id), ["b"]);
+
+    const stale = await repo.findStepStarts(
+      createWorkflowId(run.workflowId),
+      run.id,
+    );
+    assertEquals(
+      stale.filter((entry) => entry.end !== undefined).map((entry) =>
+        entry.stepName
+      ),
+      ["a"],
+    );
+    await checkpointer.close();
+  });
+});
+
+Deno.test("WorkflowRunCheckpointer: with a publisher, a start that can no longer be published rejects, and one publish covers the steps that start together", async () => {
+  await withRunRepo(async (repo) => {
+    const run = twoStepRun();
+    const { publisher, checkpointer, save } = await publishedRun(repo, run);
+    for (const step of run.jobs[0].steps) step.start(new Date(1_000));
+    const saves = save();
+    await waitFor(() => publisher.waiting.length === 1, "the publish");
+    publisher.waiting[0].reject(new Error("the lease is lost"));
+    const error = await assertRejects(() => saves, StepStartUnrecordedError);
+    assertEquals(error.start.stepName, "a");
+
+    // still unpublished, so the next save of the run waits again
+    const again = save();
+    await waitFor(() => publisher.waiting.length === 2, "the second publish");
+    publisher.waiting[1].resolve();
+    await again;
+    await save();
+    assertEquals(publisher.waiting.length, 2);
+    await checkpointer.close();
+  });
+});
+
+Deno.test("WorkflowRunCheckpointer: with a publisher, a step that ends beside a longer one asks for a publish and does not wait for it", async () => {
+  await withRunRepo(async (repo) => {
+    const run = twoStepRun();
+    const { commitLog, publisher, checkpointer, save } = await publishedRun(
+      repo,
+      run,
+    );
+    for (const step of run.jobs[0].steps) step.start(new Date(1_000));
+    const starts = save();
+    await waitFor(() => publisher.waiting.length === 1, "the publish");
+    publisher.waiting[0].resolve();
+    await starts;
+    run.jobs[0].steps[0].succeed();
+    await save();
+    assertEquals(publisher.waiting.length, 2);
+    assertEquals(publisher.waiting[1].covers, commitLog.appended.length);
+    publisher.waiting[1].resolve();
+    await checkpointer.close();
+  });
+});
+
+Deno.test("WorkflowRunCheckpointer: with a publisher, an end that cannot be committed holds back the next step, and alone is tried again", async () => {
+  await withRunRepo(async (repo) => {
+    const run = twoStepRun();
+    let fail = false;
+    const { publisher, checkpointer, save } = await publishedRun(
+      repo,
+      run,
+      () =>
+        fail
+          ? Promise.reject(new Error("unreachable"))
+          : Promise.resolve("committed"),
+    );
+    const [a, b] = run.jobs[0].steps;
+    a.start(new Date(1_000));
+    const first = save();
+    await waitFor(() => publisher.waiting.length === 1, "the publish");
+    publisher.waiting[0].resolve();
+    await first;
+    a.succeed();
+    fail = true;
+    await save();
+    assertEquals(publisher.waiting.length, 1);
+    b.start(new Date(2_000));
+    await assertRejects(() => save(), StepStartUnrecordedError);
+    assertEquals(publisher.waiting.length, 1);
+    fail = false;
+    const second = save();
+    await waitFor(() => publisher.waiting.length === 2, "the second publish");
+    assertEquals(publisher.waiting[1].covers >= 4, true);
+    publisher.waiting[1].resolve();
+    await second;
+    await checkpointer.close();
+  });
+});
+
+Deno.test("WorkflowRunCheckpointer: with a publisher, a run's journalled ends go only once its last record is committed", async () => {
+  await withRunRepo(async (repo) => {
+    const run = newRun();
+    let end: OpenUnitCheckpoint = "refused";
+    const commitLog = {
+      ...journalEngine(() => Promise.resolve("committed")),
+      checkpointOpenUnit: () => Promise.resolve(end),
+    };
+    const start = async () => {
+      const checkpointer = new WorkflowRunCheckpointer(
+        { commitLog, workflowRunRepo: repo },
+        {
+          intervalMs: 60_000,
+          publisher: { published: () => Promise.resolve() },
+        },
+      );
+      await repo.save(createWorkflowId(run.workflowId), run);
+      await checkpointer.checkpoint(run);
+      return checkpointer;
+    };
+    const endsLeft = async () =>
+      (await repo.findStepStarts(createWorkflowId(run.workflowId), run.id))
+        .filter((entry) => entry.end !== undefined).length;
+    run.start();
+    run.jobs[0].start();
+    run.jobs[0].steps[0].start(new Date(1_000));
+    const first = await start();
+    run.jobs[0].steps[0].succeed();
+    await repo.save(createWorkflowId(run.workflowId), run);
+    await first.checkpoint(run);
+    assertEquals(await endsLeft(), 1);
+    run.jobs[0].succeed();
+    run.complete();
+    await repo.save(createWorkflowId(run.workflowId), run);
+    await first.checkpoint(run);
+    assertEquals(await endsLeft(), 1);
+    await first.close();
+
+    // another process that ends the run removes what the first one left
+    end = "committed";
+    const second = await start();
+    assertEquals(await endsLeft(), 0);
+    await second.close();
+  });
+});
+
+Deno.test("WorkflowRunCheckpointer: with a publisher, the end of a step whose record holds a vault reference commits the whole record, and is never journalled", async () => {
+  for (const [referenced, kinds] of [[0, ["run.update"]], [1, []]] as const) {
+    await withRunRepo(async (repo) => {
+      const run = twoStepRun();
+      const { commitLog, publisher, checkpointer, save } = await publishedRun(
+        repo,
+        run,
+      );
+      const plain = run.toPersistedData.bind(run);
+      run.toPersistedData = () => ({
+        ...plain(),
+        writtenReferences: [{
+          path: ["jobs", 0, "steps", referenced, "output", "value"],
+          occurrence: 0,
+          vaultName: "v",
+          key: "k",
+          encoding: "raw",
+          dataOrigin: false,
+        }],
+      });
+      run.jobs[0].steps[0].start(new Date(1_000));
+      const started = save();
+      await waitFor(() => publisher.waiting.length === 1, "the publish");
+      publisher.waiting[0].resolve();
+      await started;
+      const before = commitLog.appended.length;
+      run.jobs[0].steps[0].succeed({ value: "${{ vault.get('v', 'k') }}" });
+      await save();
+      const ends = (await repo.findStepStarts(
+        createWorkflowId(run.workflowId),
+        run.id,
+      )).filter((entry) => entry.end !== undefined);
+      // a reference in another step's record does not matter to this one's end
+      assertEquals(ends.length, referenced === 0 ? 0 : 1);
+      assertEquals(
+        commitLog.appended.slice(before).map((entry) => entry.kind)
+          .filter((kind) => kind !== "run-start.save"),
+        [...kinds],
+      );
+      publisher.waiting[1]?.resolve();
+      await checkpointer.close();
+    });
+  }
+});

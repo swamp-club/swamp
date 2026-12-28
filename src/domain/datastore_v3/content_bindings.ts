@@ -779,6 +779,8 @@ export function judgeRunStart(context: RunStartContext): string | undefined {
   } catch {
     return "its content is not a step start";
   }
+  // only the serve that runs a step journals its end
+  if (start.end !== undefined) return "it holds a step's end";
   if (
     !sameId(start.workflowId, context.workflowId) ||
     !sameId(start.runId, context.runId)

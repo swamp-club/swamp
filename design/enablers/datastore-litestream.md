@@ -1416,7 +1416,8 @@ a later one), on its 30-second
 replication probe as well as at its drains and shutdown, since its commits
 replicate passively. A takeover after serve dies keeps every commit up to its
 last probe. Since Phase 4D3 that window holds only commits nothing
-acknowledged: a write request publishes its own head before it answers. A retake after
+acknowledged: a write request publishes its own head before it answers, and a
+workflow run publishes before each step starts (swamp-club#6492). A retake after
 another writer makes the copy current through the same path, restoring into
 serve's open store in place, then prepares its lineage before it holds a
 sidecar again. From the retake until that restore lands, the copy is not
@@ -1857,10 +1858,44 @@ user. The 30 s probe stays their backstop:
 
 - bookkeeping GC, boot reconciliation and method-run settle;
 - token GC and secret migration, worker GC, and shutdown interrupt;
-- scheduled and webhook runs (a webhook replies `queued` before its run);
 - nested-run cascades;
 - worker data-plane and capability writes. These reply to a worker, whose
   step reaches a client only through the run's confirmed terminal.
+
+**A workflow run serve executes publishes as it goes** (swamp-club#6492),
+whatever started it. Until then its head moved on the probe alone: a serve that
+died within 30 s of a run's start left the next one no trace of the run, though
+its steps had worked outside, and Litestream had uploaded its commits. The rule
+is that a step starts its work only once its **published start** is there: a
+published head covers its start and everything the run committed before. So:
+
+- a run a takeover does not find never started a step;
+- a step that ended before the next one started is known to have ended, and is
+  not run again;
+- a step cut off, or one that ended within one publish of the crash, may run
+  again. That gap cannot be zero, so what a step does outside has to be safe to
+  repeat.
+
+`WorkflowRunCheckpointer` waits for a `RunPublisher`, which serve implements
+over `confirmV3Replicated` (`src/serve/run_publisher.ts`). Steps that start
+together share one publish, and runs waiting at the same time share syncs, as
+requests do. A step that ends beside a longer one asks for a publish and does
+not wait for it. A webhook's or scheduled run confirms its end too. Where
+nothing replicates there is no publisher, and nothing waits.
+
+A bucket that is slow or away makes the step wait, never fail: each
+confirmation has a request's deadline and is tried again, at most every 5 s,
+with a warning after 10 s. The wait ends when the run is cancelled or serve
+shuts down, or when the lease is lost, and the step has then not started. A
+confirmation also counts only under the fence the run began with: a lease lost
+and taken back at once restores another writer's log, which the start may not be
+in, and confirming that log would say nothing about the start.
+Before, the run went on until the lease was lost and its work was thrown away.
+A step waiting this way may hold its behavior's lock, since the lock is asked
+for while the start is saved.
+
+A run by hand on the command line confirms at its own end and is not covered,
+nor is a write in the middle of a method (swamp-club#6382).
 
 The sync gate is unwired on filesystem datastores, so the confirmation never
 waits inside it. If a gate is ever wired for v3, the wait must stay outside the

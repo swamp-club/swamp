@@ -38,6 +38,7 @@ import {
 } from "../packages/testing/in_memory_remote.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
+import { serveRunPublisher } from "../src/serve/run_publisher.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withSpan } from "../src/infrastructure/tracing/tracer.ts";
 import {
@@ -1721,6 +1722,60 @@ Deno.test({
     } finally {
       logBucketWriteRetriesAt("debug");
     }
+  },
+});
+
+Deno.test({
+  name:
+    "v3 bucket: a run of short steps is slowed to GCS's per-object mutation rate, and every step's start is published (swamp-club#6492)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    const steps = 6;
+    const clock = phasedClock();
+    await withRoot(async (root, bucket) => {
+      const repoDir = join(root, "repo");
+      await initRepo(repoDir);
+      assertEquals(errorOf(await setupBucket(repoDir, bucket)), undefined);
+      const follower = join(root, "follower");
+      await cloneRepo(repoDir, follower);
+      await withSidecar(root, async () => {
+        await writeIn(repoDir, 1);
+        const { repoContext } = await requireInitializedRepo({
+          repoDir,
+          outputMode: "json",
+        });
+        const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+        const location = await v3DatastoreConfigOf(repoDir, datastoreConfig);
+        await holdV3Writer(location, repoDir, { retakeLost: true });
+        const publisher = await serveRunPublisher(
+          repoDir,
+          repoContext,
+          datastoreConfig,
+        );
+        assert(publisher !== undefined, "a bucket datastore publishes");
+        clock.enforce();
+        for (let step = 0; step < steps; step++) {
+          await commitThrough(repoDir, location, 1);
+          await publisher.published();
+        }
+        const heads = bucket.remote.mutations().filter((m) =>
+          HEAD_KEY.test(m.key)
+        );
+        const refused = heads.filter((m) => m.refused);
+        assert(refused.length > 0, "the bucket refused no head write");
+        const late = refused.filter((m) => m.at - refused[0].at > 3_000);
+        assertEquals(late, [], `${refused.length} refused head writes`);
+        await closeV3Datastores();
+        clock.stop();
+        assertEquals(await restoredCommits(follower), 1 + steps);
+      });
+    }, {
+      mutationRateLimit: {
+        intervalMs: 1_000,
+        provider: "gcs",
+        now: clock.now,
+      },
+    });
   },
 });
 

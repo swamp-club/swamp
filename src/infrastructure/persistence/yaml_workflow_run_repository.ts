@@ -1405,6 +1405,29 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     );
   }
 
+  /** only once the run's record is committed, or a finished step looks cut off */
+  async removeStepEnds(
+    workflowId: WorkflowId,
+    runId: WorkflowRunId,
+    append: (removals: readonly TypedChange[]) => Promise<unknown>,
+  ): Promise<number> {
+    const dir = this.getStartsDir(workflowId, runId);
+    const ends = (await this.findStepStarts(workflowId, runId))
+      .filter((start) => start.end !== undefined)
+      .map((end) => join(dir, end.fileName));
+    const change = new RunStartChanges(workflowId, runId);
+    for (let at = 0; at < ends.length; at += MAX_COMMIT_OPS) {
+      const batch = ends.slice(at, at + MAX_COMMIT_OPS);
+      await append(batch.map((path) => change.remove(this.keyOf(path))));
+      for (const path of batch) {
+        await Deno.remove(path).catch((error) => {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        });
+      }
+    }
+    return ends.length;
+  }
+
   /**
    * the record as the checkout holds it now, for a caller committing it on its
    * own; undefined when the run has no record
