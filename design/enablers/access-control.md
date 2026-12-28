@@ -794,7 +794,7 @@ token with an OAuth identity, or one not issued to a person, never needs the
 read. This is a denial, not a revocation: nothing is
 written, each serve instance applies its own lists, and adding the person back
 restores the same credential without a new login or consent. Tokens minted with
-`swamp access token create` are outside admission. A delegation's collectives
+`swamp access token mint` are outside admission. A delegation's collectives
 are those swamp-club last reported, refreshed by the people read every 5 minutes
 (see [Keeping in step with swamp-club](#keeping-in-step-with-swamp-club)), and a
 change that drops admission closes the delegation's sessions at once; removing
