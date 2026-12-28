@@ -177,7 +177,13 @@ export async function* v2NamesFromRepository(
     relative(datastoreRoot, path).split(SEPARATOR).join("/");
   const readName = async (key: DataNameKey): Promise<V2NameView> => {
     const { type, modelId, dataName } = key;
-    const latest = await repository.findByName(type, modelId, dataName)
+    // read by its number: without one, a renamed name answers its new name's latest
+    const latest = await repository.ownLatestVersion(type, modelId, dataName)
+      .then((own) =>
+        own === null
+          ? null
+          : repository.findByName(type, modelId, dataName, own)
+      )
       .catch(() => null);
     const versions = [];
     for (

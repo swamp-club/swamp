@@ -65,6 +65,15 @@ const arbStep: fc.Arbitrary<V2StoreStep> = fc.oneof(
     model: fc.integer({ min: 0, max: 2 }),
     name: fc.integer({ min: 0, max: 3 }),
   }),
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      kind: fc.constant("rename" as const),
+      model: fc.integer({ min: 0, max: 2 }),
+      name: fc.integer({ min: 0, max: 3 }),
+      to: fc.integer({ min: 0, max: 3 }),
+    }),
+  },
   fc.record({
     kind: fc.constant("gc" as const),
     model: fc.integer({ min: 0, max: 2 }),
@@ -89,12 +98,42 @@ const arbStep: fc.Arbitrary<V2StoreStep> = fc.oneof(
 
 type Mutation = "flip_raw_byte" | "delete_v2_version" | "drop_manifest_entry";
 
+/** the versions a rename left on old names, each naming its new name */
+async function renameMarkers(datastoreRoot: string): Promise<number> {
+  let markers = 0;
+  for await (
+    const file of walkFs(join(datastoreRoot, "data"), { includeDirs: false })
+  ) {
+    if (
+      file.name === "metadata.yaml" &&
+      /^renamedTo:/m.test(await Deno.readTextFile(file.path))
+    ) markers++;
+  }
+  return markers;
+}
+
+const RENAMED_HISTORY: V2StoreStep[] = [
+  { kind: "save", model: 0, name: 0, bytes: 10, keep: 9 },
+  { kind: "save", model: 0, name: 0, bytes: 20, keep: 9 },
+  { kind: "save", model: 0, name: 0, bytes: 30, keep: 9 },
+  { kind: "rename", model: 0, name: 0, to: 1 },
+];
+
 async function migrateAndVerify(
   steps: readonly V2StoreStep[],
   mutation: Mutation | undefined,
   pick: number,
-): Promise<{ ok: boolean; files: number; moved: number; detail: string }> {
+): Promise<
+  {
+    ok: boolean;
+    files: number;
+    moved: number;
+    renames: number;
+    detail: string;
+  }
+> {
   await using store = await v2StoreFixture(steps);
+  const renames = await renameMarkers(store.datastoreRoot);
   const signal = AbortSignal.timeout(120_000);
   const walk = await walkV2Datastore(store.datastoreRoot, {
     catalogPath: swampPath(store.repoDir, "data", "_catalog.db"),
@@ -157,6 +196,7 @@ async function migrateAndVerify(
         ok: verdict.ok,
         files: verdict.checked["materialised.files"] ?? 0,
         moved: raws.length,
+        renames,
         detail: JSON.stringify(verdict.mismatches.slice(0, 3)),
       };
     } finally {
@@ -174,6 +214,7 @@ Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipp
     empty: 0,
     materialised: 0,
     records: 0,
+    renames: 0,
   };
   await fc.assert(
     fc.asyncProperty(
@@ -192,6 +233,7 @@ Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipp
           coverage.records++;
         }
         if (clean.files > 0) coverage.materialised++;
+        if (clean.renames > 0) coverage.renames++;
         if (clean.moved === 0) {
           coverage.empty++;
           return;
@@ -201,8 +243,9 @@ Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipp
         coverage.refusals++;
       },
     ),
-    { numRuns: 30 },
+    { numRuns: 30, examples: [[RENAMED_HISTORY, "delete_v2_version", 0]] },
   );
+  assert(coverage.renames > 0, "no history held a rename that happened");
   console.error(`migration verify coverage: ${JSON.stringify(coverage)}`);
 });
 
@@ -379,6 +422,59 @@ Deno.test("verifyMigration: a latest marker behind v2's newest version refuses, 
       }
     },
   );
+  assert(!verdict.ok);
+  assert(
+    verdict.mismatches.some((m) =>
+      m.detail === "the latest version differs" &&
+      m.repair === "v2_index_damage"
+    ),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+for (
+  const [label, after] of [
+    ["a renamed name, numbered apart from its new name,", []],
+    [
+      "a name written again after its rename",
+      [{ kind: "save", model: 0, name: 0, bytes: 40, keep: 9 }],
+    ],
+    [
+      "a renamed name whose new name was deleted",
+      [{ kind: "delete_name", model: 0, name: 1 }],
+    ],
+    [
+      "a name renamed twice over",
+      [{ kind: "rename", model: 0, name: 1, to: 2 }],
+    ],
+  ] as const satisfies readonly (readonly [string, readonly V2StoreStep[]])[]
+) {
+  Deno.test(`verifyMigration: ${label} verifies against its own latest (swamp-club#6440)`, async () => {
+    let markers = 0;
+    const verdict = await verifyFixture(
+      [...RENAMED_HISTORY, ...after],
+      async (root) => {
+        markers = await renameMarkers(root);
+      },
+    );
+    assert(markers > 0, "the fixture renamed nothing");
+    assert(verdict.ok, JSON.stringify(verdict.mismatches));
+  });
+}
+
+Deno.test("verifyMigration: a renamed name whose own latest marker lags still refuses (swamp-club#6440)", async () => {
+  let lagged = 0;
+  const verdict = await verifyFixture(RENAMED_HISTORY, async (root) => {
+    for await (
+      const file of walkFs(join(root, "data"), { includeDirs: false })
+    ) {
+      if (file.name === "latest" && dirname(file.path).endsWith("vpc")) {
+        await Deno.writeTextFile(file.path, "2");
+        lagged++;
+      }
+    }
+  });
+  assertEquals(lagged, 1);
   assert(!verdict.ok);
   assert(
     verdict.mismatches.some((m) =>

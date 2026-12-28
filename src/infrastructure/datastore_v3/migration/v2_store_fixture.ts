@@ -90,6 +90,12 @@ export type V2StoreStep =
     readonly model: number;
     readonly name: number;
   }
+  | {
+    readonly kind: "rename";
+    readonly model: number;
+    readonly name: number;
+    readonly to: number;
+  }
   | { readonly kind: "gc"; readonly model: number }
   | {
     readonly kind: "legacy_latest";
@@ -221,6 +227,14 @@ export async function v2StoreFixture(
           }
           case "delete_name":
             await repo.delete(type, modelId, name);
+            break;
+          case "rename":
+            await repo.rename(
+              type,
+              modelId,
+              name,
+              NAMES[step.to % NAMES.length],
+            );
             break;
           case "gc":
             await repo.collectGarbage(type, modelId);

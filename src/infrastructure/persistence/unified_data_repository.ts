@@ -4277,6 +4277,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     return maxOf(versions) ?? null;
   }
 
+  /** never follows a rename, unlike findByName without a version */
+  async ownLatestVersion(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+  ): Promise<number | null> {
+    return await this.getLatestVersion(type, modelId, dataName);
+  }
+
   /**
    * moves the marker only forward; the read-compare-write is synchronous
    * against same-process writers and the model lock covers others. On a failed
