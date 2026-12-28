@@ -646,6 +646,7 @@ export {
 export {
   dropStartPayload,
   releaseSignalStart,
+  releaseUnrecordedStart,
   restartLostStart,
   type SignalRunStart,
   type SignalRunStarter,

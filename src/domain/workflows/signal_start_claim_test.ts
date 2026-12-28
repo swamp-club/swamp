@@ -28,6 +28,7 @@ import {
   endSignalStartOfRun,
   endSignalStartsOfRuns,
   findSignalStart,
+  findUnrecordedStarts,
   sentBy,
   signalItemOf,
   type SignalStart,
@@ -343,4 +344,26 @@ Deno.test("decodeSignalStartRecord: a malformed owner reads as none, so the reco
   );
   assert(read.kind === "found" && read.record.kind === "start");
   assertEquals(read.record.owner, undefined);
+});
+
+Deno.test("findUnrecordedStarts: names the sender's starts that name no run, and no start that ran or is held", async () => {
+  const store = new InMemorySignalWaitStore();
+  const sent = request({ idempotencyKey: "k-1" });
+  const mine = sentBy({ idempotencyKey: "k-1", submittedBy: "user:alice" });
+  const lost = await acquire(store, sent);
+  assertEquals(await findUnrecordedStarts(store, sent, mine), []);
+  await endSignalStart(store, lost, NOW, { notStarted: true });
+  assertEquals(await findUnrecordedStarts(store, sent, mine), [lost]);
+  assertEquals(
+    await findUnrecordedStarts(
+      store,
+      sent,
+      sentBy({ idempotencyKey: "k-1", submittedBy: "user:mallory" }),
+    ),
+    [],
+  );
+
+  const ran = await acquire(store, { ...sent, runId: crypto.randomUUID() });
+  await endSignalStart(store, ran, NOW);
+  assertEquals(await findUnrecordedStarts(store, sent, mine), [lost]);
 });

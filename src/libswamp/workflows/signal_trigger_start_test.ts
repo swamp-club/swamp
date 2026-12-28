@@ -34,6 +34,7 @@ import {
 } from "./signal.ts";
 import {
   releaseSignalStart,
+  releaseUnrecordedStart,
   restartLostStart,
   type SignalRunStart,
   type SignalRunStarter,
@@ -44,7 +45,12 @@ import { Workflow } from "../../domain/workflows/workflow.ts";
 import { Job } from "../../domain/workflows/job.ts";
 import { Step } from "../../domain/workflows/step.ts";
 import { StepTask } from "../../domain/workflows/step_task.ts";
-import { InMemorySignalWaitStore } from "../../domain/workflows/signal_wait_store_test_helpers.ts";
+import {
+  acceptedOutcomeFor,
+  InMemorySignalWaitStore,
+} from "../../domain/workflows/signal_wait_store_test_helpers.ts";
+import { scopedWaitKey } from "../../domain/workflows/wait_scope.ts";
+import { claimWaitKey } from "../../domain/workflows/wait_key_claim.ts";
 import {
   currentSignalStart,
   endSignalStart,
@@ -752,5 +758,123 @@ Deno.test("restartLostStart: a run settled once its item is held is not started,
       })).kind,
       "free",
     );
+  }
+});
+
+const PR_1 = { scope: "PR-1", payload: { title: "one" } };
+
+async function payloadKept(
+  h: Harness,
+  start: SignalStartPayload["start"],
+): Promise<boolean> {
+  return (await h.waits.findSignalStartPayload(start)).kind === "found";
+}
+
+Deno.test("releaseUnrecordedStart: frees the item as not started, and marks the payload lost only when the run may start again", async () => {
+  for (const restart of [true, false]) {
+    const h = harness(triggered());
+    h.deps.startOwner = OWNER;
+    await signal(h, PR_1);
+    const { start } = h.started[0];
+    assertEquals(
+      await releaseUnrecordedStart(h.waits, start, NOW, { restart }),
+      restart ? "kept" : "freed",
+    );
+    const kept = await h.waits.findSignalStartPayload(start);
+    assertEquals(kept.kind === "found" && kept.record.lost, restart);
+    const end = await h.waits.findSignalStartRecord({
+      ...scopedWaitKey(start),
+      generation: start.generation + 1,
+    });
+    assert(end.kind === "found" && end.record.kind === "end");
+    assertEquals(end.record.notStarted, true);
+  }
+});
+
+Deno.test("releaseUnrecordedStart: with no payload kept the item is freed, and an item that cannot be read is not", async () => {
+  const h = harness(triggered());
+  await signal(h, PR_1);
+  const { start } = h.started[0];
+  const highest = h.waits.highestSignalStartRecord.bind(h.waits);
+  h.waits.highestSignalStartRecord = () =>
+    Promise.resolve({ kind: "unreadable", generation: 1 });
+  assertEquals(
+    await releaseUnrecordedStart(h.waits, start, NOW, { restart: true }),
+    "unreadable",
+  );
+  h.waits.highestSignalStartRecord = highest;
+  assertEquals(
+    await releaseUnrecordedStart(h.waits, start, NOW, { restart: true }),
+    "freed",
+  );
+});
+
+Deno.test("workflowSignal: a signal accepted again under its key replaces its lost run, whether it starts a run or is held", async () => {
+  for (const held of [false, true]) {
+    const h = harness(triggered());
+    const lost = await lostStart(h);
+    if (held) {
+      await signal(h, { scope: "PR-1", payload: { title: "other" } });
+      assertEquals(await payloadKept(h, lost.start), true);
+    }
+    const retry = await signal(h, { ...PR_1, idempotencyKey: "k-1" });
+    assertEquals(retry.kind, held ? "pending" : "started");
+    assertEquals(await payloadKept(h, lost.start), false);
+  }
+});
+
+Deno.test("workflowSignal: a refused retry, or another sender's signal under the same key, leaves the lost run to be started again", async () => {
+  const h = harness(triggered());
+  const lost = await lostStart(h);
+  h.refuse.message = "full.";
+  assertEquals(
+    refusal(await signal(h, { ...PR_1, idempotencyKey: "k-1" })),
+    "busy",
+  );
+  assertEquals(await payloadKept(h, lost.start), true);
+  h.refuse.message = undefined;
+  await signal(h, { ...PR_1, idempotencyKey: "k-1", submittedBy: "user:bob" });
+  assertEquals(await payloadKept(h, lost.start), true);
+});
+
+Deno.test("restartLostStart: a lost run whose signal was sent again and is held, or was taken by a wait, is dropped", async () => {
+  const sent = { idempotencyKey: "k-1", submittedBy: "user:alice" };
+  for (const taken of [false, true]) {
+    const h = harness(triggered());
+    const lost = await lostStart(h);
+    if (taken) {
+      const claimed = await claimWaitKey(h.waits, {
+        workflowId: h.workflow.id,
+        key: KEY,
+        scope: "PR-1",
+        waitId: crypto.randomUUID(),
+        runId: crypto.randomUUID(),
+        jobName: "main",
+        stepName: "next",
+        deadline: new Date(NOW.getTime() + 60_000).toISOString(),
+      }, NOW);
+      assert(claimed.kind === "acquired", claimed.kind);
+      const { waitId, runId } = claimed.claim;
+      const outcome = acceptedOutcomeFor(
+        { id: waitId, deadline: new Date(NOW.getTime() + 60_000) },
+        {},
+        { at: NOW, runId },
+      );
+      await h.waits.settle({
+        ...outcome,
+        workflowId: h.workflow.id,
+        receipt: { ...outcome.receipt, ...sent },
+      });
+    } else {
+      await signal(h, { scope: "PR-1", payload: { title: "other" } });
+      await signal(h, { ...PR_1, idempotencyKey: "k-1" });
+      await endSignalStart(h.waits, h.started[1].start, NOW);
+      // as if serve stopped between holding the retry and dropping the payload
+      await h.waits.saveSignalStartPayload(lost);
+    }
+    const before = h.started.length;
+    assertEquals(await restartLostStart(restartDeps(h, []), lost), "dropped");
+    assertEquals(h.started.length, before);
+    assertEquals(await payloadKept(h, lost.start), false);
   }
 });

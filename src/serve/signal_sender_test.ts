@@ -202,7 +202,14 @@ Deno.test("signalSendOutcome: a signal that started a run is started, whether th
       runId: run.runId,
     },
   };
-  assertEquals(signalSendOutcome(started), { outcome: "started" });
+  assertEquals(signalSendOutcome(started), {
+    outcome: "started",
+    recorded: false,
+  });
+  assertEquals(signalSendOutcome(started, true), {
+    outcome: "started",
+    recorded: true,
+  });
   assertEquals(
     signalSendOutcome({
       status: "accepted",
@@ -210,14 +217,14 @@ Deno.test("signalSendOutcome: a signal that started a run is started, whether th
       started: run,
       data: { signal: SIGNAL },
     }),
-    { outcome: "started" },
+    { outcome: "started", recorded: false },
   );
   assertEquals(
     signalSendOutcome({
       ...started,
       data: { ...started.data, duplicate: true },
-    } as SignalDeliveryResult),
-    { outcome: "duplicate" },
+    } as SignalDeliveryResult, true),
+    { outcome: "duplicate", recorded: true },
   );
   assertEquals(
     signalSendOutcome({ status: "busy", message: "busy" }).outcome,

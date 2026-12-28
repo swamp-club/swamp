@@ -39,6 +39,7 @@ import {
   emitSignalResponseAudit,
   type SignalDeliveryResult,
 } from "./signal_delivery.ts";
+import { signalRunRecorded } from "./signal_start.ts";
 import { LOCAL_SOURCE_IP } from "./trigger_audit.ts";
 
 function refused(code: string, message: string): SignalSendOutcome {
@@ -51,6 +52,7 @@ function refused(code: string, message: string): SignalSendOutcome {
  */
 export function signalSendOutcome(
   result: SignalDeliveryResult,
+  recorded = false,
 ): SignalSendOutcome {
   switch (result.status) {
     case "delivered":
@@ -58,17 +60,24 @@ export function signalSendOutcome(
     case "pending":
       return { outcome: result.data.duplicate ? "duplicate" : "held" };
     case "accepted":
+      if (result.started) {
+        return {
+          outcome: result.data.duplicate ? "duplicate" : "started",
+          recorded,
+        };
+      }
       return {
         outcome: result.data.duplicate
           ? "duplicate"
-          : result.started
-          ? "started"
           : result.run
           ? "accepted"
           : "held",
       };
     case "started":
-      return { outcome: result.data.duplicate ? "duplicate" : "started" };
+      return {
+        outcome: result.data.duplicate ? "duplicate" : "started",
+        recorded,
+      };
     default:
       return refused(result.status, result.message);
   }
@@ -169,7 +178,11 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
       if (result.status === "not_found" && !resolved) {
         return refused("not_found", `No workflow has the name or id ${named}`);
       }
-      return signalSendOutcome(result);
+      const started = "started" in result ? result.started : undefined;
+      return signalSendOutcome(
+        result,
+        started !== undefined && await signalRunRecorded(ctx, started),
+      );
     },
   };
 }

@@ -623,11 +623,17 @@ Deno.test("auditLifecycleTriggerEvent: a signal is a behavior.lifecycle.trigger.
     workflow: "deploy",
     key: "ready",
   } as const;
-  for (const outcome of ["accepted", "held", "started", "duplicate"] as const) {
+  const results = [
+    { outcome: "accepted" },
+    { outcome: "held" },
+    { outcome: "started", recorded: false },
+    { outcome: "duplicate" },
+  ] as const;
+  for (const result of results) {
     const { events, emitter } = recorder();
     auditLifecycleTriggerEvent({ auditEmitter: emitter }, {
       ...base,
-      result: { outcome },
+      result,
     });
     assertEquals(events[0].action, "behavior.lifecycle.trigger.signalled");
     assertEquals(events[0].initiatedBy, "service:lifecycle-trigger");
@@ -638,7 +644,7 @@ Deno.test("auditLifecycleTriggerEvent: a signal is a behavior.lifecycle.trigger.
     assertEquals(events[0].outcome, "success");
     assertEquals(
       events[0].detail,
-      `trigger="t" event=v3 workflow="deploy" key="ready" outcome=${outcome} depth=2`,
+      `trigger="t" event=v3 workflow="deploy" key="ready" outcome=${result.outcome} depth=2`,
     );
   }
   const { events, emitter } = recorder();

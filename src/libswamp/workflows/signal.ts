@@ -49,6 +49,7 @@ import {
 import { signalTriggerInputs } from "../../domain/workflows/signal_trigger_inputs.ts";
 import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
+  dropReplacedStart,
   dropStartPayload,
   keepStartPayload,
   type SignalRunStarter,
@@ -1063,7 +1064,6 @@ async function deliverByKey(
 ): Promise<KeyedAnswer> {
   // An unknown workflow and a key it does not declare are answered alike.
   const named = namedByKey(input);
-  const typedId = `holding ${named}`;
   const workflow = await deps.findWorkflow(input.workflow);
   const declared = workflow && declaredWaitKeyStep(workflow, input.key);
   const trigger = deps.startRun !== undefined &&
@@ -1142,9 +1142,40 @@ async function deliverByKey(
       );
     }
   }
+  const answer = await deliverUnanswered(deps, store, input, workflow, trigger);
+  if (
+    !("error" in answer) && input.idempotencyKey !== undefined &&
+    workflow.signalTrigger?.key === input.key
+  ) {
+    await dropReplacedStart(
+      store,
+      { workflowId: workflow.id, key: input.key, scope: input.scope },
+      {
+        idempotencyKey: input.idempotencyKey,
+        submittedBy: senderOf(input),
+      },
+    );
+  }
+  return answer;
+}
+
+/** the signal was not received before, as far as its idempotency key tells */
+async function deliverUnanswered(
+  deps: WorkflowSignalDeps,
+  store: SignalWaitStore,
+  input: KeyedSignalInput,
+  workflow: Workflow,
+  trigger: SignalTrigger | undefined,
+): Promise<KeyedAnswer> {
+  const named = namedByKey(input);
+  const at = scopedWaitKey({
+    workflowId: workflow.id,
+    key: input.key,
+    ...(input.scope !== undefined ? { scope: input.scope } : {}),
+  });
   const holder = await findKeyHolder(store, at);
   if (holder.kind === "unreadable") {
-    return { error: unreadableRecord(typedId) };
+    return { error: unreadableRecord(`holding ${named}`) };
   }
   // a step that sets `acceptEarly` has a signal with no open wait held for its
   // next one, only for a caller that can be told so

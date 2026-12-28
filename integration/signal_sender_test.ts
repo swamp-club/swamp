@@ -1099,3 +1099,52 @@ Deno.test({
       assertEquals(await runStatus(repo, workflow, one), "suspended");
     }),
 });
+
+Deno.test({
+  name:
+    "signal sender: a started run is told apart as only launched until it is recorded",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const workflow = Workflow.create({
+        name: `triggered-${crypto.randomUUID().slice(0, 8)}`,
+        autoResume: false,
+        trigger: { signal: { key: "opened" } },
+        jobs: [Job.create({
+          name: "main",
+          steps: [Step.create({
+            name: "wait",
+            task: StepTask.waitForSignal(3600, SCHEMA, "approved"),
+          })],
+        })],
+      });
+      const { workflowRepo, workflowRunRepo } = repo.ctx.repoContext;
+      await workflowRepo.save(workflow);
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+      const save = workflowRunRepo.save.bind(workflowRunRepo);
+      const gate = Promise.withResolvers<void>();
+      workflowRunRepo.save = async (workflowId, run, options) => {
+        await gate.promise;
+        return await save(workflowId, run, options);
+      };
+      const again = { idempotencyKey: "event-1" };
+      assertEquals(await send(serve, workflow, "opened", again), {
+        outcome: "started",
+        recorded: false,
+      });
+      assertEquals(await send(serve, workflow, "opened", again), {
+        outcome: "duplicate",
+        recorded: false,
+      });
+
+      gate.resolve();
+      await waitFor(
+        () => serve.registry.list().length === 0,
+        "the run suspends at its wait",
+      );
+      assertEquals(await send(serve, workflow, "opened", again), {
+        outcome: "duplicate",
+        recorded: true,
+      });
+    }),
+});

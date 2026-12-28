@@ -85,7 +85,7 @@ export const SignalStartSchema = z.object({
   fromHold: z.string().uuid().optional(),
   /** the serve that claimed the item; none in a record an older serve wrote */
   owner: RecordOwnerField,
-  /** times the run was started again after its serve ended before recording it */
+  /** times the run was started again after it was lost before being recorded */
   restarts: z.number().int().min(1).optional(),
 });
 
@@ -96,7 +96,7 @@ export const SignalStartEndSchema = z.object({
   ...address,
   runId: z.string().uuid(),
   workflowName: z.string().min(1),
-  /** the server refused the run: its start names no run that ever existed */
+  /** refused, or lost before it was recorded: its start names no run */
   notStarted: z.literal(true).optional(),
 });
 
@@ -418,22 +418,19 @@ async function pruneSignalStarts(
   }
 }
 
-/**
- * a key names a start of its sender only, as it names a signal of theirs on a
- * wait; looks only at the item's latest few records, and never at a start
- * whose run the server refused
- */
-export async function findSignalStart(
-  store: Pick<
-    SignalStartRecords,
-    "highestSignalStartRecord" | "findSignalStartRecord"
-  >,
+type LatestStartRecords = Pick<
+  SignalStartRecords,
+  "highestSignalStartRecord" | "findSignalStartRecord"
+>;
+
+/** newest first, from the item's latest few records only */
+async function* latestStarts(
+  store: LatestStartRecords,
   item: { workflowId: string; key: string; scope?: string },
-  matches: (start: SignalStart) => boolean,
-): Promise<SignalStart | undefined> {
+): AsyncGenerator<{ start: SignalStart; notStarted: boolean }> {
   const at = scopedWaitKey(item);
   const highest = await store.highestSignalStartRecord(at);
-  if (highest.kind !== "found") return undefined;
+  if (highest.kind !== "found") return;
   const top = highest.record.generation;
   let above: SignalStartRecord | undefined;
   for (let each = top; each > top - IDEMPOTENCY_GENERATIONS; each--) {
@@ -442,14 +439,43 @@ export async function findSignalStart(
       ? highest
       : await store.findSignalStartRecord({ ...at, generation: each });
     const record = stored.kind === "found" ? stored.record : undefined;
-    const refused = above?.kind === "end" && above.notStarted === true;
-    if (
-      record?.kind === "start" && !refused &&
-      record.scope === item.scope && matches(record)
-    ) return record;
+    if (record?.kind === "start" && record.scope === item.scope) {
+      yield {
+        start: record,
+        notStarted: above?.kind === "end" && above.notStarted === true,
+      };
+    }
     above = record;
   }
+}
+
+/**
+ * a key names a start of its sender only, as it names a signal of theirs on a
+ * wait; looks only at the item's latest few records, and never at a start that
+ * names no run
+ */
+export async function findSignalStart(
+  store: LatestStartRecords,
+  item: { workflowId: string; key: string; scope?: string },
+  matches: (start: SignalStart) => boolean,
+): Promise<SignalStart | undefined> {
+  for await (const { start, notStarted } of latestStarts(store, item)) {
+    if (!notStarted && matches(start)) return start;
+  }
   return undefined;
+}
+
+/** the starts findSignalStart passes over because they name no run */
+export async function findUnrecordedStarts(
+  store: LatestStartRecords,
+  item: { workflowId: string; key: string; scope?: string },
+  matches: (start: SignalStart) => boolean,
+): Promise<SignalStart[]> {
+  const found: SignalStart[] = [];
+  for await (const { start, notStarted } of latestStarts(store, item)) {
+    if (notStarted && matches(start)) found.push(start);
+  }
+  return found;
 }
 
 /**

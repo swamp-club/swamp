@@ -622,7 +622,9 @@ Deno.test("LifecycleTriggerService: a lead held only after atLead ran still look
 
 Deno.test("LifecycleTriggerService: a signal whose payload was edited is not sent again for an event already claimed", async () => {
   const store = memoryStore();
-  const { sent, fire } = fakeSender(Array(5).fill({ outcome: "started" }));
+  const { sent, fire } = fakeSender(
+    Array(5).fill({ outcome: "started", recorded: false }),
+  );
   for (const note of ["one", "two"]) {
     const { service } = harness({
       watches: [watch(

@@ -25,7 +25,10 @@ import {
   TRIGGER_DEPTH_TAG,
 } from "../domain/models/lifecycle_trigger_firing.ts";
 import type { OrchestratorOwner } from "../domain/models/worker/orchestrator_owner.ts";
-import { cancelledByShutdown } from "../domain/workflows/run_interruption.ts";
+import {
+  cancelledByShutdown,
+  isInterruption,
+} from "../domain/workflows/run_interruption.ts";
 import { isEndedRunStatus } from "../domain/workflows/signal_wait_cleanup.ts";
 import {
   scopedWaitKey,
@@ -41,10 +44,7 @@ import {
   signalItemOf,
   type SignalStart,
 } from "../domain/workflows/signal_start_claim.ts";
-import {
-  markSignalStartLost,
-  type SignalStartPayload,
-} from "../domain/workflows/signal_start_payload.ts";
+import type { SignalStartPayload } from "../domain/workflows/signal_start_payload.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -52,6 +52,7 @@ import {
 import {
   dropStartPayload,
   releaseSignalStart,
+  releaseUnrecordedStart,
   restartLostStart,
   type SignalRunStart,
   type SignalRunStarter,
@@ -92,6 +93,17 @@ const BUFFER_CAPACITY = 10_000;
 export const DEFAULT_MAX_CONCURRENT_SIGNAL_RUNS = 20;
 
 const signalRunsInFlight = processRuntimeSlot(() => new Set<string>());
+
+/**
+ * launches here that ended with no run recorded and whose item could not be
+ * released, so the sweep need not wait out the grace period to release it
+ */
+const failedLaunches = processRuntimeSlot(() => new Set<string>());
+
+/** a run started again keeps its id, so the generation tells its launches apart */
+function launchOf(start: SignalStart): string {
+  return `${start.runId}/${start.generation}`;
+}
 
 export interface SignalStartSender {
   readonly principal: Principal | null | undefined;
@@ -333,12 +345,13 @@ function startSignalRun(
       resolveCompletion();
     }
     try {
-      if (await launchEnded(ctx, start)) {
-        const deps = signalTriggerStartDeps(ctx, self);
-        if (deps) {
-          if (recorded === undefined) await dropPayloadOf(ctx, start);
-          await releaseSignalStart(deps, start);
-        }
+      const deps = signalTriggerStartDeps(ctx, self);
+      if (deps) {
+        await releaseAfterLaunch(ctx, deps, start, {
+          started: recorded !== undefined,
+          cancelled: controller.signal.aborted &&
+            !isInterruption(controller.signal),
+        });
       }
     } catch (error) {
       logger.warn(
@@ -467,18 +480,12 @@ export async function sweepSignalStarts(
         if (holds === "undecided") lookAgainSoon = true;
         if (holds === "holds" || holds === "undecided") continue;
         if (holds === "lost") {
-          const cancelled = await wasCancelled(ctx, head.runId);
-          const kept = !cancelled &&
-            await markSignalStartLost(waits.store, head);
-          if (
-            await endSignalStart(waits.store, head, now, {
-              notStarted: true,
-            }) !== "ended"
-          ) continue;
-          reportOwnerGone(ctx, head);
+          const freed = await releaseLostStart(ctx, deps, head, now, {
+            launchFailed: failedLaunches().has(launchOf(head)),
+          });
+          if (freed === "unreadable") continue;
           acted++;
-          if (!kept) await dropStartPayload(waits.store, head);
-          if (kept) {
+          if (freed === "kept") {
             const lost = await waits.store.findSignalStartPayload(head);
             if (lost.kind === "found" && lost.record.lost) {
               await restart(lost.record);
@@ -571,28 +578,106 @@ function recordOf(
   );
 }
 
-/**
- * read from the run record, since a run that suspends or parks returns here
- * too and keeps its item; one that never got a record ended at launch. A read
- * that fails keeps the item for the sweep
- */
-async function launchEnded(
+/** a record that cannot be read is not claimed to exist */
+export async function signalRunRecorded(
   ctx: ConnectionContext,
-  start: SignalStart,
+  run: { readonly workflowId: string; readonly runId: string },
 ): Promise<boolean> {
   try {
-    const run = await recordOf(ctx, start);
-    return run === null ||
-      (isEndedRunStatus(run.status) && !cancelledByShutdown(run));
+    return await ctx.repoContext.workflowRunRepo.findById(
+      createWorkflowId(run.workflowId),
+      createWorkflowRunId(run.runId),
+    ) !== null;
   } catch {
     return false;
   }
 }
 
 /**
+ * read from the run record, since a run that suspends or parks returns here
+ * too and keeps its item. A missing record means no run only if none was
+ * reported started: one that ran must never be started again
+ */
+async function releaseAfterLaunch(
+  ctx: ConnectionContext,
+  deps: SignalTriggerStartDeps,
+  start: SignalStart,
+  launch: { started: boolean; cancelled: boolean },
+): Promise<void> {
+  let run: WorkflowRun | null;
+  try {
+    run = await recordOf(ctx, start);
+  } catch {
+    // kept for the sweep, which reads it again
+    if (!launch.started) failedLaunches().add(launchOf(start));
+    return;
+  }
+  if (run === null && !launch.started) {
+    await releaseFailedLaunch(ctx, deps, start, launch.cancelled);
+    return;
+  }
+  if (
+    run !== null && (!isEndedRunStatus(run.status) || cancelledByShutdown(run))
+  ) return;
+  if (!launch.started) await dropPayloadOf(ctx, start);
+  await releaseSignalStart(deps, start);
+}
+
+/**
+ * a kept run is left to the sweep, which starts it before the item's held
+ * signals and gives a passing fault time to clear
+ */
+async function releaseFailedLaunch(
+  ctx: ConnectionContext,
+  deps: SignalTriggerStartDeps,
+  start: SignalStart,
+  cancelled: boolean,
+): Promise<void> {
+  let freed: Awaited<ReturnType<typeof releaseLostStart>> = "unreadable";
+  try {
+    freed = await releaseLostStart(ctx, deps, start, new Date(), {
+      launchFailed: true,
+      cancelled,
+    });
+  } finally {
+    if (freed === "unreadable") failedLaunches().add(launchOf(start));
+  }
+  // a hold that failed may not have lapsed yet, and would start again at once
+  if (freed === "freed" && start.fromHold === undefined) {
+    await startHeldSignals(deps, start);
+  }
+}
+
+/** lost when its serve is gone, or when its launch here failed */
+async function releaseLostStart(
+  ctx: ConnectionContext,
+  deps: SignalTriggerStartDeps,
+  start: SignalStart,
+  now: Date,
+  launch: { launchFailed: boolean; cancelled?: boolean },
+): Promise<"kept" | "freed" | "unreadable"> {
+  const stopped = launch.cancelled === true ||
+    await wasCancelled(ctx, start.runId);
+  const freed = await releaseUnrecordedStart(deps.store, start, now, {
+    restart: !stopped,
+  });
+  if (freed === "unreadable") return freed;
+  failedLaunches().delete(launchOf(start));
+  if (launch.launchFailed) {
+    reportLaunchFailed(ctx, start);
+    if (freed === "freed" && !stopped) {
+      deps.onStartDropped?.(start, "payload_not_kept");
+    }
+  } else {
+    reportOwnerGone(ctx, start);
+  }
+  return freed;
+}
+
+/**
  * a stopped run is returned so its release is reported once it is made; lost
- * when its serve is gone and never recorded it, undecided while that serve may
- * only look alive
+ * when its launch here failed or its serve is gone and never recorded it,
+ * undecided while that serve may only look alive
  */
 async function runNoLongerHolds(
   ctx: ConnectionContext,
@@ -603,6 +688,7 @@ async function runNoLongerHolds(
   if (signalRunsInFlight().has(start.runId)) return "holds";
   if (ctx.activeRunRegistry?.get(start.runId) !== undefined) return "holds";
   let run = await recordOf(ctx, start);
+  if (run === null && failedLaunches().has(launchOf(start))) return "lost";
   const judged = run === null ? start.owner : undefined;
   let gone = false;
   if (judged !== undefined && ownerAlive !== undefined) {
@@ -635,6 +721,18 @@ function reportOwnerGone(ctx: ConnectionContext, start: SignalStart): void {
     ctx,
     "workflow.signal.start_released",
     `workflow=${start.workflowName} run=${start.runId} reason=owner_gone`,
+  );
+}
+
+function reportLaunchFailed(ctx: ConnectionContext, start: SignalStart): void {
+  logger.warn(
+    "Run {runId} of workflow {workflow}, which a signal started, failed before it was recorded, so it no longer holds its item",
+    { runId: start.runId, workflow: start.workflowName },
+  );
+  emitSystemAuditEvent(
+    ctx,
+    "workflow.signal.start_released",
+    `workflow=${start.workflowName} run=${start.runId} reason=launch_failed`,
   );
 }
 
