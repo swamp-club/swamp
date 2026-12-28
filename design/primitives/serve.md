@@ -2609,7 +2609,8 @@ stopped keeps its entry.
 - **An entry's id is its run's id,** for cron runs too, and such a run is never
   started under another id (`runIdRequired`).
 - **Replay looks for the run first.** Recorded: the entry is dropped, once that
-  record is saved, and recovery continues the run. Missing: the run starts under
+  record is saved (each record is confirmed after it is read), and recovery
+  continues the run. Missing: the run starts under
   the entry's id. Starting it repeats nothing, since a run a takeover does not
   find never started a step (see "A workflow run serve executes publishes as it
   goes" in `design/enablers/datastore-litestream.md`). Unreadable: the entry is

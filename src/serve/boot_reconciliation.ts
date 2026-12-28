@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { PendingRunEntries } from "./pending_run_entries.ts";
+import {
+  confirmingOncePerPass,
+  type PendingRunEntries,
+} from "./pending_run_entries.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import { STEP_LEASE_MODEL_TYPE } from "../domain/models/worker/step_lease_model.ts";
@@ -558,15 +561,15 @@ export async function replayPendingRuns(
     }
   };
 
-  let confirming: Promise<void> | undefined;
+  const confirmSaved = confirmingOncePerPass(deps.confirmSaved);
   const judge = async (
     entry: PendingRunEntry,
   ): Promise<"recorded" | "missing" | "unknown"> => {
     if (deps.isRecorded === undefined) return "missing";
     try {
       if (!await deps.isRecorded(entry)) return "missing";
-      // once per pass: a record only this process has is lost with it
-      await (confirming ??= deps.confirmSaved?.());
+      // a record only this process has is lost with it
+      await confirmSaved();
       return "recorded";
     } catch (error) {
       logger.warn(

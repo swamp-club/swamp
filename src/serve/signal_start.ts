@@ -79,6 +79,7 @@ import { RegistryCapacityError } from "./active_run_registry.ts";
 import { HELD_SIGNAL_SWEEP_INTERVAL_MS } from "./continuation_sweep_service.ts";
 import { checkPeerCapability } from "./peer_capability_check.ts";
 import { deleteActiveRun, writeActiveRun } from "./active_run_tracker.ts";
+import { confirmingOncePerPass } from "./pending_run_entries.ts";
 import { executeWorkflowWithLocks } from "./deps.ts";
 import type { CompletedRunSlot } from "./handlers/run_data_attributes.ts";
 import {
@@ -529,7 +530,7 @@ class SignalStartPass {
   readonly #open: SignalStart[] = [];
   /** items a lost run still waits to be started again for */
   readonly #lost = new Set<string>();
-  #saved: Promise<void> | undefined;
+  readonly #confirmSaved: () => Promise<void>;
 
   constructor(
     readonly ctx: ConnectionContext,
@@ -539,7 +540,11 @@ class SignalStartPass {
     readonly state: SignalStartSweepState,
     readonly isStopping: () => boolean,
     readonly ownerAlive: SignalStartSweepOptions["ownerAlive"],
-  ) {}
+  ) {
+    this.#confirmSaved = confirmingOncePerPass(() =>
+      ctx.confirmReplicated?.() ?? Promise.resolve()
+    );
+  }
 
   async run(): Promise<void> {
     this.state.more = false;
@@ -706,11 +711,6 @@ class SignalStartPass {
       }
     }
     return true;
-  }
-
-  /** once a pass: the bucket is asked again by the next one */
-  #confirmSaved(): Promise<void> {
-    return this.#saved ??= this.ctx.confirmReplicated?.() ?? Promise.resolve();
   }
 
   async #release(

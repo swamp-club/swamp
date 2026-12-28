@@ -42,6 +42,26 @@ export interface PendingRunEntriesDeps {
 }
 
 /**
+ * for one pass: each record read is confirmed on its own, since an earlier
+ * confirmation does not cover a later commit. Once one fails the rest fail with
+ * it, so a bucket that is away costs the pass one deadline
+ */
+export function confirmingOncePerPass(
+  confirm: (() => Promise<void>) | undefined,
+): () => Promise<void> {
+  let failed: { readonly error: unknown } | undefined;
+  return async () => {
+    if (failed !== undefined) throw failed.error;
+    try {
+      await confirm?.();
+    } catch (error) {
+      failed = { error };
+      throw error;
+    }
+  };
+}
+
+/**
  * the queued entries of the runs this process accepted. One set per process:
  * every trigger source and the replay share it, so an entry is started once
  */
@@ -49,7 +69,7 @@ export class PendingRunEntries {
   readonly #deps: PendingRunEntriesDeps;
   /** queued, in flight or being written here, by run id */
   readonly held = new Set<string>();
-  /** no longer wanted, and not known to be deleted in the control plane */
+  /** no longer wanted, and not known to be deleted everywhere */
   readonly #owed = new Set<string>();
   /** being judged and queued by a replay pass */
   readonly #judging = new Set<string>();
@@ -100,15 +120,15 @@ export class PendingRunEntries {
   #withdraw(id: string, put: Promise<void>): void {
     this.#track((async () => {
       try {
+        // now, so a crash while the write settles leaves no local copy to run
         this.#deps.runTracker?.deletePendingRun(id);
-        // a failed write may have landed too
-        await put.catch(() => {});
-        await this.forget(id);
-      } catch (error) {
-        logger.warn`Pending run ${id} could not be withdrawn: ${error}`;
-      } finally {
-        this.held.delete(id);
+      } catch {
+        // forget tries again
       }
+      // a failed write may have landed too
+      await put.catch(() => {});
+      await this.forget(id);
+      this.held.delete(id);
     })());
   }
 
@@ -120,15 +140,25 @@ export class PendingRunEntries {
     return work;
   }
 
-  /** never rejects for the control plane, whose delete is tried again */
+  /** never rejects: a delete that fails is tried again by a replay pass */
   async forget(id: string, key = `${PENDING_RUNS_PREFIX}${id}`): Promise<void> {
     const store = this.#deps.controlPlaneStore;
-    if (store !== undefined) this.#owed.add(id);
-    this.#deps.runTracker?.deletePendingRun(id);
-    if (store === undefined) return;
+    this.#owed.add(id);
+    let deletedHere = true;
     try {
-      await withDeadline(() => store.delete(key), this.#timeoutMs);
-      this.#owed.delete(id);
+      this.#deps.runTracker?.deletePendingRun(id);
+    } catch (error) {
+      deletedHere = false;
+      logger.warn("Local delete failed for pending run {id}: {error}", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    try {
+      if (store !== undefined) {
+        await withDeadline(() => store.delete(key), this.#timeoutMs);
+      }
+      if (deletedHere) this.#owed.delete(id);
     } catch (error) {
       logger.warn(
         "Control-plane delete failed for pending run {id}: {error}",

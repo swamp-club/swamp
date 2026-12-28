@@ -3999,3 +3999,29 @@ Deno.test("replayPendingRuns: two overlapping passes over one gone peer's remote
     assertEquals(h.webhookReplays.length, 1);
   }
 });
+
+Deno.test("replayPendingRuns: a record committed after an earlier entry's confirmation gets one of its own before its entry goes", async () => {
+  let committed = 1;
+  let covered = 0;
+  const coveredWhenForgotten: Record<string, boolean> = {};
+  const commit: Record<string, number> = { a: 1, b: 2 };
+  const h = judged(
+    [queued("a"), queued("b", SELF)],
+    () => Promise.resolve(true),
+    {
+      confirmSaved: () => {
+        covered = committed;
+        // the second entry's run records itself while the first is confirmed
+        committed = 2;
+        return Promise.resolve();
+      },
+    },
+  );
+  const forget = h.pendingRuns.forget.bind(h.pendingRuns);
+  h.pendingRuns.forget = (id, key) => {
+    coveredWhenForgotten[id] = covered >= commit[id];
+    return forget(id, key);
+  };
+  assertEquals(await replayPendingRuns(h.deps), 0);
+  assertEquals(coveredWhenForgotten, { a: true, b: true });
+});
