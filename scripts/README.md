@@ -139,11 +139,13 @@ every file ungrouped, so it finds a test that passes only because of its group.
 
 Temp files are kept in memory, because the suite's cost is largely disk syncs:
 
-- **Linux**: a private, size-capped tmpfs made with `bwrap`. The runner starts
-  itself again inside it, and the memory is freed when the run ends, even by
-  SIGKILL.
+- **Linux**: a private, size-capped tmpfs made with `bwrap`. The memory is freed
+  when the run ends, even by SIGKILL.
 - **macOS**: a RAM disk under `/Volumes/swamp-ts-*`. A run that is force-killed
   leaves its disk attached, and the next run detaches it.
+
+The runner starts a copy of itself to run the tests there. The copy stops them
+when the runner ends, however it ends.
 
 The normal temp dir is used instead, and the run says so, when neither can be
 made or when free memory is under twice the cap. Tests that make short socket

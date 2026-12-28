@@ -511,18 +511,30 @@ Deno.test("allocateShardDirs: one single-character directory per shard, skipping
   }
 });
 
+Deno.test("allocateShardDirs: goes on with two-character names when the short ones are taken", async () => {
+  const base = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
+  try {
+    const killedRun = await allocateShardDirs(base, 19);
+    const dirs = await allocateShardDirs(base, 19);
+    assertEquals(new Set([...killedRun, ...dirs]).size, 38);
+    assertEquals(dirs.slice(-2), [join(base, "00"), join(base, "01")]);
+  } finally {
+    await Deno.remove(base, { recursive: true });
+  }
+});
+
 Deno.test("allocateShardDirs: refuses and frees what it took when too few names are free", async () => {
   const base = await Deno.makeTempDir({ prefix: "swamp-shards-test-" });
   try {
-    await allocateShardDirs(base, 35);
+    await Deno.mkdir(join(base, "0"));
     await assertRejects(
-      () => allocateShardDirs(base, 2),
+      () => allocateShardDirs(base, 36 + 36 * 36),
       Error,
       "No free shard directories",
     );
     const left = [];
     for await (const entry of Deno.readDir(base)) left.push(entry.name);
-    assertEquals(left.length, 35);
+    assertEquals(left, ["0"]);
   } finally {
     await Deno.remove(base, { recursive: true });
   }
@@ -670,6 +682,8 @@ Deno.test("detachStaleRamDisks: leaves other volumes and one still being set up"
     const starting = join(volumes, "swamp-ts-ab12");
     await Deno.mkdir(starting);
     const { run, calls } = fakeRamDisks(volumes);
+    assertEquals(await detachStaleRamDisks(run, volumes), []);
+    await Deno.writeTextFile(join(starting, ".swamp-test-shards"), "");
     assertEquals(await detachStaleRamDisks(run, volumes), []);
     assertEquals(calls, []);
     const later = Date.now() + 3_600_000;
