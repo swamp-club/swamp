@@ -402,8 +402,13 @@ every 5 minutes) that, for each item:
 - with a lost transition, a failed stage that didn't move it, or a refused
   start, tells a person and changes nothing.
 
-The watcher signs in as its own user, with `signal` on the stage workflows. A
-35-line one is in [example-change-review.md](example-change-review.md).
+A lost transition is an unsettled `_lifecycle_intent` record whose `runId` is
+not the one in the item's `_lifecycle` record, or that has no such record beside
+it. A move still running looks the same, so wait until it is old, and have the
+person check that no run is still working on the item.
+
+The watcher signs in as its own user, with `signal` on the stage workflows. An
+example is in [example-change-review.md](example-change-review.md).
 
 Stop and alert if run history can't be read: no runs must never look like every
 item being lost. Read only recent runs. A stage waiting for a person is healthy.

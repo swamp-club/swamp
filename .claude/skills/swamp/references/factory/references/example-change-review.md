@@ -1126,26 +1126,48 @@ const tell = (item: string, why: string) =>
 const sent = JSON.parse(
   await Deno.readTextFile("watch.json").catch(() => "{}"),
 );
-let runs, items;
+let runs, items, moves;
 try {
   items = (await swamp(
     "data",
     "query",
     'modelType == "@swamp/factory/item" && name == "_lifecycle"',
   )).results;
+  moves = (await swamp(
+    "data",
+    "query",
+    'modelType == "@swamp/factory/item" && name == "_lifecycle_intent"',
+  )).results;
   runs = (await swamp("workflow", "history", "search", "change-")).results;
-  if (!Array.isArray(runs) || !Array.isArray(items)) {
-    throw new Error("no list of runs or items");
+  if (![runs, items, moves].every(Array.isArray)) {
+    throw new Error("no list of runs, items or moves");
   }
 } catch (error) {
   await tell("all", `the watcher cannot read: ${(error as Error).message}`);
   Deno.exit(1);
 }
-for (const { modelName: item, content: c } of items) {
-  if (c.pendingTransition) {
-    await tell(item, "a transition was lost; swamp behavior lifecycle set");
+// An unsettled intent whose run left no record is a move still running, or lost once it is old. A lost first move has no _lifecycle record at all.
+const recorded = new Map(
+    items.map((
+      i: { modelName: string; content: { runId?: string } },
+    ) => [i.modelName, i.content.runId]),
+  ),
+  pending = new Set<string>();
+for (const { modelName: item, content: m } of moves) {
+  if (m.settled || recorded.get(item) === m.runId) continue;
+  pending.add(item);
+  const key = `${item} lost ${m.runId}`;
+  if (sent[key] || Date.now() - Date.parse(m.startedAt) < AFTER * 1000) {
     continue;
   }
+  await tell(
+    item,
+    `${m.method} (${m.from} to ${m.to}) never finished: check that no run is still working on ${item} and what the move did, then set its real state with swamp behavior lifecycle set ${item} <state>`,
+  );
+  sent[key] = "told";
+}
+for (const { modelName: item, content: c } of items) {
+  if (pending.has(item)) continue;
   if (
     !WORKING.includes(c.state) ||
     Date.now() - Date.parse(c.transitionedAt) < AFTER * 1000
