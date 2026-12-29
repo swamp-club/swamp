@@ -234,3 +234,30 @@ Deno.test("a definition the datastore has had is never treated as refused, also 
     },
   );
 });
+
+Deno.test("a full rebuild of the local read model keeps what a refused create recorded, and the create stays refused (swamp-club#6615)", async () => {
+  await withV3RowRepos(
+    { managedConfig: true },
+    async ({ repoA, a, modelType }) => {
+      const refused = named("refused");
+      await leaveRefused(a, modelType, refused);
+      const repo = await open(repoA);
+      const { outbox, namespace, readModel } = v3Of(repo);
+      const [create] = await outbox.refusedCreates(namespace);
+      assertEquals(create.id, refused.id);
+      const kept = await outbox.entries();
+      await readModel.recover(namespace, {
+        since: 0,
+        admits: () => true,
+        signal: new AbortController().signal,
+      });
+      assertEquals(await outbox.entries(), kept);
+      const after = await open(repoA);
+      assertEquals(await v3Of(after).outbox.refusedCreates(namespace), [
+        create,
+      ]);
+      const answers = await found(after, modelType, refused);
+      assertEquals(answers, everywhere(false, answers) as typeof answers);
+    },
+  );
+});
