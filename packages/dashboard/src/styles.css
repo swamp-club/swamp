@@ -6562,6 +6562,7 @@ body.flow-first-run .start-rail {
   animation: start-term-pulse 1.4s ease-in-out infinite;
 }
 
+.start-embedded-term-dot.is-act-asking,
 .start-embedded-term-dot.is-act-quiet {
   background: #e0b341;
 }
