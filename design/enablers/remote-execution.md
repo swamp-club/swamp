@@ -194,7 +194,7 @@ families and the verb each handler asks `authorizeOrReject` for:
 | `access.*`                                                                   | `read` for `grant.list` / `group.list`; `access.can-i` needs an authenticated principal but no verb; the rest `admin`        |
 | `audit.*`, `summarise`, `report.*`                                           | `read`                                                                                                                       |
 | `extension.*`, `doctor.*`, `worker.*`, `datastore.*`, `cluster.*`, `serve.*` | `admin`, except `read` for `extension.list` / `search` / `info` / `outdated` and `datastore.namespace.list`                  |
-| `run.*` (`history`, `doctor`, `gc`, `attach`)                                | `admin` for history/doctor; `write` for `run.gc`; `run` on the attached resource for `run.attach`                            |
+| `run.*` (`history`, `doctor`, `gc`, `attach`)                                | `admin` for history/doctor; `write` for `run.gc`; `run` on the attached resource for `run.attach`, more for another's run    |
 | `cancel`                                                                     | `run` on the active run's resource, refused silently like an unknown id (`src/serve/connection.ts`)                          |
 
 Any type named in `--restricted-commands` needs `admin`, whatever its handler's

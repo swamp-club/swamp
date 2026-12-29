@@ -1310,6 +1310,13 @@ file keeps its id — so neither can redirect the action.
   when a cancel or attach arrives, so a rename during the run cannot redirect
   the check. Webhook-triggered runs do the same. Records from older instances,
   which carry only a name, resolve that name.
+- Following a run (`run.attach`) needs `run` on that resource. Who started the
+  run, or resumed it, needs nothing more. Anyone else also needs `read` on the
+  workflow for a workflow run, as its logs do once it ends, or `admin` for a
+  method run, whose events carry all it returned to its caller. A resumed run
+  keeps its starter (`ActiveRun.startedBy`), since serve continues some runs
+  under no one, but only when serve recorded that starter itself
+  (`isServeDrivenRun`). A nested run's id is decided as its parent's.
 - A behavior is reported with the type its definition file declares, whether it
   is found by name or by id, so authorization and execution always see the
   same type.

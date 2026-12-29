@@ -1166,7 +1166,9 @@ how it ended.
 A client resumes with `run.attach { runId, afterSeq }`; the buffer replays
 events with `seq > afterSeq`, then streams live ones
 (`src/serve/run_event_buffer.ts`). `run.attach` needs a `run` grant on the run's
-resource, and the CLI retries it up to 5 times with linear backoff after a drop.
+resource and, for a run the caller neither started nor resumed, `read` on the
+workflow or, for a method run, `admin`. The CLI retries it up to 5 times with
+linear backoff after a drop.
 For a non-local run, serve checks `active-runs/*` in the control-plane store:
 
 - Live owner: `run.elsewhere { instanceId }`. The CLI retries up to 10 times,
