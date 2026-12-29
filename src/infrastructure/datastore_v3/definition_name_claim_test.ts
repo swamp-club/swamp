@@ -177,7 +177,7 @@ Deno.test("definitionNamesOf: a type that is not listed as named within its type
   const f = fixture();
   const member = crypto.randomUUID();
   await f.land(member, save(member, "edge-1", "edge-1", "swamp/serve-member"));
-  for (const type of ["test", "swamp/server-token", "swamp/added-later"]) {
+  for (const type of ["test", "swamp/group", "swamp/added-later"]) {
     assertEquals(await f.taken("edge-1", undefined, type), true, type);
   }
 });

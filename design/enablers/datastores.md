@@ -4009,13 +4009,13 @@ is.
 
 The rule has a closed list of exceptions, `TYPES_NAMED_WITHIN_TYPE`
 (`control_plane_types.ts`), which the commit, outbox recovery and serve all read
-through `isTaken`. Swamp creates records of these types itself and only ever
-looks one up by type and name together, so each is judged against its own type
-alone: a hub keeps a member and that member's shares under the member's name,
-and a user's behavior may already be called `leases` or `pending`. Any other
-type, one added later included, is judged against every type. A type belongs on
-the list only when no create of it looks its name up across types; an access
-token, a grant, a group and an integration do, so they are not on it.
+through `isTaken`. Swamp creates records of these types through a lookup by type
+and name together, which never sees a definition of another type, so each is
+judged against its own type alone. A hub keeps a member and that member's shares
+under the member's name, a user's behavior may already be called `leases` or
+`pending`, and recovery after a crash must not drop a grant because a behavior
+has its name. Any other type, one added later included, is judged against every
+type. A rules test ties the list to the lookups in the source.
 
 When a compaction folded a partition the check needs, applying it loads the
 whole base, which leaves the read model incomplete. The check then catches up in

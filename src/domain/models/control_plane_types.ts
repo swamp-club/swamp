@@ -64,9 +64,8 @@ export function normalizeModelTypeName(type: string): string | null {
 
 /**
  * a definition of these may share its name with one of another type: swamp
- * creates them itself and only ever looks one up by type and name together. A
- * name of any other type is held against every type, so a type goes here only
- * once no create of it looks the name up across types
+ * creates them through a lookup by type and name together, which never sees
+ * the other. A name of any other type is held against every type
  */
 export const TYPES_NAMED_WITHIN_TYPE: readonly string[] = [
   // a hub's member, under the member's name
@@ -81,6 +80,12 @@ export const TYPES_NAMED_WITHIN_TYPE: readonly string[] = [
   "swamp/policy-release",
   // under a name serve derives from the principal
   "swamp/delegation",
+  // made at a sign-in, or by a user under a name of their choice
+  "swamp/server-token",
+  // read from the grants file and the admin list, or made by a user
+  "swamp/grant",
+  // under the name of what it connects to
+  "swamp/integration",
 ];
 
 export function isNamedWithinType(type: string): boolean {

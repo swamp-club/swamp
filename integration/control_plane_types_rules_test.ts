@@ -103,17 +103,13 @@ Deno.test("control-plane types: models.ts registers swamp/serve-member like the 
 });
 
 /**
- * Looked up by type and name somewhere, yet held against every type: no create
- * of these that claims its name depends on the by-type lookup.
+ * Looked up by type and name somewhere, yet held against every type: nothing
+ * creates one through that lookup.
  */
 const LOOKED_UP_BY_TYPE_BUT_NOT_LISTED: readonly string[] = [
-  // the create commands look the name up across types; a sign-in's token has a
-  // random name; the rest act on a token that exists
-  "swamp/server-token",
+  // only `worker token create` makes one, and it looks the name up across
+  // types; every other caller acts on a token it found, or on none
   "swamp/enrollment-token",
-  // saved under names of their own by code that claims none
-  "swamp/grant",
-  "swamp/integration",
 ];
 
 /**
@@ -206,7 +202,7 @@ Deno.test("control-plane types: a type looked up by type and name is in TYPES_NA
     [...TYPES_NAMED_WITHIN_TYPE, ...LOOKED_UP_BY_TYPE_BUT_NOT_LISTED],
     "Types whose definitions are looked up by type and name",
     "A create of such a type does not see a definition of another type holding\n" +
-      "its name, so the commit would refuse it for good. List the type in\n" +
+      "its name, so the commit would refuse it for good, or recovery drop it. List the type in\n" +
       "TYPES_NAMED_WITHIN_TYPE, or exempt it here with the reason.",
   );
   assertEquals(

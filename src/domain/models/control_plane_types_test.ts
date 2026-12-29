@@ -48,10 +48,13 @@ Deno.test("CONTROL_PLANE_MODEL_TYPES: pins the eleven control-plane types", () =
 Deno.test("isNamedWithinType: holds for a closed list of types, and any other shares its names with every type", () => {
   assertEquals([...TYPES_NAMED_WITHIN_TYPE].sort(), [
     "swamp/delegation",
+    "swamp/grant",
+    "swamp/integration",
     "swamp/pending-dispatch",
     "swamp/policy-release",
     "swamp/serve-member",
     "swamp/serve-share",
+    "swamp/server-token",
     "swamp/step-lease",
     "swamp/worker",
   ]);
@@ -61,10 +64,7 @@ Deno.test("isNamedWithinType: holds for a closed list of types, and any other sh
   for (
     const type of [
       "swamp/enrollment-token",
-      "swamp/server-token",
-      "swamp/grant",
       "swamp/group",
-      "swamp/integration",
       "swamp/a-type-added-later",
       "swamp/worker/nested",
       "acme/worker",

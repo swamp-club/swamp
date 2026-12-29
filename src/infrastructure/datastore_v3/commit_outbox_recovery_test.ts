@@ -52,7 +52,10 @@ import {
   type RecoverCommitOutboxOptions,
   requeueRetryableRejections,
 } from "./commit_outbox_recovery.ts";
-import type { DefinitionNames } from "./definition_name_claim.ts";
+import {
+  type DefinitionNames,
+  definitionNamesOf,
+} from "./definition_name_claim.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
 import { setLocalProcessForTesting } from "./process_identity.ts";
 import {
@@ -212,6 +215,63 @@ for (const taken of [true, false]) {
       assertEquals(report.landed, taken ? 0 : 1);
       assertEquals(report.drops.map((d) => d.reason), taken ? ["refused"] : []);
       assertEquals((await commitsOf(store, partition)).length, taken ? 0 : 1);
+    });
+  });
+}
+
+for (
+  const [type, lands] of [
+    ["swamp/grant", true],
+    ["swamp/integration", true],
+    ["swamp/server-token", true],
+    ["acme/other", false],
+  ] as const
+) {
+  Deno.test(`recoverCommitOutbox: ${lands ? "lands" : "drops"} a dead writer's create of a ${type} whose name a behavior of another type has`, async () => {
+    await withFixture(async ({ store, prepare, recover }) => {
+      const create = async (dir: string) => {
+        const id = crypto.randomUUID();
+        const partition = partitionOf({ kind: "definition", id });
+        return modelCommit(1, [
+          await putOp({
+            intent: createIntent({
+              kind: "auto-definition.save",
+              autoDefinition: { id },
+            }),
+            key: RecordKey.create(`auto-definitions/${dir}/ops.yaml`),
+            inline: btoa(`id: ${id}\nname: ops\n`),
+          }),
+        ], {
+          partition,
+          txnId: id,
+          writer: DEAD,
+          fence: 1,
+          at: NOW.toISOString(),
+        });
+      };
+      const behavior = await create("acme/deploy");
+      await store.append(behavior);
+      const owner = behavior.partition.toString();
+      const names = definitionNamesOf("/ds", "", store, {
+        appliedDefinitionSeqs: () => Promise.resolve(new Map([[owner, 1]])),
+        catchUp: () => Promise.resolve({ applied: 0, cursor: 1 }),
+        catchUpPartition: () => Promise.resolve({ applied: 0, cursor: 1 }),
+        isComplete: () => true,
+        presentFilesUnder: () =>
+          Promise.resolve([{
+            key: "auto-definitions/acme/deploy/ops.yaml",
+            owner,
+          }]),
+        recordBytes: () => Promise.resolve(undefined),
+      });
+      const dead = await create(type);
+      await prepare(dead);
+      const report = await recover(2, undefined, names);
+      assertEquals(report.landed, lands ? 1 : 0);
+      assertEquals(
+        (await commitsOf(store, dead.partition)).length,
+        lands ? 1 : 0,
+      );
     });
   });
 }
