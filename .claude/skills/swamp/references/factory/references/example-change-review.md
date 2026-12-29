@@ -1075,7 +1075,8 @@ A scheduled workflow runs it every minute here (every 5 in production). It
 resends a lost start once, tells a person about everything else, and stops when
 it can't read runs. It signs in as its own user, which needs `signal` on the
 stage workflows. Its `WATCH_AFTER` is seconds; keep it over 20 minutes in
-production, since serve resends lost signals for 15.
+production, since serve resends lost signals for 15. If other repositories share
+the datastore, add `&& ns == "<your namespace>"` to both queries.
 
 ```yaml
 id: 5f2c0a51-3a4d-4c1e-9a55-0c4d1f7b9e01
@@ -1149,13 +1150,13 @@ try {
 // An unsettled intent whose run left no record is a move still running, or lost once it is old. A lost first move has no _lifecycle record at all.
 const recorded = new Map(
     items.map((
-      i: { modelName: string; content: { runId?: string } },
-    ) => [i.modelName, i.content.runId]),
+      i: { modelId: string; content: { runId?: string } },
+    ) => [i.modelId, i.content.runId]),
   ),
   pending = new Set<string>();
-for (const { modelName: item, content: m } of moves) {
-  if (m.settled || recorded.get(item) === m.runId) continue;
-  pending.add(item);
+for (const { modelName: item, modelId, content: m } of moves) {
+  if (m.settled || recorded.get(modelId) === m.runId) continue;
+  pending.add(modelId);
   const key = `${item} lost ${m.runId}`;
   if (sent[key] || Date.now() - Date.parse(m.startedAt) < AFTER * 1000) {
     continue;
@@ -1166,8 +1167,8 @@ for (const { modelName: item, content: m } of moves) {
   );
   sent[key] = "told";
 }
-for (const { modelName: item, content: c } of items) {
-  if (pending.has(item)) continue;
+for (const { modelName: item, modelId, content: c } of items) {
+  if (pending.has(modelId)) continue;
   if (
     !WORKING.includes(c.state) ||
     Date.now() - Date.parse(c.transitionedAt) < AFTER * 1000
@@ -1195,24 +1196,35 @@ for (const { modelName: item, content: c } of items) {
     continue;
   }
   if (sent[key]) continue;
-  await swamp(
-    "workflow",
-    "signal",
-    "--workflow",
-    `change-${c.state}`,
-    "--key",
-    "stage",
-    "--scope",
-    item,
-    "--payload",
-    JSON.stringify({ item }),
-    "--server",
-    SERVE,
-    "--idempotency-key",
-    `watch-${item}-${c.state}-${Date.parse(c.transitionedAt)}`,
-  );
-  sent[key] = "sent";
-  console.log(`${item}: started ${c.state} again`);
+  try {
+    await swamp(
+      "workflow",
+      "signal",
+      "--workflow",
+      `change-${c.state}`,
+      "--key",
+      "stage",
+      "--scope",
+      item,
+      "--payload",
+      JSON.stringify({ item }),
+      "--server",
+      SERVE,
+      "--idempotency-key",
+      `watch-${item}-${c.state}-${Date.parse(c.transitionedAt)}`,
+    );
+    sent[key] = "sent";
+    console.log(`${item}: started ${c.state} again`);
+  } catch (error) {
+    // Say it once, and try the signal again on the next run.
+    if (!sent[`${key} unsent`]) {
+      await tell(
+        item,
+        `the start could not be sent: ${(error as Error).message}`,
+      );
+    }
+    sent[`${key} unsent`] = "told";
+  }
 }
 await Deno.writeTextFile("watch.json", JSON.stringify(sent));
 ```
