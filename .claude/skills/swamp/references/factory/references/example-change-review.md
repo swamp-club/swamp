@@ -350,7 +350,7 @@ jobs:
                   },
                 },
               },
-              "overrideWhen": "outcome in [\"approved\", \"rejected\"] && actor.initiatedBy in [\"user:ann\"]",
+              "overrideWhen": "outcome in [\"approved\", \"rejected\"] && actor.initiatedBy in [\"user:ann\"] && (current == \"needed\" || current == outcome)",
             },
           },
         }
@@ -506,7 +506,7 @@ jobs:
                   },
                 },
               },
-              "overrideWhen": "outcome in [\"approved\", \"rejected\"] && actor.initiatedBy in [\"user:ann\"]",
+              "overrideWhen": "outcome in [\"approved\", \"rejected\"] && actor.initiatedBy in [\"user:ann\"] && (current == \"needed\" || current == outcome)",
             },
           },
         }
@@ -622,6 +622,20 @@ answer never moves the item. An answer approves the version in the record, not
 the file as it is now: whatever acts on an approved request uses the digest in
 the approved subject (the override's `subject`), not the item's `digest` field,
 and refuses a file whose hash differs.
+
+The first answer stands. Two answers sent at once can both pass `same`, since
+neither has moved the item yet, so `overrideWhen` also looks at `current`: once
+`needed` is replaced, only the same answer is allowed. Without that, both are
+recorded and the last one can disagree with the item's state.
+
+- The refused person reads `overrideWhen does not allow it`: look at the item's
+  state before looking for a missing right.
+- Two equal answers at once are both recorded; the item ends right and the
+  second run fails.
+- A run that stopped after its override is finished by sending the same answer
+  again. To change the answer, change the file and resend it.
+- A ledger already open keeps its old rule until `repin`, and refuses the new
+  one as `already_open`.
 
 ```yaml
 name: change-answer
@@ -766,11 +780,13 @@ jobs:
 ## A runner without a paid model
 
 `checker-lens` calls a runner's `run` method with `prompt`, `readOnly`,
-`persistSession`, `workingDir`, `outputSchema`, `model` and `sandbox` (always
-`required`), and reads the `runResult` record it writes: `output` is JSON text
-with `verdict` (`pass`, `fail` or `error`), `reason` and `findings`, `exitCode`
-is 0, and `sandboxed` is `true`; a runner that doesn't take `sandbox` or answer
-`sandboxed: true` is refused. This stand-in always passes; use
+`persistSession`, `workingDir`, `outputSchema`, `model`, `sandbox` (always
+`required`) and `reads` (`workingDir`, unless the lens is set to
+`reads: machine`), and reads the `runResult` record it writes: `output` is JSON
+text with `verdict` (`pass`, `fail` or `error`), `reason` and `findings`,
+`exitCode` is 0, and `sandboxed` is `true`; a runner that doesn't take `sandbox`
+or answer `sandboxed: true` is refused, and so is one that is sent `reads` and
+doesn't take it or answer with the same value. This stand-in always passes; use
 `@swamp/agent-runner` for a real review.
 
 ```ts
@@ -799,6 +815,7 @@ export const model = {
         outputSchema: z.record(z.string(), z.unknown()),
         model: z.string(),
         sandbox: z.string(),
+        reads: z.string().optional(),
       }),
       execute: async (
         args: Record<string, unknown>,
@@ -818,6 +835,7 @@ export const model = {
               }),
               exitCode: 0,
               sandboxed: true,
+              reads: args.reads,
               asked: args,
             },
           ),
@@ -986,6 +1004,10 @@ swamp serve --port 19291 --auth-mode token --admins user:ops
   Change the file, resend it with
   `swamp workflow run change-again --input item=change-1`, then answer with the
   old version: it is refused.
+- Two answers at once: with a request in `approving`, start `change-answer`
+  twice together for the same `subject`, once `approved` and once `rejected`.
+  One run must fail, and the decision ledger must hold one override, the one
+  that agrees with the item's state.
 - A request that grows must wait for a person: open a 3-line request that
   contains `FORBIDDEN` and run `change-checking` (it stops in
   `needs_attention`); replace the file with a clean 900-line one, run

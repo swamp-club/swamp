@@ -932,8 +932,9 @@ user's own settings** (from 2026.12.26.3), so the code under review can't make
 the CLI run a program. That needs Claude Code 2.1.223 or later, and on Linux
 `bubblewrap` and `socat` (Claude) or user namespaces (Codex); without them the
 check is refused, naming what is missing. A runner of another type must accept
-`sandbox` and answer `sandboxed: true`. It reviews a fresh copy of the commit,
-as checker-command does.
+`sandbox` and answer `sandboxed: true`, and, from 2026.12.28.1, accept `reads`
+and answer `reads: workingDir` (not sent with `reads: machine`). It reviews a
+fresh copy of the commit, as checker-command does.
 
 **Limits and warnings:**
 
