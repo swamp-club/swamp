@@ -339,6 +339,11 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/serve/run_publisher.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/serve/run_publisher.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/serve/run_publisher.ts -> src/domain/datastore_v3/writer_lease.ts",
+  // which failures of a run's start come from the storage or the lead, so that
+  // what started the run is kept for a later try
+  "src/serve/start_later.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
+  "src/serve/start_later.ts -> src/domain/datastore_v3/writer_lease.ts",
+  "src/serve/start_later.ts -> src/infrastructure/datastore_v3/datastore_outage.ts",
   // swamp-club#3690: the first v3 open of a checkout refuses one whose
   // .swamp holds records, and `doctor datastores --repair` moves them aside.
   "src/cli/commands/doctor_datastores.ts -> src/infrastructure/datastore_v3/v3_checkout_join.ts",

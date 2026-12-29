@@ -254,7 +254,7 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   "src/serve/interrupted_run_continuation.ts: recordRefusal",
   // Workflow runs from the workflow.run handler, webhooks and the scheduler:
   // the post-run push. Each step's model lock still pushes on its own.
-  "src/serve/deps.ts: executeWorkflowWithLocks",
+  "src/serve/deps.ts: executeLockedWorkflow",
   // a lifecycle timer's firing, from the timer service's tick, never inside a
   // run's root
   "src/serve/deps.ts: executeMethodRunWithLock",
