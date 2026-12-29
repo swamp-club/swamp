@@ -21,7 +21,7 @@ import { assertEquals } from "@std/assert";
 import fc from "fast-check";
 import { ContentProjection, pruneValue } from "./content_projection.ts";
 import { iterateJsonArray } from "./json_array_iterator.ts";
-import { materializeJson, projectJson } from "./json_projector.ts";
+import { projectJson } from "./json_projector.ts";
 
 const encoder = new TextEncoder();
 
@@ -77,12 +77,13 @@ const arbPath = fc.array(
 );
 const arbCuts = fc.array(fc.nat(), { maxLength: 12 });
 
-Deno.test("materializeJson: equals JSON.parse for any document split anywhere", async () => {
+Deno.test("projectJson of everything: equals JSON.parse for any document split anywhere", async () => {
   await fc.assert(
     fc.asyncProperty(arbJson.value, arbCuts, async (value, cuts) => {
       const text = JSON.stringify(value);
-      const { value: built } = await materializeJson(
+      const { value: built } = await projectJson(
         from(split(encoder.encode(text), cuts)),
+        ContentProjection.everything(),
       );
       assertEquals(built, JSON.parse(text));
     }),
@@ -129,7 +130,7 @@ Deno.test("iterateJsonArray: yields exactly the array JSON.parse finds at the pa
   );
 });
 
-Deno.test("materializeJson: refuses input exactly when JSON.parse does", async () => {
+Deno.test("projectJson of everything: refuses input exactly when JSON.parse does", async () => {
   await fc.assert(
     fc.asyncProperty(
       arbJson.value,
@@ -151,7 +152,10 @@ Deno.test("materializeJson: refuses input exactly when JSON.parse does", async (
         let built: unknown;
         let builtError = false;
         try {
-          built = (await materializeJson(from(split(bytes, cuts)))).value;
+          built = (await projectJson(
+            from(split(bytes, cuts)),
+            ContentProjection.everything(),
+          )).value;
           if (bytes.length === 0) builtError = true;
         } catch {
           builtError = true;

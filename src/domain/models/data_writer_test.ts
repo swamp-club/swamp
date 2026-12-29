@@ -63,7 +63,6 @@ import {
   STAMP_CONTENT_REF,
   stampedTagWarningsOnce,
   stampsContentRef,
-  STREAMED_WHOLE_READ_BYTES,
 } from "./data_writer.ts";
 import type { DataWriter } from "./model.ts";
 import { STREAMING_JSON_SLICE_UNITS } from "./streaming_json.ts";
@@ -8088,29 +8087,6 @@ Deno.test("createResourcePathReader: under '*' a path keeps its whole top-level 
   });
 });
 
-Deno.test("createResourceReader: a whole read past the size threshold builds the value from the stream", async () => {
-  const record = Data.create({
-    name: "big",
-    contentType: "application/json",
-    lifetime: "infinite",
-    garbageCollection: 5,
-    tags: { type: "resource" },
-    ownerDefinition: { ownerType: "model-method", ownerRef: "test/model:test" },
-    size: STREAMED_WHOLE_READ_BYTES + 1,
-  });
-  const { repo, calls } = streamingRepo(JSON.stringify(largeResource), {
-    record,
-    loadGuard: new ResourceLoadGuard({
-      heapLimitBytes: () => Number.MAX_SAFE_INTEGER,
-      heapUsedBytes: () => 0,
-    }),
-  });
-  const read = createResourceReader(repo, modelType, modelId);
-  assertEquals(await read("big"), largeResource);
-  assertEquals(calls.getContent, 0);
-  assertEquals(calls.stream, 1);
-});
-
 Deno.test("createResourceReader: the load guard refuses a whole read, while a path read and an iteration of the same item proceed", async () => {
   const record = Data.create({
     name: "big",
@@ -8123,10 +8099,15 @@ Deno.test("createResourceReader: the load guard refuses a whole read, while a pa
   });
   const { repo, calls } = streamingRepo(JSON.stringify(largeResource), {
     record,
-    loadGuard: new ResourceLoadGuard({
-      heapLimitBytes: () => 1000,
-      heapUsedBytes: () => 0,
-    }, 10),
+    loadGuard: new ResourceLoadGuard(
+      {
+        heapLimitBytes: () => 1000,
+        heapUsedBytes: () => 0,
+      },
+      10,
+      undefined,
+      50,
+    ),
   });
   await assertRejects(
     () => createResourceReader(repo, modelType, modelId)("big"),
@@ -8249,25 +8230,48 @@ Deno.test("createResourceIterator: refuses a wildcard path and reports invalid J
   );
 });
 
-Deno.test("createResourceReader: an unsized record larger than the threshold is streamed, not decoded whole", async () => {
-  class OversizedBytes extends Uint8Array {
-    override get length(): number {
-      return STREAMED_WHOLE_READ_BYTES + 1;
-    }
-  }
-  const { repo, calls } = streamingRepo(JSON.stringify(largeResource), {
-    loadGuard: new ResourceLoadGuard({
-      heapLimitBytes: () => Number.MAX_SAFE_INTEGER,
-      heapUsedBytes: () => 0,
-    }),
+function fullHeapGuard(floorBytes: number): ResourceLoadGuard {
+  return new ResourceLoadGuard({
+    heapLimitBytes: () => 1000,
+    heapUsedBytes: () => 1000,
+  }, floorBytes);
+}
+
+Deno.test("createResourcePathReader: paths that keep more than the heap has room for are refused, and narrower ones still read", async () => {
+  const { repo } = streamingRepo(JSON.stringify(largeResource), {
+    loadGuard: fullHeapGuard(500),
   });
-  const read = createResourceReader(
-    { ...repo, getContent: () => Promise.resolve(new OversizedBytes(1)) },
-    modelType,
-    modelId,
+  const read = createResourcePathReader(repo, modelType, modelId);
+  const error = await assertRejects(
+    () => read("main", ["history"]),
+    ResourceTooLargeToLoadError,
   );
-  assertEquals(await read("main"), largeResource);
-  assertEquals(calls.stream, 1);
+  assertStringIncludes(error.message, "Name fewer or narrower paths");
+  assertEquals(await read("main", ["phase", "owner"]), {
+    phase: "done",
+    owner: largeResource.owner,
+  });
+});
+
+Deno.test("createResourceIterator: one element the heap has no room for is refused, while many small ones past the same total are yielded", async () => {
+  const iterating = (value: unknown) =>
+    createResourceIterator(
+      streamingRepo(JSON.stringify(value), { loadGuard: fullHeapGuard(500) })
+        .repo,
+      modelType,
+      modelId,
+    );
+  assertEquals(
+    await collectIterated(iterating(largeResource)("main", "history")),
+    largeResource.history,
+  );
+  const seen: unknown[] = [];
+  const error = await assertRejects(async () => {
+    const list = iterating({ list: ["small", "x".repeat(600)] });
+    for await (const item of list("main", "list")) seen.push(item);
+  }, ResourceTooLargeToLoadError);
+  assertStringIncludes(error.message, "readResourcePaths");
+  assertEquals(seen, ["small"]);
 });
 
 Deno.test("resolveSensitiveVaultRefs: a hole in an array stays a hole", async () => {

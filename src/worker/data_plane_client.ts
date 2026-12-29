@@ -566,7 +566,8 @@ export class DataPlaneClient {
         () =>
           idle.abort(
             new Error(
-              `Serve ${waiting} GET ${route} within ${timeoutMs / 1000}s`,
+              `Serve ${waiting} GET ${route} within ${timeoutMs / 1000}s; ` +
+                `set ${WORKER_QUERY_TIMEOUT_ENV_VAR} on the worker to wait longer`,
             ),
           ),
         timeoutMs,

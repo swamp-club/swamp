@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { ContentProjection, pruneValue } from "./content_projection.ts";
 import { type JsonBuildStats, projectJson } from "./json_projector.ts";
 
@@ -83,4 +83,52 @@ Deno.test("projectJson: empty input reports no value", async () => {
     ContentProjection.everything(),
   );
   assertEquals(result, { value: undefined, bytes: 0 });
+});
+
+Deno.test("projectJson: the watch sees only what is kept, and a string before it is decoded", async () => {
+  const input = JSON.stringify({
+    skipped: "s".repeat(5000),
+    kept: "k".repeat(2000),
+  });
+  const growths: number[] = [];
+  const watch = {
+    stepBytes: 1000,
+    onGrowth: (built: number, growth: number) => {
+      assertEquals(built >= growth, true);
+      growths.push(growth);
+    },
+  };
+  await projectJson(chunksOf(input, 100), ContentProjection.of(["none"]), {
+    watch,
+  });
+  assertEquals(growths, []);
+  await projectJson(chunksOf(input, 100), ContentProjection.of(["kept"]), {
+    watch,
+  });
+  assertEquals(growths.length, 1);
+  assertEquals(growths[0] >= 2000, true);
+});
+
+Deno.test("projectJson: a watch that throws stops the read there", async () => {
+  let chunks = 0;
+  async function* counted() {
+    for await (const chunk of chunksOf(text, 16)) {
+      chunks++;
+      yield chunk;
+    }
+  }
+  await assertRejects(
+    () =>
+      projectJson(counted(), ContentProjection.of(["history"]), {
+        watch: {
+          stepBytes: 200,
+          onGrowth: () => {
+            throw new Error("no room");
+          },
+        },
+      }),
+    Error,
+    "no room",
+  );
+  assertEquals(chunks < 100, true);
 });

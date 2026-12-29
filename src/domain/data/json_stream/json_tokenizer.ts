@@ -23,6 +23,8 @@ export interface JsonEventHandler {
    * element); false skips the value: it is still checked, never built
    */
   keep(): boolean;
+  /** called before the raw bytes of a kept string or key are decoded */
+  decoding?(bytes: number): void;
   key(key: string): void;
   startObject(): void;
   endObject(): void;
@@ -352,11 +354,14 @@ export class JsonTokenizer {
     if (this.#skipping) return;
     const tail = chunk.subarray(this.#rawStart, end);
     if (this.#rawParts.length === 0) {
-      if (tail.length > 0) this.#text += this.#decoder.decode(tail);
+      if (tail.length === 0) return;
+      this.#handler.decoding?.(tail.length);
+      this.#text += this.#decoder.decode(tail);
       return;
     }
     const total = this.#rawParts.reduce((n, p) => n + p.length, 0) +
       tail.length;
+    this.#handler.decoding?.(total);
     const joined = new Uint8Array(total);
     let at = 0;
     for (const part of this.#rawParts) {

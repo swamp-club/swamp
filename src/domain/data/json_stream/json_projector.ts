@@ -19,7 +19,7 @@
 
 import {
   childNode,
-  ContentProjection,
+  type ContentProjection,
   defineMember,
   type ProjectionNode,
 } from "./content_projection.ts";
@@ -33,6 +33,17 @@ import {
 export interface JsonBuildStats {
   valuesBuilt: number;
 }
+
+/** paces a check on a build's memory; a throw from onGrowth stops the build */
+export interface BuildWatch {
+  readonly stepBytes: number;
+  /** growthBytes of builtBytes are new since the last call, or about to be decoded */
+  onGrowth(builtBytes: number, growthBytes: number): void;
+}
+
+// rough V8 costs: they only pace the checks, which measure the heap itself
+const CONTAINER_BYTES = 56;
+const MEMBER_BYTES = 16;
 
 interface Frame {
   readonly container: Record<string, unknown> | unknown[];
@@ -48,15 +59,23 @@ interface Frame {
 export class ProjectingBuilder implements JsonEventHandler {
   readonly #root: ProjectionNode;
   readonly #stats?: JsonBuildStats;
+  readonly #watch?: BuildWatch;
   readonly #frames: Frame[] = [];
+  #built = 0;
+  #reported = 0;
   #pending: ProjectionNode | undefined;
   #slot: string | number | undefined;
   #result: unknown = undefined;
   #done = false;
 
-  constructor(root: ProjectionNode, stats?: JsonBuildStats) {
+  constructor(
+    root: ProjectionNode,
+    stats?: JsonBuildStats,
+    watch?: BuildWatch,
+  ) {
     this.#root = root;
     this.#stats = stats;
+    this.#watch = watch;
   }
 
   get done(): boolean {
@@ -89,6 +108,10 @@ export class ProjectingBuilder implements JsonEventHandler {
     return true;
   }
 
+  decoding(bytes: number): void {
+    this.#grow(bytes);
+  }
+
   key(key: string): void {
     this.#frames[this.#frames.length - 1].key = key;
   }
@@ -118,6 +141,7 @@ export class ProjectingBuilder implements JsonEventHandler {
 
   #open(container: Record<string, unknown> | unknown[]): void {
     const node = this.#pending!;
+    this.#grow(CONTAINER_BYTES);
     this.#attach(container);
     this.#frames.push({ container, node, nextIndex: 0, key: "" });
   }
@@ -127,8 +151,18 @@ export class ProjectingBuilder implements JsonEventHandler {
     if (this.#frames.length === 0) this.#done = true;
   }
 
+  #grow(bytes: number): void {
+    if (this.#watch === undefined) return;
+    this.#built += bytes;
+    const growth = this.#built - this.#reported;
+    if (growth < this.#watch.stepBytes) return;
+    this.#reported = this.#built;
+    this.#watch.onGrowth(this.#built, growth);
+  }
+
   #attach(value: unknown): void {
     if (this.#stats) this.#stats.valuesBuilt++;
+    this.#grow(MEMBER_BYTES);
     const parent = this.#frames[this.#frames.length - 1];
     if (parent === undefined) {
       this.#result = value;
@@ -159,14 +193,7 @@ export interface ProjectedDocument {
 
 export interface ProjectOptions extends JsonTokenizerOptions {
   stats?: JsonBuildStats;
-}
-
-/** builds the whole document without holding it as one string */
-export function materializeJson(
-  chunks: AsyncIterable<Uint8Array>,
-  options?: ProjectOptions,
-): Promise<ProjectedDocument> {
-  return projectJson(chunks, ContentProjection.everything(), options);
+  watch?: BuildWatch;
 }
 
 export async function projectJson(
@@ -174,7 +201,11 @@ export async function projectJson(
   projection: ContentProjection,
   options: ProjectOptions = {},
 ): Promise<ProjectedDocument> {
-  const builder = new ProjectingBuilder(projection.root, options.stats);
+  const builder = new ProjectingBuilder(
+    projection.root,
+    options.stats,
+    options.watch,
+  );
   const tokenizer = new JsonTokenizer(builder, options);
   let bytes = 0;
   for await (const chunk of chunks) {

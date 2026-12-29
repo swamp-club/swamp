@@ -395,10 +395,7 @@ the hard form and removes every version.
   not an option of `readResource`: releases before it take any second argument
   as a version unchecked and read an options object as a missing resource, so
   an extension detects support by the method's presence, and `readResource`
-  refuses an object. A whole `readResource` of a record
-  larger than `STREAMED_WHOLE_READ_BYTES` (256 MiB), or one too large to decode
-  as a single string, builds the value from the stream instead of `JSON.parse`,
-  so it passes the V8 string limit at the full memory cost. The test context in
+  refuses an object. The test context in
   `packages/testing` mirrors the path grammar in `_resource_paths.ts`, and
   `testing_projection_contract_test.ts` keeps the two copies agreeing.
 - **CLI**: `swamp data query '<predicate>' [--select] [--limit]` is the read
@@ -484,9 +481,13 @@ containers still open at the end are priced as if they closed there. Braces and
 commas inside strings cost only the string's length. The costs are measured on
 the Deno and V8 build swamp ships and would need re-measuring if V8 changed its
 layouts. Items under 64 MiB are never refused or scanned.
-`readResourcePaths` and `iterateResource` never build the whole item, so the
-guard does not apply to them: they are the way to read a resource a whole read
-refuses. A refusal is
+`readResourcePaths` and `iterateResource` never build the whole item, so its
+size does not refuse them: they are the way to read a resource a whole read
+refuses. What they keep is checked instead, as it grows (`BuildWatch`,
+`assertRoomToBuild`): once the value being built passes 64 MiB, the read stops
+unless the heap in use leaves room for twice the latest growth and
+`BUILD_HEADROOM_BYTES`, since V8 aborts well below the limit it reports. A long string is checked before it is decoded, and each iterated element
+is a build of its own. A refusal is
 `ResourceTooLargeToLoadError`, a user error naming the item and its size and
 pointing at `swamp data query ... --sort size:desc`, so a run ends with a
 diagnosis instead of a V8 abort. The heap figures go to the log only, as serve

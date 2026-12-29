@@ -538,7 +538,8 @@ summarize: {
   missing resource or path yields nothing.
 - A whole read too large for the memory left fails with
   `ResourceTooLargeToLoadError`; `readResourcePaths` and `iterateResource` still
-  read that resource.
+  read that resource, unless the places or the one element kept are themselves
+  too large.
 
 ## Polling to Completion
 

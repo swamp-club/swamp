@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertThrows } from "@std/assert";
-import { materializeJson } from "./json_projector.ts";
+import { ContentProjection } from "./content_projection.ts";
+import { projectJson } from "./json_projector.ts";
 import {
   type JsonEventHandler,
   JsonSyntaxError,
@@ -33,7 +34,11 @@ async function* bytesOf(input: Uint8Array, size = 1) {
 
 async function parse(text: string | Uint8Array, size = 1, maxDepth?: number) {
   const bytes = typeof text === "string" ? encoder.encode(text) : text;
-  return (await materializeJson(bytesOf(bytes, size), { maxDepth })).value;
+  return (await projectJson(
+    bytesOf(bytes, size),
+    ContentProjection.everything(),
+    { maxDepth },
+  )).value;
 }
 
 Deno.test("JsonTokenizer: reads every JSON form a byte at a time", async () => {

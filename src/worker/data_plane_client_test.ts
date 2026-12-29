@@ -1249,7 +1249,7 @@ Deno.test("DataPlaneClient.streamArtifact: serve going quiet mid-body fails at t
   }, Error);
   assertEquals(
     error.message,
-    "Serve sent no data for GET /data/t/m/n/1 within 0.005s",
+    "Serve sent no data for GET /data/t/m/n/1 within 0.005s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
   );
 });
 

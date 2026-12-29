@@ -65,7 +65,10 @@ import type { SecretReference } from "../vaults/secret_bag_registry.ts";
 import { isReservedVaultName } from "../vaults/vault_name.ts";
 import { markErrorPaths, UserError } from "../errors.ts";
 import { ContentProjection } from "../data/json_stream/content_projection.ts";
-import { projectJson } from "../data/json_stream/json_projector.ts";
+import {
+  type BuildWatch,
+  projectJson,
+} from "../data/json_stream/json_projector.ts";
 import { iterateJsonArray } from "../data/json_stream/json_array_iterator.ts";
 import { JsonSyntaxError } from "../data/json_stream/json_tokenizer.ts";
 import { ResourcePath } from "../data/json_stream/resource_path.ts";
@@ -103,7 +106,10 @@ import {
   ResourceSizePolicy,
   ResourceTooLargeError,
 } from "../data/resource_size_policy.ts";
-import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import {
+  type LoadedItemRef,
+  resourceLoadGuardOf,
+} from "../data/resource_load_guard.ts";
 import { logicalSizeOf } from "../data/log_content_ref.ts";
 import { StreamingJson } from "./streaming_json.ts";
 import { readLastKnownState } from "./last_known_state.ts";
@@ -2770,9 +2776,6 @@ async function resolveValueAtPath(
   return value;
 }
 
-/** past this size a whole read builds the value from chunks, not one string */
-export const STREAMED_WHOLE_READ_BYTES = 256 * 1024 * 1024;
-
 type ReaderVaultService = VaultService | ((record: Data) => VaultService);
 
 interface LocatedResource {
@@ -2836,6 +2839,41 @@ function asResourceObject(
   return parsed as Record<string, unknown>;
 }
 
+function loadedItemOf(
+  modelType: ModelType,
+  located: LocatedResource,
+): LoadedItemRef {
+  return {
+    modelType: modelType.normalized,
+    modelName: located.record?.tags["modelName"],
+    dataName: located.name,
+    version: located.version,
+  };
+}
+
+function storedSizeOf(located: LocatedResource): number | undefined {
+  return located.record ? logicalSizeOf(located.record) : undefined;
+}
+
+const BUILD_CHECK_STEP_BYTES = 8 * 1024 * 1024;
+
+/** stops a build that would exhaust the heap, as the guard stops a whole read */
+function buildWatch(
+  repo: UnifiedDataRepository,
+  modelType: ModelType,
+  located: LocatedResource,
+  remedy: string,
+): BuildWatch {
+  const loadGuard = resourceLoadGuardOf(repo);
+  const item = loadedItemOf(modelType, located);
+  const size = storedSizeOf(located);
+  return {
+    stepBytes: Math.min(BUILD_CHECK_STEP_BYTES, loadGuard.floorBytes),
+    onGrowth: (built, growth) =>
+      loadGuard.assertRoomToBuild(item, size ?? built, built, growth, remedy),
+  };
+}
+
 async function projectStored(
   repo: UnifiedDataRepository,
   modelType: ModelType,
@@ -2848,6 +2886,14 @@ async function projectStored(
     const { value, bytes } = await projectJson(
       repo.stream(modelType, modelId, located.name, located.version),
       projection,
+      {
+        watch: buildWatch(
+          repo,
+          modelType,
+          located,
+          "name fewer or narrower paths, or walk a large array with iterateResource",
+        ),
+      },
     );
     if (bytes === 0) return undefined;
     // a projection drops a scalar root, which a whole read refuses
@@ -2861,7 +2907,6 @@ async function projectStored(
   }
 }
 
-/** native parsing unless the content is too large to decode as one string */
 async function readWholeStored(
   repo: UnifiedDataRepository,
   modelType: ModelType,
@@ -2869,28 +2914,10 @@ async function readWholeStored(
   instanceName: string,
   located: LocatedResource,
 ): Promise<unknown | undefined> {
-  const streamWhole = () =>
-    projectStored(
-      repo,
-      modelType,
-      modelId,
-      instanceName,
-      located,
-      ContentProjection.everything(),
-    );
   const loadGuard = resourceLoadGuardOf(repo);
-  const loadedItem = {
-    modelType: modelType.normalized,
-    modelName: located.record?.tags["modelName"],
-    dataName: located.name,
-    version: located.version,
-  };
-  const size = located.record ? logicalSizeOf(located.record) : undefined;
-  loadGuard.assertLoadable(loadedItem, size ?? 0);
-  if (size !== undefined && size > STREAMED_WHOLE_READ_BYTES) {
-    return await streamWhole();
-  }
-  let content = await repo.getContent(
+  const loadedItem = loadedItemOf(modelType, located);
+  loadGuard.assertLoadable(loadedItem, storedSizeOf(located) ?? 0);
+  const content = await repo.getContent(
     modelType,
     modelId,
     located.name,
@@ -2898,11 +2925,6 @@ async function readWholeStored(
   );
   if (!content || content.length === 0) return undefined;
   loadGuard.assertParsable(loadedItem, content);
-  if (content.length > STREAMED_WHOLE_READ_BYTES) {
-    // an unsized record: let the loaded bytes go before streaming them again
-    content = null;
-    return await streamWhole();
-  }
   try {
     return JSON.parse(new TextDecoder().decode(content));
   } catch {
@@ -3118,6 +3140,12 @@ export function createResourceIterator(
             onRoot: (kind) => {
               if (kind !== "object") throw notAnObject(instanceName);
             },
+            watch: buildWatch(
+              repo,
+              modelType,
+              located,
+              "read only the parts of its elements you need with readResourcePaths",
+            ),
           },
         )
       ) {
@@ -3155,11 +3183,7 @@ function elementPlaces(
     );
   if (sensitiveFields === SENSITIVE_FIELDS_ALL) throw refuse();
   for (const place of sensitiveFields) {
-    const keys: (string | number)[] = typeof place === "string"
-      ? place.split(".")
-      : Array.isArray(place)
-      ? place
-      : place.keys;
+    const keys = placeKeysOf(place);
     const shared = Math.min(keys.length, arrayKeys.length);
     let prefix = true;
     for (let i = 0; i < shared && prefix; i++) {

@@ -19,7 +19,11 @@
 
 import { UserError } from "../../errors.ts";
 import { KEEP_ALL } from "./content_projection.ts";
-import { type JsonBuildStats, ProjectingBuilder } from "./json_projector.ts";
+import {
+  type BuildWatch,
+  type JsonBuildStats,
+  ProjectingBuilder,
+} from "./json_projector.ts";
 import {
   type JsonEventHandler,
   JsonTokenizer,
@@ -39,6 +43,7 @@ class ArrayIteratingHandler implements JsonEventHandler {
   readonly #target: string;
   readonly #stats?: JsonBuildStats;
   readonly #onRoot?: (kind: JsonRootKind) => void;
+  readonly #watch?: BuildWatch;
   readonly #frames: Frame[] = [];
   #out: unknown[] = [];
   #element: ProjectingBuilder | null = null;
@@ -50,11 +55,13 @@ class ArrayIteratingHandler implements JsonEventHandler {
     path: ResourcePath,
     stats?: JsonBuildStats,
     onRoot?: (kind: JsonRootKind) => void,
+    watch?: BuildWatch,
   ) {
     this.#keys = path.memberKeys() as string[];
     this.#target = path.toString();
     this.#stats = stats;
     this.#onRoot = onRoot;
+    this.#watch = watch;
   }
 
   drain(): unknown[] {
@@ -66,7 +73,11 @@ class ArrayIteratingHandler implements JsonEventHandler {
   keep(): boolean {
     if (this.#element) return this.#element.keep();
     if (this.#emitting) {
-      this.#element = new ProjectingBuilder(KEEP_ALL, this.#stats);
+      this.#element = new ProjectingBuilder(
+        KEEP_ALL,
+        this.#stats,
+        this.#watch,
+      );
       return this.#element.keep();
     }
     const depth = this.#frames.length;
@@ -83,6 +94,10 @@ class ArrayIteratingHandler implements JsonEventHandler {
       this.#targetPending = true;
     }
     return true;
+  }
+
+  decoding(bytes: number): void {
+    this.#element?.decoding(bytes);
   }
 
   key(key: string): void {
@@ -157,6 +172,8 @@ export interface IterateOptions extends JsonTokenizerOptions {
   stats?: JsonBuildStats;
   /** told the document root's kind as it opens; a throw stops the iteration */
   onRoot?: (kind: JsonRootKind) => void;
+  /** each element is a build of its own */
+  watch?: BuildWatch;
 }
 
 /** a path the document does not hold yields nothing */
@@ -175,6 +192,7 @@ export async function* iterateJsonArray(
     parsed,
     options.stats,
     options.onRoot,
+    options.watch,
   );
   const tokenizer = new JsonTokenizer(handler, options);
   let bytes = 0;

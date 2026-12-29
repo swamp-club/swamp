@@ -431,10 +431,10 @@ Deno.test("remote context: readResourcePaths streams the artifact and resolves o
       { history: [{ id: 1 }, { id: 2 }] },
     );
     assertEquals(h.calls.some((c) => c.method === "readArtifact"), false);
-    assertEquals(h.calls.some((c) => c.method === "resolveSecret"), false);
+    assertEquals(h.calls.some((c) => c.method === "loadSecrets"), false);
     assertEquals(
       await h.context.readResourcePaths!("state-main", ["refreshToken"]),
-      { refreshToken: "s3cret" },
+      { refreshToken: "refresh-tok-loaded" },
     );
   });
 });
