@@ -484,7 +484,12 @@ Deno.test("extensionPull: names a dependency the lockfile lists whose files are 
     "@stub/other": [".swamp/pulled-extensions/@stub/other/manifest.yaml"],
   });
   assertEquals(missingNamed(event), [
-    { name: "@stub/dep", version: "2026.01.01.1", state: "absent" },
+    {
+      name: "@stub/dep",
+      version: "2026.01.01.1",
+      state: "absent",
+      remedy: "install",
+    },
   ]);
 });
 
@@ -494,7 +499,12 @@ Deno.test("extensionPull: names a dependency of which only committed skill files
     { present: [DEP_SKILL] },
   );
   assertEquals(missingNamed(event), [
-    { name: "@stub/dep", version: "2026.01.01.1", state: "truncated" },
+    {
+      name: "@stub/dep",
+      version: "2026.01.01.1",
+      state: "truncated",
+      remedy: "install",
+    },
   ]);
 });
 

@@ -480,6 +480,8 @@ export interface MissingDependency {
   name: string;
   version: string | undefined;
   state: MissingPulledExtension["state"];
+  /** as extension doctor names it: swamp extension install */
+  remedy: "install";
 }
 
 export type ExtensionPullEvent =
@@ -3405,6 +3407,7 @@ async function findMissingDependencies(
         name,
         version: deps.lockfileRepository.getEntry(name)?.version,
         state,
+        remedy: "install",
       }));
   } catch (error) {
     logger.debug`Cannot check for missing dependencies: ${error}`;

@@ -276,8 +276,18 @@ const PULLED: InstallResult = {
   createdPaths: [],
 };
 const MISSING = [
-  { name: "@test/a", version: "2026.01.01.1", state: "absent" as const },
-  { name: "@test/b", version: "2026.01.02.1", state: "truncated" as const },
+  {
+    name: "@test/a",
+    version: "2026.01.01.1",
+    state: "absent" as const,
+    remedy: "install" as const,
+  },
+  {
+    name: "@test/b",
+    version: "2026.01.02.1",
+    state: "truncated" as const,
+    remedy: "install" as const,
+  },
 ];
 
 function completed(mode: "log" | "json", missing?: typeof MISSING): string {
@@ -314,6 +324,5 @@ Deno.test("createExtensionPullRenderer: json mode adds one document for missing 
   assertEquals(JSON.parse(out.slice(plain.length)), {
     status: "missing_dependencies",
     missingDependencies: MISSING,
-    restoreWith: "swamp extension install",
   });
 });

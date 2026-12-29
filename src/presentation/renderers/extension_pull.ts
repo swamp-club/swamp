@@ -394,7 +394,6 @@ class JsonExtensionPullRenderer implements ExtensionPullRenderer {
             {
               status: "missing_dependencies",
               missingDependencies: e.missingDependencies,
-              restoreWith: "swamp extension install",
             },
             null,
             2,

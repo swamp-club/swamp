@@ -452,6 +452,11 @@ Deno.test("pullExtension: names a locked dependency that is not on disk", async 
     await Deno.remove(dir, { recursive: true });
   }
   assertEquals(JSON.parse(lines.at(-1)!).missingDependencies, [
-    { name: "@test/dep", version: "2026.01.01.1", state: "absent" },
+    {
+      name: "@test/dep",
+      version: "2026.01.01.1",
+      state: "absent",
+      remedy: "install",
+    },
   ]);
 });
