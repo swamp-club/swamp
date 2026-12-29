@@ -25,7 +25,10 @@ import { ModelType } from "../domain/models/model_type.ts";
 import type { DirectTypeResolver } from "../domain/workflows/execution_service.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
-import { resolveOrCreateDefinition } from "../libswamp/models/direct_execution.ts";
+import {
+  broughtBackText,
+  resolveOrCreateDefinition,
+} from "../libswamp/models/direct_execution.ts";
 import { errorPaths, markErrorPaths } from "../domain/errors.ts";
 import { orphanedOwnersFinder } from "../libswamp/models/orphaned_owners.ts";
 import { unreadableDefinitionsLookup } from "../libswamp/unreadable_definitions.ts";
@@ -64,7 +67,10 @@ export function createDirectTypeResolver(
       | "recoverAutoDefinition"
     >
     & Partial<
-      Pick<RepositoryContext, "dataQueryService" | "commitLog">
+      Pick<
+        RepositoryContext,
+        "dataQueryService" | "commitLog" | "refusedCreates"
+      >
     >,
 ): DirectTypeResolver {
   return async (
@@ -134,6 +140,7 @@ export function createDirectTypeResolver(
           repoContext.definitionRepo,
           repoDir,
         ),
+        refusedCreates: repoContext.refusedCreates,
         findOrphanedOwners: orphanedOwnersFinder(
           repoContext.definitionRepo,
           repoContext.dataQueryService,
@@ -163,6 +170,8 @@ export function createDirectTypeResolver(
       modelType: result.modelType,
       created: result.created,
       unheldTags: result.unheldTags,
+      notice: result.broughtBack &&
+        broughtBackText(result.definition.name, result.broughtBack),
       routedMethodInputs: result.routedInputs.methodArguments,
       authoredExpressions: result.authoredExpressions,
     };

@@ -27,6 +27,9 @@ export const DISCARDED_AT_SERVE_REASON = "discarded at serve by an admin";
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
+/** serve's own sentence, from a swamp that kept no code with it */
+const NAME_HELD_REASON = /^Op \d+'s key \S.* belongs to another aggregate$/;
+
 /** a partition that moved on holds the definition, whoever moved it */
 const LANDED_CODES: ReadonlySet<string> = new Set(["seq-gap"]);
 
@@ -95,7 +98,10 @@ export function refusedCreateKind(
   };
   if (state !== "rejected" || isRetryableRejection(judged)) return undefined;
   if (code !== undefined && LANDED_CODES.has(code)) return undefined;
-  return reason === DISCARDED_AT_SERVE_REASON || isNameRefusal({ reason: code })
+  const nameHeld = code === undefined
+    ? NAME_HELD_REASON.test(reason ?? "")
+    : isNameRefusal({ reason: code });
+  return nameHeld || reason === DISCARDED_AT_SERVE_REASON
     ? "refused"
     : "stopped";
 }

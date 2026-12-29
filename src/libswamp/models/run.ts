@@ -171,6 +171,7 @@ import {
   withGeneratorTraceContext,
 } from "../../infrastructure/tracing/mod.ts";
 import {
+  broughtBackText,
   type DirectExecutionDeps,
   resolveOrCreateDefinition,
 } from "./direct_execution.ts";
@@ -205,6 +206,14 @@ export type ModelMethodRunEvent =
     modelType: string;
     definitionName: string;
     definitionPath: string;
+  }
+  | {
+    /** its create was refused before, and its data had landed */
+    kind: "definition_brought_back";
+    definitionName: string;
+    modelId: string;
+    recordedAt?: string;
+    message: string;
   }
   | {
     kind: "global_args_updated";
@@ -393,6 +402,7 @@ export interface ModelMethodRunDeps {
   autoDefinitionsDir?: string;
   /** a create of a name whose data has no definition is refused */
   findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
+  refusedCreates?: DirectExecutionDeps["refusedCreates"];
   orphansReconnectable?: boolean;
   datastoreUnchecked?: DirectExecutionDeps["datastoreUnchecked"];
   unreadableDefinitions?: DirectExecutionDeps["unreadableDefinitions"];
@@ -705,6 +715,7 @@ export async function* modelMethodRun(
                     isAutoDefinition: (definition, type) =>
                       deps.definitionRepo.isAutoDefinition(definition, type),
                     findOrphanedOwners: deps.findOrphanedOwners,
+                    refusedCreates: deps.refusedCreates,
                     orphansReconnectable: deps.orphansReconnectable,
                     datastoreUnchecked: deps.datastoreUnchecked,
                     unreadableDefinitions: deps.unreadableDefinitions,
@@ -760,6 +771,20 @@ export async function* modelMethodRun(
                   modelType: resolvedType.normalized,
                   definitionName: result.definition.name,
                   definitionPath: result.definitionPath,
+                };
+              }
+
+              if (result.broughtBack) {
+                const { id, recordedAt } = result.broughtBack;
+                yield {
+                  kind: "definition_brought_back",
+                  definitionName: result.definition.name,
+                  modelId: id,
+                  ...(recordedAt === undefined ? {} : { recordedAt }),
+                  message: broughtBackText(
+                    result.definition.name,
+                    result.broughtBack,
+                  ),
                 };
               }
 

@@ -23,6 +23,7 @@
  * the process's hold on the writer lock
  */
 
+import { refusedCreateRecovery } from "./refused_create_recovery.ts";
 import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
 import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
@@ -3117,6 +3118,7 @@ export async function v3RepositoryFactoryConfig(
     | "unreadableContent"
     | "fetchForeignContent"
     | "hydrateFile"
+    | "refusedCreates"
   >
 > {
   if (
@@ -3252,6 +3254,10 @@ export async function v3RepositoryFactoryConfig(
         heldByServe: () => repoState().serveHolds.has(resolve(config.path)),
       }),
     catalogStore: handle.catalogStore,
+    refusedCreates: refusedCreateRecovery(handle, {
+      offline: () => serveOfflineAt(config.path) !== undefined,
+      refresh: () => refreshRefusedDefinitions(handle),
+    }),
     // a read of a record the read model could not materialise fails loudly
     unreadableContent,
     // another namespace's row is read from its own cache root in this checkout,

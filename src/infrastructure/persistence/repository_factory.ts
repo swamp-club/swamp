@@ -23,6 +23,7 @@
  * operations
  */
 
+import type { RefusedCreateRecovery } from "../../domain/definitions/refused_create_recovery.ts";
 import type { AutoDefinitionRecovery } from "../../domain/models/model_lookup.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";
 import type { EvaluationTrust } from "../datastore_v3/trusted_evaluations.ts";
@@ -339,6 +340,8 @@ export interface RepositoryFactoryConfig {
    * the query service never backfills it from disk
    */
   catalogStore?: CatalogStore;
+  /** set only for v3, where a create can be refused after its data landed */
+  refusedCreates?: RefusedCreateRecovery;
 }
 
 export interface RepositoryContext {
@@ -363,6 +366,7 @@ export interface RepositoryContext {
   hydrateFile?: HydrateFileHook;
   unreadableContent?: UnreadableContentLookup;
   commitLog?: CommitLogEngine;
+  refusedCreates?: RefusedCreateRecovery;
   autoDefinitionsDir: string;
   /** set only on a v2 datastore that syncs a local cache */
   recoverAutoDefinition?: AutoDefinitionRecovery;
@@ -567,6 +571,9 @@ export function createRepositoryContext(
     hydrateFile,
     ...(unreadableContent !== undefined ? { unreadableContent } : {}),
     ...(commitLog !== undefined ? { commitLog } : {}),
+    ...(config.refusedCreates !== undefined
+      ? { refusedCreates: config.refusedCreates }
+      : {}),
     autoDefinitionsDir: autoDefDir,
     autoGc: config.autoGc ?? false,
   };

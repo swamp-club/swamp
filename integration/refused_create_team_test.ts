@@ -1,0 +1,453 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+// alice makes a behavior offline while bob takes the name: what alice's
+// checkout keeps of it gets in nobody's way, and what landed under it comes back
+import "../src/domain/models/models.ts";
+import {
+  assertEquals,
+  assertMatch,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { z } from "zod";
+import { dirname, join } from "@std/path";
+import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
+import {
+  assertOfflineRunAllowed,
+  requireInitializedRepoUnlocked,
+  resolveDatastoreForRepo,
+  v3LocationOf,
+} from "../src/cli/repo_context.ts";
+import {
+  createDefinitionId,
+  Definition,
+} from "../src/domain/definitions/definition.ts";
+import { Data } from "../src/domain/data/data.ts";
+import { modelRegistry } from "../src/domain/models/model.ts";
+import { ModelType } from "../src/domain/models/model_type.ts";
+import { ProvenanceMap } from "../src/domain/expressions/provenance_map.ts";
+import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { resetServeLeasesForTesting } from "../src/infrastructure/datastore_v3/serve_lease_registry.ts";
+import { resetServeOfflineForTesting } from "../src/infrastructure/datastore_v3/serve_offline.ts";
+import { resetLeaseRenewalsForTesting } from "../src/infrastructure/datastore_v3/serve_upstream_binding.ts";
+import { v3DatastoreFor } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
+import {
+  type Client,
+  endCommand,
+  json,
+  MEMBER,
+  refuseServeWhile,
+  type Scratch,
+  type Serve,
+  serveEnv,
+  type ServeRefusal,
+  withClientEnv,
+  withScratch,
+  writeInOpenCommand,
+} from "./serve_upstream_fixtures.ts";
+
+await initializeLogging({});
+
+const TYPE = ModelType.create("test/refused-team");
+const OTHER_TYPE = ModelType.create("test/refused-team-other");
+for (const type of [TYPE, OTHER_TYPE]) {
+  modelRegistry.register({
+    type,
+    version: "2026.01.01.1",
+    globalArguments: z.object({ value: z.string().optional() }),
+    methods: {
+      go: {
+        description: "does nothing",
+        kind: "read",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+    },
+  });
+}
+
+type Command = Awaited<ReturnType<typeof requireInitializedRepoUnlocked>>;
+
+interface Ran {
+  readonly id: string;
+  readonly created: boolean;
+  readonly notice?: string;
+  readonly value: unknown;
+}
+
+class Member {
+  constructor(
+    readonly scratch: Scratch,
+    readonly serve: Serve,
+    readonly client: Client,
+    readonly token: string,
+  ) {}
+
+  /** one CLI command of this member */
+  async command<T>(fn: (ctx: Command) => Promise<T>): Promise<T> {
+    resetServeLeasesForTesting();
+    resetLeaseRenewalsForTesting();
+    resetServeOfflineForTesting();
+    const env = serveEnv(this.serve, this.token);
+    return await withClientEnv(
+      this.scratch,
+      env,
+      ["model", "method"],
+      async () => {
+        try {
+          const ctx = await requireInitializedRepoUnlocked({
+            repoDir: this.client.repoDir,
+            outputMode: "json",
+          });
+          return await runInRootUnitOfWork(
+            ctx.repoContext,
+            { flush: undefined },
+            () => fn(ctx),
+          );
+        } finally {
+          await endCommand();
+        }
+      },
+    );
+  }
+
+  /** `swamp <type> go <name>`, writing one data version */
+  run(
+    name: string,
+    value?: string,
+    type = TYPE,
+    beforeCreate?: () => Promise<void>,
+  ): Promise<Ran> {
+    return this.command(async (ctx) => {
+      const { refusedCreates } = ctx.repoContext;
+      if (beforeCreate !== undefined && refusedCreates !== undefined) {
+        ctx.repoContext.refusedCreates = {
+          saved: (id) => refusedCreates.saved(id),
+          refresh: () => refusedCreates.refresh(),
+          find: async (type, id) => {
+            const found = await refusedCreates.find(type, id);
+            await beforeCreate();
+            return found;
+          },
+        };
+      }
+      const resolve = createDirectTypeResolver(
+        this.client.repoDir,
+        ctx.repoContext,
+      );
+      const result = await resolve(
+        type.normalized,
+        name,
+        "go",
+        {},
+        value === undefined ? {} : { value },
+        "unrestricted",
+        undefined,
+        {
+          inputs: ProvenanceMap.authored(),
+          globalArgs: ProvenanceMap.authored(),
+        },
+      );
+      const looked = await ctx.repoContext.definitionRepo.findByNameGlobal(
+        name,
+      );
+      assertEquals(looked?.definition.id, result.definition.id);
+      await assertOfflineRunAllowed(ctx.datastoreConfig, {
+        modelType: type.normalized,
+        modelId: result.definition.id,
+        behaviorName: name,
+        methodName: "go",
+        methodKind: "read",
+      });
+      await this.save(ctx, result.definition.id, type, name);
+      return {
+        id: result.definition.id,
+        created: result.created,
+        ...(result.notice === undefined ? {} : { notice: result.notice }),
+        value: result.definition.globalArguments.value,
+      };
+    });
+  }
+
+  async save(ctx: Command, id: string, type = TYPE, name = "job") {
+    await ctx.repoContext.unifiedDataRepo.save(
+      type,
+      id,
+      Data.create({
+        name: "out",
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", modelName: name },
+        ownerDefinition: { ownerType: "manual", ownerRef: "test" },
+      }),
+      json({ by: this.token }),
+    );
+  }
+
+  delete(id: string): Promise<void> {
+    return this.command((ctx) =>
+      ctx.repoContext.definitionRepo.delete(TYPE, createDefinitionId(id))
+    );
+  }
+
+  /** while another member's command is open: its end closes both */
+  async createInOpenCommand(name: string): Promise<string> {
+    const made = Definition.create({
+      name,
+      type: TYPE.normalized,
+      globalArguments: {},
+    });
+    await writeInOpenCommand(
+      this.scratch,
+      this.client,
+      serveEnv(this.serve, this.token),
+      (repos) => repos.autoDefinitionRepo.saveCreated(TYPE, made),
+    );
+    return made.id;
+  }
+
+  holder(name: string): Promise<string | undefined> {
+    return this.command(async (ctx) =>
+      (await ctx.repoContext.definitionRepo.findByNameGlobal(name))?.definition
+        .id
+    );
+  }
+
+  refused(): Promise<readonly string[]> {
+    return this.command(async (ctx) => {
+      const { outbox, namespace } = v3DatastoreFor(
+        ctx.repoDir,
+        await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
+      );
+      return (await outbox.refusedCreates(namespace)).map(({ id }) => id);
+    });
+  }
+}
+
+interface Team {
+  readonly serve: Serve;
+  readonly alice: Member;
+  readonly bob: Member;
+  readonly reach: ServeRefusal;
+}
+
+function team(name: string, fn: (team: Team) => Promise<void>): void {
+  Deno.test({
+    name,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: () =>
+      withScratch(async (scratch) => {
+        const serve = await scratch.serve({
+          grants: [
+            ...MEMBER,
+            ...MEMBER.map((grant) => ({ ...grant, user: "bob" })),
+          ],
+        });
+        const alice = new Member(
+          scratch,
+          serve,
+          await scratch.client("a"),
+          "alice-token",
+        );
+        const bob = new Member(
+          scratch,
+          serve,
+          await scratch.client("b"),
+          "bob-token",
+        );
+        using reach = refuseServeWhile(serve.origin);
+        await fn({ serve, alice, bob, reach });
+      }),
+  });
+}
+
+/** alice's offline create of the name, refused because bob's landed first */
+async function refuseAlices(
+  { alice, bob, reach }: Team,
+  value = "alice",
+): Promise<{ readonly alices: string; readonly bobs: string }> {
+  await alice.command(() => Promise.resolve());
+  reach.refuse();
+  const { id: alices } = await alice.run("job", value);
+  reach.admit();
+  const { id: bobs } = await bob.run("job", "bob");
+  assertEquals(await alice.refused(), [alices]);
+  return { alices, bobs };
+}
+
+/** as an older swamp in alice's checkout could, before it checked */
+async function landDataUnder(team: Team, id: string): Promise<void> {
+  await team.bob.command((ctx) => team.bob.save(ctx, id));
+}
+
+team(
+  "a refused create: alice's next run of the name uses the behavior that holds it, whatever its arguments (swamp-club#6615)",
+  async (all) => {
+    const { alices, bobs } = await refuseAlices(all);
+    assertEquals(await all.alice.holder("job"), bobs);
+    assertEquals((await all.alice.run("job", "changed")).id, bobs);
+    assertEquals(alices === bobs, false);
+  },
+);
+
+team(
+  "a refused create: once the holder is deleted with its data, alice's run makes a new behavior (swamp-club#6615)",
+  async (all) => {
+    const { alices, bobs } = await refuseAlices(all);
+    await all.bob.command((ctx) =>
+      ctx.repoContext.unifiedDataRepo.delete(TYPE, bobs, "out")
+    );
+    await all.bob.delete(bobs);
+    const next = await all.alice.run("job", "alice");
+    assertEquals([alices, bobs].includes(next.id), false);
+    assertEquals(next.created, true);
+    assertEquals(await all.bob.holder("job"), next.id);
+  },
+);
+
+team(
+  "a refused create whose data landed: alice's next run saves the definition first and says so, and bob can use the name (swamp-club#6615)",
+  async (all) => {
+    const { alices, bobs } = await refuseAlices(all);
+    await landDataUnder(all, alices);
+    await all.bob.command((ctx) =>
+      ctx.repoContext.unifiedDataRepo.delete(TYPE, bobs, "out")
+    );
+    await all.bob.delete(bobs);
+    await assertRejects(() => all.bob.run("job"), Error, "which no definition");
+
+    // the value is the one it had: nothing about the definition changes
+    const { notice, ...ran } = await all.alice.run("job", "alice");
+    assertEquals(ran, { id: alices, created: false, value: "alice" });
+    assertMatch(
+      notice ?? "",
+      new RegExp(`^Brought back job \\(${alices}\\) with data recorded 20.*Z$`),
+    );
+    assertEquals(await all.alice.refused(), []);
+    assertEquals((await all.bob.run("job", "alice")).id, alices);
+    const again = await all.alice.run("job", "alice");
+    assertEquals([again.id, again.notice], [alices, undefined]);
+  },
+);
+
+async function orphan(all: Team, value?: string): Promise<string> {
+  const { alices, bobs } = await refuseAlices(all, value);
+  await landDataUnder(all, alices);
+  await all.bob.command((ctx) =>
+    ctx.repoContext.unifiedDataRepo.delete(TYPE, bobs, "out")
+  );
+  await all.bob.delete(bobs);
+  await all.alice.command(() => Promise.resolve());
+  return alices;
+}
+
+team(
+  "a refused create whose data landed is brought back with the run's arguments on top (swamp-club#6615)",
+  async (all) => {
+    const alices = await orphan(all);
+    const ran = await all.alice.run("job", "changed");
+    assertEquals([ran.id, ran.value], [alices, "changed"]);
+    assertEquals(
+      await all.bob.command(async (ctx) =>
+        (await ctx.repoContext.definitionRepo.findByNameGlobal("job"))
+          ?.definition
+          .globalArguments
+      ),
+      { value: "changed" },
+    );
+  },
+);
+
+team(
+  "a refused create whose data landed is not brought back offline: nothing runs or is queued, and the next online run does it (swamp-club#6615)",
+  async (all) => {
+    const alices = await orphan(all);
+    const log = (await all.serve.log()).length;
+    all.reach.refuse();
+    const error = await assertRejects(
+      () => all.alice.run("job", "alice"),
+      Error,
+    );
+    assertStringIncludes(error.message, "once serve is reachable");
+    all.reach.admit();
+    await all.alice.command(() => Promise.resolve());
+    assertEquals((await all.serve.log()).length, log);
+    assertEquals((await all.alice.run("job", "alice")).id, alices);
+  },
+);
+
+team(
+  "a refused create whose file a person changed is not brought back, and the file is named and kept (swamp-club#6615)",
+  async (all) => {
+    const alices = await orphan(all);
+    const file = join(
+      all.alice.client.repoDir,
+      ".swamp/auto-definitions/test/refused-team/job.yaml",
+    );
+    const edited =
+      `id: ${alices}\nname: job\nglobalArguments:\n  value: mine\n`;
+    await Deno.mkdir(dirname(file), { recursive: true });
+    await Deno.writeTextFile(file, edited);
+    const error = await assertRejects(
+      () => all.alice.run("job", "alice"),
+      Error,
+    );
+    assertStringIncludes(error.message, await Deno.realPath(file));
+    assertEquals(await Deno.readTextFile(file), edited);
+  },
+);
+
+team(
+  "a refused create whose data landed is not brought back for a run of another type (swamp-club#6615)",
+  async (all) => {
+    const alices = await orphan(all);
+    const other = await all.alice.run("job", "alice", OTHER_TYPE);
+    assertEquals([other.id === alices, other.created], [false, true]);
+  },
+);
+
+team(
+  "a refused create whose definition landed and was deleted since is never brought back, also after the log is compacted (swamp-club#6615)",
+  async (all) => {
+    const alices = await orphan(all);
+    await all.alice.run("job", "alice");
+    await all.bob.delete(alices);
+    await assertRejects(() => all.alice.run("job", "alice"), Error, "which no");
+    await all.serve.compact();
+    await assertRejects(() => all.alice.run("job", "alice"), Error, "which no");
+    assertEquals(await all.bob.holder("job"), undefined);
+  },
+);
+
+team(
+  "a refused create whose data landed: bob takes the name during alice's run, so bob's is used and nothing runs under alice's id (swamp-club#6615)",
+  async (all) => {
+    const alices = await orphan(all);
+    let bobs = "";
+    const ran = await all.alice.run("job", "alice", TYPE, async () => {
+      bobs = await all.bob.createInOpenCommand("job");
+    });
+    assertEquals(ran.id, bobs);
+    assertEquals(await all.alice.refused(), [alices]);
+  },
+);

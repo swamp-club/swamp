@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type {
+  RefusedCreateFound,
+  RefusedCreateRecovery,
+} from "../../domain/definitions/refused_create_recovery.ts";
 import {
   type RunSensitiveValues,
   toPersistedForm,
@@ -136,6 +140,8 @@ export interface DirectExecutionDeps {
     name: string,
     type: ModelType,
   ) => Promise<readonly RecordedDataOwner[]>;
+  /** absent where no create is ever refused after its data landed */
+  refusedCreates?: RefusedCreateRecovery;
 }
 
 export interface RoutedInputs {
@@ -154,6 +160,8 @@ export type DirectExecutionResult =
     routedInputs: RoutedInputs;
     globalArgsUpdated?: boolean;
     unheldTags?: string[];
+    /** set when this run saved a definition whose create was refused before */
+    broughtBack?: BroughtBack;
     /**
      * Raw text of every expression in the definition as it was stored on
      * disk, before any caller-supplied global arguments were applied. Empty
@@ -162,6 +170,21 @@ export type DirectExecutionResult =
     authoredExpressions: ReadonlySet<string>;
   }
   | { ok: false; error: SwampError };
+
+export interface BroughtBack {
+  readonly id: string;
+  readonly recordedAt?: string;
+}
+
+export function broughtBackText(
+  name: string,
+  { id, recordedAt }: BroughtBack,
+): string {
+  return `Brought back ${name} (${id})` +
+    (recordedAt === undefined
+      ? ", which has data recorded earlier"
+      : ` with data recorded ${recordedAt}`);
+}
 
 /** method arguments take precedence over global arguments on ambiguous keys */
 export function routeInputsBySchema(
@@ -371,6 +394,29 @@ export function globalArgsHiddenByMethod(
  * lost the auto-creation race adopts the winner's definition and applies its
  * own global arguments
  */
+type RefusedCreateReady = Extract<RefusedCreateFound, { kind: "ready" }>;
+
+function refusedCreateKept(
+  name: string,
+  { modelType, modelId }: { modelType: string; modelId: string },
+  found: Extract<RefusedCreateFound, { kind: "offline" | "edited" }>,
+): SwampError {
+  return wordedSwampError(
+    "behavior_orphaned",
+    wordedText((w) =>
+      `The ${w.noun} ${name} (${modelId}) has data recorded, but its ` +
+      `definition was refused when this checkout sent it, so nothing was run. ` +
+      (found.kind === "offline"
+        ? `Run the command again once serve is reachable: it then saves the ` +
+          `definition first.`
+        : `swamp would save the definition again, but its file was changed ` +
+          `since: ${found.path}. Move that file away and run the command again ` +
+          `to save it as swamp recorded it, with the arguments you pass.`)
+    ),
+    { idOrName: name, owners: [{ modelType, modelId, modelName: name }] },
+  );
+}
+
 function adoptExistingDefinition(
   ...args: Parameters<typeof adoptDefinition>
 ): Promise<DirectExecutionResult> {
@@ -627,6 +673,7 @@ export async function resolveOrCreateDefinition(
 
   // data recorded under the name with no definition is a run whose binding
   // was lost: a new id would leave it orphaned for good
+  let refused: RefusedCreateReady | undefined;
   if (
     deps.findOrphanedOwners &&
     !isIntegrationModelType(resolvedType.normalized)
@@ -635,7 +682,19 @@ export async function resolveOrCreateDefinition(
       definitionName,
       resolvedType,
     );
-    if (orphaned.length > 0) {
+    const found = orphaned.length === 1
+      ? await deps.refusedCreates?.find(
+        orphaned[0].modelType,
+        orphaned[0].modelId,
+      )
+      : undefined;
+    if (found?.kind === "ready") refused = found;
+    else if (found?.kind === "offline" || found?.kind === "edited") {
+      return {
+        ok: false,
+        error: refusedCreateKept(definitionName, orphaned[0], found),
+      };
+    } else if (orphaned.length > 0) {
       return {
         ok: false,
         error: behaviorOrphaned(
@@ -773,6 +832,54 @@ export async function resolveOrCreateDefinition(
     };
   };
 
+  const bringBack = async (
+    { definition, type, recordedAt }: RefusedCreateReady,
+  ): Promise<DirectExecutionResult> => {
+    let saved = false;
+    const create = async (saveType: ModelType, changed: Definition) => {
+      await deps.saveDefinition(saveType, changed, true);
+      saved = true;
+    };
+    const adopted = await adoptExistingDefinition(
+      {
+        ...deps,
+        saveDefinition: create,
+        isAutoDefinition: () => Promise.resolve(true),
+      },
+      { definition, type },
+      typeArg,
+      definitionName,
+      resolvedType,
+      modelDef,
+      routed,
+      hiddenKeys,
+      vouched,
+      persistedGlobal,
+      dataRangeCheck,
+      creation,
+    );
+    if (!adopted.ok) return adopted;
+    if (!saved) await create(type, definition);
+    // serve can go out of reach during the save, which then only queues it
+    if (await deps.refusedCreates?.saved(definition.id) !== true) {
+      return {
+        ok: false,
+        error: refusedCreateKept(
+          definitionName,
+          { modelType: type.normalized, modelId: definition.id },
+          { kind: "offline" },
+        ),
+      };
+    }
+    return {
+      ...adopted,
+      broughtBack: {
+        id: definition.id,
+        ...(recordedAt === undefined ? {} : { recordedAt }),
+      },
+    };
+  };
+
   const adoptRaceWinner = async (): Promise<DirectExecutionResult | null> => {
     // Re-check under lock — race losers adopt the winner's definition,
     // then apply their own global arguments to it: forEach iterations
@@ -811,9 +918,18 @@ export async function resolveOrCreateDefinition(
       const adopted = await adoptRaceWinner();
       if (adopted !== null) return adopted;
       try {
-        return await createResult();
+        return await (refused === undefined
+          ? createResult()
+          : bringBack(refused));
       } catch (error) {
-        if (!(error instanceof DefinitionNameTakenError)) throw error;
+        if (!(error instanceof DefinitionNameTakenError)) {
+          if (refused === undefined) throw error;
+          // the definition may have landed since, from here or elsewhere
+          await deps.refusedCreates?.refresh();
+          const live = await adoptRaceWinner();
+          if (live === null) throw error;
+          return live;
+        }
         if (attempt === MAX_CREATE_ATTEMPTS) {
           return {
             ok: false,

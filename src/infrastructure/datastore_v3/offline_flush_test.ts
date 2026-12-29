@@ -804,6 +804,20 @@ Deno.test("flushOfflineEntries: a run record refused for its initiator is reject
   assertEquals(port.quarantinedEntries, []);
 });
 
+Deno.test("flushOfflineEntries: a create refused because its name is held is kept with serve's code for it (swamp-club#6615)", async () => {
+  const port = new FakePort();
+  port.answers = [
+    new ServeCommitRefusedError(
+      "forbidden",
+      "key-owned-elsewhere",
+      0,
+      "Op 0's key a belongs to another aggregate",
+    ),
+  ];
+  await flush(port, [await offlineEntry(1, "r", 1)]);
+  assertEquals(port.markCodes, ["r key-owned-elsewhere"]);
+});
+
 /** a copy that lags serve: its partition state holds none of serve's commits */
 class LaggingPort extends FakePort {
   override partitionState(): Promise<Partition> {

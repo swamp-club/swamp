@@ -1546,6 +1546,8 @@ export interface DirectTypeResolveResult {
   modelType: ModelType;
   created: boolean;
   unheldTags?: string[];
+  /** said in the run's log */
+  notice?: string;
   routedMethodInputs: Record<string, unknown>;
   authoredExpressions?: ReadonlySet<string>;
 }
@@ -2194,6 +2196,7 @@ export class DefaultStepExecutor implements StepExecutor {
     // real values direct execution resolved.
     let storedDefinition = false;
     let unheldTags: readonly string[] = [];
+    let notice: string | undefined;
     const isAutoDefinition = (definition: Definition, type: ModelType) =>
       allDeps.isAutoDefinition?.(definition, type) ?? Promise.resolve(false);
     if (task.modelType && task.modelName) {
@@ -2305,6 +2308,7 @@ export class DefaultStepExecutor implements StepExecutor {
         },
       );
       unheldTags = result.unheldTags ?? [];
+      notice = result.notice;
 
       originalDefinition = result.definition;
       modelType = result.modelType;
@@ -2452,6 +2456,7 @@ export class DefaultStepExecutor implements StepExecutor {
       name: originalDefinition.name,
       type: modelType.normalized,
     });
+    if (notice !== undefined) runLogger.warn("{notice}", { notice });
     if (unheldTags.length > 0) {
       const message =
         unheldCreationTagsText(originalDefinition.name, unheldTags).text;
