@@ -247,6 +247,13 @@ function withAsker(...args: Parameters<typeof withAskerIn>): Promise<void> {
 const INHERITED = ["constructor", "__proto__", "toString", "hasOwnProperty"];
 
 const RUN_TOOL = { definition: "tool", method: "look" };
+const DEFINITION_AND_TYPE = {
+  ...RUN_TOOL,
+  modelType: "command/shell",
+  name: "new",
+  method: "execute",
+  arguments: { run: "true" },
+};
 const ALL = 'name != ""';
 const text = (value: unknown) => JSON.stringify(value) ?? "";
 
@@ -540,6 +547,7 @@ Deno.test("asCaller: a tool's settings can't be changed, nor a new behavior made
         const options of [
           { ...RUN_TOOL, arguments: { address: "mine" } },
           { modelType: "command/shell", name: "new", method: "execute" },
+          DEFINITION_AND_TYPE,
         ]
       ) {
         const ran = await asCaller.runModel(options as typeof RUN_TOOL);
@@ -550,6 +558,7 @@ Deno.test("asCaller: a tool's settings can't be changed, nor a new behavior made
     await ask([ADMIN]);
     assertStringIncludes(messages[0], "cannot change the settings of 'tool'");
     assertStringIncludes(messages[1], "needs an existing behavior");
+    assertStringIncludes(messages[2], "needs an existing behavior");
     assertEquals(
       await repo.repoContext.definitionRepo.findByNameGlobal("new"),
       null,
@@ -661,6 +670,23 @@ Deno.test("asCaller: a local run's tool works within the ceiling", async () => {
     await saveTwo(repo);
     await askLocally();
     assertStringIncludes(seen, "closed-item");
+  });
+});
+
+Deno.test("asCaller: a local run can't make a new behavior either", async () => {
+  let message = "";
+  await withAsker({
+    act: async (asCaller) => {
+      const ran = await asCaller.runModel(DEFINITION_AND_TYPE);
+      message = ran.ok ? "ran" : ran.error.message;
+    },
+  }, async ({ repo, askLocally }) => {
+    await askLocally();
+    assertStringIncludes(message, "needs an existing behavior");
+    assertEquals(
+      await repo.repoContext.definitionRepo.findByNameGlobal("new"),
+      null,
+    );
   });
 });
 
