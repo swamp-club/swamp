@@ -21,7 +21,6 @@ import { runAsLocalCaller } from "../local_caller_access.ts";
 import { whenRunCommits } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { isGuidedFlowEnabled } from "../../domain/start/guided_flow_gate.ts";
 import { showNextStepOnce } from "../next_step_hints.ts";
-import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
 import { findWorkflowByIdOrName } from "../../domain/workflows/workflow_lookup.ts";
 import { checkLastEvaluation } from "../last_evaluated_trust.ts";
@@ -43,6 +42,7 @@ import {
   createLockProgressWriter,
   createWorkflowRunClaims,
   datastoreRootOf,
+  isLockLapse,
   libSwampContextForRepo,
   requireInitializedRepoUnlocked,
   signalWaitsOf,
@@ -872,7 +872,7 @@ export const workflowRunCommand = new Command()
     // a run the lapse stopped exits as the lapse, once its root committed;
     // one that finished first keeps its own exit
     const lapsed = stepLeaseLost.signal.reason;
-    if (lapsed instanceof ServeLeaseLapsedError && Deno.exitCode === 1) {
+    if (isLockLapse(lapsed) && Deno.exitCode === 1) {
       throw lapsed;
     }
     if (

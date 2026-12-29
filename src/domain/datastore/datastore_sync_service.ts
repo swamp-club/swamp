@@ -637,7 +637,7 @@ export interface LostModelLock {
 /**
  * thrown instead of a push when a model lock was lost: another run may have
  * written the same version, so nothing is pushed and the run's versions are
- * discarded from this cache
+ * discarded from this cache. A datastore with no push keeps them (dataKept)
  */
 export class ModelLockLostError extends UserError {
   readonly lost: readonly LostModelLock[];
@@ -646,7 +646,7 @@ export class ModelLockLostError extends UserError {
 
   constructor(
     lost: readonly LostModelLock[],
-    options: { unconfirmedBy?: unknown } = {},
+    options: { unconfirmedBy?: unknown; dataKept?: boolean } = {},
   ) {
     const unconfirmed = "unconfirmedBy" in options;
     const names = lost.map((l) =>
@@ -672,10 +672,17 @@ export class ModelLockLostError extends UserError {
         `force-released or taken over by another process, which may have ` +
         `written the same data version.`;
     const worded = wordedText((w) =>
-      `${opening}\nNothing was pushed: this run's data ` +
-      `was discarded from this host, and the ${w.noun}'s data is refreshed ` +
-      `from the datastore when it can be reached. Run the method or ` +
-      `workflow again.`
+      options.dataKept === true
+        ? `This run lost its lock on ${names} while it was working: the lock ` +
+          `was force-released, or expired because this run was paused or its ` +
+          `datastore stopped answering. Another run may have worked on the ` +
+          `${w.noun} at the same time.\nWhat this run did and saved was ` +
+          `kept. Check the ${w.noun}'s data and what it manages before ` +
+          `running the method or workflow again.`
+        : `${opening}\nNothing was pushed: this run's data ` +
+          `was discarded from this host, and the ${w.noun}'s data is refreshed ` +
+          `from the datastore when it can be reached. Run the method or ` +
+          `workflow again.`
     );
     super(worded.text, "model_lock_lost");
     markModelWording(this, worded.modelText);

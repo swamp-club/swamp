@@ -983,7 +983,6 @@ function lockInfoOf(inspection: WriterLeaseInspection): LockInfo {
 function legacyLock(datastorePath: string): FileLock {
   return new FileLock(resolve(datastorePath), {
     lockKey: V3_LEGACY_WRITER_LOCK_KEY,
-    sameHostPidCheck: true,
   });
 }
 

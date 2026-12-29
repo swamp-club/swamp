@@ -105,7 +105,7 @@ self.onmessage = async (event: MessageEvent<CrashRequest>) => {
     };
     const provider = {
       createLock: (_path: string, options?: Record<string, unknown>) =>
-        new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+        new FileLock(lockRoot, options),
       datastoreWideLease: true,
       datastoreControlPlaneStore: () => markerStore,
       storage: () => {

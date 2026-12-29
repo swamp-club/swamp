@@ -138,7 +138,7 @@ Deno.test("v2 index damage: rehearse refuses a bucket's lagging marker, lost met
       },
       provider: {
         createLock: (_path: string, options?: Record<string, unknown>) =>
-          new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+          new FileLock(lockRoot, options),
         datastoreWideLease: true,
         datastoreControlPlaneStore: () => markerStore,
       } as unknown as DatastoreProvider,
@@ -885,7 +885,7 @@ Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends d
       },
       provider: {
         createLock: (_path: string, options?: Record<string, unknown>) =>
-          new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+          new FileLock(lockRoot, options),
         datastoreWideLease: true,
         datastoreControlPlaneStore: () => markerStore,
       } as unknown as DatastoreProvider,

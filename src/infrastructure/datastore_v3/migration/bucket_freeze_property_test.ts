@@ -52,7 +52,7 @@ function providerAt(root: string): DatastoreProvider {
   };
   return {
     createLock: (_path: string, options?: Record<string, unknown>) =>
-      new FileLock(root, { ...options, sameHostPidCheck: false }),
+      new FileLock(root, options),
     datastoreWideLease: true,
     datastoreControlPlaneStore: unused,
     storage: unused,

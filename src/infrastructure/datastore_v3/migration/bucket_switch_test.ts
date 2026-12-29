@@ -134,7 +134,6 @@ async function withWorld(
     createLock: (_path: string, lockOptions?: Record<string, unknown>) => {
       const lock = new FileLock(root, {
         ...lockOptions,
-        sameHostPidCheck: false,
       });
       if (retain === "real") return lock;
       return new Proxy(lock, {

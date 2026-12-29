@@ -182,6 +182,7 @@ Deno.test("nested lock holder tokens: a child of run A skips A's lock and waits 
         const { nonce: _nonce, ...withoutNonce } = owner;
         await Deno.writeTextFile(path, JSON.stringify(withoutNonce));
         const relaxed = await lockFilesByModel(datastoreConfig.path, [modelB]);
+        await Deno.writeTextFile(path, JSON.stringify(owner));
         assertEquals(childRelations(envA, relaxed), { [modelB]: "ancestor" });
       } finally {
         await lockB.flush();

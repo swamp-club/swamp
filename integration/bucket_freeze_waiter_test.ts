@@ -64,7 +64,7 @@ function bucket(root: string) {
   };
   const raw = {
     createLock: (_path: string, options?: Record<string, unknown>) =>
-      new FileLock(root, { ...options, sameHostPidCheck: false }),
+      new FileLock(root, options),
     createSyncService: () => service,
     datastoreControlPlaneStore: () => store,
     datastoreWideLease: true,

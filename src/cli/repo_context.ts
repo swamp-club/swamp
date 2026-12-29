@@ -51,6 +51,8 @@ import {
   isProcessGone,
   processHostIdentity,
 } from "../infrastructure/runtime/process.ts";
+import { parseProcessIdentity } from "../domain/datastore_v3/process_liveness.ts";
+import { judgeRecorded } from "../infrastructure/datastore_v3/process_identity.ts";
 import type { OutputMode } from "../presentation/output/output.ts";
 import {
   createRepositoryContext,
@@ -318,6 +320,7 @@ import { setV3RecoveryProgress } from "../infrastructure/datastore_v3/interrupte
 import type { DatastoreEngine } from "../domain/datastore/datastore_format.ts";
 import {
   createServeLock,
+  ServeLeaseLapsedError,
   ServeLock,
 } from "../infrastructure/datastore_v3/serve_lock.ts";
 import {
@@ -2128,8 +2131,8 @@ export async function assertOfflineRunAllowed(
 
 export interface ServeLockHoldOptions {
   /**
-   * Called once when a fenced lease at serve lapses: the work under the
-   * lock must stop. Never called for a local lock.
+   * Called once when a fenced lease at serve lapses, or a local lock file is
+   * found gone or another holder's: the work under the lock must stop.
    */
   readonly onLost?: (error: Error) => void;
   /** the catch-up once held ignores the command's stop, as a publish must land */
@@ -2266,9 +2269,22 @@ export async function createModelLock(
     const provider = await resolveCustomProvider(config);
     return provider.createLock(config.datastorePath, { lockKey, maxWaitMs });
   }
+  const onLost = options?.onLost;
   const lock = new FileLock(config.path, {
     lockKey,
     maxWaitMs,
+    ...(onLost === undefined ? {} : {
+      onLost: (heldBy) =>
+        onLost(
+          new ModelLockLostError([{
+            modelType,
+            modelId,
+            ...(heldBy === undefined
+              ? {}
+              : { heldBy: { holder: heldBy.holder, pid: heldBy.pid } }),
+          }], { dataKept: true }),
+        ),
+    }),
     retryIntervalMs: MODEL_LOCK_RETRY_INTERVAL_MS,
     maxBackoffMs: MODEL_LOCK_MAX_BACKOFF_MS,
     syncCreatedDirectories: resolveDurableWrites(datastoreConfig) &&
@@ -3270,6 +3286,14 @@ async function whileRetryingKeptCommit<T>(
   }
 }
 
+/** what a run stopped by losing its lock exits with */
+export function isLockLapse(
+  reason: unknown,
+): reason is ServeLeaseLapsedError | ModelLockLostError {
+  return reason instanceof ServeLeaseLapsedError ||
+    reason instanceof ModelLockLostError;
+}
+
 export function cancelOnLeaseLost(
   leaseLost: AbortSignal | undefined,
   controller: AbortController,
@@ -3291,8 +3315,21 @@ export interface ReclaimModelLocksOptions {
   pollMs?: number;
   progressWriter?: LockProgressWriter;
   displayKey?: string;
+  /** asked only of a holder whose record names no process identity */
   isProcessDead?: (pid: number) => boolean;
   signal?: AbortSignal;
+}
+
+/** a record with no process identity, as an extension's lock, falls back to hostname and pid */
+async function lockHolderGone(
+  info: LockInfo,
+  isProcessDead: (pid: number) => boolean = isProcessGone,
+): Promise<boolean> {
+  const process = parseProcessIdentity(info.process);
+  if (process !== undefined) {
+    return await judgeRecorded({ pid: info.pid, process }) === "gone";
+  }
+  return info.hostname === hostname() && isProcessDead(info.pid);
 }
 
 function pollDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -3326,7 +3363,6 @@ export async function reclaimModelLocks(
 
   const write = options.progressWriter ?? defaultLockWriter;
   const timeoutMs = options.timeoutMs ?? resolveLockTimeoutMs();
-  const processDead = options.isProcessDead ?? isProcessGone;
   const start = Date.now();
   let announced = false;
   await withRunPhase("waiting_for_lock", {
@@ -3338,7 +3374,7 @@ export async function reclaimModelLocks(
       if (Date.now() - new Date(info.acquiredAt).getTime() > info.ttlMs) break;
       // a structural command killed with its hop (a shell step's timeout kills
       // the whole process tree) leaves its lock behind until the ttl
-      if (info.hostname === hostname() && processDead(info.pid)) break;
+      if (await lockHolderGone(info, options.isProcessDead)) break;
       // a lock file caught mid-write is reported held with no nonce and no
       // list; read it again rather than take a working structural command for
       // one that skipped nothing
@@ -4574,7 +4610,7 @@ export async function refuseLocksOfStartingRun(
     // a crashed holder's lock is the acquire's to reclaim
     if (
       Date.now() - new Date(info.acquiredAt).getTime() > info.ttlMs ||
-      (info.hostname === hostname() && isProcessGone(info.pid))
+      await lockHolderGone(info)
     ) {
       continue;
     }
@@ -5315,6 +5351,21 @@ export async function acquireModelLocks(
     }
   };
 
+  // a run that ends before its next heartbeat has not heard that it was
+  // overtaken, so each lock file is read once more
+  const assertFileLocksHeld = async () => {
+    for (const [i, lock] of heldLocks.entries()) {
+      if (!(lock instanceof FileLock)) continue;
+      const state = await lock.confirmHeld();
+      if (state === "lost") throw leaseLost.signal.reason;
+      if (state === "unknown") {
+        const { modelType, modelId } = heldLockModels[i];
+        logger
+          .warn`The lock on ${modelType}/${modelId} could not be read as this run ended, so whether another run took it is unknown`;
+      }
+    }
+  };
+
   const lockedModels = new Set(
     unique.map((m) => JSON.stringify([m.modelType, m.modelId])),
   );
@@ -5341,6 +5392,7 @@ export async function acquireModelLocks(
       !isCustomDatastoreConfig(config) || !config.cachePath
     ) {
       await pushOnce();
+      await assertFileLocksHeld();
       return none;
     }
     const syncService = customSyncService;

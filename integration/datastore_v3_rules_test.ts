@@ -598,9 +598,6 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // copy; a refused step names the lease-lost code; a lapsed lease decides a
   // run's exit; serve unreachable bounds the teardown.
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/serve_datastore_client.ts",
-  "src/cli/commands/model_method_run.ts -> src/infrastructure/datastore_v3/serve_lock.ts",
-  "src/cli/commands/workflow_resume.ts -> src/infrastructure/datastore_v3/serve_lock.ts",
-  "src/cli/commands/workflow_run.ts -> src/infrastructure/datastore_v3/serve_lock.ts",
   "src/cli/repo_context.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
   // a namespace merge keeps file times, so it owes the checkout a full recovery
   "src/cli/commands/datastore_namespace.ts -> src/infrastructure/datastore_v3/v3_catalog.ts",
@@ -609,6 +606,11 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/remote_run.ts -> src/domain/datastore_v3/commit_log_unit_of_work.ts",
   "src/cli/remote_run.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/cli/remote_run.ts -> src/domain/datastore_v3/writer_lease.ts",
+  // a file lock's holder is judged gone by the rule the writer lease uses
+  "src/cli/repo_context.ts -> src/domain/datastore_v3/process_liveness.ts",
+  "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/process_identity.ts",
+  "src/infrastructure/persistence/file_lock.ts -> src/domain/datastore_v3/process_liveness.ts",
+  "src/infrastructure/persistence/file_lock.ts -> src/infrastructure/datastore_v3/process_identity.ts",
 ];
 
 Deno.test("datastore v3: no production code outside v3 imports it", async () => {

@@ -12660,9 +12660,18 @@ Lock metadata (`LockInfo`) is stored as JSON:
   "pid": 12345,
   "acquiredAt": "2026-03-10T12:00:00.000Z",
   "ttlMs": 30000,
-  "nonce": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+  "nonce": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "process": {
+    "host": "hostname#pid:[4026531836]",
+    "bootId": "boot-id:9faebc63-1b26-4f6b-a1c7-c2a00c115a07",
+    "startTime": "linux-ticks:7405286"
+  }
 }
 ```
+
+`process` is the holder's process identity, the same value the v3 writer lease
+records. It places `pid` on the kernel that assigned it. `FileLock` writes it;
+extension locks and an older swamp's do not, so it is optional.
 
 ### Extension Locks
 
@@ -12678,8 +12687,53 @@ lock atomically with S3 conditional writes (`PutObject` with
 
 Uses advisory lockfiles (`Deno.open({ createNew: true })`) for atomic
 check-and-create. In solo mode the lockfile is `{datastorePath}/.datastore.lock`.
-A background heartbeat rewrites it with a fresh timestamp. Stale locks (where
-`acquiredAt + ttlMs < now`) are removed and the acquire retried.
+A background heartbeat rewrites it with a fresh timestamp. Stale locks are
+removed and the acquire retried. A lock is stale when either:
+
+- its holder is gone: `judgeRecordedProcess` places the recorded `process` on
+  this kernel (same host, pid namespace and boot) and finds the pid absent, a
+  zombie, or started at another time; or
+- its holder has not rewritten it for the TTL.
+
+For a holder alive on this kernel the second rule is `acquiredAt + ttlMs < now`,
+since both sides read one clock. A pid and an `acquiredAt` from another kernel
+say nothing here, so a holder on another host, in another container (even one
+sharing this host name) or from another boot is judged by how long its file has
+gone unwritten (swamp-club#6569). So is a record with no identity, as an older
+swamp writes. `FileLock` compares no two hosts' clocks: when a waiter first sees a
+record it creates a file beside the lock and subtracts the two mtimes, both
+stamped by the filesystem, and from then on counts on its own monotonic clock
+until the record changes. The age at first sight is what lets a caller that
+waits less than the TTL, or tries once, reclaim a lock whose holder crashed
+earlier. Where it cannot be read, the record must stand still for the whole TTL
+under one waiter. A mount that stamps mtimes with each client's clock brings the
+hosts' clocks back into it. The waits on the global lock in `repo_context.ts`,
+and a structural command's drain of behavior locks, are separate from this and
+still compare `acquiredAt` with this host's clock.
+
+A live holder keeps its lock only while its heartbeat runs. The heartbeat
+rewrites the file every third of the TTL, so a holder paused just before one is
+due has two thirds of the TTL left, about 20 seconds by default, before another
+host may take the lock. A pause can be a stopped process, a suspended machine or
+a stalled mount. A holder on the same kernel is held to the same limit. Clock
+skew does not use up that margin on the path above.
+
+A holder that finds its file gone or naming another nonce has lost the lock
+(`FileLockOptions.onLost`). A file that cannot be read, or holds no record,
+proves nothing: that heartbeat is skipped and the next one looks again. The
+heartbeat reports a loss while the run works, which cancels a CLI run through
+`ModelLockResult.leaseLost`, as a lapsed lease at serve does. `flush` and `push`
+read each file once more, since a run can end before its next heartbeat. Either
+way the run fails with `ModelLockLostError` (`model_lock_lost`), worded for data
+that was kept, as a filesystem datastore has nothing to discard. This reports an
+overlap and shortens it; it cannot undo one. Serve's own runs are not cancelled:
+a step fails at its flush, and a method run whose answer was already sent has
+the loss logged. `release` leaves a file that names another holder.
+
+The cost is that a lock whose holder just crashed elsewhere is waited on until
+its TTL passes, 30 seconds by default, where one that crashed on this kernel is
+taken over at once. An older swamp still probes the pid whatever the host, so
+every host sharing a datastore needs the newer one.
 
 A new lockfile exists before its content is written, and a heartbeat that
 rewrites the lockfile in place (an older swamp's, or the Windows fallback when a
@@ -13572,7 +13626,8 @@ later push neither deletes the other run's versions under the marked data-name
 directory nor uploads a stale `latest` marker; without `clearDirty` those marks
 stay. A command whose own work succeeded fails with the
 refusal (`runCommandInRootUnit`) rather than logging it as a push warning. A filesystem datastore has no
-push and is unchanged, and v3 fences its own writer. The check and the upload
+push: its runs fail the same way but keep their data (see "Lock Implementations"
+above), and v3 fences its own writer. The check and the upload
 are not atomic, and the other run can push after that pull and before the
 command's end-of-run push: inside either window a write can still be lost. Phase 5's model leases, or create-only writes of version keys in the
 datastore extensions, close it.

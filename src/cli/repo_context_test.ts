@@ -118,6 +118,8 @@ import {
   getRegisteredLockKeys,
 } from "../infrastructure/persistence/datastore_sync_coordinator.ts";
 import { FileLock } from "../infrastructure/persistence/file_lock.ts";
+import { localProcess } from "../infrastructure/datastore_v3/process_identity.ts";
+import type { ProcessIdentity } from "../domain/datastore_v3/process_liveness.ts";
 import {
   assertPathEquals,
   withMockedEnv,
@@ -6583,6 +6585,43 @@ Deno.test("reclaimModelLocks: does not wait on a structural command on this host
       isProcessDead: () => true,
     });
     assertEquals(elsewhere.inspects(), 2);
+    await lock.release();
+  });
+});
+
+Deno.test("reclaimModelLocks: a structural command that names its process is judged by that identity, not its host name", async () => {
+  await withTempDir(async (dir) => {
+    const lock = new FileLock(dir, { lockKey: "a.lock", ttlMs: 60_000 });
+    await lock.acquire();
+    const { identity } = await localProcess();
+    const run = async (process: ProcessIdentity) => {
+      const global = globalLockReturning([
+        {
+          ...globalInfo([lock.heldNonce!]),
+          hostname: hostname(),
+          // above every platform's pid limit, so no process can have it
+          pid: 2147483647,
+          process,
+        },
+        null,
+      ]);
+      await reclaimModelLocks([lock], global, {
+        pollMs: 1,
+        progressWriter: () => {},
+        isProcessDead: () => {
+          throw new Error("asked about a pid the identity already places");
+        },
+      });
+      return global.inspects();
+    };
+
+    assertEquals(await run(identity), 1, "gone on this kernel");
+    // a container sharing this host name, whose pids are its own
+    assertEquals(
+      await run({ ...identity, host: `${hostname()}#pid:[1]` }),
+      2,
+      "another pid namespace",
+    );
     await lock.release();
   });
 });

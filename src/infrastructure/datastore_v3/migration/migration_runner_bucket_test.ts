@@ -101,7 +101,7 @@ async function world(namespace?: string): Promise<World> {
   const markerStore = remote.datastoreControlPlaneStore!();
   const provider = {
     createLock: (_path: string, lockOptions?: Record<string, unknown>) =>
-      new FileLock(lockRoot, { ...lockOptions, sameHostPidCheck: false }),
+      new FileLock(lockRoot, lockOptions),
     datastoreWideLease: true,
     datastoreControlPlaneStore: () => markerStore,
     storage: () => {

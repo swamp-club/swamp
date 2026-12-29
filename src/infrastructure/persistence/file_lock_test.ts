@@ -49,6 +49,7 @@ import {
   LockTimeoutError,
   MAX_LOCK_SKIPPING,
 } from "../../domain/datastore/distributed_lock.ts";
+import { localProcess } from "../datastore_v3/process_identity.ts";
 import { initializeLogging } from "../logging/logger.ts";
 import { withDiagnosticArea } from "../../domain/diagnostics/diagnostic_phase.ts";
 import {
@@ -160,6 +161,107 @@ Deno.test("FileLock.heldNonce: clears when the heartbeat finds another holder's 
     } finally {
       await lock.release();
     }
+  });
+});
+
+function lossRecorder() {
+  const losses: Array<string | undefined> = [];
+  return {
+    losses,
+    onLost: (heldBy: LockInfo | undefined) => void losses.push(heldBy?.nonce),
+  };
+}
+
+for (
+  const [name, takeOver, heldBy] of [
+    [
+      "another holder's",
+      (path: string) => Deno.writeTextFile(path, '{"nonce":"theirs"}'),
+      "theirs",
+    ],
+    ["gone", (path: string) => Deno.remove(path), undefined],
+  ] as const
+) {
+  Deno.test(`FileLock.onLost: the heartbeat reports a lock file found ${name} once`, async () => {
+    await withTempDir(async (dir) => {
+      const { losses, onLost } = lossRecorder();
+      const lock = new FileLock(dir, { ttlMs: 60, onLost });
+      await lock.acquire();
+      try {
+        await takeOver(join(dir, ".datastore.lock"));
+        await waitFor(() => losses.length > 0, "the loss is reported");
+        assertEquals(await lock.confirmHeld(), "lost");
+        assertEquals(losses, [heldBy]);
+      } finally {
+        await lock.release();
+      }
+    });
+  });
+
+  Deno.test(`FileLock.confirmHeld: finds a lock file ${name} without waiting for a heartbeat`, async () => {
+    await withTempDir(async (dir) => {
+      const { losses, onLost } = lossRecorder();
+      const lock = new FileLock(dir, { ttlMs: 60_000, onLost });
+      await lock.acquire();
+      try {
+        assertEquals(await lock.confirmHeld(), "held");
+        await takeOver(join(dir, ".datastore.lock"));
+        assertEquals(await lock.confirmHeld(), "lost");
+        assertEquals(await lock.confirmHeld(), "lost");
+        assertEquals(losses, [heldBy]);
+      } finally {
+        await lock.release();
+      }
+    });
+  });
+}
+
+Deno.test("FileLock.confirmHeld: an unreadable lock file proves no loss, and the lock is kept once it reads again", async () => {
+  await withTempDir(async (dir) => {
+    const lockPath = join(dir, ".datastore.lock");
+    const { losses, onLost } = lossRecorder();
+    const lock = new FileLock(dir, { ttlMs: 60_000, onLost });
+    await lock.acquire();
+    try {
+      const own = await Deno.readTextFile(lockPath);
+      await Deno.writeTextFile(lockPath, "");
+      assertEquals(await lock.confirmHeld(), "unknown");
+      await Deno.writeTextFile(lockPath, own);
+      assertEquals(await lock.confirmHeld(), "held");
+      assertEquals(losses, []);
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
+Deno.test("FileLock.confirmHeld: a released lock is not a lost one, and a lost instance can hold again", async () => {
+  await withTempDir(async (dir) => {
+    const { losses, onLost } = lossRecorder();
+    const lock = new FileLock(dir, { ttlMs: 60_000, onLost });
+    await lock.acquire();
+    await lock.release();
+    assertEquals(await lock.confirmHeld(), "released");
+    assertEquals(losses, []);
+
+    await lock.acquire();
+    await Deno.remove(join(dir, ".datastore.lock"));
+    assertEquals(await lock.confirmHeld(), "lost");
+    await lock.acquire();
+    assertEquals(await lock.confirmHeld(), "held");
+    await lock.release();
+  });
+});
+
+Deno.test("FileLock.release: a holder overtaken since its last heartbeat leaves the new holder's lock", async () => {
+  await withTempDir(async (dir) => {
+    const lockPath = join(dir, ".datastore.lock");
+    const lock = new FileLock(dir, { ttlMs: 60_000 });
+    await lock.acquire();
+    const theirs = JSON.stringify({ ...await lock.inspect(), nonce: "theirs" });
+    await Deno.writeTextFile(lockPath, theirs);
+    await lock.release();
+    assertEquals(await Deno.readTextFile(lockPath), theirs);
   });
 });
 
@@ -280,8 +382,7 @@ Deno.test("FileLock - stale lock is force-acquired", async () => {
       acquiredAt: new Date(Date.now() - 120_000).toISOString(),
       ttlMs: 5000,
     };
-    const lockPath = `${dir}/.datastore.lock`;
-    await Deno.writeTextFile(lockPath, JSON.stringify(staleLockInfo, null, 2));
+    await plantCrashed(join(dir, ".datastore.lock"), staleLockInfo);
 
     const lock = new FileLock(dir, { ttlMs: 5000 });
     await lock.acquire();
@@ -385,14 +486,193 @@ Deno.test("FileLock - forceRelease returns false when no lock exists", async () 
   });
 });
 
+// above every platform's pid limit, so no process can have it
+const GONE_PID = 2147483647;
+
+async function lastWrittenAgo(path: string, ms: number): Promise<void> {
+  const at = new Date(Date.now() - ms);
+  await Deno.utime(path, at, at);
+}
+
+/** the file is as old as its record, as a holder that stopped rewriting it leaves it */
+async function plantCrashed(path: string, info: LockInfo): Promise<void> {
+  await Deno.writeTextFile(path, JSON.stringify(info));
+  await Deno.utime(path, new Date(info.acquiredAt), new Date(info.acquiredAt));
+}
+
+async function foreignIdentities(): Promise<Record<string, unknown>> {
+  const { host, ...rest } = (await localProcess()).identity;
+  const name = host.split("#")[0];
+  return {
+    "another host": { ...rest, host: `other-${host}` },
+    "another pid namespace under the same host name": {
+      ...rest,
+      host: `${name}#pid:[1]`,
+    },
+    "another boot": { ...rest, host, bootId: "boot-id:another" },
+    "no identity": undefined,
+    "a malformed identity": { ...rest, host: 7 },
+  };
+}
+
+Deno.test("FileLock: a live holder whose pid means nothing here is waited on, and reclaimed only past its TTL", async () => {
+  for (const [name, process] of Object.entries(await foreignIdentities())) {
+    await withTempDir(async (dir) => {
+      const lockPath = join(dir, ".datastore.lock");
+      const record = (ageMs: number) =>
+        JSON.stringify({
+          holder: "live@elsewhere",
+          hostname: "elsewhere",
+          pid: GONE_PID,
+          acquiredAt: new Date(Date.now() - ageMs).toISOString(),
+          ttlMs: 60_000,
+          nonce: "foreign",
+          process,
+        });
+      const lock = new FileLock(dir, { retryIntervalMs: 5, maxWaitMs: 40 });
+
+      await Deno.writeTextFile(lockPath, record(0));
+      const error = await assertRejects(
+        () => lock.acquire(),
+        LockTimeoutError,
+        undefined,
+        name,
+      );
+      assertEquals(error.holder?.nonce, "foreign", name);
+      assertEquals(await lock.tryAcquire(), false, name);
+      assertEquals((await lock.inspect())?.nonce, "foreign", name);
+
+      await Deno.writeTextFile(lockPath, record(61_000));
+      await lastWrittenAgo(lockPath, 61_000);
+      assertEquals(await lock.tryAcquire(), true, name);
+      await lock.release();
+    });
+  }
+});
+
+const HOUR_MS = 3_600_000;
+
+for (
+  const [clock, skewMs] of [["ahead", HOUR_MS], ["behind", -HOUR_MS]] as const
+) {
+  const foreignRecord = (ttlMs: number, writes = 0) =>
+    JSON.stringify({
+      holder: "someone@elsewhere",
+      hostname: "elsewhere",
+      pid: GONE_PID,
+      acquiredAt: new Date(Date.now() + skewMs + writes).toISOString(),
+      ttlMs,
+      nonce: "foreign",
+      process: { host: "elsewhere#pid:[1]", bootId: "boot-id:elsewhere" },
+    });
+
+  Deno.test(`FileLock: a foreign holder whose clock is an hour ${clock} is reclaimed by one try once its file is a TTL old`, async () => {
+    await withTempDir(async (dir) => {
+      const lockPath = join(dir, ".datastore.lock");
+      await Deno.writeTextFile(lockPath, foreignRecord(30_000));
+      const lock = new FileLock(dir);
+      assertEquals(await lock.tryAcquire(), false);
+      await lastWrittenAgo(lockPath, 31_000);
+      // another waiter, since the first saw the file just written
+      const next = new FileLock(dir);
+      assertEquals(await next.tryAcquire(), true);
+      await next.release();
+    });
+  });
+
+  Deno.test(`FileLock: a waiter times out a crashed foreign holder whose clock is an hour ${clock} when the file's age cannot be read`, async () => {
+    await withTempDir(async (dir) => {
+      await Deno.writeTextFile(
+        join(dir, ".datastore.lock"),
+        foreignRecord(200),
+      );
+      const lock = new FileLock(
+        dir,
+        { retryIntervalMs: 10, maxBackoffMs: 20, maxWaitMs: 10_000 },
+        { ...fsLockFileOps, msSinceWrite: () => Promise.resolve(undefined) },
+      );
+      await lock.acquire();
+      assertEquals((await lock.inspect())?.pid, Deno.pid);
+      await lock.release();
+    });
+  });
+
+  Deno.test(`FileLock: a live foreign holder whose clock is an hour ${clock} keeps its lock while it rewrites it`, async () => {
+    await withTempDir(async (dir) => {
+      const lockPath = join(dir, ".datastore.lock");
+      const ttlMs = 500;
+      await Deno.writeTextFile(lockPath, foreignRecord(ttlMs));
+      let reads = 0;
+      // every read finds a newer rewrite, for a wait of four TTLs
+      const lock = new FileLock(
+        dir,
+        { retryIntervalMs: 20, maxBackoffMs: 20, maxWaitMs: 2_000 },
+        {
+          ...fsLockFileOps,
+          readState: async (path, ttl) => {
+            if (path === lockPath) {
+              await Deno.writeTextFile(lockPath, foreignRecord(ttlMs, ++reads));
+            }
+            return await fsLockFileOps.readState(path, ttl);
+          },
+        },
+      );
+      await assertRejects(() => lock.acquire(), LockTimeoutError);
+      assert(reads > 1, `polled ${reads} times`);
+      assertEquals((await lock.inspect())?.nonce, "foreign");
+    });
+  });
+}
+
+Deno.test("FileLock: judging a foreign holder leaves no file of its own behind", async () => {
+  await withTempDir(async (dir) => {
+    await Deno.writeTextFile(
+      join(dir, ".datastore.lock"),
+      JSON.stringify({ ...staleRecord("foreign"), ttlMs: 60_000 }),
+    );
+    assertEquals(await new FileLock(dir).tryAcquire(), false);
+    const names = [];
+    for await (const entry of Deno.readDir(dir)) names.push(entry.name);
+    assertEquals(names, [".datastore.lock"]);
+  });
+});
+
+Deno.test("FileLock: every write of a held lock names this process's identity", async () => {
+  await withTempDir(async (dir) => {
+    const { identity } = await localProcess();
+    const lock = new FileLock(dir, { ttlMs: 300 });
+    const recorded = async (): Promise<unknown> =>
+      (await lock.inspect())?.process;
+    await lock.acquire();
+    try {
+      assertEquals(await recorded(), identity, "create");
+      const createdAt = (await lock.inspect())!.acquiredAt;
+      await waitFor(async () => {
+        const info = await lock.inspect();
+        return info !== null && info.acquiredAt > createdAt;
+      }, "a heartbeat rewrote the lock");
+      assertEquals(await recorded(), identity, "heartbeat");
+      await lock.rekey();
+      assertEquals(await recorded(), identity, "rekey");
+      await lock.publishSkipping(["nonce-a"]);
+      assertEquals(await recorded(), identity, "publishSkipping");
+      await lock.retain(60_000);
+      assertEquals(await recorded(), identity, "retain");
+    } finally {
+      await lock.release();
+    }
+  });
+});
+
 Deno.test("FileLock - stale lock from dead process is immediately acquired", async () => {
   await withTempDir(async (dir) => {
     const staleLockInfo: LockInfo = {
       holder: "dead@host",
       hostname: "host",
-      pid: 2147483647,
+      pid: GONE_PID,
       acquiredAt: new Date().toISOString(),
       ttlMs: 60_000,
+      process: (await localProcess()).identity,
     };
     const lockPath = `${dir}/.datastore.lock`;
     await Deno.writeTextFile(
@@ -880,10 +1160,7 @@ Deno.test("FileLock.tryAcquire: clears a stale holder and takes the lock", async
       acquiredAt: new Date(Date.now() - 120_000).toISOString(),
       ttlMs: 5000,
     };
-    await Deno.writeTextFile(
-      join(dir, ".datastore.lock"),
-      JSON.stringify(staleLockInfo, null, 2),
-    );
+    await plantCrashed(join(dir, ".datastore.lock"), staleLockInfo);
 
     const lock = new FileLock(dir, { ttlMs: 5000 });
     assertEquals(await lock.tryAcquire(), true);
@@ -1417,7 +1694,7 @@ const STALE_LOCK_OPTIONS = { ttlMs: 30_000, lockKey: ".lock" };
 Deno.test("FileLock.tryAcquire: a waiter that judged a crashed holder stale cannot remove the lock another waiter reclaimed since", async () => {
   await withTempDir(async (dir) => {
     const lockPath = join(dir, ".lock");
-    await Deno.writeTextFile(lockPath, JSON.stringify(staleRecord("stale")));
+    await plantCrashed(lockPath, staleRecord("stale"));
     const late = pausedAfterFirstRead(lockPath);
     const first = new FileLock(dir, STALE_LOCK_OPTIONS);
     const second = new FileLock(dir, STALE_LOCK_OPTIONS, late.ops);
@@ -1440,8 +1717,9 @@ Deno.test("FileLock.tryAcquire: a waiter that judged a crashed holder stale cann
 Deno.test("FileLock.tryAcquire: a live claim on a stale lock makes another waiter back off without touching it", async () => {
   await withTempDir(async (dir) => {
     const lockPath = join(dir, ".lock");
-    const stale = JSON.stringify(staleRecord("stale"));
-    await Deno.writeTextFile(lockPath, stale);
+    const crashed = staleRecord("stale");
+    const stale = JSON.stringify(crashed);
+    await plantCrashed(lockPath, crashed);
     const claimPath = join(
       dir,
       await reclaimClaimName(".lock", "nonce:stale"),
@@ -1471,18 +1749,12 @@ Deno.test("FileLock.tryAcquire: a live claim on a stale lock makes another waite
 
 Deno.test("FileLock.tryAcquire: a claim left by a crashed claimant is recovered through a claim on the claim", async () => {
   await withTempDir(async (dir) => {
-    await Deno.writeTextFile(
-      join(dir, ".lock"),
-      JSON.stringify(staleRecord("stale")),
-    );
+    await plantCrashed(join(dir, ".lock"), staleRecord("stale"));
     const claimPath = join(
       dir,
       await reclaimClaimName(".lock", "nonce:stale"),
     );
-    await Deno.writeTextFile(
-      claimPath,
-      JSON.stringify(staleRecord("crashed-claim")),
-    );
+    await plantCrashed(claimPath, staleRecord("crashed-claim"));
     const claimOfClaim = await reclaimClaimName(
       basename(claimPath),
       "nonce:crashed-claim",
@@ -1509,7 +1781,7 @@ Deno.test("FileLock.tryAcquire: a claim left by a crashed claimant is recovered 
 Deno.test("FileLock.tryAcquire: a holder that refreshed its lock after a waiter judged it stale keeps it", async () => {
   await withTempDir(async (dir) => {
     const lockPath = join(dir, ".lock");
-    await Deno.writeTextFile(lockPath, JSON.stringify(staleRecord("paused")));
+    await plantCrashed(lockPath, staleRecord("paused"));
     const waiting = pausedAfterFirstRead(lockPath);
     const waiter = new FileLock(dir, STALE_LOCK_OPTIONS, waiting.ops);
     try {
@@ -1560,7 +1832,7 @@ Deno.test("FileLock.tryAcquire: of two waiters on a stale unreadable lock file o
 Deno.test("FileLock.forceRelease: racing a stale reclaim of the same nonce never removes the successor's lock", async () => {
   await withTempDir(async (dir) => {
     const lockPath = join(dir, ".lock");
-    await Deno.writeTextFile(lockPath, JSON.stringify(staleRecord("stale")));
+    await plantCrashed(lockPath, staleRecord("stale"));
     const forcing = pausedAfterFirstRead(lockPath);
     const operator = new FileLock(dir, STALE_LOCK_OPTIONS, forcing.ops);
     const successor = new FileLock(dir, STALE_LOCK_OPTIONS);
@@ -1582,8 +1854,9 @@ Deno.test("FileLock.forceRelease: racing a stale reclaim of the same nonce never
 Deno.test("FileLock.tryAcquire: a claim whose write fails is removed, and the stale lock is left for a later attempt", async () => {
   await withTempDir(async (dir) => {
     const lockPath = join(dir, ".lock");
-    const stale = JSON.stringify(staleRecord("stale"));
-    await Deno.writeTextFile(lockPath, stale);
+    const crashed = staleRecord("stale");
+    const stale = JSON.stringify(crashed);
+    await plantCrashed(lockPath, crashed);
     const ops: LockFileOps = {
       ...fsLockFileOps,
       createExclusive: async (path) => {
@@ -1815,9 +2088,9 @@ Deno.test("FileLock fairQueue: a ticket ahead from another host whose heartbeat 
 
 Deno.test("FileLock fairQueue: the head clears a stale holder and takes the lock", async () => {
   await withTempDir(async (dir) => {
-    await Deno.writeTextFile(
+    await plantCrashed(
       join(dir, ".datastore.lock"),
-      JSON.stringify(staleRecord(crypto.randomUUID())),
+      staleRecord(crypto.randomUUID()),
     );
     const lock = new FileLock(dir, { ...FAIR, maxWaitMs: 30_000 });
     await lock.acquire();
