@@ -459,20 +459,22 @@ about line 270); serve's `startRun` where it builds its signal deps
   - one in a repository that keeps its run records outside the datastore.
 
   A run also stays lost when the store fails just as a takeover looks for its
-  payload the second time. A signal answered `busy` because its claim was released
-  can still run, if the releasing serve marks the payload in the moment the
-  claimant removes it, so sending it again runs it twice. A crash between claiming the item and keeping the payload releases the item
+  payload the second time. A signal answered `busy` because its claim was
+  released can still run, if the releasing serve marks the payload in the moment
+  the claimant removes it, or if the claimant cannot read its claim while that
+  serve is already starting the run again. Sending it again then runs it twice.
+  A crash between claiming the item and keeping the payload releases the item
   without starting the run; the sender had no answer yet. A run whose record a
   v3 failover lost releases its item too, and is not started again, since its
   payload is gone once it is recorded. A signal that arrives between the release
-  and the restart can start its run first, and the lost one waits for that run to
-  end. After a failed launch that restart waits for the next sweep, up to ten
-  minutes, and a signal held for the lost run waits with it unless the item's next
-  signal starts it sooner. A signal sent again without an idempotency key cannot be
-  matched to its lost run, so both run. A serve on another host that is alive but
-  writes no heartbeat for the stale TTL counts as gone, so a run it has not
-  recorded yet can start twice. With the continuation sweep off (an interval of
-  0), nothing here runs.
+  and the restart can start its run first, and the lost one waits for that run
+  to end. After a failed launch that restart waits for the next sweep, up to ten
+  minutes, and a signal held for the lost run waits with it unless the item's
+  next signal starts it sooner. A signal sent again without an idempotency key
+  cannot be matched to its lost run, so both run. A serve on another host that
+  is alive but writes no heartbeat for the stale TTL counts as gone, so a run it
+  has not recorded yet can start twice. With the continuation sweep off (an
+  interval of 0), nothing here runs.
 
   A signal held for a run that ends elsewhere than its launch starts the next run
   at the next sweep or the item's next signal, not at once. Instances sharing a

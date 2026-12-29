@@ -2633,8 +2633,10 @@ stopped keeps its entry.
 before it replays an entry. If a newer serve dies between saving a run and
 deleting its entry, and an older one takes over, the older one finds the id
 taken and starts the work again under a new id, beside the run recovery
-continues. The window is one deletion. Update every serve that shares a
-datastore; the other way round nothing changes.
+continues. The window is one deletion. The other way round, an entry an older
+serve left is run once by the newer one. But an older serve deletes an entry
+before its run is saved, so until every serve is updated, one still on the old
+version can lose work as before. Update every serve that shares a datastore.
 
 **Rolling a team.** On a v3 team the writer lease is still released only at
 the end of the leader's teardown, after the drain: parking runs, saving
