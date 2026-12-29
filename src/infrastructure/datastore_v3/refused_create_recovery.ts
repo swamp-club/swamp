@@ -80,6 +80,15 @@ export function refusedCreateRecovery(
         ...(recordedAt === undefined ? {} : { recordedAt }),
       };
     },
+    async refusedBefore(type, name) {
+      if (refusedDefinitionsOf(repoDir) === undefined || !offline()) {
+        return false;
+      }
+      return (await outbox.refusedCreates(namespace)).some((create) =>
+        create.kind === "refused" && create.type === type &&
+        create.name === name
+      );
+    },
     // the outbox tells, not the local copy of the log, which shows a
     // forwarded commit only once it catches up
     async saved(id) {

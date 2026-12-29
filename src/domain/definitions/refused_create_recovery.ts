@@ -45,6 +45,11 @@ export interface RefusedCreateRecovery {
    * queued in this checkout. One that landed is no longer refused, for good
    */
   saved(id: string): Promise<boolean>;
+  /**
+   * offline only: whether an earlier offline create of the name was refused
+   * here, so that one made now may be refused too
+   */
+  refusedBefore(type: string, name: string): Promise<boolean>;
   /** after a save that failed: another commit may have landed it */
   refresh(): Promise<void>;
 }

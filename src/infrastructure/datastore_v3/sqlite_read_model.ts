@@ -4721,6 +4721,18 @@ export class SqliteReadModel implements ReadModel {
     );
   }
 
+  /** each partition of the range a member's forwarded commit wrote, and who */
+  memberWritersIn(
+    namespace: string,
+    range: { readonly from: string; readonly to: string },
+  ): Promise<readonly { partition: string; writer: string }[]> {
+    return this.#afterPage(() => {
+      const writers = this.#state.memberWritersIfComplete(namespace, range);
+      if (writers === undefined) throw new ReadModelIncompleteError();
+      return writers;
+    });
+  }
+
   /** "" is a commit no member forwarded, null a writer nobody recorded */
   writersOf(
     namespace: string,

@@ -57,9 +57,16 @@ import { resetServeLeasesForTesting } from "../src/infrastructure/datastore_v3/s
 import { resetServeOfflineForTesting } from "../src/infrastructure/datastore_v3/serve_offline.ts";
 import { resetLeaseRenewalsForTesting } from "../src/infrastructure/datastore_v3/serve_upstream_binding.ts";
 import { v3DatastoreFor } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { requestServerResponse } from "../src/cli/remote_run.ts";
+import type { DataPruneData } from "../src/libswamp/data/prune.ts";
+import type { DataPruneResponse } from "../src/serve/protocol.ts";
+import { DataPruneReplySchema } from "../src/serve/reply_schemas.ts";
+import { inspectBehaviorNames } from "../src/infrastructure/datastore_v3/definition_name_inspection.ts";
+import { refusedDefinitionsOf } from "../src/infrastructure/persistence/refused_definitions.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import {
   type Client,
+  dataOf,
   endCommand,
   json,
   MEMBER,
@@ -150,6 +157,8 @@ class Member {
       if (beforeCreate !== undefined && refusedCreates !== undefined) {
         ctx.repoContext.refusedCreates = {
           saved: (id) => refusedCreates.saved(id),
+          refusedBefore: (type, name) =>
+            refusedCreates.refusedBefore(type, name),
           refresh: () => refusedCreates.refresh(),
           find: async (type, id) => {
             const found = await refusedCreates.find(type, id);
@@ -271,6 +280,22 @@ class Member {
       (repos) => repos.autoDefinitionRepo.saveCreated(TYPE, made),
     );
     return made.id;
+  }
+
+  /** as createInOpenCommand: data under the id */
+  async saveInOpenCommand(id: string): Promise<void> {
+    await writeInOpenCommand(
+      this.scratch,
+      this.client,
+      serveEnv(this.serve, this.token),
+      (repos) =>
+        repos.unifiedDataRepo.save(
+          TYPE,
+          id,
+          dataOf("out", id),
+          json({ by: this.token }),
+        ),
+    );
   }
 
   holder(name: string): Promise<string | undefined> {
@@ -595,5 +620,103 @@ team(
       [{ modelId: alices, reason: "refused_create" }],
     );
     assertEquals((await all.alice.run("job", "alice")).id, alices);
+  },
+);
+
+team(
+  "a member's data prune sent to serve leaves out others' data, and takes it when asked to (swamp-club#6615)",
+  async ({ alice, bob, serve }) => {
+    const { id: hers } = await alice.run("hers", "a");
+    const { id: his } = await bob.run("his", "b");
+    await alice.delete(hers);
+    await bob.delete(his);
+    const prune = async (payload: Record<string, unknown>) => {
+      const { data } = await requestServerResponse<DataPruneResponse>(
+        { server: serve.origin.replace(/^http/, "ws"), token: "bob-token" },
+        { type: "data.prune", payload },
+        DataPruneReplySchema,
+      ) as unknown as { data: DataPruneData };
+      return [
+        data.reclaimedModels.map(({ modelId }) => modelId),
+        data.leftOut?.map(({ modelId, recordedBy }) => [modelId, recordedBy]),
+      ];
+    };
+    const left = [[hers, ["user:caller"]]];
+    assertEquals(await prune({ dryRun: true }), [[his], left]);
+    assertEquals(await prune({}), [[his], left]);
+    assertEquals(await prune({ includeOthers: true }), [[hers], []]);
+  },
+);
+
+team(
+  "an offline run of a name refused here before still creates it, and says it may be refused too (swamp-club#6615)",
+  async (all) => {
+    const { alice, bob, reach } = all;
+    const { alices, bobs } = await refuseAlices(all);
+    await bob.command((ctx) =>
+      ctx.repoContext.unifiedDataRepo.delete(TYPE, bobs, "out")
+    );
+    await bob.delete(bobs);
+    await alice.command(() => Promise.resolve());
+    reach.refuse();
+    const again = await alice.run("job", "alice");
+    assertEquals([again.created, again.id === alices], [true, false]);
+    assertStringIncludes(again.notice ?? "", "refused an earlier job");
+    const other = await alice.run("job-2", "alice");
+    assertEquals([other.created, other.notice], [true, undefined]);
+    reach.admit();
+    assertEquals(await bob.holder("job"), undefined);
+    await alice.command(() => Promise.resolve());
+    assertEquals(await bob.holder("job"), again.id);
+  },
+);
+
+team(
+  "doctor names the data a refused create left, who recorded it and where to bring it back, and not a deleted behavior's (swamp-club#6615)",
+  async (all) => {
+    const { alice } = all;
+    const { id: gone } = await alice.run("gone", "a");
+    await alice.delete(gone);
+    const { alices, bobs } = await refuseAlices(all);
+    await landDataUnder(all, alices);
+    const inspect = (member: Member) =>
+      member.command(async (ctx) =>
+        (await inspectBehaviorNames({
+          repoDir: ctx.repoDir,
+          datastoreConfig: ctx.datastoreConfig,
+          location: await v3LocationOf(
+            await resolveDatastoreForRepo(ctx.repoDir),
+          ),
+        })).orphaned
+      );
+    await alice.command(() => Promise.resolve());
+    assertEquals(await inspect(alice), [{
+      id: alices,
+      type: TYPE.normalized,
+      name: "job",
+      recordedBy: ["user:bob"],
+      here: true,
+    }]);
+    assertEquals(await alice.holder("job"), bobs);
+  },
+);
+
+team(
+  "a command that stays open: data that lands under its refused create is shown by the next catch-up (swamp-club#6615)",
+  async (all) => {
+    const { alice, bob } = all;
+    const { alices } = await refuseAlices(all);
+    await alice.command(async (ctx) => {
+      const v3 = v3DatastoreFor(
+        ctx.repoDir,
+        await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
+      );
+      const withoutData = () =>
+        refusedDefinitionsOf(ctx.repoDir)?.withoutData.has(alices);
+      assertEquals(withoutData(), true);
+      await bob.saveInOpenCommand(alices);
+      await v3.catchUp();
+      assertEquals(withoutData(), false);
+    });
   },
 );

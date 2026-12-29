@@ -164,6 +164,8 @@ export type DirectExecutionResult =
     unheldTags?: string[];
     /** set when this run saved a definition whose create was refused before */
     broughtBack?: BroughtBack;
+    /** created offline, under a name this checkout had refused before */
+    refusedBefore?: boolean;
     /**
      * Raw text of every expression in the definition as it was stored on
      * disk, before any caller-supplied global arguments were applied. Empty
@@ -176,6 +178,12 @@ export type DirectExecutionResult =
 export interface BroughtBack {
   readonly id: string;
   readonly recordedAt?: string;
+}
+
+export function refusedBeforeText(name: string, id: string): string {
+  return `Created ${name} (${id}) in this checkout only: serve is out of ` +
+    `reach, and it refused an earlier ${name} created here while offline. If ` +
+    `the name is still taken, this one and its data are refused too`;
 }
 
 export function broughtBackText(
@@ -825,7 +833,12 @@ export async function resolveOrCreateDefinition(
     await observeDiagnosticPhase("definition_save", {
       "swamp.diagnostic.definition_outcome": "created",
     }, () => deps.saveDefinition(resolvedType, definition, true));
+    const refusedBefore = await deps.refusedCreates?.refusedBefore(
+      resolvedType.normalized,
+      definitionName,
+    );
     return {
+      ...(refusedBefore ? { refusedBefore } : {}),
       ok: true,
       definition: withRealGlobals(definition, routed.globalArguments),
       modelType: resolvedType,

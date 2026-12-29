@@ -27,6 +27,7 @@ import type { RepositoryContext } from "../infrastructure/persistence/repository
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
 import {
   broughtBackText,
+  refusedBeforeText,
   resolveOrCreateDefinition,
 } from "../libswamp/models/direct_execution.ts";
 import { errorPaths, markErrorPaths } from "../domain/errors.ts";
@@ -171,8 +172,11 @@ export function createDirectTypeResolver(
       modelType: result.modelType,
       created: result.created,
       unheldTags: result.unheldTags,
-      notice: result.broughtBack &&
-        broughtBackText(result.definition.name, result.broughtBack),
+      notice: result.broughtBack
+        ? broughtBackText(result.definition.name, result.broughtBack)
+        : result.refusedBefore
+        ? refusedBeforeText(result.definition.name, result.definition.id)
+        : undefined,
       routedMethodInputs: result.routedInputs.methodArguments,
       authoredExpressions: result.authoredExpressions,
     };

@@ -34,7 +34,16 @@ import {
   Definition,
 } from "../src/domain/definitions/definition.ts";
 import type { ModelType } from "../src/domain/models/model_type.ts";
-import { v3DatastoreFor } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
+import type { FilesystemDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
+import {
+  closeV3Datastores,
+  holdV3Writer,
+  v3DatastoreFor,
+} from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { acquireV3WriterLock } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
+import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
+import { refusedDefinitionsOf } from "../src/infrastructure/persistence/refused_definitions.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { YamlDefinitionRepository } from "../src/infrastructure/persistence/yaml_definition_repository.ts";
@@ -260,4 +269,32 @@ Deno.test("a full rebuild of the local read model keeps what a refused create re
       assertEquals(answers, everywhere(false, answers) as typeof answers);
     },
   );
+});
+
+Deno.test("a process that keeps its writer hold hides a create found refused when it takes the hold again (swamp-club#6615)", async () => {
+  await withV3RowRepos({}, async (repos, datastorePath) => {
+    const { repoA, a, modelType } = repos;
+    const config = a.datastoreConfig as FilesystemDatastoreConfig;
+    await closeV3Datastores();
+    const own = await acquireV3WriterLock(datastorePath, {
+      ttlMs: 900,
+      retakeLost: true,
+      fenceStore: v3DatastoreFor(repoA, config),
+    });
+    try {
+      await holdV3Writer(config, repoA, { retakeLost: true });
+      const refused = named("refused");
+      await leaveRefused(a, modelType, refused);
+      const hidden = () =>
+        refusedDefinitionsOf(repoA)?.ids.has(refused.id) === true;
+      assertEquals(hidden(), false);
+      const between = await plantV3WriterLease(datastorePath, {
+        pid: Deno.ppid,
+      });
+      await between.release();
+      await waitFor(hidden, "the retake to read what was refused");
+    } finally {
+      await own();
+    }
+  });
 });

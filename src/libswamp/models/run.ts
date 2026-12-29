@@ -173,6 +173,7 @@ import {
 import {
   broughtBackText,
   type DirectExecutionDeps,
+  refusedBeforeText,
   resolveOrCreateDefinition,
 } from "./direct_execution.ts";
 import { autoGc, type AutoGcLifecycleDeps } from "../data/gc.ts";
@@ -213,6 +214,13 @@ export type ModelMethodRunEvent =
     definitionName: string;
     modelId: string;
     recordedAt?: string;
+    message: string;
+  }
+  | {
+    /** created offline under a name whose earlier create was refused */
+    kind: "definition_refused_before";
+    definitionName: string;
+    modelId: string;
     message: string;
   }
   | {
@@ -772,6 +780,16 @@ export async function* modelMethodRun(
                   modelType: resolvedType.normalized,
                   definitionName: result.definition.name,
                   definitionPath: result.definitionPath,
+                };
+              }
+
+              if (result.refusedBefore) {
+                const { name, id } = result.definition;
+                yield {
+                  kind: "definition_refused_before",
+                  definitionName: name,
+                  modelId: id,
+                  message: refusedBeforeText(name, id),
                 };
               }
 

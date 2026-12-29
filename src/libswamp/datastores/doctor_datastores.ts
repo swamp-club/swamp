@@ -293,11 +293,21 @@ export interface BehaviorNamesFinding {
   unknown?: ReadonlyArray<
     { partition: string; id?: string; key?: string }
   >;
+  /** data under an id whose definition never landed; absent as unknown is */
+  orphaned?: ReadonlyArray<{
+    id: string;
+    type: string;
+    name?: string;
+    recordedBy: readonly string[];
+    /** its refused create is in the checkout doctor looked at */
+    here: boolean;
+  }>;
 }
 
 export function behaviorNamesPassed(finding: BehaviorNamesFinding): boolean {
   return finding.shared.length === 0 && finding.twoNames.length === 0 &&
     (finding.unknown ?? []).length === 0 &&
+    (finding.orphaned ?? []).length === 0 &&
     finding.heldFiles.length === 0;
 }
 
@@ -329,6 +339,18 @@ export function behaviorNamesFindingMessage(
           id ?? partition
         } needs repair: its stored content (${key}) is missing or damaged and this checkout has no copy, so its name is not known and another behavior may take it. Restore the datastore's content from a backup.`
     ),
+    ...(finding.orphaned ?? []).map(({ id, type, name, recordedBy, here }) => {
+      const run = `a method run on ${type} named ${name ?? id}`;
+      return `Behavior ${name ?? id} (${id}, ${type}) has data recorded by ${
+        recordedBy.join(", ")
+      } but no definition in the datastore: its create was refused or never sent. To bring it back, ${
+        here
+          ? `repeat ${run} from this checkout, with serve in reach`
+          : `ask ${
+            recordedBy.join(" or ")
+          } to repeat ${run}, with serve in reach, from the checkout they used`
+      }. Only if nobody needs the data: 'swamp data prune --dry-run --include-others' lists what a prune would delete.`;
+    }),
   ].join(" ");
 }
 
