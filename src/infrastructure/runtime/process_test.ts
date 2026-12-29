@@ -21,6 +21,7 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { hostname } from "node:os";
 import {
   checkOpenFileLimit,
+  childExitedWith,
   getOpenFileSoftLimit,
   isProcessGone,
   type Kernel32Liveness,
@@ -132,6 +133,31 @@ Deno.test("isProcessGone: false for a live process, true for a pid no process ca
 Deno.test("isProcessGone: false for a live process of another user", () => {
   if (Deno.build.os === "windows") return;
   assertEquals(isProcessGone(1), false);
+});
+
+Deno.test("childExitedWith: a waitid that fails or is missing leaves the answer to the fallback", () => {
+  for (const waitid of [null, () => -1]) {
+    for (const answer of [true, false]) {
+      assertEquals(childExitedWith(10, waitid, () => answer), answer);
+    }
+  }
+});
+
+Deno.test("childExitedWith: a waitid that succeeds is believed, and reports an exit only once it names a signal", () => {
+  const noFallback = () => {
+    throw new Error("the fallback must not be asked");
+  };
+  const waitidReporting = (signal: number) =>
+  (
+    _idType: number,
+    _id: number,
+    info: BufferSource,
+  ) => {
+    (info as Int32Array)[0] = signal;
+    return 0;
+  };
+  assertEquals(childExitedWith(10, waitidReporting(0), noFallback), false);
+  assertEquals(childExitedWith(10, waitidReporting(17), noFallback), true);
 });
 
 Deno.test("processHostIdentity: is the hostname, plus the pid namespace on Linux", () => {

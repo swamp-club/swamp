@@ -28,6 +28,7 @@ import { pendingOutputBackpressure } from "../../domain/models/method_events.ts"
 import { shouldIsolateProcessGroup } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
 import { attachProcessJob, type ProcessJob } from "./windows_job.ts";
+import { hasChildExited } from "../runtime/process.ts";
 import { swampPath } from "../persistence/paths.ts";
 import {
   type SpooledStdout,
@@ -418,15 +419,17 @@ interface Spawned {
   job?: ProcessJob;
 }
 
-const liveProcessGroups = new Set<number>();
+const liveProcessGroups = new Map<number, "running" | "terminating">();
 let unloadListenerInstalled = false;
 
 /**
  * runs on unload, which fires on Deno.exit, so no isolated process group
- * outlives swamp
+ * outlives swamp; a command that exited on its own is spared, but a group being
+ * terminated is not, as its leader can be gone before a member ignoring SIGTERM
  */
 export function killLiveProcessGroups(): void {
-  for (const pgid of liveProcessGroups) {
+  for (const [pgid, state] of liveProcessGroups) {
+    if (state === "running" && hasChildExited(pgid)) continue;
     try {
       Deno.kill(-pgid, "SIGKILL");
     } catch { /* group already gone */ }
@@ -439,7 +442,7 @@ function trackProcessGroup(pgid: number): void {
     globalThis.addEventListener("unload", killLiveProcessGroups);
     unloadListenerInstalled = true;
   }
-  liveProcessGroups.add(pgid);
+  liveProcessGroups.set(pgid, "running");
 }
 
 /**
@@ -474,8 +477,10 @@ function createTerminator(
       return status;
     }),
     terminate: () => {
-      if (exited) return;
-      running ??= terminateProcess(child, mode, graceMs, job);
+      if (exited || running) return;
+      // `exited` lags the exit itself, so the kernel is asked before signalling.
+      if (hasChildExited(child.pid)) return;
+      running = terminateProcess(child, mode, graceMs, job);
     },
     settled: () => running ?? Promise.resolve(),
   };
@@ -522,6 +527,7 @@ async function terminateProcess(
 }
 
 async function terminateGroup(pgid: number, graceMs: number): Promise<void> {
+  liveProcessGroups.set(pgid, "terminating");
   try {
     Deno.kill(-pgid, "SIGTERM");
   } catch {
