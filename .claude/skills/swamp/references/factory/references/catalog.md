@@ -487,6 +487,13 @@ crash never blocks for good.
 - `renew`: takes `subject` and `turn`. Refused with `lease_lost` on an old turn,
   or when the item has moved on.
 - `release`: takes `subject` and `turn`. Idempotent.
+- `claim`: takes `item`, `state`, `minutes`. Claims an item's stage, so that its
+  work runs once. Never fails because another run has it: read `won`, `turn`,
+  `subject`, `entered` and `exhausted`. Needs no `open`, and nothing in the
+  item's `leases`.
+- `keep` **[read]**: takes the claim's `turn`; answers `mayWork`, `mine` and
+  `lost`. A stage's guards call it. After a crash it takes the claim over when
+  the process that had it is surely gone.
 - `break`: needs a `reason`. Allowed only if `breakWhen` allows it.
 - `repin`: new settings. The holder keeps the time they have.
 - `show` **[read]**: saved as `view-main`.
@@ -498,7 +505,11 @@ crash never blocks for good.
 | `workspace` | names no place | `{path, worker}`. The path's last folder must equal the lease name without `lease-`; on a remote worker it starts with `/`. |
 | `term`      | `10` minutes   |                                                                                                                             |
 | `maxHold`   | `240` minutes  |                                                                                                                             |
+| `maxClaims` | `3`            | How often a stage may be claimed for one entry into its state.                                                              |
 | `breakWhen` | **nobody can** | CEL over `actor`, `holder`.                                                                                                 |
+
+How a stage uses `claim` and `keep`:
+[process-and-stages.md](process-and-stages.md).
 
 **Note `note-lease-<resource>-<kind>`:** `{ held, until, turn, ended }`. `held`
 stays true after expiry, so compare `until` with the time and never gate on
@@ -522,8 +533,11 @@ The README also has a full stage YAML: open, look, acquire, work, release with
 **Limits and warnings:**
 
 - Needs item 2026.12.23.6 or later.
-- Set `term` longer than your longest attempt.
-- A lease keeps others from starting. It stops nobody who is already working.
+- Set `term`, and a claim's `minutes`, longer than your longest stage. What you
+  can rely on ends there: a claim's turn has one holder; one run does a stage's
+  work at a time, for its claim's `minutes`; one run is in the workspace at a
+  time, for the `term`. Once the time is up the next run gets its turn, and
+  nobody stops the one still working.
 - It does not check who calls: `turn` guards against mistakes, not people.
 - Nothing happens when the time is up.
 - It cannot see overlapping paths or links.
@@ -896,10 +910,13 @@ prompt. It must answer with structured findings; anything else is an error.
 | `runner`        | **refused without it**        | `{settings:{version,auth,provider,...}}`, a runner name, or `{type, settings}` for another runner type. `apiKey` is refused; use `apiKeyEnvVar`.                                 |
 | `prompt`        | **refused without it**        |                                                                                                                                                                                  |
 | `model`         | the runner's own              | **Required** when `runner` is `settings`.                                                                                                                                        |
-| `files`         | none                          |                                                                                                                                                                                  |
+| `files`         | none                          | Relative to `workingDir`.                                                                                                                                                        |
 | `effort`        | the agent's own               |                                                                                                                                                                                  |
 | `severities`    | `critical, high, medium, low` |                                                                                                                                                                                  |
-| `workingDir`    | the swamp repository          |                                                                                                                                                                                  |
+| `workingDir`    | no files, only text           | The folder the agent may read; see below. Without it, `files` and `expectedFiles` are relative to the swamp repository.                                                          |
+| `reads`         | `workingDir`                  | `machine` gives the agent a shell and lets it read whatever its user can.                                                                                                        |
+| `maxCostUsd`    | no limit                      | At least 0.01; a review over it is an `error`. Looked at between turns, so a review can cost more. Not for Codex.                                                                |
+| `diffFrom`      | the commit's parent           | The branch the work started from, for the diff of a commit.                                                                                                                      |
 | `bind`          | `none`                        |                                                                                                                                                                                  |
 | `expectedFiles` | none                          | From 2026.12.27.3, a file outside `workingDir` is sent as text, checked against its digest; before, the sandboxed agent couldn't read it. For the plan, use `documents: [plan]`. |
 | `documents`     | none                          | Ledger documents the lens reads into its task, such as `[plan]`, bound to the item's current version. Needed on a remote worker.                                                 |
@@ -929,12 +946,33 @@ swamp behavior run acme-42-security check --input subject=plan:acme-42@v1#1
 
 **The agent always runs in its CLI's sandbox, without the project's or the
 user's own settings** (from 2026.12.26.3), so the code under review can't make
-the CLI run a program. That needs Claude Code 2.1.223 or later, and on Linux
-`bubblewrap` and `socat` (Claude) or user namespaces (Codex); without them the
-check is refused, naming what is missing. A runner of another type must accept
-`sandbox` and answer `sandboxed: true`, and, from 2026.12.28.1, accept `reads`
-and answer `reads: workingDir` (not sent with `reads: machine`). It reviews a
-fresh copy of the commit, as checker-command does.
+the CLI run a program. That needs Claude Code 2.1.316 or later, or Codex
+0.156.0, and on Linux `bubblewrap` and `socat` (Claude) or user namespaces
+(Codex); without them the check is refused, naming what is missing. A runner of
+another type must accept `sandbox` and answer `sandboxed: true`, and, from
+2026.12.28.1, accept `reads` and answer `reads: workingDir` (not sent with
+`reads: machine`). It reviews a fresh copy of the commit, as checker-command
+does.
+
+**What the agent can read** (from 2026.12.28.1), with `Read`, `Glob` and `Grep`
+and no shell for Claude:
+
+- For a commit: a fresh copy of its files, with its message and diff in the
+  task.
+- For anything else: the files in `workingDir`. Keep secrets out of it.
+- Without `workingDir`, or when the swamp repository is in it: no files, only
+  the text of `files`, `expectedFiles` and `documents`; if they name nothing,
+  the check is an error. This, like a commit's copy, needs a cache folder only
+  this user can write to, which one under the system's temporary folder isn't.
+
+A file named in `files` or `expectedFiles` outside the agent's folder is sent as
+text. One reached by a link, a hard link, or one in `.swamp` ends the check as
+an error.
+
+**A setting that would do nothing is refused** at `open` and `repin`, naming it:
+one agent-runner doesn't have, one the lens sets itself (`sandbox`), or a rule
+outside its place (`providerConfig.claude.disallowedTools`, not
+`providerConfig.disallowedTools`).
 
 **Limits and warnings:**
 

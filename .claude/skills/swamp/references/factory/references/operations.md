@@ -14,8 +14,10 @@ to do when an item is stuck.
 
 ## Running under serve
 
-Run the factory under `swamp serve`, so lifecycle triggers start stages, timers
-fire, webhooks reach the source, and schedules run the watcher.
+Run the factory under `swamp serve` when stages must start by themselves, timers
+must fire with nobody there, webhooks reach the source, or rules name the people
+who answer. A factory on one machine can do without it: see Running without
+serve in [process-and-stages.md](process-and-stages.md).
 
 ```sh
 swamp serve --port 9000 --auth-mode token \
@@ -181,12 +183,12 @@ for workers in general: provisioning, token rotation and placement.
 
 **What runs where:**
 
-| What                               | On a remote worker                                                                                                       |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Ledgers, deciders, outputs, source | Work. A plan ledger with a `file` refuses `write`, `export` and `repin`.                                                 |
-| `checker-command`                  | Needs an absolute `workingDir` on the worker's machine; `expectedFiles` there too.                                       |
-| `checker-lens`                     | Works from 2026.12.27.1: an absolute `workingDir`, `runner.settings` for `@swamp/agent-runner`, and `documents: [plan]`. |
-| `worker-agent`                     | Works, with its workspace on that machine.                                                                               |
+| What                               | On a remote worker                                                                                                                             |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ledgers, deciders, outputs, source | Work. A plan ledger with a `file` refuses `write`, `export` and `repin`.                                                                       |
+| `checker-command`                  | Needs an absolute `workingDir` on the worker's machine; `expectedFiles` there too.                                                             |
+| `checker-lens`                     | Works from 2026.12.27.1: an absolute `workingDir` with no secrets in it, `runner.settings` for `@swamp/agent-runner`, and `documents: [plan]`. |
+| `worker-agent`                     | Works, with its workspace on that machine.                                                                                                     |
 
 - Needs a swamp release with remote `runModel` (20261224.003533.0 or later) and
   a serve that is not `--remote-only`.
@@ -207,17 +209,18 @@ for workers in general: provisioning, token rotation and placement.
 
 ## Troubleshooting
 
-| Symptom                                      | Cause                                                                                  | Fix                                                                        |
-| -------------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| A gate refuses                               | A note is missing, stale, not current, or failing                                      | `swamp behavior run <item> show`; for checks, the `outcome` step's outputs |
-| `already_open`                               | The settings brought differ from those saved (including an input named like a setting) | Align the stage's settings, or `repin` as the owner                        |
-| `lifecycle_transition_lost`                  | A crash inside a transition                                                            | `swamp behavior lifecycle set <item> <state>`                              |
-| `note_source_refused`                        | A note from something other than the item's ledgers, or an unlisted type               | List your ledger's type in `noteSources`; rename a reserved name           |
-| An item sits in a working state, no run      | The start signal was lost                                                              | The watcher resends; or send the stage's signal by hand                    |
-| A stage "succeeded" but the item didn't move | A guard skipped the work, or a verdict was `error`                                     | Read the stage's outputs; the watcher re-enters once                       |
-| `needs_person`                               | A decider couldn't decide, disagreed, or was below threshold                           | Override (if `overrideWhen` allows) or advance with `newRound`             |
-| `runner_exists`                              | A lens's runner was made by someone else                                               | Delete the runner, or check who made it                                    |
-| `lease_lost` / `lease_held`                  | The lease expired and was taken, or another holder has it                              | Wait for `until`, or the owner breaks it (if `breakWhen` allows)           |
-| An output is `stuck`                         | A cut-off attempt under `person`, a lost permission, or a deleted webhook              | Fix the cause, then `retry` with the object's `id` or `looked`             |
-| "No behavior definition is named …"          | A first run killed before its definition was kept                                      | `swamp data prune --dry-run`, then `swamp data prune`                      |
-| A verify run was cut off                     | serve or the CLI died mid-run                                                          | `swamp workflow recover @swamp/factory/verify --server <url>`              |
+| Symptom                                               | Cause                                                                                       | Fix                                                                        |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| A gate refuses                                        | A note is missing, stale, not current, or failing                                           | `swamp behavior run <item> show`; for checks, the `outcome` step's outputs |
+| `already_open`                                        | The settings brought differ from those saved (including an input named like a setting)      | Align the stage's settings, or `repin` as the owner                        |
+| `lifecycle_transition_lost`                           | A crash inside a transition                                                                 | `swamp behavior lifecycle set <item> <state>`                              |
+| `note_source_refused`                                 | A note from something other than the item's ledgers, or an unlisted type                    | List your ledger's type in `noteSources`; rename a reserved name           |
+| An item sits in a working state, no run               | The start signal was lost                                                                   | The watcher resends; or send the stage's signal by hand                    |
+| A stage "succeeded" but the item didn't move          | A guard skipped the work, or a verdict was `error`                                          | Read the stage's outputs; the watcher re-enters once                       |
+| `needs_person`                                        | A decider couldn't decide, disagreed, or was below threshold                                | Override (if `overrideWhen` allows) or advance with `newRound`             |
+| `runner_exists`                                       | A lens's runner was made by someone else                                                    | Delete the runner, or check who made it                                    |
+| `verify` says `attention`, `<checker> left no answer` | It crashed, or two runs wanted one checker: the second waits 60 s for its lock and gives up | Start each stage with `claim`; then look at the item and resume it         |
+| `lease_lost` / `lease_held`                           | The lease expired and was taken, or another holder has it                                   | Wait for `until`, or the owner breaks it (if `breakWhen` allows)           |
+| An output is `stuck`                                  | A cut-off attempt under `person`, a lost permission, or a deleted webhook                   | Fix the cause, then `retry` with the object's `id` or `looked`             |
+| "No behavior definition is named …"                   | A first run killed before its definition was kept                                           | `swamp data prune --dry-run`, then `swamp data prune`                      |
+| A verify run was cut off                              | serve or the CLI died mid-run                                                               | `swamp workflow recover @swamp/factory/verify --server <url>`              |
