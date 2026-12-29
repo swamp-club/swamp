@@ -364,10 +364,12 @@ export async function keepClaimedStart(
     ) return "stands";
     const kept = await store.findSignalStartPayload(start);
     if (kept.kind === "found" && kept.record.lost) return "restarting";
+    // never its own claim, which counts again once a failed read passes
     const again = await findSignalStart(
       store,
       start,
-      (other) => other.runId === start.runId,
+      (other) =>
+        other.runId === start.runId && other.generation !== start.generation,
     );
     return again === undefined ? "gone" : "restarting";
   } catch (error) {

@@ -1102,3 +1102,33 @@ Deno.test("workflowSignal: a payload kept while its claim is being released is r
   assertEquals(await restartLostStart(deps, lost.record), "restarted");
   assertEquals(h.started.map(({ start }) => start.runId), [at.runId]);
 });
+
+Deno.test("workflowSignal: a claim that cannot be read after its payload is kept is never answered as started by another serve", async () => {
+  const h = harness(triggered());
+  h.deps.startOwner = OWNER;
+  let kept = false;
+  let failing = false;
+  const store = new Proxy(h.waits, {
+    get: (target, member) => {
+      const found = Reflect.get(target, member);
+      if (typeof found !== "function") return found;
+      return async (...args: unknown[]) => {
+        if (member === "findSignalStartRecord" && failing) {
+          failing = false;
+          return { kind: "unreadable" };
+        }
+        const answer = await found.apply(target, args);
+        if (member === "saveSignalStartPayload" && !kept) kept = failing = true;
+        return answer;
+      };
+    },
+  });
+  h.deps.signalWaits = { supported: true, store };
+  assertEquals(refusal(await signal(h, { scope: "PR-1" })), "busy");
+  assertEquals([kept, failing], [true, false]);
+  assertEquals(h.started, []);
+  assertEquals(await h.waits.listSignalStartPayloads(), []);
+  // nothing is left behind, so the signal sent again starts its run
+  assertEquals((await signal(h, { scope: "PR-1" })).kind, "started");
+  assertEquals(h.started.length, 1);
+});

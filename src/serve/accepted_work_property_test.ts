@@ -459,6 +459,9 @@ class SignalServe extends Serve {
         const write = !/^(find|list|highest|count)/.test(String(name));
         return (...args: unknown[]) =>
           this.call(write, async () => {
+            if (name === "findSignalStartRecord" && world.readsFail) {
+              return { kind: "unreadable" };
+            }
             if (name === "removeSignalStartPayload") {
               const { runId } = args[0] as { runId: string };
               const kept = [...target.signalStartPayloads.keys()];

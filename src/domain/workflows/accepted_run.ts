@@ -22,17 +22,12 @@ import type { WorkflowRunRepository } from "./repositories.ts";
 import { createWorkflowId, createWorkflowRunId } from "./workflow_id.ts";
 
 /**
- * what became of a run a webhook, a scheduled fire or a signal started.
- * saved: a takeover finds its record, so it is never started again; over: it
- * failed or was cancelled for good before that; over-after-work: the same, but
- * a step may have done its work, so starting it again could repeat that
+ * over: it ended for good before it was saved; over-after-work: a step may
+ * have worked as well, so starting it again could repeat that
  */
 export type AcceptedRunOutcome = "saved" | "over" | "over-after-work";
 
-/**
- * asked before what started a run is removed because the run has a record: a
- * record whose commit failed is a file only, which a restart removes
- */
+/** a record whose commit failed is a file only, which a restart removes */
 export async function assertRunCommitted(
   runs: Pick<WorkflowRunRepository, "isRunCommitted">,
   run: { readonly workflowId: string; readonly runId: string },

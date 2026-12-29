@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { collect } from "../libswamp/testing.ts";
 import { createLibSwampContext } from "../libswamp/context.ts";
 import {
@@ -1033,7 +1034,12 @@ Deno.test("createSignalRunStarter: a run that ends with its record uncommitted k
     );
     assertEquals((await signal(f, "one", { owner: HERE })).kind, "started");
     await ended.promise;
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (committed) {
+      await waitFor(
+        () => f.waits.signalStartPayloads.size === 0,
+        "the payload's removal",
+      );
+    } else await new Promise((resolve) => setTimeout(resolve, 0));
     assertEquals(
       (await currentSignalStart(f.waits, item(f))).kind,
       committed ? "free" : "held",
