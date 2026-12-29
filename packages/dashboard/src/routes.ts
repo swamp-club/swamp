@@ -25,9 +25,10 @@ const BASE = dashboardBaseFor(PAGE_WORKSPACE);
 
 /**
  * The detail a URL addresses. Model-scoped kinds (`data`, `report`) and the
- * run-scoped `runReport` are the shareable deep links: `data` with a
- * `version` is the permalink for any single data item, including a step's
- * report output.
+ * run-scoped `runReport` and `runData` are the shareable deep links: `data`
+ * with a `version` is the permalink for any single data item, including a
+ * step's report output. `runData` pins an item a run recorded by its data id,
+ * so it still opens after the behavior that wrote it is deleted.
  */
 export type DetailView =
   | { kind: "run"; workflowName: string; runId?: string }
@@ -53,6 +54,14 @@ export type DetailView =
     workflowName: string;
     runId: string;
     reportName: string;
+  }
+  | {
+    kind: "runData";
+    workflowName: string;
+    runId: string;
+    dataName: string;
+    version: number;
+    dataId: string;
   }
   | { kind: "schedule"; workflowName: string }
   | { kind: "webhook"; route: string }
@@ -174,7 +183,7 @@ export function parseRoute(pathname: string): RouteState {
     return { view: "overview", detail: null };
   }
 
-  const [first, name, section, item, sub, subItem] = segments;
+  const [first, name, section, item, sub, subItem, ...rest] = segments;
 
   const firstView = SEGMENT_VIEWS.get(first);
 
@@ -220,6 +229,25 @@ export function parseRoute(pathname: string): RouteState {
 
   if (first === "workflows" && name !== undefined) {
     if (section === "runs" && item !== undefined) {
+      const [versionsSegment, versionSegment, idSegment, dataId] = rest;
+      const version = parseVersion(versionSegment);
+      if (
+        sub === "data" && subItem !== undefined &&
+        versionsSegment === "versions" && version !== undefined &&
+        idSegment === "id" && dataId !== undefined && rest.length === 4
+      ) {
+        return {
+          view: "workflows",
+          detail: {
+            kind: "runData",
+            workflowName: name,
+            runId: item,
+            dataName: subItem,
+            version,
+            dataId,
+          },
+        };
+      }
       if (sub === "reports" && subItem !== undefined) {
         return {
           view: "workflows",
@@ -309,6 +337,12 @@ function detailPath(detail: NonNullable<DetailView>): string {
       return `${BASE}/workflows/${encodeSegment(detail.workflowName)}/runs/${
         encodeSegment(detail.runId)
       }/reports/${encodeSegment(detail.reportName)}`;
+    case "runData":
+      return `${BASE}/workflows/${encodeSegment(detail.workflowName)}/runs/${
+        encodeSegment(detail.runId)
+      }/data/${encodeSegment(detail.dataName)}/versions/${detail.version}/id/${
+        encodeSegment(detail.dataId)
+      }`;
     case "schedule":
       return `${BASE}/schedules/${encodeSegment(detail.workflowName)}`;
     case "webhook":
@@ -347,6 +381,7 @@ export function viewForDetail(detail: NonNullable<DetailView>): View {
     case "workflow":
     case "run":
     case "runReport":
+    case "runData":
       return "workflows";
     case "schedule":
       return "schedules";
@@ -371,6 +406,7 @@ export function parentOf(detail: DetailView): DetailView {
     case "report":
       return { kind: "model", modelName: detail.modelName };
     case "runReport":
+    case "runData":
       return {
         kind: "run",
         workflowName: detail.workflowName,

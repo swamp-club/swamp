@@ -307,7 +307,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
           </div>
         )}
         {detail?.kind === "data" || detail?.kind === "report" ||
-            detail?.kind === "runReport"
+            detail?.kind === "runReport" || detail?.kind === "runData"
           ? (
             <DataDetail
               key={buildPath({ view, detail })}

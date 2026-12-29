@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { RouteState } from "../routes.ts";
-import type { ArtifactRef } from "./data_target.ts";
+import type { ArtifactRef } from "./data_item.ts";
 import { reportDataName } from "./report_name.ts";
 
 export interface ItemLink {
@@ -57,22 +57,50 @@ function reportLabel(tags: Record<string, string>): string {
     : tags.reportName;
 }
 
+/** The run a step artifact was recorded under. */
+export interface RunContext {
+  workflowName: string;
+  runId: string;
+}
+
 /**
- * The link for an artifact a step wrote. Every model data item carries its
- * owner in `tags.modelName`, so step output links to that model's exact
- * version — unambiguous even when several steps write the same name (the
- * built-in method summary report runs on every step). Returns null for a
- * report's JSON half, which is reached from its markdown page.
+ * The link for an artifact a step wrote. Inside a run it links to the exact
+ * version the run recorded, by its data id, so it opens even after the
+ * behavior that wrote it is deleted and stays unambiguous when several steps
+ * write the same name (the built-in method summary report runs on every
+ * step). Without a run it links to the owner's version by behavior name.
+ * Returns null for a report's JSON half, which is reached from its markdown
+ * page.
  */
-export function stepArtifactLink(ref: ArtifactRef): ItemLink | null {
+export function stepArtifactLink(
+  ref: ArtifactRef,
+  run: RunContext | null = null,
+): ItemLink | null {
   const tags = ref.tags ?? {};
   if (isReportJson(ref.name, tags)) return null;
   const isReport = tags.type === "report" && !!tags.reportName;
   const label = isReport
     ? reportLabel(tags)
     : `${displayDataName(ref.name)} · v${ref.version}`;
+  if (tags.reportScope === "workflow") return { label, to: null };
+  if (run && ref.dataId) {
+    return {
+      label,
+      to: {
+        view: "workflows",
+        detail: {
+          kind: "runData",
+          workflowName: run.workflowName,
+          runId: run.runId,
+          dataName: ref.name,
+          version: ref.version,
+          dataId: ref.dataId,
+        },
+      },
+    };
+  }
   const owner = tags.modelName;
-  if (!owner || tags.reportScope === "workflow") return { label, to: null };
+  if (!owner) return { label, to: null };
   return {
     label,
     to: {

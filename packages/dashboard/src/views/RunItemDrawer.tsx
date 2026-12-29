@@ -21,7 +21,7 @@ import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { RouteLink } from "../components/RouteLink.tsx";
 import { copyText } from "../components/clipboard.ts";
 import { DataDetail } from "./DataDetail.tsx";
-import { type DrawerItem, drawerTitle } from "./run_item_param.ts";
+import { type DrawerItem, drawerKind, drawerTitle } from "./run_item_param.ts";
 import { viewForDetail } from "../routes.ts";
 
 interface RunItemDrawerProps {
@@ -46,7 +46,7 @@ export function RunItemDrawer({ item, onClose }: RunItemDrawerProps) {
   const mounted = useRef(true);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const title = drawerTitle(item);
-  const kind = item.kind === "data" ? "Data" : "Report";
+  const kind = drawerKind(item);
 
   // Focus moves into the drawer and back to where it was on close.
   useEffect(() => {

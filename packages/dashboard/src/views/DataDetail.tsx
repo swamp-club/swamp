@@ -56,6 +56,14 @@ import {
   type VersionInfo,
 } from "./data_target.ts";
 import { reportDataName } from "./report_name.ts";
+import {
+  itemFromQueryReply,
+  type QueriedItem,
+  reportJsonContentQuery,
+  reportJsonVersionsQuery,
+  runDataQuery,
+  versionsFromQueryReply,
+} from "./run_data.ts";
 import { displayDataName } from "./artifact_links.ts";
 import { StaleNotice } from "./StaleNotice.tsx";
 import { LoadingProgress } from "./LoadingProgress.tsx";
@@ -70,7 +78,7 @@ import {
 
 type ItemDetail = Extract<
   NonNullable<DetailView>,
-  { kind: "data" | "report" | "runReport" }
+  { kind: "data" | "report" | "runReport" | "runData" }
 >;
 
 interface DataDetailProps {
@@ -86,7 +94,8 @@ interface DataDetailProps {
 /**
  * The shareable page for one data item, one version of it, or a report —
  * the target of `/models/<m>/data/<d>[/versions/<n>]`,
- * `/models/<m>/reports/<r>` and `/workflows/<wf>/runs/<id>/reports/<r>`.
+ * `/models/<m>/reports/<r>`, `/workflows/<wf>/runs/<id>/reports/<r>` and
+ * `/workflows/<wf>/runs/<id>/data/<d>/versions/<n>/id/<dataId>`.
  */
 export function DataDetail(
   { detail, onBack, embedded = false }: DataDetailProps,
@@ -103,6 +112,14 @@ export function DataDetail(
     case "runReport":
       return (
         <RunReportPage detail={detail} onBack={onBack} embedded={embedded} />
+      );
+    case "runData":
+      return (
+        <RunDataPage
+          detail={detail}
+          onBack={onBack}
+          embedded={embedded}
+        />
       );
   }
 }
@@ -445,6 +462,92 @@ function RunReportPage(
   );
 }
 
+// ── an item a run recorded ─────────────────────────────────────────────
+
+function RunDataPage(
+  { detail, onBack, embedded }: {
+    detail: Extract<ItemDetail, { kind: "runData" }>;
+    onBack: () => void;
+    embedded: boolean;
+  },
+) {
+  const { workflowName, runId, dataName } = detail;
+  const itemReq = useRequest("data.query", runDataQuery(detail));
+  const queried = itemReq.error ? null : itemFromQueryReply(itemReq.data);
+  const item = queried?.item ?? null;
+  const json = useRunReportJson(queried);
+  const isReport = item?.tags.type === "report" && !!item.tags.reportName;
+
+  // the pinned version is gone once no row answers: collected or deleted
+  const error: PageError | null =
+    pageError(itemReq.error, itemReq.errorInfo, true) ??
+      (itemReq.data && !queried ? { kind: "gone" } : null);
+
+  const runRoute: RouteState = {
+    view: "workflows",
+    detail: { kind: "run", workflowName, runId },
+  };
+
+  return (
+    <ItemPage
+      title={isReport ? item.tags.reportName : displayDataName(dataName)}
+      rawName={isReport ? undefined : dataName}
+      kindLabel={isReport ? "report" : "data"}
+      context={`${workflowName} run ${shortRunId(runId)}`}
+      onBack={onBack}
+      embedded={embedded}
+      breadcrumb={
+        <>
+          <RouteLink
+            to={{
+              view: "workflows",
+              detail: { kind: "workflow", workflowName },
+            }}
+          >
+            {workflowName}
+          </RouteLink>
+          <span aria-hidden="true">›</span>
+          <RouteLink to={runRoute}>run {shortRunId(runId)}</RouteLink>
+        </>
+      }
+      link={{ view: "workflows", detail }}
+      loading={loadState(itemReq) === "loading"}
+      error={error}
+      errorLinks={<RouteLink to={runRoute}>Open the run</RouteLink>}
+      onRetry={itemReq.refetch}
+      item={item}
+      json={json}
+      contentUnavailable={queried?.contentAvailable === false}
+    />
+  );
+}
+
+/** The JSON half of a run's report item, paired to the markdown version. */
+function useRunReportJson(queried: QueriedItem | null): DataItem | null {
+  const jsonName = queried ? reportJsonName(queried.item) : null;
+  const modelId = queried?.modelId ?? "";
+  const enabled = jsonName !== null && modelId !== "";
+  const versionsReq = useRequest(
+    "data.query",
+    enabled ? reportJsonVersionsQuery(modelId, jsonName) : undefined,
+    { enabled },
+  );
+  const paired = enabled && queried && !versionsReq.error
+    ? pairJsonVersion(
+      queried.item.createdAt,
+      versionsFromQueryReply(versionsReq.data),
+    )
+    : null;
+  const jsonReq = useRequest(
+    "data.query",
+    enabled && paired !== null
+      ? reportJsonContentQuery(modelId, jsonName, paired)
+      : undefined,
+    { enabled: enabled && paired !== null },
+  );
+  return jsonReq.error ? null : itemFromQueryReply(jsonReq.data)?.item ?? null;
+}
+
 // ── shared pieces ──────────────────────────────────────────────────────
 
 /** Loads the JSON half of a model report, paired to the markdown version. */
@@ -513,6 +616,8 @@ interface ItemPageProps {
   loadingSubject?: string;
   item: DataItem | null;
   json: DataItem | null;
+  /** the item is stored but its content is not on this host */
+  contentUnavailable?: boolean;
   stale?: { text: StaleNoticeText; to: RouteState };
   versions?: {
     list: VersionInfo[];
@@ -613,7 +718,11 @@ function ItemPage(props: ItemPageProps) {
 
       {item && !error && (
         <>
-          <ContentPanel item={item} json={props.json} />
+          <ContentPanel
+            item={item}
+            json={props.json}
+            unavailable={props.contentUnavailable ?? false}
+          />
           <div className="panels-grid">
             <MetadataPanel item={item} />
             {props.versions
@@ -711,7 +820,11 @@ function ErrorNotice(
 type ContentTab = "rendered" | "source" | "json";
 
 function ContentPanel(
-  { item, json }: { item: DataItem; json: DataItem | null },
+  { item, json, unavailable }: {
+    item: DataItem;
+    json: DataItem | null;
+    unavailable: boolean;
+  },
 ) {
   const [tab, setTab] = useState<ContentTab>("rendered");
   const [showAll, setShowAll] = useState(false);
@@ -767,7 +880,13 @@ function ContentPanel(
         )}
       </div>
       <div className="content-body">
-        {text === undefined
+        {text === undefined && unavailable
+          ? (
+            <div className="loading">
+              The content is stored, but not available on this host.
+            </div>
+          )
+          : text === undefined
           ? <div className="loading">No content stored for this version.</div>
           : kind === "binary" && tab !== "json"
           ? (

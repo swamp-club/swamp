@@ -35,7 +35,96 @@ const METHOD_SUMMARY = {
   modelName: "collector",
 };
 
-Deno.test("stepArtifactLink: model data links to its owner's exact version", () => {
+const RUN = { workflowName: "@ops/investigate", runId: "run-1" };
+
+Deno.test("stepArtifactLink: in a run, links the exact version the run recorded by its data id", () => {
+  assertEquals(
+    stepArtifactLink({
+      dataId: "d1",
+      name: "log",
+      version: 3,
+      tags: { type: "file", modelName: "sh" },
+    }, RUN),
+    {
+      label: "log · v3",
+      to: {
+        view: "workflows",
+        detail: {
+          kind: "runData",
+          workflowName: "@ops/investigate",
+          runId: "run-1",
+          dataName: "log",
+          version: 3,
+          dataId: "d1",
+        },
+      },
+    },
+  );
+});
+
+Deno.test("stepArtifactLink: in a run, a step report links run-scoped and data without an owner gets a link", () => {
+  assertEquals(
+    stepArtifactLink({
+      dataId: "a",
+      name: "report-swamp-method-summary",
+      version: 1,
+      tags: METHOD_SUMMARY,
+    }, RUN)?.to?.detail,
+    {
+      kind: "runData",
+      workflowName: "@ops/investigate",
+      runId: "run-1",
+      dataName: "report-swamp-method-summary",
+      version: 1,
+      dataId: "a",
+    },
+  );
+  assertEquals(
+    stepArtifactLink({ dataId: "x", name: "out", version: 2, tags: {} }, RUN)
+      ?.to?.detail?.kind,
+    "runData",
+  );
+});
+
+Deno.test("stepArtifactLink: in a run, a JSON half stays hidden and a workflow report stays plain", () => {
+  assertEquals(
+    stepArtifactLink({
+      dataId: "j",
+      name: "report-swamp-method-summary-json",
+      version: 1,
+      tags: METHOD_SUMMARY,
+    }, RUN),
+    null,
+  );
+  assertEquals(
+    stepArtifactLink({
+      dataId: "x",
+      name: "report-swamp-workflow-summary",
+      version: 2,
+      tags: {
+        type: "report",
+        reportName: "@swamp/workflow-summary",
+        reportScope: "workflow",
+        modelName: "investigate",
+      },
+    }, RUN)?.to,
+    null,
+  );
+});
+
+Deno.test("stepArtifactLink: an artifact without a data id falls back to its owner", () => {
+  assertEquals(
+    stepArtifactLink({
+      dataId: "",
+      name: "state",
+      version: 7,
+      tags: { type: "resource", modelName: "incidents" },
+    }, RUN)?.to?.detail?.kind,
+    "data",
+  );
+});
+
+Deno.test("stepArtifactLink: without a run, model data links to its owner's exact version", () => {
   assertEquals(
     stepArtifactLink({
       dataId: "d1",
@@ -121,7 +210,7 @@ Deno.test("stepArtifactLink: a report whose own name ends in json is kept", () =
   );
 });
 
-Deno.test("stepArtifactLink: no owner or workflow scope gives a plain label", () => {
+Deno.test("stepArtifactLink: without a run, no owner or workflow scope gives a plain label", () => {
   assertEquals(
     stepArtifactLink({ dataId: "x", name: "out", version: 2, tags: {} }),
     { label: "out · v2", to: null },

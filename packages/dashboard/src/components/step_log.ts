@@ -23,6 +23,7 @@
 // the panel and its tests agree on what "the log" is.
 
 import type { ArtifactRefLike } from "./run_graph_model.ts";
+import { extractProjectedRows, queriedContent } from "../client/extract.ts";
 
 /** The step's log artifact: a `file` item named `log`, else any file. */
 export function pickLogArtifact(
@@ -111,19 +112,11 @@ export interface QueriedLog {
  * answers in projected rows, not results.
  */
 export function logFromQueryReply(payload: unknown): QueriedLog | null {
-  const data = (payload as { data?: { projected?: { rows?: unknown } } } | null)
-    ?.data;
-  const rows = data?.projected?.rows;
-  const first = Array.isArray(rows) ? rows[0] : undefined;
-  if (!first || typeof first !== "object") return null;
-  const { content, contentEncoding } = first as Record<string, unknown>;
+  const first = extractProjectedRows(payload)[0];
+  if (!first) return null;
+  const { content, contentEncoding } = first;
   return {
-    // a JSON item's content arrives parsed
-    content: typeof content === "string"
-      ? content
-      : content == null
-      ? null
-      : JSON.stringify(content, null, 2),
+    content: queriedContent(content),
     ...(typeof contentEncoding === "string" && { contentEncoding }),
   };
 }
