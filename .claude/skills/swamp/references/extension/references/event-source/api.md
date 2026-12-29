@@ -63,9 +63,13 @@ interface SourceEvent {
   close them in a `finally`.
 - If `run` returns or throws earlier, the host starts it again, so let a lost
   connection throw instead of retrying forever.
-- **Never block the event loop.** A source shares serve's process, so a long
-  synchronous computation or a synchronous client slows every request serve
-  answers.
+- **Never block the event loop.** Unless `serve.yaml` places it on a remote
+  worker, a source shares serve's process, so a long synchronous computation or
+  a synchronous client slows every request serve answers.
+- **Expect to run on a remote worker.** There a source has a process of its own
+  with the worker's environment, files and network, and is killed 10 s after
+  `signal` aborts. Take settings from `config`, not from files or variables, and
+  never write to stdout except through `console`.
 - Mark secret config fields `.meta({ sensitive: true })`. Do not log config.
 - **Put no event content in an error's message.** Serve logs the first line of
   an error that ends `run` and shows it in health.

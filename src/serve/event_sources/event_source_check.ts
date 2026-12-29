@@ -30,6 +30,8 @@ import { EVENT_SOURCE_PRINCIPAL } from "../../domain/access/service_principal.ts
 import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
 import { parseExtensionConfig } from "../../domain/extensions/extension_config.ts";
 import { evaluateExtensionTypeTrust } from "../../domain/extensions/extension_type_trust.ts";
+import { describePlacement } from "../../domain/remote/scheduler.ts";
+import { isPlaced } from "../../domain/remote/source_placement.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
@@ -64,6 +66,8 @@ export interface EventSourceCheckDeps {
   readonly grantFilesAllow?: (workflow: Workflow) => boolean;
   /** workflows may arrive through a datastore this check does not read */
   readonly workflowsMayBeElsewhere: boolean;
+  /** the label keys a worker carries only when its token supplies them */
+  readonly reservedLabelKeys: readonly string[];
 }
 
 /** what serve would find out only once it ran the sources; their form is checked with the file */
@@ -80,6 +84,7 @@ export async function checkEventSources(
       warnings.push({ source: entry.name, message });
     await checkType(entry, deps, error, warn);
     await checkWorkflow(entry, deps, error, warn);
+    checkPlacement(entry, deps, warn);
   }
   return { errors, warnings };
 }
@@ -137,6 +142,21 @@ async function checkType(
   } catch (cause) {
     error(messageOf(cause));
   }
+}
+
+function checkPlacement(
+  entry: EventSourceConfigEntry,
+  { reservedLabelKeys }: EventSourceCheckDeps,
+  warn: Report,
+): void {
+  if (!isPlaced(entry) || entry.target !== undefined) return;
+  const keys = Object.keys(entry.labels ?? {});
+  if (keys.some((key) => reservedLabelKeys.includes(key))) return;
+  warn(
+    `any worker with a valid enrollment token can say that it has ${
+      describePlacement(entry)
+    }, and would then get this source's config and could send events for it: place it by target, or by a label key that reserved-worker-labels lists and the worker's token binds`,
+  );
 }
 
 async function checkWorkflow(

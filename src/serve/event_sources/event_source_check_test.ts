@@ -80,6 +80,7 @@ async function check(
           findById: () => Promise.resolve(null),
         },
         workflowsMayBeElsewhere: false,
+        reservedLabelKeys: [],
         ...deps,
       },
     );
@@ -165,6 +166,27 @@ Deno.test("checkEventSources: a workflow no grant file opens to event sources is
   );
   const allowed = await check({}, { grantFilesAllow: () => true });
   assertEquals(allowed, { errors: [], warnings: [] });
+});
+
+Deno.test("checkEventSources: placing a source by what any worker can say of itself is a warning", async () => {
+  const warnings = async (
+    placement: Partial<EventSourceConfigEntry>,
+    reservedLabelKeys: string[] = ["tier"],
+  ) => (await check(placement, { reservedLabelKeys })).warnings;
+  assertEquals(await warnings({ target: "plant-7" }), []);
+  assertEquals(await warnings({ labels: { site: "7", tier: "ot" } }), []);
+  for (
+    const placement of [
+      { labels: { site: "7" } },
+      { platform: "linux" },
+      { labels: { site: "7" }, platform: "linux" },
+    ]
+  ) {
+    const [warning, ...others] = await warnings(placement);
+    assertEquals(others, []);
+    assertStringIncludes(warning, "reserved-worker-labels");
+  }
+  assertEquals((await warnings({ labels: { tier: "ot" } }, [])).length, 1);
 });
 
 Deno.test("grantFilesAllowSignal: decides on the files' own grants, a deny and the explicit rule included", () => {

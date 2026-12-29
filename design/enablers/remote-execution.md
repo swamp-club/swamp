@@ -1,7 +1,7 @@
 ---
 audience: maintainer, operator
 enables: [serve]
-last-verified: 2026-12-29 @ b1aeb7368
+last-verified: 2026-12-29 @ 9f57805d3
 ---
 
 # Remote Execution
@@ -156,7 +156,7 @@ frame set carried by `RpcChannel` (`src/domain/remote/rpc_channel.ts`), with a
 
 | Direction             | Methods the receiver handles                                                                                                                                            |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability; `worker.dispatch.resume` and `worker.dispatch.settled` to one that declared `dispatch.resume`; `worker.source.run` to one that declared `event.source` |
+| orchestrator → worker | `WorkerMethod.dispatch` (`worker.dispatch`), with cancellation as the `rpc.cancel` frame; `worker.token.rotate` to a worker that declared the `token.rotate` capability; `worker.dispatch.resume` and `worker.dispatch.settled` to one that declared `dispatch.resume`; `worker.source.run` and `worker.source.settled` to one that declared `event.source` |
 | worker → orchestrator | `RemoteMethod`: `worker.enroll`, `worker.session.refresh`, `worker.ping`, `worker.drain`, the ten `capability.*` verbs, and `worker.source.emit` from a worker that declared `event.source`; run events ride `rpc.stream` |
 
 Both sides share the framing, error envelope and `serializeEvent()`. Bulk bytes
@@ -1654,15 +1654,17 @@ sign-in task or a service, after 300 s (see **Daemon units** in
 ### Event sources on a worker
 
 A worker that declares the `event.source` capability can run an
-[event source](event-sources.md#on-a-worker) for serve. No released command
-declares it yet, and `REMOTE_PROTOCOL_VERSION` is unchanged.
+[event source](event-sources.md#on-a-worker) for serve. `swamp worker connect`
+declares it; `REMOTE_PROTOCOL_VERSION` is unchanged.
 
 `worker.source.run` starts one: a run id, the source's name and type, the bundle
 fingerprint, and a credential. It is answered when the source ends, `returned`
 or `failed` with a redacted message, so it has no deadline and serve stops the
 source by cancelling the call. `worker.source.emit` carries one event, or an
 event's `id` and why the worker could not send it, and is answered once serve
-took it.
+took it. `worker.source.settled` names a source and is answered once no process
+of it runs in that worker process, which is how serve learns that a run it lost
+has ended.
 
 A source is not a dispatch. It takes no slot, is not a record in the datastore,
 cannot be resumed, and does not count towards `maxDispatches`. While one runs,
@@ -1699,10 +1701,10 @@ never read one upstream from the same worker.
 
 **Known limits:**
 
-- After a network cut, serve may start a source again before the worker has
-  noticed and stopped the old process. On another worker both read the upstream
-  for that time. No event is lost: an emit of the earlier run is refused, and
-  the upstream delivers it again.
+- Serve waits 60 s for a worker that was cut off with a source. A worker that
+  takes longer to stop it, or a serve that took over and knows of no such run,
+  leaves two reading the upstream for a time. No event is lost: an emit of the
+  earlier run is refused, and the upstream delivers it again.
 - SIGKILL ends the source's process, not processes the source started itself.
 - A `create` that fails on the worker is started again with backoff, where the
   same fault in serve can stop the source: `run` can only throw.

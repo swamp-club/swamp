@@ -115,7 +115,10 @@ import {
 } from "../../serve/extension_reload.ts";
 import { refreshExtensionWorkflowDirs } from "../repo_context.ts";
 import { resolveWorkflowsDir } from "../resolve_workflows_dir.ts";
-import { webhookRouteExtensionDirs } from "./serve_startup_settings.ts";
+import {
+  parseReservedWorkerLabels,
+  webhookRouteExtensionDirs,
+} from "./serve_startup_settings.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -207,6 +210,7 @@ async function checkConfiguredEventSources(
       }),
     }),
     workflowsMayBeElsewhere: marker?.datastore?.managedConfig === true,
+    reservedLabelKeys: parseReservedWorkerLabels(merged.reservedWorkerLabels),
   });
 }
 
@@ -335,7 +339,8 @@ export const checkConfigCommand = new Command()
       "event-sources it also checks that each source's extension type is installed " +
       "and trusted, that its config fits the type, and that its workflow loads and " +
       "declares the signal key, and warns when no grant file lets service:event-source " +
-      "signal it; it reads the vault, environment or file values the " +
+      "signal it, and when a source is placed on a worker only by what any worker can " +
+      "say of itself; it reads the vault, environment or file values the " +
       "config refers to without printing them, and leaves the config unchecked, with " +
       "a warning, when one cannot be read here. Serve would start with such a source " +
       "stopped. event-sources-enabled: false in the file skips these checks. Apart from a " +
