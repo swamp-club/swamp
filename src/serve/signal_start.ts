@@ -46,6 +46,7 @@ import {
   clearVoidSignalStarts,
   currentSignalStart,
   endSignalStart,
+  isOverForGood,
   mayBeOpen,
   releaseUnrecordedSignalStart,
   removeSignalStartItem,
@@ -135,9 +136,10 @@ export interface SignalStartSender {
 export function createSignalRunStarter(
   ctx: ConnectionContext,
   sender: SignalStartSender,
+  execute: typeof executeWorkflowWithLocks = executeWorkflowWithLocks,
 ): SignalRunStarter {
   const starter: SignalRunStarter = (request) =>
-    Promise.resolve(startSignalRun(ctx, sender, request, starter));
+    Promise.resolve(startSignalRun(ctx, sender, request, starter, execute));
   return starter;
 }
 
@@ -200,6 +202,7 @@ function startSignalRun(
   sender: SignalStartSender,
   request: SignalRunStart,
   self: SignalRunStarter,
+  execute: typeof executeWorkflowWithLocks,
 ): SignalRunStartResult {
   const { workflow, start, inputs, chain } = request;
   const authorization = authorizeServiceWorkflowRun(
@@ -291,7 +294,7 @@ function startSignalRun(
   let settled: Promise<void> | undefined;
   const launch = async (): Promise<void> => {
     try {
-      await executeWorkflowWithLocks(
+      await execute(
         ctx.repoDir,
         ctx.repoContext,
         ctx.datastoreConfig,
@@ -640,16 +643,15 @@ class SignalStartPass {
       try {
         const kept = await this.store.findSignalStartPayload(at);
         if (kept.kind !== "found") continue;
-        if (kept.record.lost) await this.#restart(kept.record);
-        else if (
+        if (
           await payloadIsSpent(
             this.ctx,
-            kept.record.start,
+            kept.record,
             () => this.#confirmSaved(),
           )
         ) {
           await this.store.removeSignalStartPayload(at);
-        }
+        } else if (kept.record.lost) await this.#restart(kept.record);
       } catch (error) {
         warnUnswept(at.runId, error);
       }
@@ -727,7 +729,10 @@ class SignalStartPass {
       : await endSignalStart(this.store, start, this.now);
     if (released === "unreadable") return false;
     if (typeof holds !== "string") reportReleased(this.ctx, holds);
-    await dropStartPayload(this.store, start);
+    // another serve may have ended it as lost, and started its run again
+    if (holds !== "absent" || await isOverForGood(this.store, start)) {
+      await dropStartPayload(this.store, start);
+    }
     this.acted++;
     return true;
   }
@@ -809,10 +814,14 @@ function warnUnswept(runId: string, error: unknown): void {
   );
 }
 
-/** the run was recorded, or an older serve released its item and lost it */
+/**
+ * the run was recorded, or an older serve released its item and lost it. Both
+ * stay true, so a serve that stalls before the removal takes no payload that
+ * is needed again
+ */
 async function payloadIsSpent(
   ctx: ConnectionContext,
-  start: SignalStart,
+  { start, lost }: SignalStartPayload,
   confirmSaved: () => Promise<void>,
 ): Promise<boolean> {
   const waits = ctx.repoContext.signalWaits;
@@ -822,10 +831,11 @@ async function payloadIsSpent(
   const current = await currentSignalStart(waits.store, start);
   if (current.kind === "unreadable") return false;
   if (current.kind === "free" || current.start.runId !== start.runId) {
+    if (lost) return false;
     // read again: a sweep on another serve marks it lost before it releases
     // the item
     const kept = await waits.store.findSignalStartPayload(start);
-    return !(kept.kind === "found" && kept.record.lost);
+    return kept.kind === "found" && !kept.record.lost;
   }
   if (await recordOf(ctx, start) === null) return false;
   await confirmSaved();

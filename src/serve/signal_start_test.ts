@@ -941,3 +941,29 @@ Deno.test("sweepSignalStarts: a lost run whose record cannot be read keeps its p
   for (let pass = 0; pass < 2; pass++) await sweepWith(f, SOON, thereGone);
   assertEquals(f.started.map((s) => s.start.runId), [start.runId, start.runId]);
 });
+
+Deno.test("sweepSignalStarts: an absent run another serve released as lost meanwhile, and started again, keeps its payload", async () => {
+  const f = sharedFixture();
+  assertEquals((await signal(f, "one", { owner: THERE })).kind, "started");
+  const { start } = f.started[0];
+  const create = f.waits.createSignalStartRecord.bind(f.waits);
+  const past = new Date(SENT.getTime() + SIGNAL_START_ABSENT_GRACE_MS + 1);
+  let stalls = true;
+  f.waits.createSignalStartRecord = async (record) => {
+    if (stalls) {
+      stalls = false;
+      // this serve is about to end it as over: another ends it as lost first
+      assertEquals(await markSignalStartLost(f.waits, start), true);
+      await endSignalStart(f.waits, start, past, { notStarted: true });
+      await claimSignalStart(f.waits, {
+        ...start,
+        owner: { instanceId: "third", pid: 3 },
+        restarts: 1,
+      }, past);
+    }
+    return await create(record);
+  };
+  await sweepWith(f, past, { ownerAlive: () => Promise.resolve(true) });
+  const kept = await f.waits.findSignalStartPayload(start);
+  assert(kept.kind === "found" && kept.record.lost);
+});

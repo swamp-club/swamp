@@ -414,6 +414,21 @@ about line 270); serve's `startRun` where it builds its signal deps
   again under the same run ID (`restartLostStart`). The sender's run ID stays
   true, and a signal held for the run is still taken by it. The owner is judged
   by its process on the same host, and by its heartbeat elsewhere.
+- **When a kept payload is removed.** The store has no conditional delete, and a
+  serve that lost the lead can stall just before a delete and make it long after.
+  So a payload is removed only on a fact that stays true: its run is saved or was
+  cancelled, its signal was accepted again and that start is over, or its start
+  has an end after which the run never starts again. A live start is no such fact,
+  since its run can still be lost. A run is given up on under a claim of its own,
+  whose end says `givenUp`; the payload goes only if that end is the one stored. A
+  restart does not write the payload again: it stays marked lost until the run is
+  saved, so a stalled serve has no older copy to put over a newer one.
+- **A claim released before its payload was kept.** The claimant keeps the payload
+  and then looks at its claim; whoever releases a claim ends it and then looks for
+  a payload again. So one of the two sees the other. If the releasing serve has the
+  payload, it starts the run, and the sender is answered `started` with that run
+  ID. Otherwise the claimant starts nothing, removes the payload and answers
+  `busy`, and the sender sends again.
 - **What a restart checks.** The payload is mapped again, and the workflow must
   still have its name and trigger. The run is decided for
   `service:signal-trigger` under the grants in force then, and attributed to the
@@ -442,7 +457,10 @@ about line 270); serve's `startRun` where it builds its signal deps
     have run steps without pushing the run's record;
   - one in a repository that keeps its run records outside the datastore.
 
-  A crash between claiming the item and keeping the payload releases the item
+  A run also stays lost when the store fails just as a takeover looks for its
+  payload the second time. A signal answered `busy` because its claim was released
+  can still run, if the releasing serve marks the payload in the moment the
+  claimant removes it, so sending it again runs it twice. A crash between claiming the item and keeping the payload releases the item
   without starting the run; the sender had no answer yet. A run whose record a
   v3 failover lost releases its item too, and is not started again, since its
   payload is gone once it is recorded. A signal that arrives between the release

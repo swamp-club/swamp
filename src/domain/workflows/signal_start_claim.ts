@@ -116,6 +116,8 @@ export const SignalStartEndSchema = z.object({
   workflowName: z.string().min(1),
   /** refused, or lost before it was recorded: its start names no run */
   notStarted: z.literal(true).optional(),
+  /** its run is never started again, though a signal sent again starts one */
+  givenUp: z.literal(true).optional(),
   /** made for a run nobody recorded, so it counts only over its start */
   unrecorded: z.literal(true).optional(),
 });
@@ -542,7 +544,8 @@ export async function endSignalStart(
     >,
   start: SignalStart,
   now: Date,
-  options: { notStarted?: boolean; unrecorded?: boolean } = {},
+  options: { notStarted?: boolean; unrecorded?: boolean; givenUp?: boolean } =
+    {},
 ): Promise<"ended" | "unreadable"> {
   const at = scopedWaitKey(start);
   for (let attempt = 0; attempt < SIGNAL_START_CLAIM_ATTEMPTS; attempt++) {
@@ -562,6 +565,7 @@ export async function endSignalStart(
       runId: start.runId,
       workflowName: start.workflowName,
       ...(options.notStarted ? { notStarted: true as const } : {}),
+      ...(options.givenUp ? { givenUp: true as const } : {}),
       ...(options.unrecorded || options.notStarted
         ? { unrecorded: true as const }
         : {}),
@@ -743,7 +747,7 @@ async function pruneSignalStarts(
 async function* latestStarts(
   store: HeadReads,
   item: { workflowId: string; key: string; scope?: string },
-): AsyncGenerator<{ start: SignalStart; notStarted: boolean }> {
+): AsyncGenerator<{ start: SignalStart; end?: SignalStartEnd }> {
   const at = scopedWaitKey(item);
   const head = await signalStartHead(store, at);
   if (head.kind !== "found") return;
@@ -763,7 +767,7 @@ async function* latestStarts(
     if (
       record?.kind === "start" && record.scope === item.scope &&
       (each === top || end !== undefined)
-    ) yield { start: record, notStarted: end?.notStarted === true };
+    ) yield { start: record, ...(end !== undefined ? { end } : {}) };
     above = record;
   }
 }
@@ -778,10 +782,49 @@ export async function findSignalStart(
   item: { workflowId: string; key: string; scope?: string },
   matches: (start: SignalStart) => boolean,
 ): Promise<SignalStart | undefined> {
-  for await (const { start, notStarted } of latestStarts(store, item)) {
-    if (!notStarted && matches(start)) return start;
+  for await (const { start, end } of latestStarts(store, item)) {
+    if (!end?.notStarted && matches(start)) return start;
   }
   return undefined;
+}
+
+/**
+ * whether a start shows that the lost run must not start again. Only "over"
+ * stays true: a live start can still be lost, and its run then needs the
+ * payload kept for it
+ */
+export async function lostRunIsOver(
+  store: HeadReads,
+  lost: SignalStart,
+  replaces: (start: SignalStart) => boolean,
+  claimed?: SignalStart,
+): Promise<"over" | "live" | "no"> {
+  let live = false;
+  for await (const { start, end } of latestStarts(store, lost)) {
+    if (start.generation === claimed?.generation) continue;
+    const same = start.runId === lost.runId;
+    if (!same && !replaces(start)) continue;
+    if (end === undefined) live = true;
+    else if (!end.notStarted || (same && end.givenUp)) return "over";
+  }
+  return live ? "live" : "no";
+}
+
+/**
+ * whether the start has an end after which its run never starts again. Read
+ * from the end itself, since another serve may have written a different one
+ */
+export async function isOverForGood(
+  store: Pick<SignalStartRecords, "findSignalStartRecord">,
+  start: SignalStart,
+): Promise<boolean> {
+  const stored = await store.findSignalStartRecord({
+    ...scopedWaitKey(start),
+    generation: start.generation + 1,
+  });
+  return stored.kind === "found" && stored.record.kind === "end" &&
+    stored.record.runId === start.runId &&
+    (!stored.record.notStarted || stored.record.givenUp === true);
 }
 
 /** the starts findSignalStart passes over because they name no run */
@@ -791,8 +834,8 @@ export async function findUnrecordedStarts(
   matches: (start: SignalStart) => boolean,
 ): Promise<SignalStart[]> {
   const found: SignalStart[] = [];
-  for await (const { start, notStarted } of latestStarts(store, item)) {
-    if (notStarted && matches(start)) found.push(start);
+  for await (const { start, end } of latestStarts(store, item)) {
+    if (end?.notStarted && matches(start)) found.push(start);
   }
   return found;
 }
