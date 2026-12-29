@@ -254,6 +254,10 @@ changes that aren't tied to a single building block:
   elapsed times); assert on work done (call counts, events) instead.
 - Never sleep to advance a file's mtime — set it explicitly with `Deno.utime`.
 - Generate unique test IDs with `crypto.randomUUID()`, not `Date.now()`.
+- A test that needs a refused connection dials the fixed port 2, never a port it
+  opened and closed: another process can be given that port and answer. When the
+  server starts later, bind it to port 0 and switch the address through a
+  `SwampTransport` or the `createSocket` option.
 - Keep tests correct under `deno test --repeats`, which the scheduled flaky-test
   job runs: each repeat must exercise the code path again, not pass against
   state an earlier repeat left behind. A test that registers a type in a

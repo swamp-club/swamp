@@ -41,11 +41,11 @@ function assertReached(result: FixtureResult): void {
   assertStringIncludes(result.refused, "Invalid status code: 403");
 }
 
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
+
 Deno.test("serve host: with the proxy variables naming a closed port, a workspace reaches ready and answers HTTP and WebSockets", async () => {
-  const closed = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const { port } = closed.addr;
-  closed.close();
-  const result = await runHost(port);
+  const result = await runHost(REFUSED_PORT);
   assertEquals(result.control, "failed", "the proxy variables took effect");
   assertReached(result);
 });

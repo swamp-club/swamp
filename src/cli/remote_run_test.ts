@@ -41,6 +41,7 @@ import {
 import { COMMIT_MAY_LAND_CODE } from "../domain/datastore_v3/commit_log_unit_of_work.ts";
 import {
   commandTargetOf,
+  createSocket,
   createTlsHttpClient,
   DECIDED_ON_SERVE_OPTION_TEXTS,
   DECIDED_ON_SERVE_SERVER_DESCRIPTION,
@@ -115,7 +116,6 @@ function scriptedServer(
     reply: (frame: Record<string, unknown>) => void,
     socket: WebSocket,
   ) => void,
-  port = 0,
 ): {
   url: string;
   shutdown: () => Promise<void>;
@@ -125,7 +125,7 @@ function scriptedServer(
   const received: unknown[] = [];
   const upgradeUrls: string[] = [];
   const server = Deno.serve(
-    { port, hostname: "127.0.0.1", onListen: () => {} },
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     (req) => {
       upgradeUrls.push(req.url);
       const { socket, response } = Deno.upgradeWebSocket(req);
@@ -2559,7 +2559,7 @@ Deno.test({
   sanitizeResources: false,
   fn: async () => {
     assertEquals(
-      await probeServe(`ws://127.0.0.1:${freePort()}`),
+      await probeServe(`ws://127.0.0.1:${REFUSED_PORT}`),
       { state: "restarting" },
     );
     for (
@@ -5259,11 +5259,23 @@ function fakeRetryClock(
   };
 }
 
-function freePort(): number {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const port = (listener.addr as Deno.NetAddr).port;
-  listener.close();
-  return port;
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
+
+/** a serve address that refuses every connect until `movedTo` names a server */
+function restartableServe() {
+  let port = String(REFUSED_PORT);
+  return {
+    server: `ws://127.0.0.1:${REFUSED_PORT}`,
+    movedTo: (url: string | undefined) => {
+      port = url === undefined ? String(REFUSED_PORT) : new URL(url).port;
+    },
+    createSocket: (url: string, headers?: Record<string, string>) => {
+      const target = new URL(url);
+      target.port = port;
+      return createSocket(target.href, headers);
+    },
+  };
 }
 
 function completingRun(runId: string) {
@@ -5294,14 +5306,17 @@ Deno.test({
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
-    const port = freePort();
+    const serve = restartableServe();
     let server: ReturnType<typeof scriptedServer> | undefined;
     const clock = fakeRetryClock((count) => {
-      if (count === 2) server = scriptedServer(completingRun("run-1"), port);
+      if (count !== 2) return;
+      server = scriptedServer(completingRun("run-1"));
+      serve.movedTo(server.url);
     });
     try {
       const kinds = await drainRun(runWorkflowOverServer({
-        server: `ws://127.0.0.1:${port}`,
+        server: serve.server,
+        createSocket: serve.createSocket,
         payload: { workflowIdOrName: "wf" },
         ...clock.options,
       }));
@@ -5344,18 +5359,18 @@ Deno.test({
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
-    const port = freePort();
     const clock = fakeRetryClock();
     await assertRejects(() =>
       drainRun(runWorkflowOverServer({
-        server: `ws://alice:hunter2@127.0.0.1:${port}/?token=secret#frag`,
+        server:
+          `ws://alice:hunter2@127.0.0.1:${REFUSED_PORT}/?token=secret#frag`,
         payload: { workflowIdOrName: "wf" },
         restartRetryBudgetMs: 2_000,
         ...clock.options,
       }))
     );
     assertEquals(clock.notices.length, 1);
-    assertStringIncludes(clock.notices[0], `127.0.0.1:${port}`);
+    assertStringIncludes(clock.notices[0], `127.0.0.1:${REFUSED_PORT}`);
     for (const secret of ["alice", "hunter2", "token=", "secret", "#frag"]) {
       assertEquals(clock.notices[0].includes(secret), false, secret);
     }
@@ -5543,7 +5558,7 @@ Deno.test({
     const error = await assertRejects(
       () =>
         drainRun(runWorkflowOverServer({
-          server: `ws://127.0.0.1:${freePort()}`,
+          server: `ws://127.0.0.1:${REFUSED_PORT}`,
           payload: { workflowIdOrName: "wf" },
           ...clock.options,
           restartRetryBudgetMs: 3_000,
@@ -5704,7 +5719,7 @@ Deno.test({
     const error = await assertRejects(
       () =>
         drainRun(runWorkflowOverServer({
-          server: `ws://127.0.0.1:${freePort()}`,
+          server: `ws://127.0.0.1:${REFUSED_PORT}`,
           payload: { workflowIdOrName: "wf" },
           ...clock.options,
           restartRetryBudgetMs: 0,
@@ -5769,7 +5784,7 @@ Deno.test({
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
-    const port = freePort();
+    const serve = restartableServe();
     const first = scriptedServer((request, reply, socket) => {
       reply({
         type: "event",
@@ -5782,10 +5797,14 @@ Deno.test({
         event: { kind: "job_started", jobName: "j", seq: 2 },
       });
       setTimeout(() => socket.close(1001, "serve shutting down"), 20);
-    }, port);
+    });
+    serve.movedTo(first.url);
     let second: ReturnType<typeof scriptedServer> | undefined;
     const clock = fakeRetryClock(async (count) => {
-      if (count === 1) await first.shutdown();
+      if (count === 1) {
+        serve.movedTo(undefined);
+        await first.shutdown();
+      }
       if (count === 3) {
         second = scriptedServer((request, reply) => {
           reply({
@@ -5794,12 +5813,14 @@ Deno.test({
             event: { kind: "completed", status: "succeeded", seq: 3 },
           });
           reply({ type: "done", id: request.id });
-        }, port);
+        });
+        serve.movedTo(second.url);
       }
     });
     try {
       const kinds = await drainRun(runWorkflowOverServer({
-        server: `ws://127.0.0.1:${port}`,
+        server: serve.server,
+        createSocket: serve.createSocket,
         payload: { workflowIdOrName: "wf" },
         ...clock.options,
       }));
@@ -5827,7 +5848,7 @@ Deno.test({
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
-    const port = freePort();
+    const serve = restartableServe();
     const first = scriptedServer((request, reply, socket) => {
       reply({
         type: "event",
@@ -5835,15 +5856,20 @@ Deno.test({
         event: { kind: "started", runId: "run-g", workflowName: "wf", seq: 1 },
       });
       setTimeout(() => socket.close(1001, "serve shutting down"), 20);
-    }, port);
+    });
+    serve.movedTo(first.url);
     const clock = fakeRetryClock(async (count) => {
-      if (count === 1) await first.shutdown();
+      if (count === 1) {
+        serve.movedTo(undefined);
+        await first.shutdown();
+      }
     });
     try {
       const error = await assertRejects(
         () =>
           drainRun(runWorkflowOverServer({
-            server: `ws://127.0.0.1:${port}`,
+            server: serve.server,
+            createSocket: serve.createSocket,
             payload: { workflowIdOrName: "wf" },
             ...clock.options,
             reattachBudgetMs: 5_000,

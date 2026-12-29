@@ -172,12 +172,12 @@ Deno.test("OTLP span export: a slow collector receives every span, batched, one 
   }
 });
 
+// low, so port 0 never hands it to another process; fetch blocks port 1
+const REFUSED_PORT = 2;
+
 Deno.test("OTLP span export: a collector that refuses connections leaves the spans failed and shutdown prompt", async () => {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const port = listener.addr.port;
-  listener.close();
   const exporter = new FetchOtlpExporter({
-    url: `http://127.0.0.1:${port}/v1/traces`,
+    url: `http://127.0.0.1:${REFUSED_PORT}/v1/traces`,
   });
   const results: number[] = [];
   const provider = new BasicTracerProvider({
