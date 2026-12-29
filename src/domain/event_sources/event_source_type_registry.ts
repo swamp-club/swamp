@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { z } from "zod";
+import type { DeclaredExtensionAssets } from "../models/model.ts";
 import type { EventSource } from "./event_source.ts";
 
 /** the only form an extension can register */
@@ -39,6 +40,10 @@ export interface EventSourceTypeInfo {
   ) => EventSource | Promise<EventSource>;
   /** absent is read as pulled, so a type of unknown source is never trusted */
   origin?: EventSourceTypeOrigin;
+  /** builds the bundle a worker runs; absent, the type runs only in serve */
+  bundleSourceFactory?: () => Promise<string>;
+  extensionFilesRoot?: string;
+  readExtensionDeclaredAssets?: () => Promise<DeclaredExtensionAssets>;
 }
 
 export interface LazyEventSourceEntry {

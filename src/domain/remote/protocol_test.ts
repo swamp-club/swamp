@@ -26,6 +26,7 @@ import {
   DispatchParamsSchema,
   DispatchResultSchema,
   DispatchSecretLoadRequestSchema,
+  EmitEventParamsSchema,
   EnrollParamsSchema,
   isSupportedRemoteProtocolVersion,
   MAX_DISPATCH_SECRET_KEY_LENGTH,
@@ -39,6 +40,7 @@ import {
   ResolveSecretParamsSchema,
   RotateTokenParamsSchema,
   RunModelParamsSchema,
+  RunSourceParamsSchema,
   WorkerCapability,
 } from "./protocol.ts";
 import { SENTINEL_SOURCE } from "../vaults/secret_bag_registry.ts";
@@ -604,5 +606,32 @@ Deno.test("RunModelParamsSchema: keeps both call forms and refuses a request wit
   assertEquals(
     RunModelParamsSchema.parse({ ...byDefinition, calledBy: "forged" }),
     byDefinition,
+  );
+});
+
+Deno.test("RunSourceParamsSchema: a fingerprint must be a hash, as it names a directory on the worker", () => {
+  const params = {
+    runId: "r",
+    source: "orders",
+    type: "@acme/fake",
+    credential: "c",
+  };
+  const accepts = (bundleFingerprint: string) =>
+    RunSourceParamsSchema.safeParse({ ...params, bundleFingerprint }).success;
+  assertEquals(accepts("0a".repeat(32)), true);
+  assertEquals(accepts("../../etc"), false);
+  assertEquals(accepts(""), false);
+});
+
+Deno.test("EmitEventParamsSchema: carries an event or a refusal, never both", () => {
+  const accepts = (emitted: unknown) =>
+    EmitEventParamsSchema.safeParse({ runId: "r", emitted }).success;
+  const refused = { id: "e", problem: "too large" };
+  assertEquals(accepts({ event: { id: "e", body: 1 } }), true);
+  assertEquals(accepts({ refused }), true);
+  assertEquals(accepts({ refused, event: 1 }), false);
+  assertEquals(
+    accepts({ refused: { ...refused, id: "x".repeat(2000) } }),
+    false,
   );
 });

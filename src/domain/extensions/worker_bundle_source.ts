@@ -21,8 +21,8 @@ import { dirname, join, resolve } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { bundleExtension } from "../models/bundle.ts";
 import type { DeclaredExtensionAssets } from "../models/model.ts";
-import { SWAMP_DATA_DIR } from "../../infrastructure/persistence/paths.ts";
-import type { AddOnSource } from "./kind_adapter.ts";
+import type { AddOnSource, RegistrationContext } from "./kind_adapter.ts";
+import { PULLED_MARKER } from "./extension_file_resolver.ts";
 import { parseExtensionManifest } from "./extension_manifest.ts";
 import {
   sourceSnapshotChanged,
@@ -30,6 +30,7 @@ import {
 } from "./source_snapshot.ts";
 
 const logger = getLogger(["swamp", "models", "loader"]);
+
 export interface ExtensionAssets {
   filesRoot: string;
   manifestPath: string;
@@ -45,12 +46,7 @@ export function resolveExtensionAssets(
     const manifestPath = join(currentDir, "manifest.yaml");
     try {
       Deno.lstatSync(manifestPath);
-      const normalized = currentDir.replace(/\\/g, "/");
-      const isPulled = normalized.includes(
-        `/${SWAMP_DATA_DIR}/pulled-extensions/`,
-      ) || normalized.includes(
-        `/${SWAMP_DATA_DIR}/config/pulled-extensions/`,
-      );
+      const isPulled = PULLED_MARKER.test(currentDir.replace(/\\/g, "/"));
       const filesRoot = isPulled ? join(currentDir, "files") : currentDir;
       return { filesRoot, manifestPath };
     } catch {
@@ -128,5 +124,34 @@ export function createBundleSourceFactory(
       throw error;
     });
     return bundlePromise;
+  };
+}
+
+/** what a registered type needs for its code and files to ship to a worker */
+export interface WorkerBundleFields {
+  /** builds the self-contained bundle once per registration */
+  readonly bundleSourceFactory: () => Promise<string>;
+  /** undefined for a source directory without a manifest.yaml */
+  readonly extensionFilesRoot?: string;
+  readonly readExtensionDeclaredAssets?: () => Promise<
+    DeclaredExtensionAssets
+  >;
+}
+
+export function workerBundleFields(
+  typeNormalized: string,
+  context: RegistrationContext,
+): WorkerBundleFields {
+  const assets = resolveExtensionAssets(context.absolutePath, context.repoDir);
+  return {
+    bundleSourceFactory: createBundleSourceFactory(typeNormalized, context),
+    ...(assets
+      ? {
+        extensionFilesRoot: assets.filesRoot,
+        readExtensionDeclaredAssets: createDeclaredAssetsReader(
+          assets.manifestPath,
+        ),
+      }
+      : {}),
   };
 }

@@ -30,6 +30,11 @@ import {
   type EventSourceBuilderDeps,
 } from "./event_source_builder.ts";
 import { sourceEntry } from "./event_source_test_helpers.ts";
+import { channelPair } from "../../domain/remote/channel_pair_test_helpers.ts";
+import { WorkerMethod } from "../../domain/remote/protocol.ts";
+import { BundleRegistry } from "../bundle_registry.ts";
+import { type SourceRunRequest, SourceRuns } from "../source_runs.ts";
+import type { EventSourcePlacement } from "./worker_event_source.ts";
 
 const SOURCE: EventSource = { run: () => Promise.resolve() };
 
@@ -183,4 +188,80 @@ Deno.test("buildEventSource: an extension's error is shown as one short line wit
     result.built.shownError(new Error("x".repeat(1_000))).length,
     203,
   );
+});
+
+function placed(bundles = new BundleRegistry()) {
+  const opened: SourceRunRequest[] = [];
+  const { serve, worker } = channelPair();
+  worker.register(
+    WorkerMethod.runSource,
+    () => Promise.resolve({ status: "returned" }),
+  );
+  const runs = new SourceRuns();
+  const open = runs.open.bind(runs);
+  runs.open = (request) => {
+    opened.push(request);
+    return open(request);
+  };
+  const placement: EventSourcePlacement = {
+    worker: "w-1",
+    channel: () => serve,
+    runs,
+    bundles,
+  };
+  return { opened, bundles, deps: { placement: () => placement } };
+}
+
+Deno.test("buildEventSource: a placed source ships its bundle and unparsed config, and create never runs in serve", async () => {
+  const { opened, bundles, deps } = placed();
+  const create = () => {
+    throw new Error("created in serve");
+  };
+  const result = await build({
+    configSchema: z.object({
+      retries: z.string().transform(Number),
+      password: z.string(),
+      limit: z.null(),
+    }),
+    create,
+    bundleSourceFactory: () => Promise.resolve("export {}"),
+  }, {
+    config: { retries: "3", password: "@vault=prod:zq-key", limit: NaN },
+    deps,
+  });
+  assert(result.kind === "built", JSON.stringify(result));
+  assertEquals(result.built.code, create);
+  await result.built.source.run({
+    emit: () => Promise.resolve(),
+    signal: new AbortController().signal,
+  });
+  assertEquals(opened[0].config, {
+    config: {
+      retries: "3",
+      password: "zq-secret",
+      limit: null,
+    },
+    secrets: ["zq-secret"],
+  });
+  assertEquals(bundles.get(opened[0].bundleFingerprint)?.js, "export {}");
+  assertEquals(
+    result.built.shownError(new Error("no login with zq-secret\nmore")),
+    "no login with ***",
+  );
+});
+
+Deno.test("buildEventSource: a placed source's bad config or missing bundle needs an operator, and a failed bundling may pass", async () => {
+  const { opened, deps } = placed();
+  const bundleSourceFactory = () => Promise.resolve("export {}");
+  const invalid = await build({
+    configSchema: z.object({ topic: z.string() }),
+    bundleSourceFactory,
+  }, { deps });
+  assertEquals(invalid.kind, "operator");
+  assertEquals((await build({}, { deps })).kind, "operator");
+  const failed = await build({
+    bundleSourceFactory: () => Promise.reject(new Error("no deno")),
+  }, { deps });
+  assertEquals(failed.kind, "passing");
+  assertEquals(opened, []);
 });

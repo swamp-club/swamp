@@ -186,6 +186,9 @@ export const RemoteMethod = {
   readOutput: "capability.readOutput",
   resolveModel: "capability.resolveModel",
   runModel: "capability.runModel",
+
+  /** answered once serve holds the event, however long that takes */
+  emitEvent: "worker.source.emit",
 } as const;
 
 export const WorkerMethod = {
@@ -195,6 +198,8 @@ export const WorkerMethod = {
   resumeDispatch: "worker.dispatch.resume",
   /** serve is done with a dispatch: the worker forgets its result, and stops it if it still runs */
   settleDispatch: "worker.dispatch.settled",
+  /** runs an event source, and is answered when it ends; a cancel stops it */
+  runSource: "worker.source.run",
 } as const;
 
 /**
@@ -207,6 +212,8 @@ export const WorkerCapability = {
   enrollBusy: "enroll.busy",
   /** a dispatch outlives its socket: the worker answers resumeDispatch and settleDispatch */
   dispatchResume: "dispatch.resume",
+  /** the worker answers runSource */
+  eventSource: "event.source",
 } as const;
 
 /** the worker holds no such dispatch, so its attempt is lost */
@@ -221,6 +228,67 @@ export const ResumeDispatchParamsSchema = z.object({
 export const SettleDispatchParamsSchema = z.object({
   dispatchId: z.string().min(1).max(256),
 });
+
+/** answers one run's own credential with the source's config, never cached */
+export const SOURCE_CONFIG_PATH = "/data/source-config";
+
+const MAX_SOURCE_RUN_ID_LENGTH = 256;
+export const MAX_SOURCE_ERROR_LENGTH = 2_000;
+/** serve shows less of an id than this, and an id it accepts is no longer */
+export const MAX_REFUSED_EVENT_ID_LENGTH = 1_024;
+
+export const RunSourceParamsSchema = z.object({
+  runId: z.string().min(1).max(MAX_SOURCE_RUN_ID_LENGTH),
+  /** serve.yaml's name for it: the worker keeps two runs of one name apart */
+  source: z.string().min(1).max(1_024),
+  type: z.string().min(1).max(1_024),
+  // it names a directory in the worker's cache
+  bundleFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+  /** opens this run's bundle and config on the data plane, and nothing else */
+  credential: z.string().min(1).max(1_024),
+});
+
+export type RunSourceParams = z.infer<typeof RunSourceParamsSchema>;
+
+export const RunSourceResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("returned") }),
+  z.object({
+    status: z.literal("failed"),
+    error: z.string().max(MAX_SOURCE_ERROR_LENGTH),
+  }),
+]);
+
+export type RunSourceResult = z.infer<typeof RunSourceResultSchema>;
+
+/** an event the source's process may not send: it is broken, or too large */
+export const RefusedEventParamsSchema = z.object({
+  id: z.string().max(MAX_REFUSED_EVENT_ID_LENGTH),
+  problem: z.string().min(1).max(MAX_SOURCE_ERROR_LENGTH),
+});
+
+export type RefusedEventParams = z.infer<typeof RefusedEventParamsSchema>;
+
+/** the event is checked by serve's emitter, as one from a source in serve is */
+export const EmitEventParamsSchema = z.object({
+  runId: z.string().min(1).max(MAX_SOURCE_RUN_ID_LENGTH),
+  emitted: z.union([
+    z.object({ refused: RefusedEventParamsSchema }).strict(),
+    z.object({ event: z.unknown() }).strict(),
+  ]),
+});
+
+export type EmitEventParams = z.infer<typeof EmitEventParamsSchema>;
+
+/** serve gave this worker no such run on this connection, or it has ended */
+export const SOURCE_RUN_UNKNOWN = "source_run_unknown";
+
+export const SourceConfigResponseSchema = z.object({
+  config: z.record(z.string(), z.unknown()),
+  /** what its references were read as, for the process to redact */
+  secrets: z.array(z.string()),
+});
+
+export type SourceConfigResponse = z.infer<typeof SourceConfigResponseSchema>;
 
 /** retryable: details match EnrollBusyDetailsSchema; sent only to a worker that declares enroll.busy */
 export const ENROLL_BUSY = "enroll_busy";

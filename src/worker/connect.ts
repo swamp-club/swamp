@@ -41,6 +41,8 @@ import {
   RunningDispatches,
   type WorkerConnection,
 } from "./running_dispatches.ts";
+import { RunningSources } from "./running_sources.ts";
+import { resolveExtraHeaders } from "../domain/auth/extra_headers.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   observeExecutionWork,
@@ -142,6 +144,9 @@ export interface RunWorkerOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   random?: () => number;
   probeServe?: (failure: string) => Promise<ServeProbe>;
+  /** runs event sources for serve; no command sets it, since serve places none yet */
+  eventSources?: boolean;
+  sourceKillGraceMs?: number;
   dispatchHoldMs?: number;
   heldConnectTimeoutMs?: number;
   pingIntervalMs?: number;
@@ -157,12 +162,18 @@ export async function runWorker(
   options: RunWorkerOptions,
 ): Promise<WorkerExitResult> {
   const dispatches: DispatchCount = { active: 0 };
-  if (options.cacheDir !== undefined) {
-    return await runWorkerFrom(options, options.cacheDir, dispatches);
-  }
+  const run = async (cacheDir: string) => {
+    try {
+      return await runWorkerFrom(options, cacheDir, dispatches);
+    } finally {
+      // bounded, as each one's process is killed after its grace
+      await dispatches.sources?.drain();
+    }
+  };
+  if (options.cacheDir !== undefined) return await run(options.cacheDir);
   const cacheDir = await Deno.makeTempDir({ prefix: "swamp-worker-cache-" });
   try {
-    return await runWorkerFrom(options, cacheDir, dispatches);
+    return await run(cacheDir);
   } finally {
     await releaseWorkerCacheDir(cacheDir, dispatches.active);
   }
@@ -190,6 +201,7 @@ export async function releaseWorkerCacheDir(
 
 interface DispatchCount {
   active: number;
+  sources?: RunningSources;
 }
 
 async function runWorkerFrom(
@@ -226,6 +238,19 @@ async function runWorkerFrom(
   let currentCloseConnection: (() => void) | null = null;
   let _drainPromise: Promise<void> | null = null;
 
+  const sources = new RunningSources({
+    cacheDirPath: join(cacheDir, "bundles"),
+    caCerts: options.caCerts,
+    // not options.headers, which hold the worker's own server token
+    extraHeaders: options.eventSources ? resolveExtraHeaders() : undefined,
+    runnerCommand: options.runnerCommand,
+    killGraceMs: options.sourceKillGraceMs,
+    onStarted: () => clearIdleTimer(),
+    onEmpty: () => {
+      if (running.size === 0) startIdleTimer();
+    },
+  });
+  dispatches.sources = sources;
   const running = new RunningDispatches({
     holdMs: options.dispatchHoldMs,
     // counted once serve has the result, so the drain cannot lose it
@@ -244,6 +269,7 @@ async function runWorkerFrom(
 
   const startIdleTimer = () => {
     if (options.idleTimeoutMs === undefined || drainReason !== null) return;
+    if (sources.size > 0) return;
     clearIdleTimer();
     idleTimer = setTimeout(() => {
       idleTimer = undefined;
@@ -266,6 +292,8 @@ async function runWorkerFrom(
 
     // off the wire, a held result has no way to reach serve before the exit
     if (currentChannel?.closed) running.abandonHeld();
+    // a source never ends by itself, so it is ended before the dispatches are
+    const sourcesEnded = sources.drain();
     const handle = currentDrainHandle;
     const channel = currentChannel;
     const close = currentCloseConnection;
@@ -277,7 +305,7 @@ async function runWorkerFrom(
           ? channel.call(RemoteMethod.drain, {}).then(() => {}, () => {})
           : Promise.resolve();
       const announced = callDrain();
-      _drainPromise = handle.drain().then(() => {
+      _drainPromise = Promise.all([handle.drain(), sourcesEnded]).then(() => {
         options.onStatus?.({ kind: "drain_complete" });
         return announced;
         // A second call once the work has ended: frames arrive in order, so
@@ -349,6 +377,7 @@ async function runWorkerFrom(
             if (running.size === 0) startIdleTimer();
           },
           running,
+          sources,
           holdsDispatches: () =>
             drainReason === null && options.reconnect !== false &&
             !(options.signal?.aborted ?? false),
@@ -645,6 +674,7 @@ interface ConnectOnceArgs {
     closeConnection: () => void,
   ) => void;
   running: RunningDispatches;
+  sources: RunningSources;
   /** false once the worker is stopping, so a drop ends its dispatches */
   holdsDispatches: () => boolean;
   onDispatchStarted: () => void;
@@ -753,16 +783,17 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
       // per connection: a reconnect may enroll with a serve that reports no prefix
       let dataPlaneUrl: string | undefined;
       let dataPlaneCapabilities: readonly string[] = [];
+      const enrolledUrl = () => {
+        if (dataPlaneUrl === undefined) {
+          throw new Error("data plane URL read before enrollment");
+        }
+        return dataPlaneUrl;
+      };
       const handle = registerDispatchHandler({
         lifecycleTrace,
         channel,
         sessionCredential: () => session.credential,
-        dataPlaneUrl: () => {
-          if (dataPlaneUrl === undefined) {
-            throw new Error("data plane URL read before enrollment");
-          }
-          return dataPlaneUrl;
-        },
+        dataPlaneUrl: enrolledUrl,
         dataPlaneCapabilities: () => dataPlaneCapabilities,
         cacheDirPath: args.cacheDirPath,
         caCerts: options.caCerts,
@@ -780,6 +811,13 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
           options.onStatus?.(event);
         },
       });
+      if (options.eventSources) {
+        args.sources.register({
+          channel,
+          dataPlaneUrl: enrolledUrl,
+          admitted: ready.promise,
+        });
+      }
       registerTokenRotationHandler({
         channel,
         credential: args.credential,
@@ -803,6 +841,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
               WorkerCapability.tokenRotate,
               WorkerCapability.enrollBusy,
               WorkerCapability.dispatchResume,
+              ...(options.eventSources ? [WorkerCapability.eventSource] : []),
             ],
             ...(gate.admitted ? {} : { needsGatePass: true }),
           }),

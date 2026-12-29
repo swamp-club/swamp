@@ -1583,3 +1583,40 @@ Deno.test("runWorker: a busy delay is bounded, and a malformed one falls back to
     assertEquals(clock.sleeps[0], expected);
   }
 });
+
+Deno.test("runWorker: declares and answers event sources only when told to run them", async () => {
+  for (const eventSources of [undefined, true]) {
+    let declared: readonly string[] = [];
+    let answer: unknown;
+    let socket: FakeSocket | null = null;
+    await runWorker({
+      url: "ws://test:1",
+      token: "ci.s",
+      swampVersion: "1.2.3",
+      reconnect: false,
+      eventSources,
+      onStatus: (event) => {
+        if (event.kind !== "enrolled") return;
+        socket!.orchestrator.call(WorkerMethod.runSource, {}).catch((error) => {
+          answer = codeOf(error);
+          socket!.drop();
+        });
+      },
+      createSocket: () => {
+        socket = new FakeSocket((channel) => {
+          channel.register(RemoteMethod.enroll, (params) => {
+            declared = (params as EnrollParams).capabilities ?? [];
+            return Promise.resolve(enrollResult("ci"));
+          });
+        });
+        return socket as unknown as WebSocket;
+      },
+    });
+    assertEquals(
+      declared.includes(WorkerCapability.eventSource),
+      eventSources === true,
+    );
+    // unparsable params: the handler exists and refused them itself
+    assertEquals(answer, eventSources ? "handler_failed" : "unknown_method");
+  }
+});

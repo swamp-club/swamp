@@ -24,7 +24,7 @@ import { isSafeRelativePath } from "./extension_manifest.ts";
 // hardcoded to avoid a domain-to-infrastructure import of SWAMP_DATA_DIR;
 // anchored at start or a forward slash, the caller having normalized
 // backslashes
-const PULLED_MARKER = /(^|\/)\.swamp\/(config\/)?pulled-extensions\//;
+export const PULLED_MARKER = /(^|\/)\.swamp\/(config\/)?pulled-extensions\//;
 
 export function resolveExtensionFile(
   root: string | undefined,

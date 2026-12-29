@@ -567,7 +567,7 @@ async function runDispatch(
   }
 }
 
-function deriveRunnerCommand(): { cmd: string; args: string[] } {
+export function deriveRunnerCommand(): { cmd: string; args: string[] } {
   const execPath = Deno.execPath();
   const base = basename(execPath);
   if (base === "deno" || base === "deno.exe") {

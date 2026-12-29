@@ -193,3 +193,24 @@ export function overlayEnvironment(
   }
   return merged;
 }
+
+/** SWAMP_* settings of the worker its event sources run under; none is a credential */
+export const EVENT_SOURCE_SWAMP_ENV_VARS: readonly string[] = [
+  "SWAMP_HOME",
+  "SWAMP_LOG_LEVEL",
+  "SWAMP_NO_TELEMETRY",
+  "SWAMP_WORKER_QUERY_TIMEOUT_MS",
+];
+
+/**
+ * the worker's own environment without swamp's credentials: stricter than a
+ * dispatch's, whose steps may run a swamp of their own
+ */
+export function eventSourceEnvironment(
+  workerEnv: Record<string, string>,
+): Record<string, string> {
+  return createSafeMethodEnv(
+    stripInheritedTraceContext(workerEnv),
+    EVENT_SOURCE_SWAMP_ENV_VARS,
+  );
+}

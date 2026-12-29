@@ -18,19 +18,29 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../../domain/errors.ts";
-import type { EventSource } from "../../domain/event_sources/event_source.ts";
+import {
+  EVENT_SOURCE_CREATE_TIMEOUT_MS,
+  type EventSource,
+} from "../../domain/event_sources/event_source.ts";
 import { eventSourceTypeRegistry } from "../../domain/event_sources/event_source_type_registry.ts";
-import { within } from "../../domain/extensions/extension_config.ts";
+import {
+  parseExtensionConfig,
+  within,
+} from "../../domain/extensions/extension_config.ts";
 import { evaluateExtensionTypeTrust } from "../../domain/extensions/extension_type_trust.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
-import { messageOf, readExtensionConfig } from "../extension_config.ts";
+import { messageOf, readConfigReferences } from "../extension_config.ts";
+import { publishBundle } from "../bundle_publisher.ts";
 import {
   type VaultSecretResolver,
   WebhookEnvironmentError,
 } from "../webhook.ts";
 import type { EventSourceConfigEntry } from "./event_source_config.ts";
+import {
+  type EventSourcePlacement,
+  WorkerEventSource,
+} from "./worker_event_source.ts";
 
-const DEFAULT_CREATE_TIMEOUT_MS = 5_000;
 const SHOWN_ERROR_LENGTH = 200;
 
 export interface EventSourceBuilderDeps {
@@ -41,6 +51,10 @@ export interface EventSourceBuilderDeps {
   /** opened for each build, so a source that starts again reads new secrets */
   readonly openVault: () => Promise<VaultSecretResolver | undefined>;
   readonly createTimeoutMs?: number;
+  /** undefined for a source that runs in serve */
+  readonly placement?: (
+    entry: EventSourceConfigEntry,
+  ) => EventSourcePlacement | undefined;
 }
 
 export interface BuiltEventSource {
@@ -107,15 +121,26 @@ export async function buildEventSource(
   const redactor = new SecretRedactor();
   const shownError = (error: unknown) =>
     shownLine(redactor.redact(messageOf(error)));
+  const placement = deps.placement?.(entry);
+  const subject = `event source '${type}'`;
+  const secrets: string[] = [];
+  let given: Record<string, unknown>;
   let config: Record<string, unknown>;
   try {
-    config = await readExtensionConfig({
-      subject: `event source '${type}'`,
+    given = await readConfigReferences({
+      subject,
       config: structuredClone(entry.config ?? {}),
-      schema: configSchema,
       vault: await deps.openVault(),
-      redactor,
+      redactor: {
+        addSecret: (secret) => {
+          secrets.push(secret);
+          redactor.addSecret(secret);
+        },
+      },
     });
+    // what the worker gets is JSON, so that is what is checked here
+    if (placement !== undefined) given = JSON.parse(JSON.stringify(given));
+    config = parseExtensionConfig(subject, configSchema, given, redactor);
   } catch (error) {
     return {
       kind: isOperatorError(error) ? "operator" : "passing",
@@ -123,7 +148,37 @@ export async function buildEventSource(
     };
   }
 
-  const timeoutMs = deps.createTimeoutMs ?? DEFAULT_CREATE_TIMEOUT_MS;
+  if (placement !== undefined) {
+    if (info.bundleSourceFactory === undefined) {
+      return {
+        kind: "operator",
+        message: `${subject} cannot run on a worker: it has no bundle to ship`,
+      };
+    }
+    try {
+      const bundleFingerprint = await publishBundle(placement.bundles, {
+        type,
+        bundleSource: info.bundleSourceFactory,
+        filesRoot: info.extensionFilesRoot,
+        readDeclaredAssets: info.readExtensionDeclaredAssets,
+      });
+      const source = new WorkerEventSource({
+        name: entry.name,
+        type,
+        placement,
+        bundleFingerprint,
+        config: { config: given, secrets },
+      });
+      return {
+        kind: "built",
+        built: { source, code: create, untrustedCollective, shownError },
+      };
+    } catch (error) {
+      return passing(`${subject} could not be bundled for a worker`, error);
+    }
+  }
+
+  const timeoutMs = deps.createTimeoutMs ?? EVENT_SOURCE_CREATE_TIMEOUT_MS;
   try {
     const source = await within(
       (async () => await create(config))(),

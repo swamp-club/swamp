@@ -22,6 +22,7 @@ import {
   copyOfEvent,
   EVENT_ID_MAX_LENGTH,
   EVENT_MAX_DEPTH,
+  RefusedEvent,
   shownEventId,
   sourceEventProblem,
 } from "./source_event.ts";
@@ -94,4 +95,11 @@ Deno.test("shownEventId: is quoted, cut and free of characters a terminal acts o
   assertEquals(shownEventId("a\n\u009b\u202e"), '"a\\n\\u009b\\u202e"');
   const long = shownEventId("x".repeat(500));
   assertEquals(long, `"${"x".repeat(128)}..."`);
+});
+
+Deno.test("sourceEventProblem: an event refused where it was emitted keeps the problem found there", () => {
+  assertEquals(
+    sourceEventProblem(new RefusedEvent("e-1", "too large")),
+    "too large",
+  );
 });
