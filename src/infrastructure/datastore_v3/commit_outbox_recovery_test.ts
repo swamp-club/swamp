@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
   assert,
   assertEquals,
@@ -1333,3 +1334,26 @@ for (const lost of ["missing", "damaged"] as const) {
     });
   });
 }
+
+Deno.test("recoverCommitOutbox: a create a dead writer prepared is remembered as refused when its name was taken since, and not when its partition moved on (swamp-club#6615)", async () => {
+  const id = "46407732-d828-4573-a35b-d95c86faa7ef";
+  for (const refusal of ["name-taken", "seq-gap"] as const) {
+    await withFixture(async ({ store, outbox, prepare, recover }) => {
+      const create = await autoCreate("test", { inline: btoa("name: ops\n") }, {
+        id,
+      });
+      await prepare(create, { unitId: "died" });
+      store.append = () =>
+        Promise.reject(new CommitRejectedError(refusal, "refused"));
+      const report = await recover(2);
+      assertEquals(report.drops.map(({ reason }) => reason), ["refused"]);
+      assertEquals(
+        (await outbox.refusedCreates(create.namespace)).map((kept) => [
+          kept.id,
+          kept.kind,
+        ]),
+        refusal === "name-taken" ? [[id, "refused"]] : [],
+      );
+    });
+  }
+});

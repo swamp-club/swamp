@@ -83,6 +83,7 @@ import {
   OUTBOX_RETRY_BOUND_MS,
   type OutboxKey,
   type OutboxPreparation,
+  type OutboxRefusal,
   sweepMayOverlap,
   type SweepState,
 } from "../../domain/datastore_v3/commit_outbox.ts";
@@ -257,7 +258,10 @@ export interface SinkOutbox {
   /** Removes the entries of commits that landed; need not be fsynced. */
   settle(keys: readonly OutboxKey[]): Promise<void>;
   /** Removes entries the unit gave up; fsynced, since the failure was reported. */
-  discard(keys: readonly OutboxKey[]): Promise<void>;
+  discard(
+    keys: readonly OutboxKey[],
+    refusal?: OutboxRefusal,
+  ): Promise<void>;
   /**
    * marks entries the unit gave up, fsynced, before they are discarded:
    * recovery never lands a marked entry
@@ -1039,6 +1043,7 @@ export function createCommitLogUnitOfWork(
             options,
             outbox,
             [...dropped, ...pending.filter((other) => runRank(other) === 1)],
+            error,
           );
           if (lost !== undefined && unconfirmed === undefined) {
             unconfirmed = {
@@ -1390,7 +1395,7 @@ export function createCommitLogUnitOfWork(
           error instanceof CommitRejectedError ||
           (putsDefinition(group) && isNameRefusal(error))
         ) {
-          await discardEntries(options, own, [group]);
+          await discardEntries(options, own, [group], error);
         }
         throw error;
       }
@@ -2697,6 +2702,14 @@ export function failedReachingStorage(error: unknown): boolean {
     storagePhaseErrors.has(error) && isNetworkFailure(error);
 }
 
+/** kept with a discarded create, so what it left is not found by its name */
+function nameRefusalOf(error: unknown): OutboxRefusal | undefined {
+  if (!(error instanceof CommitRejectedError) || !isNameRefusal(error)) {
+    return undefined;
+  }
+  return { reason: error.message, code: error.reason };
+}
+
 /**
  * each entry is marked abandoned, fsynced, then removed; a failed removal is
  * retried at close and recovery drops a marked entry meanwhile; resolves with
@@ -2706,6 +2719,7 @@ async function discardEntries(
   options: CommitLogUnitOptions,
   unitOutbox: UnitOutbox,
   groups: readonly Group[],
+  refusedBy?: unknown,
 ): Promise<
   { readonly reason: unknown; readonly groups: readonly Group[] } | undefined
 > {
@@ -2732,7 +2746,7 @@ async function discardEntries(
     }
   }
   try {
-    await outbox.discard(keys);
+    await outbox.discard(keys, nameRefusalOf(refusedBy));
     return undefined;
   } catch (error) {
     if (marked) {

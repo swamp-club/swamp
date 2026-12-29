@@ -1151,3 +1151,37 @@ Deno.test("commit-log unit with an outbox: an end whose give-up cannot be record
     }
   }
 });
+
+Deno.test("commit-log unit with an outbox: a create refused for its name is discarded with why, any other refusal without (swamp-club#6615)", async () => {
+  for (const reason of ["name-taken", "expect-failed"] as const) {
+    const sink = new OutboxMemorySink();
+    const told: unknown[] = [];
+    const discard = sink.outbox.discard;
+    sink.outbox.discard = (keys, refusal) => {
+      told.push(refusal);
+      return discard(keys);
+    };
+    sink.beforeAppend = () => {
+      throw new CommitRejectedError(reason, "refused");
+    };
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, memory()),
+    );
+    await uow.stageOp({
+      partition: MODEL,
+      op: await savePut("a", 1, "a", "absent"),
+    });
+    await assertRejects(() => uow.checkpoint(), PartitionsRefusedError);
+    assertEquals(
+      told,
+      [
+        reason === "name-taken"
+          ? { reason: "refused", code: "name-taken" }
+          : undefined,
+      ],
+    );
+    uow.acknowledgeRefusals();
+    await uow.abandon();
+  }
+});

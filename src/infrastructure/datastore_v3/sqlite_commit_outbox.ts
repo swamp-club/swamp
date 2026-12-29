@@ -37,8 +37,17 @@ import {
   type OutboxKey,
   type OutboxListing,
   type OutboxPreparation,
+  type OutboxRefusal,
   type SweepState,
 } from "../../domain/datastore_v3/commit_outbox.ts";
+import { DEFINITION_PARTITION_RANGE } from "../../domain/datastore_v3/partition_key.ts";
+import {
+  autoDefinitionCreatedBy,
+  autoDefinitionFacts,
+  type RefusedCreate,
+  type RefusedCreateKind,
+  refusedCreateKind,
+} from "../../domain/datastore_v3/refused_create.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
   EMPTY_REBASE_CARRY,
@@ -170,6 +179,21 @@ const STAGED_CHUNKS_TABLE = `
   CREATE INDEX IF NOT EXISTS outbox_staged_by_hash
     ON outbox_staged (namespace, sha256);
 `;
+
+/** one row a definition id: refused, stopped, or known once the log has had it */
+const REFUSED_CREATES_TABLE = `
+  CREATE TABLE IF NOT EXISTS outbox_refused_creates (
+    namespace TEXT NOT NULL,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    type TEXT,
+    name TEXT,
+    reason TEXT,
+    PRIMARY KEY (namespace, id)
+  ) STRICT, WITHOUT ROWID;
+`;
+
+const KNOWN_CREATE = "known";
 
 const REF_LOOKUP_PAGE = 500;
 
@@ -384,10 +408,85 @@ export class SqliteCommitOutbox implements CommitOutbox {
     return this.#remove(keys, false);
   }
 
-  discard(keys: readonly OutboxKey[]): Promise<void> {
+  discard(
+    keys: readonly OutboxKey[],
+    refusal?: OutboxRefusal,
+  ): Promise<void> {
     // A discarded entry's outcome was reported; back after a power cut, the
     // next recovery could land it. So a discard is fsynced.
-    return this.#remove(keys, true);
+    return this.#remove(keys, true, refusal);
+  }
+
+  // deno-lint-ignore require-await
+  async refusedCreates(namespace: string): Promise<readonly RefusedCreate[]> {
+    return this.#read((db) => {
+      const found = new Map<string, RefusedCreate>();
+      const settled = new Set<string>();
+      const rows = db.prepare(
+        "SELECT id, kind, type, name, reason FROM outbox_refused_creates " +
+          "WHERE namespace = ?",
+      ).all(namespace) as unknown as (
+        & { id: string; kind: RefusedCreateKind | typeof KNOWN_CREATE }
+        & CreateFacts
+      )[];
+      for (const { id, kind, ...facts } of rows) {
+        settled.add(id);
+        if (kind === KNOWN_CREATE) continue;
+        found.set(id, { namespace, id, kind, ...presentOf(facts) });
+      }
+      const entries = db.prepare(
+        "SELECT sequence, partition, base_seq, state_reason, state_code " +
+          "FROM outbox_entries WHERE state = 'rejected' AND namespace = ? " +
+          "AND base_seq = 0 AND partition >= ? AND partition < ? " +
+          "ORDER BY sequence",
+      ).all(
+        namespace,
+        DEFINITION_PARTITION_RANGE.from,
+        DEFINITION_PARTITION_RANGE.to,
+      ) as {
+        sequence: number;
+        partition: string;
+        base_seq: number;
+        state_reason: string | null;
+        state_code: string | null;
+      }[];
+      for (const entry of entries) {
+        const id = autoDefinitionCreatedBy(entry.partition, entry.base_seq);
+        if (id === undefined || settled.has(id)) continue;
+        const kind = refusedCreateKind({
+          state: "rejected",
+          reason: entry.state_reason ?? undefined,
+          code: entry.state_code ?? undefined,
+        });
+        if (kind === undefined || found.get(id)?.kind === "refused") continue;
+        found.set(id, {
+          namespace,
+          id,
+          kind,
+          ...presentOf({
+            ...factsOfEntry(db, entry.sequence),
+            reason: entry.state_reason,
+          }),
+        });
+      }
+      return [...found.values()];
+    }) ?? [];
+  }
+
+  forgetRefusedCreates(
+    namespace: string,
+    ids: readonly string[],
+  ): Promise<void> {
+    if (ids.length === 0) return Promise.resolve();
+    // fsynced: it is what keeps a deleted definition from being brought back
+    return this.#write((db) => {
+      const forget = db.prepare(
+        "INSERT INTO outbox_refused_creates (namespace, id, kind) " +
+          "VALUES (?, ?, ?) ON CONFLICT (namespace, id) DO UPDATE SET " +
+          "kind = excluded.kind, type = NULL, name = NULL, reason = NULL",
+      );
+      for (const id of ids) forget.run(namespace, id, KNOWN_CREATE);
+    }, { create: false });
   }
 
   abandon(keys: readonly OutboxKey[]): Promise<void> {
@@ -405,7 +504,11 @@ export class SqliteCommitOutbox implements CommitOutbox {
     }, { create: false });
   }
 
-  #remove(keys: readonly OutboxKey[], durable: boolean): Promise<void> {
+  #remove(
+    keys: readonly OutboxKey[],
+    durable: boolean,
+    refusal?: OutboxRefusal,
+  ): Promise<void> {
     if (keys.length === 0) return Promise.resolve();
     return this.#write((db) => {
       const select = db.prepare(
@@ -425,6 +528,7 @@ export class SqliteCommitOutbox implements CommitOutbox {
           | { sequence: number }
           | undefined;
         if (row === undefined) continue;
+        if (refusal !== undefined) recordRefusedCreate(db, key, refusal);
         deleteChunks.run(row.sequence);
         deleteVersions.run(row.sequence);
         deleteEntry.run(row.sequence);
@@ -683,6 +787,12 @@ export class SqliteCommitOutbox implements CommitOutbox {
           key.partition,
           key.txnId,
         );
+        if (state === "rejected") {
+          recordRefusedCreate(db, key, {
+            reason: reason ?? "",
+            ...(code === undefined ? {} : { code }),
+          });
+        }
       }
     }, { create: false });
   }
@@ -1053,11 +1163,81 @@ function openOutboxDatabase(path: string): DatabaseSync {
     // outside the migrations, so an older swamp still opens the outbox: one
     // that ignores staged names leaves the writer's own re-store after a sweep
     db.exec(STAGED_CHUNKS_TABLE);
+    // an older swamp writes no row here, so reads also take what its kept
+    // entries say
+    db.exec(REFUSED_CREATES_TABLE);
     return db;
   } catch (error) {
     db.close();
     throw error;
   }
+}
+
+interface CreateFacts {
+  readonly type?: string | null;
+  readonly name?: string | null;
+  readonly reason?: string | null;
+}
+
+function presentOf(
+  { type, name, reason }: CreateFacts,
+): Pick<RefusedCreate, "type" | "name" | "reason"> {
+  return {
+    ...(type ? { type } : {}),
+    ...(name ? { name } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
+/** none of an entry whose body cannot be read: its id and refusal still count */
+function factsOfEntry(db: DatabaseSync, sequence: number): CreateFacts {
+  const row = db.prepare(
+    "SELECT body FROM outbox_entries WHERE sequence = ?",
+  ).get(sequence) as { body: string } | undefined;
+  if (row === undefined) return {};
+  try {
+    const { ops } = JSON.parse(row.body) as { ops: { key?: unknown }[] };
+    return autoDefinitionFacts(
+      ops.flatMap(({ key }) => typeof key === "string" ? [key] : []),
+    );
+  } catch {
+    return {};
+  }
+}
+
+/** in the caller's transaction, so a refusal is never kept without its record */
+function recordRefusedCreate(
+  db: DatabaseSync,
+  key: OutboxKey,
+  refusal: OutboxRefusal,
+): void {
+  const entry = db.prepare(
+    "SELECT sequence, base_seq FROM outbox_entries " +
+      "WHERE namespace = ? AND partition = ? AND txn_id = ?",
+  ).get(key.namespace, key.partition, key.txnId) as
+    | { sequence: number; base_seq: number }
+    | undefined;
+  if (entry === undefined) return;
+  const id = autoDefinitionCreatedBy(key.partition, entry.base_seq);
+  const kind = refusedCreateKind({ state: "rejected", ...refusal });
+  if (id === undefined || kind === undefined) return;
+  const { type, name } = factsOfEntry(db, entry.sequence);
+  // a refusal outranks a stop, and nothing outranks the log having had it
+  db.prepare(
+    "INSERT INTO outbox_refused_creates " +
+      "(namespace, id, kind, type, name, reason) VALUES (?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT (namespace, id) DO UPDATE SET kind = excluded.kind, " +
+      "type = COALESCE(excluded.type, type), " +
+      "name = COALESCE(excluded.name, name), reason = excluded.reason " +
+      "WHERE outbox_refused_creates.kind = 'stopped'",
+  ).run(
+    key.namespace,
+    id,
+    kind,
+    type ?? null,
+    name ?? null,
+    refusal.reason || null,
+  );
 }
 
 function migrate(db: DatabaseSync, path: string): void {

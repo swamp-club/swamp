@@ -48,6 +48,8 @@ import {
   sameHead,
 } from "../../domain/datastore_v3/commit_outbox.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
+import { isNameRefusal } from "../../domain/definitions/definition_name_taken.ts";
+import { DISCARDED_AT_SERVE_REASON } from "../../domain/datastore_v3/refused_create.ts";
 import {
   CREATE_REFUSED_CODE,
   isRetryableRejection,
@@ -245,10 +247,17 @@ export async function recoverCommitOutbox(
     reason: OutboxDropReason,
     detail?: string,
     uncertain = false,
+    nameRefusal?: string,
   ) => {
     // A drop is reported, so it is fsynced: a run entry whose drop a power
     // cut undid could land after its unit's dropped data commit.
-    await outbox.discard([outboxKeyOf(entry.commit)]);
+    // what its writer left on disk is not found by its name again
+    await outbox.discard(
+      [outboxKeyOf(entry.commit)],
+      nameRefusal === undefined
+        ? undefined
+        : { reason: detail ?? reason, code: nameRefusal },
+    );
     const recorded: OutboxDrop = {
       entry,
       reason,
@@ -406,6 +415,7 @@ export async function recoverCommitOutbox(
       outcome.reason,
       outcome.detail,
       unreadable.has(entry),
+      outcome.nameRefusal,
     );
     if (created === null) continue;
     for (const other of withIt) await drop(other, "unit-dropped");
@@ -482,6 +492,8 @@ type EntryOutcome =
     readonly kind: "dropped";
     readonly reason: OutboxDropReason;
     readonly detail?: string;
+    /** set when another definition has the name the entry gives its own */
+    readonly nameRefusal?: string;
   };
 
 /** a name check and the landing hold the name, as a new commit's do */
@@ -557,6 +569,7 @@ async function recoverEntry(
       kind: "dropped",
       reason: "refused",
       detail: `another definition already has the name ${taken.name}`,
+      nameRefusal: "name-taken",
     };
   }
   // chunk barrier: an older swamp may have prepared entries with chunk renames
@@ -667,7 +680,12 @@ async function recoverEntry(
       error instanceof CommitRejectedError ||
       error instanceof ServeCommitRefusedError
     ) {
-      return { kind: "dropped", reason: "refused", detail: error.message };
+      return {
+        kind: "dropped",
+        reason: "refused",
+        detail: error.message,
+        ...(isNameRefusal(error) ? { nameRefusal: error.reason } : {}),
+      };
     }
     throw error;
   }
@@ -788,8 +806,6 @@ function emptyReport(): OutboxRecoveryReport {
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
-
-export const DISCARDED_AT_SERVE_REASON = "discarded at serve by an admin";
 
 async function recordLandedOffline(
   port: OfflineFlushPort | undefined,

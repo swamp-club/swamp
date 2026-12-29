@@ -34,6 +34,11 @@ import {
   fixtureCommit,
   saveOps,
 } from "../../domain/datastore_v3/offline_rebase_test_helpers.ts";
+import { Commit } from "../../domain/datastore_v3/commit.ts";
+import { putOp } from "../../domain/datastore_v3/op.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
+import { DISCARDED_AT_SERVE_REASON } from "../../domain/datastore_v3/refused_create.ts";
 import {
   COMMIT_OUTBOX_SCHEMA_NEWER_CODE,
   COMMIT_OUTBOX_SCHEMA_VERSION,
@@ -1261,4 +1266,161 @@ Deno.test("SqliteCommitOutbox.renumberedAway: lists each version a landed offlin
       await outbox.close();
     }
   });
+});
+
+const CREATED = "46407732-d828-4573-a35b-d95c86faa7ef";
+
+async function createOf(
+  id: string,
+  name = "shared",
+  seq = 1,
+): Promise<Commit> {
+  const partition = partitionOf({ kind: "definition", id });
+  return Commit.create({
+    seq,
+    partition,
+    namespace: "",
+    txnId: crypto.randomUUID(),
+    writer: { host: "h", pid: 1, instance: "i" },
+    fence: 1,
+    at: "2026-01-01T00:00:00.000Z",
+    ops: [
+      await putOp({
+        intent: {
+          kind: "auto-definition.save",
+          autoDefinition: { id },
+        },
+        key: RecordKey.create(`auto-definitions/command/shell/${name}.yaml`),
+        inline: btoa(`id: ${id}\nname: ${name}\n`),
+      }),
+    ],
+  });
+}
+
+async function prepared(outbox: SqliteCommitOutbox, commit: Commit) {
+  await outbox.prepare({
+    commit,
+    unitId: "u",
+    base: { seq: commit.seq - 1, txnId: undefined },
+    queuedOffline: true,
+  });
+  return outboxKeyOf(commit);
+}
+
+const TAKEN = { reason: "another definition has the name", code: "name-taken" };
+
+Deno.test("SqliteCommitOutbox.refusedCreates: a create refused for its name or discarded by an admin is refused, another final refusal stops it, and one that may still land is neither (swamp-club#6615)", async () => {
+  const cases: [string | undefined, string, string | undefined][] = [
+    ["name-taken", "taken", "refused"],
+    ["key-owned-elsewhere", "taken", "refused"],
+    [undefined, DISCARDED_AT_SERVE_REASON, "refused"],
+    [undefined, "Not authorized to run it", "stopped"],
+    ["unreadable-definition", "you may not read it", "stopped"],
+    ["grant-missing", "no grant", undefined],
+    ["seq-gap", "the head moved", undefined],
+  ];
+  for (const [code, reason, kind] of cases) {
+    await withTempDir(async (dir) => {
+      const outbox = new SqliteCommitOutbox(join(dir, "outbox.db"));
+      const key = await prepared(outbox, await createOf(CREATED));
+      assertEquals(await outbox.refusedCreates(""), []);
+      await outbox.markState([key], "rejected", reason, code);
+      const expected = kind === undefined ? [] : [{
+        namespace: "",
+        id: CREATED,
+        kind,
+        type: "command/shell",
+        name: "shared",
+        reason,
+      }];
+      assertEquals(await outbox.refusedCreates(""), expected as never, code);
+      assertEquals(await outbox.refusedCreates("other"), []);
+      // the record outlives the entry
+      await outbox.discard([key]);
+      assertEquals(await outbox.refusedCreates(""), expected as never, code);
+      await outbox.close();
+    });
+  }
+});
+
+Deno.test("SqliteCommitOutbox.discard: remembers a create only when told why it was refused, and only the create of a definition (swamp-club#6615)", async () => {
+  await withTempDir(async (dir) => {
+    const outbox = new SqliteCommitOutbox(join(dir, "outbox.db"));
+    await outbox.discard([await prepared(outbox, await createOf(CREATED))]);
+    assertEquals(await outbox.refusedCreates(""), []);
+    const change = await prepared(outbox, await createOf(CREATED, "shared", 2));
+    const data = await prepared(
+      outbox,
+      modelCommit(1, [await savePut("a", 1)], { fence: 1 }),
+    );
+    await outbox.discard([change, data], TAKEN);
+    assertEquals(await outbox.refusedCreates(""), []);
+    await outbox.discard(
+      [await prepared(outbox, await createOf(CREATED))],
+      TAKEN,
+    );
+    assertEquals((await outbox.refusedCreates("")).map(({ id }) => id), [
+      CREATED,
+    ]);
+    await outbox.close();
+  });
+});
+
+Deno.test("SqliteCommitOutbox.refusedCreates: an entry an older swamp refused, damaged or not, counts without a record (swamp-club#6615)", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "outbox.db");
+    const outbox = new SqliteCommitOutbox(path);
+    const other = "5ba68ae4-0a0e-4263-843f-cf2ef42c21e6";
+    const keys = [
+      await prepared(outbox, await createOf(CREATED)),
+      await prepared(outbox, await createOf(other)),
+    ];
+    await outbox.markState(keys, "rejected", TAKEN.reason, TAKEN.code);
+    await outbox.close();
+    const db = new DatabaseSync(path);
+    db.exec("DROP TABLE outbox_refused_creates");
+    db.prepare("UPDATE outbox_entries SET body = '{' WHERE txn_id = ?")
+      .run(keys[1].txnId);
+    db.close();
+    const reopened = new SqliteCommitOutbox(path);
+    const facts = { namespace: "", kind: "refused", reason: TAKEN.reason };
+    assertEquals(await reopened.refusedCreates(""), [
+      { ...facts, id: CREATED, type: "command/shell", name: "shared" },
+      { ...facts, id: other },
+    ] as never);
+    await reopened.close();
+  });
+});
+
+Deno.test("SqliteCommitOutbox.forgetRefusedCreates: a definition the log has had is never refused again, whatever its kept entry says (swamp-club#6615)", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "outbox.db");
+    const outbox = new SqliteCommitOutbox(path);
+    const key = await prepared(outbox, await createOf(CREATED));
+    await outbox.markState([key], "rejected", TAKEN.reason, TAKEN.code);
+    await outbox.forgetRefusedCreates("", [CREATED]);
+    assertEquals(await outbox.refusedCreates(""), []);
+    await outbox.markState([key], "rejected", TAKEN.reason, TAKEN.code);
+    await outbox.close();
+    const reopened = new SqliteCommitOutbox(path);
+    assertEquals(await reopened.refusedCreates(""), []);
+    await reopened.close();
+  });
+});
+
+Deno.test("SqliteCommitOutbox.refusedCreates: a refusal outranks a stop of the same definition, in either order (swamp-club#6615)", async () => {
+  for (const order of [["name-taken", undefined], [undefined, "name-taken"]]) {
+    await withTempDir(async (dir) => {
+      const outbox = new SqliteCommitOutbox(join(dir, "outbox.db"));
+      for (const code of order) {
+        const key = await prepared(outbox, await createOf(CREATED));
+        await outbox.markState([key], "rejected", "why", code);
+      }
+      assertEquals(
+        (await outbox.refusedCreates("")).map(({ kind }) => kind),
+        ["refused"],
+      );
+      await outbox.close();
+    });
+  }
 });
