@@ -188,7 +188,8 @@ export function definitionNamesOf(
 /**
  * the newest content committed for each file of these definitions, from one
  * read of the log and one of the base; none for a file whose newest content
- * is chunked, or whose partition has a commit that does not read as one
+ * is chunked, or whose partition has a commit that does not read as one or an
+ * op that names no file
  */
 function committedContents(
   commitStore: Pick<
@@ -217,8 +218,8 @@ function committedContents(
       [...contents.keys()].map((partition) => ({ partition, seq: 0 })),
     )
   ) {
-    if (op.kind === null) unread.add(op.partition);
-    else if (op.key !== null) set(op.partition, op.key, op.inline);
+    if (op.kind === null || op.key === null) unread.add(op.partition);
+    else set(op.partition, op.key, op.inline);
   }
   for (const partition of unread) contents.delete(partition);
   return contents;

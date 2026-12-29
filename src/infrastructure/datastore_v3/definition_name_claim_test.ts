@@ -232,6 +232,7 @@ Deno.test("definitionNamesOf: a definition stored under its id is judged by its 
 for (
   const [what, row] of [
     ["is chunked", { inline: null }],
+    ["is in an op that names no file", { key: null, inline: null }],
     ["is in a commit that does not read as one", {
       kind: null,
       key: null,
