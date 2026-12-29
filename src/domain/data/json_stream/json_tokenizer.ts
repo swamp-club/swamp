@@ -23,9 +23,9 @@ export interface JsonEventHandler {
    * element); false skips the value: it is still checked, never built
    */
   keep(): boolean;
-  /** raw bytes held so far of a kept string or key that spans chunks */
+  /** what the bytes held so far of a kept string or key will take to decode */
   buffering?(heldBytes: number): void;
-  /** called before the raw bytes of a kept string or key are decoded */
+  /** called before a kept string or key is decoded */
   decoding?(bytes: number): void;
   key(key: string): void;
   startObject(): void;
@@ -66,16 +66,10 @@ const ARRAY = 1;
 
 const BOM = [0xef, 0xbb, 0xbf];
 
-const SIMPLE_ESCAPES: Record<number, string> = {
-  0x22: '"',
-  0x5c: "\\",
-  0x2f: "/",
-  0x62: "\b",
-  0x66: "\f",
-  0x6e: "\n",
-  0x72: "\r",
-  0x74: "\t",
-};
+function isSimpleEscape(b: number): boolean {
+  return b === 0x22 || b === 0x5c || b === 0x2f || b === 0x62 || b === 0x66 ||
+    b === 0x6e || b === 0x72 || b === 0x74;
+}
 
 // number grammar states; 2, 3, 5 and 8 may end a number
 const N_START = 0;
@@ -101,11 +95,9 @@ function isNumberByte(b: number): boolean {
     b === 0x2b || b === 0x2d;
 }
 
-function hexValue(b: number): number {
-  if (b >= 0x30 && b <= 0x39) return b - 0x30;
-  if (b >= 0x61 && b <= 0x66) return b - 0x57;
-  if (b >= 0x41 && b <= 0x46) return b - 0x37;
-  return -1;
+function isHexDigit(b: number): boolean {
+  return b >= 0x30 && b <= 0x39 || b >= 0x61 && b <= 0x66 ||
+    b >= 0x41 && b <= 0x46;
 }
 
 /**
@@ -126,11 +118,10 @@ export class JsonTokenizer {
   #bomMatched = 0;
   #started = false;
   #isKey = false;
-  #text = "";
   #rawParts: Uint8Array[] = [];
   #rawHeld = 0;
+  #escaped = false;
   #rawStart = -1;
-  #hex = 0;
   #hexCount = 0;
   #number = "";
   #numberState = N_START;
@@ -160,7 +151,7 @@ export class JsonTokenizer {
       }
       this.#started = true;
     }
-    if (this.#state === STRING) this.#rawStart = i;
+    if (this.#inString()) this.#rawStart = i;
     for (; i < chunk.length; i++) {
       const b = chunk[i];
       switch (this.#state) {
@@ -205,33 +196,23 @@ export class JsonTokenizer {
         case STRING:
           if (b === 0x22) this.#endString(chunk, i);
           else if (b === 0x5c) {
-            this.#flushRaw(chunk, i);
+            this.#escaped = true;
             this.#state = STRING_ESCAPE;
           } else if (b < 0x20) this.#fail("control character in string", i);
           break;
         case STRING_ESCAPE: {
           if (b === 0x75) {
-            this.#hex = 0;
             this.#hexCount = 0;
             this.#state = STRING_HEX;
             break;
           }
-          const escaped = SIMPLE_ESCAPES[b];
-          if (escaped === undefined) this.#fail("invalid escape", i);
-          if (!this.#skipping) this.#text += escaped;
-          this.#rawStart = i + 1;
+          if (!isSimpleEscape(b)) this.#fail("invalid escape", i);
           this.#state = STRING;
           break;
         }
         case STRING_HEX: {
-          const value = hexValue(b);
-          if (value < 0) this.#fail("invalid \\u escape", i);
-          this.#hex = this.#hex * 16 + value;
-          if (++this.#hexCount === 4) {
-            if (!this.#skipping) this.#text += String.fromCharCode(this.#hex);
-            this.#rawStart = i + 1;
-            this.#state = STRING;
-          }
+          if (!isHexDigit(b)) this.#fail("invalid \\u escape", i);
+          if (++this.#hexCount === 4) this.#state = STRING;
           break;
         }
         case NUMBER:
@@ -257,13 +238,11 @@ export class JsonTokenizer {
           break;
       }
     }
-    if (this.#state === STRING && !this.#skipping && this.#rawStart >= 0) {
-      if (this.#rawStart < chunk.length) {
-        const part = chunk.slice(this.#rawStart);
-        this.#rawParts.push(part);
-        this.#rawHeld += part.length;
-        this.#handler.buffering?.(this.#rawHeld);
-      }
+    if (this.#inString() && !this.#skipping && this.#rawStart < chunk.length) {
+      const part = chunk.slice(this.#rawStart);
+      this.#rawParts.push(part);
+      this.#rawHeld += part.length;
+      this.#handler.buffering?.(this.#decodeCost(this.#rawHeld));
     }
     this.#offset += chunk.length;
   }
@@ -350,40 +329,47 @@ export class JsonTokenizer {
 
   #beginString(isKey: boolean, i: number): void {
     this.#isKey = isKey;
-    this.#text = "";
     this.#rawParts = [];
     this.#rawHeld = 0;
+    this.#escaped = false;
     this.#rawStart = i + 1;
     this.#state = STRING;
   }
 
-  #flushRaw(chunk: Uint8Array, end: number): void {
-    if (this.#skipping) return;
+  #inString(): boolean {
+    return this.#state === STRING || this.#state === STRING_ESCAPE ||
+      this.#state === STRING_HEX;
+  }
+
+  /** escaped text is held twice: as read, and as parsed */
+  #decodeCost(bytes: number): number {
+    return this.#escaped ? 2 * bytes : bytes;
+  }
+
+  #takeString(chunk: Uint8Array, end: number): string {
     const tail = chunk.subarray(this.#rawStart, end);
-    if (this.#rawParts.length === 0) {
-      if (tail.length === 0) return;
-      this.#handler.decoding?.(tail.length);
-      this.#text += this.#decoder.decode(tail);
-      return;
-    }
     const total = this.#rawHeld + tail.length;
-    this.#handler.decoding?.(total);
-    const joined = new Uint8Array(total);
-    let at = 0;
+    if (total === 0) return "";
+    this.#handler.decoding?.(this.#decodeCost(total));
+    if (!this.#escaped && this.#rawParts.length === 0) {
+      return this.#decoder.decode(tail);
+    }
+    const quote = this.#escaped ? 1 : 0;
+    const joined = new Uint8Array(total + 2 * quote).fill(0x22);
+    let at = quote;
     for (const part of this.#rawParts) {
       joined.set(part, at);
       at += part.length;
     }
     joined.set(tail, at);
     this.#rawParts = [];
-    this.#rawHeld = 0;
-    this.#text += this.#decoder.decode(joined);
+    const text = this.#decoder.decode(joined);
+    // decoded in one go: a string appended to at each escape takes many times its size
+    return this.#escaped ? JSON.parse(text) : text;
   }
 
   #endString(chunk: Uint8Array, i: number): void {
-    this.#flushRaw(chunk, i);
-    const text = this.#text;
-    this.#text = "";
+    const text = this.#skipping ? "" : this.#takeString(chunk, i);
     this.#rawStart = -1;
     if (this.#isKey) {
       if (!this.#skipping) this.#handler.key(text);

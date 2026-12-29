@@ -186,3 +186,38 @@ Deno.test("JsonTokenizer: a skipped value is still checked and never reported", 
     JsonSyntaxError,
   );
 });
+
+Deno.test("JsonTokenizer: a string is decoded once however many escapes it holds, and its cost counts both copies", () => {
+  const value = 'say "hi"\n'.repeat(500);
+  const input = encoder.encode(JSON.stringify([value]));
+  const costs: number[] = [];
+  let held = 0;
+  let seen: unknown;
+  const tokenizer = new JsonTokenizer({
+    keep: () => true,
+    buffering: (bytes) => held = bytes,
+    decoding: (bytes) => costs.push(bytes),
+    key: () => {},
+    startObject: () => {},
+    endObject: () => {},
+    startArray: () => {},
+    endArray: () => {},
+    scalar: (text) => seen = text,
+  });
+  for (let i = 0; i < input.length; i += 7) {
+    tokenizer.write(input.subarray(i, i + 7));
+  }
+  tokenizer.end();
+  assertEquals(seen, value);
+  // the brackets and quotes are not part of the string
+  assertEquals(costs, [2 * (input.length - 4)]);
+  assertEquals(held > costs[0] - 20 && held <= costs[0], true);
+});
+
+Deno.test("JsonTokenizer: escapes split at any byte decode as JSON.parse does", async () => {
+  const input =
+    '{"k\\u0041\\n":"\\ud83d\\ude00 \\ud83d 漢\\"\\\\ é\\u2028\\/"}';
+  for (let size = 1; size <= input.length; size++) {
+    assertEquals(await parse(input, size), JSON.parse(input));
+  }
+});
