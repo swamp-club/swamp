@@ -21,6 +21,7 @@
 // checkout keeps of it gets in nobody's way, and what landed under it comes back
 import "../src/domain/models/models.ts";
 import {
+  assert,
   assertEquals,
   assertMatch,
   assertRejects,
@@ -72,6 +73,7 @@ import {
   endCommand,
   json,
   MEMBER,
+  readCommand,
   refuseServeWhile,
   type Scratch,
   type Serve,
@@ -87,6 +89,19 @@ await initializeLogging({});
 
 const TYPE = ModelType.create("test/refused-team");
 const OTHER_TYPE = ModelType.create("test/refused-team-other");
+const NO_ARGUMENTS = ModelType.create("test/refused-team-plain");
+modelRegistry.register({
+  type: NO_ARGUMENTS,
+  version: "2026.01.01.1",
+  methods: {
+    go: {
+      description: "does nothing",
+      kind: "read",
+      arguments: z.object({}),
+      execute: () => Promise.resolve({}),
+    },
+  },
+});
 for (const type of [TYPE, OTHER_TYPE]) {
   modelRegistry.register({
     type,
@@ -283,6 +298,36 @@ class Member {
       (repos) => repos.autoDefinitionRepo.saveCreated(TYPE, made),
     );
     return made.id;
+  }
+
+  /** what a read-only command shows of the id, by name, id and query */
+  async traces(id: string): Promise<readonly string[]> {
+    return await readCommand(
+      this.scratch,
+      this.client,
+      serveEnv(this.serve, this.token),
+      async ({ definitionRepo, unifiedDataRepo, dataQueryService }) => {
+        const named = await definitionRepo.findByNameGlobal("job");
+        const listed = await definitionRepo.findAllIncludingAutoGlobal();
+        const rows = await dataQueryService!.query("true") as readonly {
+          modelId: string;
+        }[];
+        const has = (found: readonly { modelId: string }[]) =>
+          found.some(({ modelId }) => modelId === id);
+        return Object.entries({
+          name: named?.definition.id === id,
+          id: await definitionRepo.findById(TYPE, createDefinitionId(id)) !==
+            null,
+          list: listed.some(({ definition }) => definition.id === id),
+          query: has(rows),
+          data: has(await unifiedDataRepo.findAllGlobal()),
+          dataSync: has(unifiedDataRepo.findAllGlobalSync()),
+          dataSince: has(await unifiedDataRepo.findAllGlobalSince(new Date(0))),
+          dataOfType: has(await unifiedDataRepo.findAllForType(TYPE)),
+          dataTagged: has(await unifiedDataRepo.findByTaggedName("job", "out")),
+        }).filter(([, shown]) => shown).map(([way]) => way);
+      },
+    );
   }
 
   /** as createInOpenCommand: data under the id */
@@ -770,5 +815,153 @@ team(
     } finally {
       await proxy.close();
     }
+  },
+);
+
+team(
+  "a refused create of a type without arguments is brought back too (swamp-club#6615)",
+  async (all) => {
+    const { alice, bob, reach } = all;
+    await alice.command(() => Promise.resolve());
+    reach.refuse();
+    const { id } = await alice.run("plain", undefined, NO_ARGUMENTS);
+    reach.admit();
+    const { id: bobs } = await bob.run("plain", undefined, NO_ARGUMENTS);
+    await alice.command(() => Promise.resolve());
+    await bob.command((ctx) => bob.save(ctx, id, NO_ARGUMENTS, "plain"));
+    await bob.command(async ({ repoContext }) => {
+      await repoContext.unifiedDataRepo.delete(NO_ARGUMENTS, bobs, "out");
+      await repoContext.definitionRepo.delete(
+        NO_ARGUMENTS,
+        createDefinitionId(bobs),
+      );
+    });
+    const ran = await alice.run("plain", undefined, NO_ARGUMENTS);
+    assertEquals([ran.id, ran.created], [id, false]);
+    assertStringIncludes(ran.notice ?? "", "Brought back plain");
+  },
+);
+
+team(
+  "a refused create: the holder made by create, or of another type, answers to the name as for anyone (swamp-club#6615)",
+  async ({ alice, bob, reach }) => {
+    await alice.command(() => Promise.resolve());
+    reach.refuse();
+    const { id: alices } = await alice.run("job", "alice");
+    const { id: typed } = await alice.run("typed", "alice");
+    reach.admit();
+    const created = await bob.createInOpenCommand("job");
+    await bob.command(() => Promise.resolve());
+    const { id: other } = await bob.run("typed", "bob", OTHER_TYPE);
+    assertEquals((await alice.run("job", "alice")).id, created);
+    assertEquals(new Set(await alice.refused()), new Set([alices, typed]));
+    assertEquals(await alice.holder("typed"), other);
+    const refused = (member: Member) =>
+      assertRejects(() => member.run("typed", "x"), Error);
+    assertEquals((await refused(alice)).message, (await refused(bob)).message);
+  },
+);
+
+team(
+  "a refused create leaves no trace in a read-only command, online or offline (swamp-club#6615)",
+  async (all) => {
+    const { alices, bobs } = await refuseAlices(all);
+    const everywhere = [
+      "name",
+      "id",
+      "list",
+      "query",
+      "data",
+      "dataSync",
+      "dataSince",
+      "dataOfType",
+      "dataTagged",
+    ];
+    assertEquals(await all.alice.traces(alices), []);
+    assertEquals(await all.alice.traces(bobs), everywhere);
+    all.reach.refuse();
+    assertEquals(await all.alice.traces(alices), []);
+    assertEquals(await all.alice.traces(bobs), everywhere);
+    all.reach.admit();
+  },
+);
+
+team(
+  "a refused create whose content was too large to keep inline is brought back, and a sweep keeps that content (swamp-club#6615)",
+  async (all) => {
+    const value = "x".repeat(20_000);
+    const alices = await orphan(all, value);
+    await all.alice.command(async (ctx) => {
+      const v3 = v3DatastoreFor(
+        ctx.repoDir,
+        await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
+      );
+      // a sweep keeps what the outbox says it still refers to
+      const { entries } = await v3.outbox.entries();
+      const chunks = entries.filter(({ commit }) =>
+        commit.partition.identity.kind === "definition"
+      ).flatMap(({ commit }) => [...commit.chunkRefs()]);
+      assert(chunks.length > 0);
+      assertEquals(
+        new Set(await v3.outbox.referencedChunks(v3.namespace, chunks)),
+        new Set(chunks),
+      );
+    });
+    const ran = await all.alice.run("job", value);
+    assertEquals([ran.id, ran.value === value], [alices, true]);
+  },
+);
+
+team(
+  "a refused create whose kept entry is damaged: other names still work, and the name goes to its holder (swamp-club#6615)",
+  async (all) => {
+    const { alice } = all;
+    const { bobs } = await refuseAlices(all);
+    const path = await alice.command(async (ctx) =>
+      v3OutboxPath(
+        v3DatastoreFor(
+          ctx.repoDir,
+          await v3LocationOf(await resolveDatastoreForRepo(ctx.repoDir)),
+        ).commitsDbPath,
+      )
+    );
+    const db = new DatabaseSync(path);
+    try {
+      assert(
+        db.prepare(
+          "UPDATE outbox_entries SET body = '{' WHERE partition LIKE 'definition--%'",
+        ).run().changes > 0,
+      );
+    } finally {
+      db.close();
+    }
+    assertEquals((await alice.run("job", "alice")).id, bobs);
+    assertEquals((await alice.run("another", "alice")).created, true);
+  },
+);
+
+team(
+  "doctor on a member's checkout with nothing refused reports nothing (swamp-club#6615)",
+  async ({ alice, bob }) => {
+    await alice.run("one", "a");
+    const { id: gone } = await bob.run("two", "b");
+    await bob.delete(gone);
+    const clean = {
+      shared: [],
+      twoNames: [],
+      unknown: [],
+      orphaned: [],
+      heldFiles: [],
+    };
+    const own = await alice.command(async (ctx) =>
+      await inspectBehaviorNames({
+        repoDir: ctx.repoDir,
+        datastoreConfig: ctx.datastoreConfig,
+        location: await v3LocationOf(
+          await resolveDatastoreForRepo(ctx.repoDir),
+        ),
+      })
+    );
+    assertEquals(own, clean);
   },
 );
