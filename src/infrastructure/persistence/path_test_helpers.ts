@@ -131,6 +131,11 @@ export function withMockedEnv<T>(
   return mockedEnv.run({ ...mockedEnv.getStore(), ...overrides }, fn);
 }
 
+/** whether withMockedEnv answers for `key` here, rather than the real env */
+export function isEnvMocked(key: string): boolean {
+  return Object.hasOwn(mockedEnv.getStore() ?? {}, key);
+}
+
 export async function disableOutputSummaries(repoDir: string): Promise<void> {
   const path = swampPath(repoDir, OUTPUT_SUMMARIES_DIR);
   await Deno.mkdir(swampPath(repoDir), { recursive: true });
