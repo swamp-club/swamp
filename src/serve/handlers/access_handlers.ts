@@ -609,6 +609,11 @@ export function verdictOf(decisions: readonly AccessDecision[]): AccessVerdict {
   return open ? "depends" : "yes";
 }
 
+function strictest(verdicts: readonly AccessVerdict[]): AccessVerdict {
+  if (verdicts.includes("no")) return "no";
+  return verdicts.includes("depends") ? "depends" : "yes";
+}
+
 export async function handleAccessCanI(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -691,6 +696,19 @@ export async function handleAccessCanI(
         asked,
       );
       if (agent !== undefined) {
+        const second = service.alsoHeldTo(agent);
+        const people = [
+          decisions,
+          ...(second
+            ? [service.explain(second, actionResult.data, asked)]
+            : []),
+        ];
+        const callerMay = strictest(people.map(verdictOf));
+        const own = service.explain(
+          { ...accessPrincipal, agent },
+          actionResult.data,
+          asked,
+        );
         send(socket, {
           type: "access.can-i",
           id: requestId,
@@ -698,12 +716,8 @@ export async function handleAccessCanI(
             action: actionResult.data,
             resource: payload.resource,
             ...(payload.method ? { method: payload.method } : {}),
-            callerMay: verdictOf(decisions),
-            agentMay: verdictOf(service.explain(
-              { ...accessPrincipal, agent },
-              actionResult.data,
-              asked,
-            )),
+            callerMay,
+            agentMay: strictest([callerMay, verdictOf(own)]),
           },
         });
         return;

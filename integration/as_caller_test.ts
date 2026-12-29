@@ -1119,6 +1119,70 @@ Deno.test("asCaller: a run resumed by someone who cannot be identified is refuse
   );
 });
 
+Deno.test("asCaller: in a run someone else resumed, access.can-i answers for both people", async () => {
+  const ceiling: CeilingEntry[] = [
+    { actions: ["run"], resource: "model:*" },
+    { actions: ["approve"], resource: "workflow:*" },
+  ];
+  const verdicts = async (
+    grants: Grant[],
+    [action, resource]: [string, string],
+    resumer?: RunPrincipalInputs,
+  ) => {
+    let answer: unknown;
+    await withAsker({
+      ceiling,
+      act: async (asCaller) => {
+        answer = await asCaller.request("access.can-i", { action, resource });
+      },
+    }, async ({ repo, askWithin }) => {
+      await saveModel(repo, "tool");
+      await askWithin(
+        grants,
+        (ctx) => resumeRunVaultScope(ctx, recordedRun(), resumer),
+      );
+    });
+    const { payload } = answer as {
+      payload: { callerMay: string; agentMay: string };
+    };
+    return [payload.callerMay, payload.agentMay];
+  };
+  const run: [string, string] = ["run", "model:tool"];
+  const other = startedBy("other");
+  const mayBoth = [may(...TOOL), mayOther(...TOOL)];
+  assertEquals(await verdicts([may(...TOOL)], run), ["yes", "yes"]);
+  assertEquals(await verdicts([may(...TOOL)], run, other), ["no", "no"]);
+  assertEquals(await verdicts([mayOther(...TOOL)], run, other), ["no", "no"]);
+  assertEquals(await verdicts(mayBoth, run, other), ["yes", "yes"]);
+  assertEquals(
+    await verdicts(
+      [may(...TOOL), mayOther("admin", "access", "*")],
+      run,
+      other,
+    ),
+    ["yes", "yes"],
+  );
+  const approve = (name: string, condition?: string) =>
+    grant({
+      subject: { kind: "user", name },
+      actions: ["approve"],
+      resource: { kind: "workflow", pattern: "*" },
+      ...(condition === undefined ? {} : { condition }),
+    });
+  const onRun = "principal.sub != run.initiator.sub";
+  for (
+    const grants of [
+      [approve("caller"), approve("other", onRun)],
+      [approve("caller", onRun), approve("other")],
+    ]
+  ) {
+    assertEquals(
+      await verdicts(grants, ["approve", "workflow:deploy"], other),
+      ["depends", "depends"],
+    );
+  }
+});
+
 for (const whose of ["caller", "other"]) {
   for (const when of ["before", "while"]) {
     Deno.test(`asCaller: ${whose}'s token revoked ${when} a run that other resumed does its work ends its rights`, async () => {

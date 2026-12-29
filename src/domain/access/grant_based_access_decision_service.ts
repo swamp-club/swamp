@@ -573,6 +573,12 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     };
   }
 
+  /** someone besides its caller whom the agent is held to */
+  alsoHeldTo(agent: string): AccessPrincipal | undefined {
+    const standing = this.#agents?.standingOf(agent);
+    return standing?.kind === "active" ? standing.alsoHeldTo : undefined;
+  }
+
   /** whether somebody the agent is also held to could do this to anything of the kind */
   #alsoHeldAllowsSomewhere(
     standing: Extract<AgentStanding, { kind: "active" }>,

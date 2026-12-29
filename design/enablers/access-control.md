@@ -2899,7 +2899,9 @@ resumed. A resume that serve makes itself, after an approval, on its sweep or
 after a restart, has only the starter, and who approved never matters. Both
 people's tokens are re-read as above, and the error says whose is no longer
 valid. A refusal through the second person has the built-in id
-`builtin:agent-also-held` and names no grant of theirs.
+`builtin:agent-also-held` and names no grant of theirs, and `access.can-i`
+answers `callerMay` for both people together, so it tells neither what only the
+other may do.
 
 A run with no recorded starter is refused, and so is one on a remote worker or
 on a serve with no authentication. Run by the CLI with no serve, the caller is
