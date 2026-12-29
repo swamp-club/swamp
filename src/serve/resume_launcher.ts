@@ -64,6 +64,7 @@ import {
 } from "./handlers/shared.ts";
 import { resolveRecordedWorkflow } from "./handlers/resource_resolution.ts";
 import { urlHost } from "./local/listen_host.ts";
+import { startSignalsHeldForEndedRun } from "./signal_start.ts";
 import {
   nestedPendingRefusalForClient,
   orphanedRefusalForClient,
@@ -723,6 +724,7 @@ export async function startDetachedResume(
             : String(callbackErr),
         });
       }
+      await startSignalsHeldForEndedRun(ctx, { workflowId, runId });
       // a parked child is continued before its parent, which then follows
       if (
         request.subject && resolvedRun.parentRun !== undefined && !parkedRun

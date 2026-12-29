@@ -33,6 +33,7 @@ import {
   pushChangedToRemote,
 } from "./handlers/shared.ts";
 import type { ActiveRunRegistry } from "./active_run_registry.ts";
+import { startSignalsHeldForEndedRun } from "./signal_start.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import type { DetachedNestedRunData } from "../libswamp/workflows/nested_runs.ts";
 import type { CascadedNestedRunData } from "../libswamp/workflows/nested_cascade.ts";
@@ -203,7 +204,7 @@ export async function cancelSuspendedRunAndPush(
     // caller authorizes a registered run against its registry entry.
     return registry.get(request.runId) ? { status: "active" } : notFound;
   }
-  return await withSyncGate(
+  const result = await withSyncGate(
     ctx.syncGate,
     () =>
       cancelLocatedRunAndPush(
@@ -215,6 +216,14 @@ export async function cancelSuspendedRunAndPush(
         () => deadOwnerPid,
       ),
   );
+  if (result.status === "cancelled") {
+    // the reply does not wait for it, and it never throws
+    void startSignalsHeldForEndedRun(ctx, {
+      workflowId: located.workflowId,
+      runId: result.runId,
+    });
+  }
+  return result;
 }
 
 async function cancelLocatedRunAndPush(

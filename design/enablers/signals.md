@@ -476,8 +476,13 @@ about line 270); serve's `startRun` where it builds its signal deps
   has not recorded yet can start twice. With the continuation sweep off (an
   interval of 0), nothing here runs.
 
-  A signal held for a run that ends elsewhere than its launch starts the next run
-  at the next sweep or the item's next signal, not at once. Instances sharing a
+  A signal held for a run starts the next run as soon as the serve that ends
+  the run has committed that end, whether the run ended in its launch, after a
+  resume, or by a cancel or reject while it was suspended
+  (`startSignalsHeldForEndedRun` in `src/serve/signal_start.ts`). A run ended
+  by a local command or by another process, or whose serve stops before that
+  start, leaves the signal to the next sweep or the item's next signal, and to
+  the item's next signal alone with the sweep off. Instances sharing a
   datastore see only their own runs in flight, so one whose run has written no
   record an hour after its claim, still queued on locks, can have its item
   released by another's sweep. A held signal starts its run under the grants in

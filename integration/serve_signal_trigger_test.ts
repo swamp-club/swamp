@@ -44,6 +44,11 @@ import {
   createSignalRunStarter,
   sweepSignalStarts,
 } from "../src/serve/signal_start.ts";
+import { continueInterruptedRuns } from "../src/serve/interrupted_run_continuation.ts";
+import {
+  claimsFor,
+  InMemoryContinuationClaimStore,
+} from "../src/domain/workflows/continuation_claim_test_helpers.ts";
 import { runShutdownDrain } from "../src/serve/shutdown_drain.ts";
 import { interruptShutdownRuns } from "../src/serve/shutdown_interrupt.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
@@ -524,6 +529,7 @@ Deno.test({
           ),
         "the run takes the held signal at its wait on the key and succeeds",
       );
+      await settled(ctx);
       assertEquals((await runsOf(repo, workflow)).length, 1);
     });
   },
@@ -754,6 +760,7 @@ interface SlowStep {
 async function withSlowTriggeredWorkflow(
   repo: ServeRepo,
   fn: (workflow: Workflow, step: SlowStep) => Promise<void>,
+  options: { guard?: string } = {},
 ): Promise<void> {
   const type = ModelType.create(`test/slow-${crypto.randomUUID()}`);
   const finished = Promise.withResolvers<void>();
@@ -806,6 +813,7 @@ async function withSlowTriggeredWorkflow(
         name: "main",
         steps: [Step.create({
           name: "slow",
+          guard: options.guard,
           task: StepTask.model("slow", "wait"),
         })],
       })],
@@ -919,7 +927,6 @@ Deno.test({
           ));
           await waitFor(() => step.calls > calls, "the resumed step to start");
         };
-        // the resume has no launch of its own, so the save hook alone counts
         const second = serveCtx(repo, grants);
         await resume(second);
         assertEquals((await sweepSignalStarts(second)).acted, 0);
@@ -933,9 +940,6 @@ Deno.test({
         assertEquals((await runsOf(repo, workflow)).length, 1);
 
         step.finish();
-        await settled(third);
-        assertEquals(await holderOf(repo, workflow, "PR-1"), undefined);
-        await sweepSignalStarts(third);
         await waitFor(async () => {
           const runs = await runsOf(repo, workflow);
           return runs.length === 2 &&
@@ -981,6 +985,229 @@ Deno.test({
         step.finish();
         await settled(ctx);
       })
+    );
+  },
+});
+
+/** its run waits at each gate in turn, busy to the trigger key all the while */
+async function busyWorkflow(
+  repo: ServeRepo,
+  gates: Record<string, StepTask>,
+): Promise<Workflow> {
+  const names = Object.keys(gates);
+  const workflow = Workflow.create({
+    name: `on-pr-${crypto.randomUUID().slice(0, 8)}`,
+    autoResume: true,
+    inputs: {
+      required: ["pr", "title"],
+      properties: { pr: { type: "string" }, title: { type: "string" } },
+    },
+    trigger: {
+      signal: {
+        key: KEY,
+        scope: "pr",
+        inputs: { title: "${{ signal.payload.title }}" },
+      },
+    },
+    jobs: [Job.create({
+      name: "main",
+      steps: names.map((name, i) =>
+        Step.create({
+          name,
+          task: gates[name],
+          dependsOn: i === 0 ? [] : [{
+            step: names[i - 1],
+            condition: TriggerCondition.succeeded(),
+          }],
+        })
+      ),
+    })],
+  });
+  await repo.repoContext.workflowRepo.save(workflow);
+  return workflow;
+}
+
+const waitOn = (key: string) =>
+  StepTask.waitForSignal(3600, WAIT_SCHEMA, key, undefined, "pr");
+
+/** a run suspended at its first gate, with a second signal held for it */
+async function suspendedWithHeldSignal(
+  repo: ServeRepo,
+  gates: Record<string, StepTask>,
+) {
+  const workflow = await busyWorkflow(repo, gates);
+  const ctx = serveCtx(repo, [
+    workflowGrant(["signal", "read", "run", "approve"], workflow.name),
+    SERVICE_RUN,
+  ]);
+  const runId = (replyOf(
+    await signalByKey(ctx, workflow.name, "PR-1", { title: "One" }),
+  ).started as Record<string, unknown>).runId as string;
+  await suspendedRun(repo, workflow, runId);
+  await settled(ctx);
+  const held = replyOf(
+    await signalByKey(ctx, workflow.name, "PR-1", { title: "Two" }),
+  );
+  assertEquals((held.pending as Record<string, unknown>).heldForRun, true);
+  assertEquals((await runsOf(repo, workflow)).length, 1);
+  return { workflow, ctx, runId };
+}
+
+interface RunEnd {
+  how: string;
+  gate: StepTask;
+  status: string;
+  end(ctx: ConnectionContext, name: string, runId: string): Promise<Frame[]>;
+}
+
+const decide = (type: "workflow.approve" | "workflow.reject") =>
+(
+  ctx: ConnectionContext,
+  name: string,
+  runId: string,
+) =>
+  sendRequest(ctx, {
+    type,
+    id: `decide-${crypto.randomUUID()}`,
+    payload: { workflowIdOrName: name, stepName: "gate", runId },
+  });
+
+const RUN_ENDS: RunEnd[] = [
+  {
+    how: "is resumed by a signal",
+    gate: waitOn("reviewed"),
+    status: "succeeded",
+    end: (ctx, name) =>
+      signalByKey(ctx, name, "PR-1", { verdict: "ok" }, { key: "reviewed" }),
+  },
+  {
+    how: "is resumed by an approval",
+    gate: StepTask.manualApproval("Go?"),
+    status: "succeeded",
+    end: decide("workflow.approve"),
+  },
+  {
+    how: "is rejected while suspended",
+    gate: StepTask.manualApproval("Go?"),
+    status: "failed",
+    end: decide("workflow.reject"),
+  },
+  {
+    how: "is cancelled while suspended",
+    gate: waitOn("reviewed"),
+    status: "cancelled",
+    end: (ctx, _name, runId) =>
+      sendRequest(ctx, {
+        type: "workflow.cancel",
+        id: `cancel-${crypto.randomUUID()}`,
+        payload: { runId },
+      }),
+  },
+];
+
+for (const { how, gate, status, end } of RUN_ENDS) {
+  Deno.test({
+    name:
+      `serve signal trigger: a signal held for a run starts one run, with no sweep, once that run ${how}`,
+    ...opts,
+    fn: async () => {
+      await withServeRepo(async (repo) => {
+        const { workflow, ctx, runId } = await suspendedWithHeldSignal(repo, {
+          gate,
+        });
+        const frames = await end(ctx, workflow.name, runId);
+        assertEquals(errorFrame(frames), undefined, JSON.stringify(frames));
+        let next: WorkflowRun | undefined;
+        await waitFor(async () => {
+          next = (await runsOf(repo, workflow)).find((run) =>
+            run.id !== runId && run.status === "suspended"
+          );
+          return next !== undefined;
+        }, "the held signal's run to start and reach its gate");
+        await settled(ctx);
+        assertEquals(next!.inputs, { pr: "PR-1", title: "Two" });
+        assertEquals(next!.triggerSource, "signal");
+        assertEquals(next!.initiatedBy, "user:caller");
+        assertEquals(await holderOf(repo, workflow, "PR-1"), next!.id);
+        const runs = await runsOf(repo, workflow);
+        assertEquals(runs.length, 2);
+        assertEquals(runs.find((run) => run.id === runId)?.status, status);
+      });
+    },
+  });
+}
+
+Deno.test({
+  name:
+    "serve signal trigger: a resumed run that suspends again keeps its item and the signal held for it",
+  ...opts,
+  fn: async () => {
+    await withServeRepo(async (repo) => {
+      const { workflow, ctx, runId } = await suspendedWithHeldSignal(repo, {
+        gate: waitOn("reviewed"),
+        merge: waitOn("merged"),
+      });
+      replyOf(
+        await signalByKey(ctx, workflow.name, "PR-1", { verdict: "ok" }, {
+          key: "reviewed",
+        }),
+      );
+      await waitFor(async () => {
+        const [run] = await runsOf(repo, workflow);
+        return run.status === "suspended" &&
+          run.jobs[0].steps.some((step) =>
+            step.stepName === "merge" && step.signalWait !== undefined
+          );
+      }, "the resumed run to suspend at its next gate");
+      await settled(ctx);
+      assertEquals((await runsOf(repo, workflow)).length, 1);
+      assertEquals(await holderOf(repo, workflow, "PR-1"), runId);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve signal trigger: a signal held for a run a stop cut off starts one run, with no sweep, once the next serve has continued that run to its end",
+  ...opts,
+  fn: async () => {
+    await withServeRepo((repo) =>
+      withSlowTriggeredWorkflow(repo, async (workflow, step) => {
+        repo.repoContext.continuationClaims = claimsFor(
+          new InMemoryContinuationClaimStore(),
+          "serve-next",
+        );
+        const grants = [
+          workflowGrant(["signal", "read", "run"], workflow.name),
+          grant({ actions: ["run", "read", "write"] }),
+          SERVICE_RUN,
+        ];
+        const first = serveCtx(repo, grants);
+        const runId = (replyOf(
+          await signalByKey(first, workflow.name, "PR-1", { title: "One" }, {
+            awaitRuns: false,
+          }),
+        ).started as Record<string, unknown>).runId as string;
+        await waitFor(() => step.calls === 1, "the run's step to start");
+        await signalByKey(first, workflow.name, "PR-1", { title: "Two" }, {
+          awaitRuns: false,
+        });
+        assertEquals(await stopServe(repo, first), [runId]);
+
+        const next = serveCtx(repo, grants);
+        step.finish();
+        assertEquals(
+          (await continueInterruptedRuns(next, "boot")).continued,
+          [runId],
+        );
+        await waitFor(async () => {
+          const runs = await runsOf(repo, workflow);
+          return runs.length === 2 &&
+            runs.every((run) => run.status === "succeeded");
+        }, "the continued run, then the held signal's run, to succeed");
+        await settled(next);
+        assertEquals((await runsOf(repo, workflow)).length, 2);
+      }, { guard: "${{ false }}" })
     );
   },
 });

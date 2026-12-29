@@ -474,8 +474,11 @@ trigger:
 The scope input (`change` here) takes the signal's scope itself; do not map it.
 A payload that lacks a mapped field is refused `invalid_payload` and no run
 starts, so guard optional fields with `has()` as for webhooks. A signal held for
-a busy run must map too: it starts the next run if that run never takes it.
-Payload values are data, never evaluated as expressions.
+a busy run must map too: it starts the next run if that run never takes it, at
+once when serve ends that run. When a local command ends it, the held signal
+waits for serve's sweep (up to 10 minutes) or the item's next signal, and with
+`--continuation-sweep-interval 0` for the next signal only. Payload values are
+data, never evaluated as expressions.
 
 ## Data Artifact Tracking
 
